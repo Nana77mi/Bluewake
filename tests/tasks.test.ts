@@ -793,4 +793,182 @@ describe('TaskManager', () => {
     expect(manager.listRuns(runningSys.card.id)).toHaveLength(2)
     expect(manager.listRuns(runningSys.card.id)[1]?.prompt).toContain('Pick B')
   })
+
+  it('prevents settlingPromise overwrite race between handleTimeout, handle.result rejection, and concurrent cancelCard', async () => {
+    const ctx: TestStoreContext = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const allowedRoot = path.join(ctx.dshHome, 'allowed')
+    await fs.mkdir(allowedRoot, { recursive: true })
+    await ctx.store.updateSettings({ allowlistRoots: [allowedRoot] })
+
+    const registries = createDafeiyuRegistries()
+    const sentinel = new Sentinel()
+    const events: TaskManagerEvent[] = []
+
+    const cancelGate1 = createDeferred<void>()
+    let cancelCalls1 = 0
+    const slowTimeoutExecutor: ExecutorAdapter = {
+      id: 'dsh',
+      label: 'DSH',
+      supportsResume: true,
+      probe: async () => ({ available: true }),
+      start: async (req) => {
+        const deferred = createDeferred<ExecutorRunResult>()
+        req.signal.addEventListener('abort', () => deferred.reject(new Error('Aborted')), { once: true })
+        return { runId: req.runId, externalRef: `sess_${req.runId}`, result: deferred.promise }
+      },
+      cancel: async () => {
+        cancelCalls1 += 1
+        await cancelGate1.promise
+      },
+    }
+    registries.executors.register(slowTimeoutExecutor)
+
+    const manager = new TaskManager({
+      store: ctx.store,
+      registries,
+      sentinel,
+      taskMaxWallMs: 25,
+      onEvent: (evt) => {
+        events.push(evt)
+      },
+    })
+    cleanups.push(() => manager.dispose())
+
+    const res1 = await manager.dispatchTask({
+      title: 'Timeout vs cancelCard race',
+      prompt: 'hang',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(res1.status).toBe('running')
+
+    // Wait until wall-clock timer fires and enters slow executor.cancel (which also rejected handle.result)
+    await new Promise((r) => setTimeout(r, 45))
+    expect(cancelCalls1).toBe(1)
+
+    // Invoke cancelCard while handleTimeout is still awaiting executor.cancel
+    const raceCancelPromise = manager.cancelCard(res1.card.id)
+    await flushAsync()
+
+    // Release executor.cancel; handleTimeout must win and cancelCard must NOT overwrite 'failed' to 'cancelled'
+    cancelGate1.resolve()
+    const afterCancel = await raceCancelPromise
+    expect(afterCancel.status).toBe('failed')
+    expect(manager.getCard(res1.card.id)?.status).toBe('failed')
+    expect(manager.listRuns(res1.card.id)[0]?.status).toBe('timed_out')
+    expect(manager.listAttention('open').some((a) => a.kind === 'task_failed' && a.relatedId === res1.card.id)).toBe(
+      true,
+    )
+
+    // Now verify two concurrent cancelCard calls while executor.cancel is slow
+    const cancelGate2 = createDeferred<void>()
+    let cancelCalls2 = 0
+    slowTimeoutExecutor.cancel = async () => {
+      cancelCalls2 += 1
+      await cancelGate2.promise
+    }
+    const res2 = await manager.dispatchTask({
+      title: 'Concurrent cancelCard race',
+      prompt: 'hang2',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    const c1 = manager.cancelCard(res2.card.id)
+    const c2 = manager.cancelCard(res2.card.id)
+    await flushAsync()
+    expect(cancelCalls2).toBe(1)
+    cancelGate2.resolve()
+    const [cardA, cardB] = await Promise.all([c1, c2])
+    expect(cardA.status).toBe('cancelled')
+    expect(cardB.status).toBe('cancelled')
+    expect(events.filter((e) => e.kind === 'task.cancelled' && e.card.id === res2.card.id)).toHaveLength(1)
+  })
+
+  it('keeps attention and card state intact when re-dispatch is rejected in resolveAttention and answerQuestion', async () => {
+    const ctx: TestStoreContext = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const allowedRoot = path.join(ctx.dshHome, 'allowed')
+    const outsideRoot = path.join(ctx.dshHome, 'outside-rejected')
+    await fs.mkdir(allowedRoot, { recursive: true })
+    await fs.mkdir(outsideRoot, { recursive: true })
+    await ctx.store.updateSettings({ allowlistRoots: [allowedRoot] })
+
+    const registries = createDafeiyuRegistries()
+    const dshCtrl = createControlledExecutor('dsh')
+    const disposeExecutor = registries.executors.register(dshCtrl.executor)
+    const sentinel = new Sentinel()
+    const manager = new TaskManager({ store: ctx.store, registries, sentinel })
+    cleanups.push(() => manager.dispose())
+
+    // 1. cwd_allowlist + allow_and_add when card transitioned to done or executor becomes missing
+    const blocked = await manager.dispatchTask({
+      title: 'Blocked allowlist',
+      prompt: 'scan outside',
+      engine: 'dsh',
+      cwd: outsideRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(blocked.status).toBe('awaiting_allowlist')
+    const allowlistAttId = blocked.attention!.id
+
+    // Unregister executor before resolving allow_and_add
+    disposeExecutor()
+    await expect(
+      manager.resolveAttention(allowlistAttId, { decision: 'allow_and_add' }),
+    ).rejects.toThrow()
+
+    // Attention stays open, card stays blocked, and allowlistRoots was NOT polluted
+    expect(ctx.store.table('attention_items').get(allowlistAttId)?.status).toBe('open')
+    expect(manager.getCard(blocked.card.id)?.status).toBe('blocked')
+    expect(ctx.store.getSettings().allowlistRoots).toEqual([allowedRoot])
+
+    // Re-register executor, test card moved to 'done' before allow_once
+    const disposeExecutor2 = registries.executors.register(dshCtrl.executor)
+    await manager.updateCard(blocked.card.id, { status: 'done' })
+    await expect(
+      manager.resolveAttention(allowlistAttId, { decision: 'allow_once' }),
+    ).rejects.toThrow()
+    expect(ctx.store.table('attention_items').get(allowlistAttId)?.status).toBe('open')
+    expect(manager.getCard(blocked.card.id)?.status).toBe('done')
+
+    // 2. answerQuestion when re-dispatch is rejected (missing executor)
+    const qRes = await manager.dispatchTask({
+      title: 'Question card',
+      prompt: 'ask user',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    dshCtrl.resolveRun(qRes.run!.id, {
+      outcome: 'needs_input',
+      questionText: 'Confirm target?',
+      text: 'waiting',
+    })
+    await flushAsync()
+
+    const qAtt = manager
+      .listAttention('open')
+      .find((a) => a.kind === 'question' && a.relatedId === qRes.card.id)!
+    expect(qAtt).toBeDefined()
+
+    disposeExecutor2()
+    await expect(manager.answerQuestion(qRes.card.id, 'Yes target')).rejects.toThrow()
+
+    // Card remains waiting_human with pendingQuestion intact, and question AttentionItem stays open
+    const cardAfterReject = manager.getCard(qRes.card.id)!
+    expect(cardAfterReject.status).toBe('waiting_human')
+    expect(cardAfterReject.pendingQuestion?.question).toBe('Confirm target?')
+    expect(ctx.store.table('attention_items').get(qAtt.id)?.status).toBe('open')
+  })
 })
