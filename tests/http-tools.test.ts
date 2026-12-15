@@ -1,0 +1,1037 @@
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs/promises'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import path from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULTS, PRESET_STEWARD, PRESET_WORKER_READONLY, PRESET_WORKER_WRITE } from '../src/shared/constants.js'
+import { dafeiyuDomainSchemas } from '../src/host/storage.js'
+import DafeiyuService from '../src/host/index.js'
+import * as policyPlugin from '../src/host/policy.js'
+import { registerStewardTools } from '../src/host/tools.js'
+import { createTempDshHome } from './setup.js'
+
+interface RegisteredWebRoute {
+  kind: 'exact' | 'prefix'
+  path: string
+  auth?: unknown
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => unknown
+}
+
+interface MockToolDef {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  output: { schema: Record<string, unknown>; render: (args: unknown, val: unknown) => unknown }
+  execute: (args: unknown, exec: any) => Promise<unknown>
+}
+
+function createMockWebServer() {
+  const routes: RegisteredWebRoute[] = []
+
+  const service = {
+    register(route: RegisteredWebRoute) {
+      routes.push(route)
+      return () => {
+        const idx = routes.indexOf(route)
+        if (idx !== -1) routes.splice(idx, 1)
+      }
+    },
+  }
+
+  async function dispatch(opts: {
+    method: string
+    url: string
+    headers?: Record<string, string>
+    body?: string
+  }): Promise<{ status: number; headers: Record<string, string>; text: string; json: any }> {
+    const pathname = opts.url.split('?')[0]!
+    const exactMatch = routes.find((r) => r.kind === 'exact' && r.path === pathname)
+    const prefixMatch = routes
+      .filter((r) => r.kind === 'prefix' && (pathname === r.path || pathname.startsWith(`${r.path}/`)))
+      .sort((a, b) => b.path.length - a.path.length)[0]
+    const route = exactMatch ?? prefixMatch
+    if (!route) {
+      return { status: 404, headers: {}, text: 'Not found', json: null }
+    }
+
+    const req = new EventEmitter() as unknown as IncomingMessage
+    ;(req as any).method = opts.method
+    ;(req as any).url = opts.url
+    ;(req as any).headers = Object.fromEntries(
+      Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
+    )
+
+    const resHeaders: Record<string, string> = {}
+    const chunks: Buffer[] = []
+    let statusCode = 200
+    let finished = false
+
+    const res = {
+      get statusCode() {
+        return statusCode
+      },
+      set statusCode(code: number) {
+        statusCode = code
+      },
+      setHeader(k: string, v: string) {
+        resHeaders[k.toLowerCase()] = String(v)
+      },
+      getHeader(k: string) {
+        return resHeaders[k.toLowerCase()]
+      },
+      writeHead(code: number, headers?: Record<string, string>) {
+        statusCode = code
+        if (headers) {
+          for (const [k, v] of Object.entries(headers)) {
+            resHeaders[k.toLowerCase()] = String(v)
+          }
+        }
+        return this
+      },
+      end(chunk?: string | Uint8Array) {
+        if (chunk !== undefined) {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk))
+        }
+        finished = true
+        return this
+      },
+    } as unknown as ServerResponse
+
+    const handlerPromise = Promise.resolve(route.handler(req, res))
+    queueMicrotask(() => {
+      if (opts.body !== undefined) {
+        req.emit('data', Buffer.from(opts.body, 'utf8'))
+      }
+      req.emit('end')
+    })
+    await handlerPromise
+    if (!finished) {
+      await new Promise((r) => setTimeout(r, 0))
+    }
+
+    const text = Buffer.concat(chunks).toString('utf8')
+    let json: any = null
+    try {
+      json = text ? JSON.parse(text) : null
+    } catch {
+      json = null
+    }
+    return { status: statusCode, headers: resHeaders, text, json }
+  }
+
+  return { routes, service, dispatch }
+}
+
+/** Mimics DSH `@deepseek-ai/dsh-storage-domain` KvTable (exposes entries/keys/size, NO .list()). */
+function createMockDshStorageDomainService() {
+  const tables = new Map<string, Map<string, unknown>>()
+
+  function getMap(name: string): Map<string, unknown> {
+    let m = tables.get(name)
+    if (!m) {
+      m = new Map<string, unknown>()
+      tables.set(name, m)
+    }
+    return m
+  }
+
+  return {
+    async open() {
+      return {
+        table(name: string) {
+          const map = getMap(name)
+          const schema = (dafeiyuDomainSchemas as Record<string, any>)[name]
+          return {
+            get(key: string) {
+              const v = map.get(key)
+              return v === undefined ? undefined : structuredClone(v)
+            },
+            entries() {
+              return Array.from(map.entries(), ([k, v]) => [k, structuredClone(v)] as [string, unknown])
+            },
+            keys() {
+              return map.keys()
+            },
+            get size() {
+              return map.size
+            },
+            async put(key: string, value: unknown) {
+              const parsed = schema ? schema.parse(structuredClone(value)) : structuredClone(value)
+              map.set(key, structuredClone(parsed))
+            },
+            async update(key: string, fn: (cur: unknown) => unknown) {
+              const cur = map.get(key)
+              if (cur === undefined) throw new Error(`Missing key ${key} in ${name}`)
+              const updated = fn(structuredClone(cur))
+              const parsed = schema ? schema.parse(structuredClone(updated)) : structuredClone(updated)
+              map.set(key, structuredClone(parsed))
+              return structuredClone(parsed)
+            },
+            async delete(key: string) {
+              return map.delete(key)
+            },
+          }
+        },
+        async close() {},
+      }
+    },
+  }
+}
+
+function createMockAgentsService() {
+  const handles = new Map<string, any>()
+  const createdCalls: any[] = []
+  const disposedIds: string[] = []
+  const followups: Array<{ sessionId: string; msg: any }> = []
+  const injects: Array<{ sessionId: string; msg: any }> = []
+
+  const service = {
+    async create(opts: any) {
+      createdCalls.push(opts)
+      const sessionId = opts.sessionId
+      const agentCtx = new Context()
+      const agent = {
+        id: sessionId,
+        session: {
+          id: sessionId,
+          header: {
+            origin: opts.meta?.origin,
+            agentPreset: opts.meta?.agentPreset,
+            cwd: opts.meta?.cwd,
+            sandbox: 'workspace-write',
+          },
+        },
+        ctx: agentCtx,
+        options: opts.agentOptions ?? {},
+        async inject(msg: any) {
+          injects.push({ sessionId, msg })
+        },
+        async followup(msg: any) {
+          followups.push({ sessionId, msg })
+        },
+        async cancel() {},
+      }
+      if (opts.setup) {
+        await opts.setup(agentCtx, agent)
+      }
+      const handle = {
+        agent,
+        async dispose() {
+          disposedIds.push(sessionId)
+          handles.delete(sessionId)
+        },
+      }
+      handles.set(sessionId, handle)
+      return handle
+    },
+    async resume(opts: any) {
+      return this.create(opts)
+    },
+    get(sessionId: string) {
+      return handles.get(sessionId)?.agent
+    },
+  }
+
+  return { service, handles, createdCalls, disposedIds, followups, injects }
+}
+
+function createMockToolsService() {
+  const registered = new Map<string, MockToolDef>()
+  const guards: Array<(exec: any) => unknown> = []
+
+  const service = {
+    register(def: MockToolDef) {
+      registered.set(def.name, def)
+      return () => {
+        registered.delete(def.name)
+      }
+    },
+    guard(fn: (exec: any) => unknown) {
+      guards.push(fn)
+      return () => {
+        const idx = guards.indexOf(fn)
+        if (idx !== -1) guards.splice(idx, 1)
+      }
+    },
+    restrict() {
+      return () => {}
+    },
+  }
+
+  return { service, registered, guards }
+}
+
+describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis Service & cordis.patch.yml', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  async function bootHarness(opts?: { foreignOwnerPid?: number }) {
+    const temp = await createTempDshHome()
+    const ctx = new Context()
+    const web = createMockWebServer()
+    const agents = createMockAgentsService()
+    const tools = createMockToolsService()
+    const promptSections: Array<{ name: string; order: number; text: string | (() => string) }> = []
+    let approvalPolicy: 'ask' | 'never' = 'ask'
+
+    const systemPrompt = {
+      section(sec: { name: string; order: number; text: string | (() => string) }) {
+        promptSections.push(sec)
+        return () => {
+          const idx = promptSections.indexOf(sec)
+          if (idx !== -1) promptSections.splice(idx, 1)
+        }
+      },
+    }
+
+    const approval = {
+      get policy() {
+        return approvalPolicy
+      },
+      setPolicy(next: 'ask' | 'never') {
+        approvalPolicy = next
+      },
+      getPolicy() {
+        return approvalPolicy
+      },
+    }
+
+    if (opts?.foreignOwnerPid) {
+      const dafeiyuDir = path.join(temp.dshHome, 'dafeiyu')
+      await fs.mkdir(dafeiyuDir, { recursive: true })
+      await fs.writeFile(
+        path.join(dafeiyuDir, 'owner.lease'),
+        JSON.stringify({
+          instanceId: 'foreign_inst',
+          pid: opts.foreignOwnerPid,
+          hostKind: 'dsh',
+          acquiredAt: Date.now() - 1000,
+          expiresAt: Date.now() + 60_000,
+        }),
+        'utf8',
+      )
+    }
+
+    ctx.provide('storageDomain', createMockDshStorageDomainService())
+    ctx.provide('homePaths', { resolveDshHome: () => temp.dshHome })
+    ctx.provide('webServer', web.service)
+    ctx.provide('agents', agents.service)
+    ctx.provide('tools', tools.service)
+    ctx.provide('systemPrompt', systemPrompt)
+    ctx.provide('approval', approval)
+    ctx.provide('tokenMeter', {
+      measure: () => ({ totalTokens: 120, surfaceTokens: 90 }),
+      contextPressure: () => ({ pressureTokens: 120, contextWindow: 100_000 }),
+    })
+    ctx.provide('compaction', {
+      compactNow: vi.fn(async () => ({ ok: true })),
+    })
+
+    const serviceFiber = ctx.plugin(DafeiyuService)
+    await serviceFiber
+    const dafeiyu = (ctx as any).dafeiyu as DafeiyuService
+
+    const emitDsh = (name: string, ...args: unknown[]) =>
+      (ctx.emit as (...a: unknown[]) => void)(name, ...args)
+    const waterfallDsh = <T>(name: string, ...args: unknown[]): Promise<T> =>
+      (ctx.waterfall as (...a: unknown[]) => Promise<T>)(name, ...args)
+
+    cleanups.push(async () => {
+      await serviceFiber.dispose()
+      await temp.cleanup()
+    })
+
+    return {
+      ctx,
+      temp,
+      web,
+      agents,
+      tools,
+      promptSections,
+      approval,
+      dafeiyu,
+      serviceFiber,
+      emitDsh,
+      waterfallDsh,
+    }
+  }
+
+  it('registers all /__dafeiyu/* routes with auth: required and enforces CSRF Origin + X-Dafeiyu-CSRF checks (Review Focus #5)', async () => {
+    const { web } = await bootHarness()
+    expect(web.routes.length).toBeGreaterThan(0)
+    for (const route of web.routes) {
+      expect(route.auth).toBe('required')
+      expect(route.path.startsWith('/__dafeiyu/')).toBe(true)
+      expect(route.path.endsWith('/')).toBe(false)
+    }
+
+    // Mismatched Origin -> 403
+    const evilRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'https://evil.example',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Evil CSRF task' }),
+    })
+    expect(evilRes.status).toBe(403)
+
+    // Missing Origin without X-Dafeiyu-CSRF: 1 -> 403
+    const noCsrfRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'No CSRF header' }),
+    })
+    expect(noCsrfRes.status).toBe(403)
+
+    // Matching Origin -> 201
+    const okRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Legit task', description: 'Run check' }),
+    })
+    expect(okRes.status).toBe(201)
+    expect(okRes.json?.card?.id).toMatch(/^tc_/)
+    expect(okRes.json?.card?.title).toBe('Legit task')
+
+    // Absent Origin WITH X-Dafeiyu-CSRF: 1 -> 201
+    const csrfTokenRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        'x-dafeiyu-csrf': '1',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Token header task' }),
+    })
+    expect(csrfTokenRes.status).toBe(201)
+  })
+
+  it('returns 409 with ownerPid on mutating requests while passive, while GET /__dafeiyu/state returns 200 (Review Focus #5)', async () => {
+    // Use current process PID as foreign holder? No, fake an alive PID with different instanceId!
+    // OwnerLease considers any PID where process.kill(pid, 0) succeeds as alive. process.pid is guaranteed alive,
+    // and OwnerLease generates a fresh instanceId per instance so instanceId !== 'foreign_inst'.
+    const { web, dafeiyu } = await bootHarness({ foreignOwnerPid: process.pid })
+    expect(dafeiyu.lease.status().isOwner).toBe(false)
+
+    const getRes = await web.dispatch({
+      method: 'GET',
+      url: '/__dafeiyu/state',
+      headers: { host: '127.0.0.1:3080' },
+    })
+    expect(getRes.status).toBe(200)
+    expect(getRes.json?.lease?.isOwner).toBe(false)
+
+    const postRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Should be blocked in passive mode' }),
+    })
+    expect(postRes.status).toBe(409)
+    expect(postRes.json?.ownerPid).toBe(process.pid)
+    expect(dafeiyu.tasks.listCards()).toHaveLength(0)
+
+    // Takeover while holder PID is alive still returns 409 (does not steal from live process)
+    const takeoverWhileAlive = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/lease/takeover',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+      },
+    })
+    expect(takeoverWhileAlive.status).toBe(409)
+  })
+
+  it('mounts Steward tools ONLY for steward role, exposes zero authority-granting tools, rejects foreign sessions, and matches HTTP parity (Review Focus #5)', async () => {
+    const { ctx, web, tools, dafeiyu } = await bootHarness()
+
+    // Worker policy must NOT register Steward tools
+    const roFiber = ctx.plugin(policyPlugin, { role: 'worker-readonly' })
+    await roFiber
+    expect(tools.registered.size).toBe(0)
+    await roFiber.dispose()
+
+    // Steward policy registers the exact 8 allowed Steward tools
+    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
+    await stewardFiber
+    const toolNames = Array.from(tools.registered.keys()).sort()
+    expect(toolNames).toEqual([
+      'dafeiyu_cancel_task',
+      'dafeiyu_create_task',
+      'dafeiyu_dispatch_task',
+      'dafeiyu_list_tasks',
+      'dafeiyu_read_task_result',
+      'dafeiyu_schedule_followup',
+      'dafeiyu_search_memory',
+      'dafeiyu_update_task',
+    ])
+
+    // Verify no authority-granting tools exist
+    for (const forbidden of [
+      'dafeiyu_resolve_attention',
+      'dafeiyu_accept_candidate',
+      'dafeiyu_update_settings',
+      'dafeiyu_force_takeover',
+      'dafeiyu_answer_question',
+      'dafeiyu_accept_habit',
+    ]) {
+      expect(tools.registered.has(forbidden)).toBe(false)
+    }
+
+    // Ensure an active Steward segment exists
+    const seg = await dafeiyu.segments.ensureActiveSegment()
+
+    // Ordinary (non-Steward) session calling dafeiyu_create_task must reject cleanly without mutating task_cards
+    const createTool = tools.registered.get('dafeiyu_create_task')!
+    await expect(
+      createTool.execute(
+        { title: 'Foreign injection attempt' },
+        { agent: { session: { id: 'ordinary_user_sess_1' } } },
+      ),
+    ).rejects.toThrow(/Steward/i)
+    expect(dafeiyu.tasks.listCards()).toHaveLength(0)
+
+    // Active Steward session calling dafeiyu_create_task succeeds and matches POST /__dafeiyu/tasks shape
+    const toolCreated = (await createTool.execute(
+      { title: 'Parity task', description: 'Same shape', priority: 'high' },
+      { agent: { session: { id: seg.sessionId } } },
+    )) as { card: any }
+
+    const httpCreated = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Parity task', description: 'Same shape', priority: 'high' }),
+    })
+
+    expect(httpCreated.status).toBe(201)
+    expect(toolCreated.card.id).toMatch(/^tc_/)
+    expect(httpCreated.json.card.id).toMatch(/^tc_/)
+    expect(Object.keys(toolCreated.card).sort()).toEqual(Object.keys(httpCreated.json.card).sort())
+    expect(toolCreated.card.status).toBe('todo')
+    expect(httpCreated.json.card.status).toBe('todo')
+
+    await stewardFiber.dispose()
+  })
+
+  it('hard-blocks workspace-write dispatch on system-initiated wakeup even under danger-full-access, then resets to user on turn/end (Review Focus #4)', async () => {
+    const { ctx, tools, agents, dafeiyu, emitDsh, waterfallDsh } = await bootHarness()
+    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
+    await stewardFiber
+
+    const seg = await dafeiyu.segments.ensureActiveSegment()
+    // Simulate Steward session running under danger-full-access
+    dafeiyu.segments.setSessionAccessMode(seg.sessionId, 'danger-full-access')
+    const stewardAgent = agents.service.get(seg.sessionId)
+    stewardAgent.session.header.sandbox = 'danger-full-access'
+
+    // Deliver a system wakeup with wake: true -> markTurnStart('system') MUST occur BEFORE agent.followup!
+    let turnOriginWhenFollowupRan: string | undefined
+    const origFollowup = stewardAgent.followup.bind(stewardAgent)
+    stewardAgent.followup = async (msg: any) => {
+      turnOriginWhenFollowupRan = dafeiyu.resolveOwnership(seg.sessionId, stewardAgent)?.turnOrigin
+      return origFollowup(msg)
+    }
+
+    await dafeiyu.segments.enqueueInput('Background task finished', { wake: true, origin: 'system' })
+    expect(turnOriginWhenFollowupRan).toBe('system')
+    expect(dafeiyu.resolveOwnership(seg.sessionId, stewardAgent)?.turnOrigin).toBe('system')
+
+    // Registered monotonic guard on ctx.tools.guard MUST deny workspace-write dispatch during system turn
+    const deniedReasons = tools.guards
+      .map((g) =>
+        g({
+          name: 'dafeiyu_dispatch_task',
+          arguments: {
+            prompt: 'Write files',
+            cwd: dafeiyu.store.paths.workspaceDir,
+            permissionTier: 'workspace-write',
+          },
+          agent: stewardAgent,
+        }),
+      )
+      .filter(Boolean)
+    expect(deniedReasons.length).toBeGreaterThan(0)
+
+    // Pre-execute waterfall MUST also deny workspace-write dispatch during system turn
+    const preDecision = await waterfallDsh(
+      'tools/pre-execute',
+      {
+        name: 'dafeiyu_dispatch_task',
+        arguments: {
+          prompt: 'Write files',
+          cwd: dafeiyu.store.paths.workspaceDir,
+          permissionTier: 'workspace-write',
+        },
+        agent: stewardAgent,
+      },
+      async () => ({ kind: 'allow' }),
+    )
+    expect(preDecision).toMatchObject({ kind: 'deny' })
+
+    // Readonly dispatch remains allowed during system turn
+    const roGuardDenials = tools.guards
+      .map((g) =>
+        g({
+          name: 'dafeiyu_dispatch_task',
+          arguments: {
+            prompt: 'Read logs',
+            cwd: dafeiyu.store.paths.workspaceDir,
+            permissionTier: 'readonly',
+          },
+          agent: stewardAgent,
+        }),
+      )
+      .filter(Boolean)
+    expect(roGuardDenials).toHaveLength(0)
+
+    // Emit turn/end -> turnOrigin resets to 'user' cleanly
+    emitDsh('session/event', stewardAgent.session, { type: 'turn/end' })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(dafeiyu.segments.getTurnOrigin(seg.sessionId)).toBe('user')
+
+    const nextHumanDenials = tools.guards
+      .map((g) =>
+        g({
+          name: 'dafeiyu_dispatch_task',
+          arguments: {
+            prompt: 'Write files',
+            cwd: dafeiyu.store.paths.workspaceDir,
+            permissionTier: 'workspace-write',
+          },
+          agent: stewardAgent,
+        }),
+      )
+      .filter(Boolean)
+    expect(nextHumanDenials).toHaveLength(0)
+
+    await stewardFiber.dispose()
+  })
+
+  it('wires approval/request to AttentionItem (+30m) and honors approval policy never-precedence + non-owned passthrough', async () => {
+    const { ctx, approval, dafeiyu, waterfallDsh } = await bootHarness()
+    const workerFiber = ctx.plugin(policyPlugin, { role: 'worker-write' })
+    await workerFiber
+
+    // Non-owned session passes through untouched
+    const passthrough = await waterfallDsh(
+      'approval/request',
+      {
+        agent: { session: { id: 'ordinary_sess_99' } },
+        toolName: 'tool-bash',
+        callId: 'call_ext',
+        reason: 'Run curl',
+      },
+      async () => 'allowed-once',
+    )
+    expect(passthrough).toBe('allowed-once')
+    expect(dafeiyu.tasks.listAttention('all')).toHaveLength(0)
+
+    // Owned worker session creates AttentionItem(kind='approval', expiresAt=+30m)
+    const workerSessionId = 'worker_sess_1'
+    dafeiyu.registerOwnership(workerSessionId, {
+      role: 'worker',
+      turnOrigin: 'user',
+      accessMode: 'workspace-write',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'workspace-write',
+      taskCardId: 'tc_worker_1',
+      taskRunId: 'run_worker_1',
+    })
+
+    const approvalPromise = waterfallDsh(
+      'approval/request',
+      {
+        agent: { session: { id: workerSessionId } },
+        toolName: 'tool-bash',
+        callId: 'call_w1',
+        reason: 'Run external command',
+      },
+      async () => 'unavailable',
+    )
+
+    await new Promise((r) => setTimeout(r, 10))
+    const openAtts = dafeiyu.tasks.listAttention('open')
+    expect(openAtts).toHaveLength(1)
+    expect(openAtts[0]!.kind).toBe('approval')
+    expect(openAtts[0]!.expiresAt).toBeDefined()
+    const deltaMs = Date.parse(openAtts[0]!.expiresAt!) - Date.parse(openAtts[0]!.createdAt)
+    expect(deltaMs).toBe(DEFAULTS.approvalTimeoutMs)
+
+    await dafeiyu.tasks.resolveAttention(openAtts[0]!.id, { decision: 'allow_once' })
+    expect(await approvalPromise).toBe('allowed-once')
+
+    // DSH approval policy 'never' rejects without prompting or creating AttentionItem
+    approval.setPolicy('never')
+    const neverPre = await waterfallDsh(
+      'tools/pre-execute',
+      {
+        name: 'tool-bash',
+        arguments: { command: 'echo hi && touch outside.txt' },
+        agent: { session: { id: workerSessionId } },
+      },
+      async () => ({ kind: 'allow' }),
+    )
+    expect(neverPre).toMatchObject({ kind: 'deny' })
+    expect(dafeiyu.tasks.listAttention('open')).toHaveLength(0)
+
+    await workerFiber.dispose()
+  })
+
+  it('dafeiyu_search_memory searches memory/segments/recaps bounded to <=10 hits of <=300 chars and cordis.patch.yml defines required presets', async () => {
+    const { ctx, tools, temp, dafeiyu } = await bootHarness()
+    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
+    await stewardFiber
+
+    const seg = await dafeiyu.segments.ensureActiveSegment()
+    const longLine = `Important needle keyword ${'x'.repeat(500)}`
+    await fs.writeFile(path.join(temp.dshHome, 'dafeiyu', 'memory', 'MEMORY.md'), `${longLine}\n`, 'utf8')
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'segments', 'handoff-0001.md'),
+      Array.from({ length: 15 }, (_, i) => `Line ${i}: needle match`).join('\n'),
+      'utf8',
+    )
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'recaps', '2026-12-15.md'),
+      'Recap needle summary\n',
+      'utf8',
+    )
+
+    const searchTool = tools.registered.get('dafeiyu_search_memory')!
+    const res = (await searchTool.execute(
+      { query: 'NEEDLE' },
+      { agent: { session: { id: seg.sessionId } } },
+    )) as { hits: Array<{ file: string; line: number; snippet: string }> }
+
+    expect(res.hits.length).toBeGreaterThan(0)
+    expect(res.hits.length).toBeLessThanOrEqual(10)
+    for (const hit of res.hits) {
+      expect(hit.snippet.length).toBeLessThanOrEqual(300)
+    }
+
+    const patchRaw = await fs.readFile(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8')
+    expect(patchRaw).toContain('dsh-dafeiyu')
+    expect(patchRaw).toContain(PRESET_STEWARD)
+    expect(patchRaw).toContain(PRESET_WORKER_READONLY)
+    expect(patchRaw).toContain(PRESET_WORKER_WRITE)
+    expect(patchRaw).toContain('dsh-dafeiyu/policy')
+    expect(patchRaw).toContain('compaction-basic')
+    expect(patchRaw).not.toContain('tool-ask-user')
+
+    await stewardFiber.dispose()
+  })
+
+  it('supports onboarding, segments, tasks, runs, attention, and settings HTTP endpoints with Zod validation and C26 cleanup', async () => {
+    const { web, agents, dafeiyu, serviceFiber } = await bootHarness()
+
+    // Invalid JSON -> 400
+    const badJson = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+      },
+      body: '{bad json',
+    })
+    expect(badJson.status).toBe(400)
+
+    // Zod validation failure -> 400
+    const badBody = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+      },
+      body: JSON.stringify({ title: '' }),
+    })
+    expect(badBody.status).toBe(400)
+
+    // Onboarding creates first Steward segment with origin: 'side'
+    const onboardRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/onboard',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+      },
+      body: JSON.stringify({
+        displayName: 'Dafeiyu',
+        language: 'en',
+        allowlistRoots: [dafeiyu.store.paths.workspaceDir],
+      }),
+    })
+    expect(onboardRes.status).toBe(200)
+    expect(onboardRes.json?.state?.onboarded).toBe(true)
+    expect(onboardRes.json?.activeSegment?.seq).toBe(1)
+    expect(agents.createdCalls[0]?.meta?.origin).toBe('side')
+    expect(agents.createdCalls[0]?.meta?.agentPreset).toBe(PRESET_STEWARD)
+
+    // Rotate segment + read handoff
+    const rotateRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/segments/rotate',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+      },
+      body: JSON.stringify({ reason: 'manual' }),
+    })
+    expect(rotateRes.status).toBe(200)
+    expect(rotateRes.json?.segment?.seq).toBe(2)
+
+    const seg1 = dafeiyu.segments.listSegments().find((s) => s.seq === 1)!
+    const handoffRes = await web.dispatch({
+      method: 'GET',
+      url: `/__dafeiyu/segments/${seg1.id}/handoff`,
+      headers: { host: '127.0.0.1:3080' },
+    })
+    expect(handoffRes.status).toBe(200)
+    expect(handoffRes.json?.markdown).toContain('Steward Segment Handoff')
+
+    // Dispose plugin -> all AgentHandles disposed (C26)
+    await serviceFiber.dispose()
+    expect(agents.disposedIds).toContain(seg1.sessionId)
+    expect(agents.handles.size).toBe(0)
+  })
+
+  it('exercises remaining task/run/attention/settings/takeover HTTP endpoints, worker origin:side, quiet hours, and archived read-only enforcement', async () => {
+    const { ctx, web, agents, tools, dafeiyu, emitDsh } = await bootHarness()
+    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
+    await stewardFiber
+
+    await dafeiyu.completeOnboarding({
+      displayName: 'Dafeiyu',
+      language: 'en',
+      timezone: 'UTC',
+      quietHours: { start: '00:00', end: '00:00' }, // disable quiet hours for deterministic wake check
+      allowlistRoots: [dafeiyu.store.paths.workspaceDir],
+    })
+
+    // Candidate accept & dismiss
+    const c1 = (await dafeiyu.createTask({ title: 'Cand 1', origin: 'watcher', isCandidate: true, sourceRef: 'src:1' })).card!
+    const c2 = (await dafeiyu.createTask({ title: 'Cand 2', origin: 'watcher', isCandidate: true, sourceRef: 'src:2' })).card!
+
+    const acceptRes = await web.dispatch({
+      method: 'POST',
+      url: `/__dafeiyu/tasks/${c1.id}/accept`,
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+    })
+    expect(acceptRes.status).toBe(200)
+    expect(acceptRes.json?.card?.status).toBe('todo')
+
+    const dismissRes = await web.dispatch({
+      method: 'POST',
+      url: `/__dafeiyu/tasks/${c2.id}/dismiss`,
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+    })
+    expect(dismissRes.status).toBe(200)
+
+    // PATCH task & list tasks
+    const patchTaskRes = await web.dispatch({
+      method: 'PATCH',
+      url: `/__dafeiyu/tasks/${c1.id}`,
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+      body: JSON.stringify({ progressNote: 'Updated note' }),
+    })
+    expect(patchTaskRes.status).toBe(200)
+    expect(patchTaskRes.json?.card?.progressNote).toBe('Updated note')
+
+    const listRes = await web.dispatch({
+      method: 'GET',
+      url: '/__dafeiyu/tasks?status=todo',
+      headers: { host: '127.0.0.1:3080' },
+    })
+    expect(listRes.status).toBe(200)
+    expect(listRes.json?.tasks).toHaveLength(1)
+
+    // Dispatch via HTTP -> creates worker session with origin: 'side' & maxSteps: 30
+    const dispatchRes = await web.dispatch({
+      method: 'POST',
+      url: `/__dafeiyu/tasks/${c1.id}/dispatch`,
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+      body: JSON.stringify({ prompt: 'Ask user a question', permissionTier: 'readonly' }),
+    })
+    expect(dispatchRes.status).toBe(200)
+    expect(dispatchRes.json?.status).toBe('running')
+    const runId = dispatchRes.json?.run?.id as string
+    const workerSessionId = dispatchRes.json?.run?.externalRef as string
+    const workerCreateCall = agents.createdCalls.find((c) => c.sessionId === workerSessionId)
+    expect(workerCreateCall?.meta?.origin).toBe('side')
+    expect(workerCreateCall?.meta?.agentPreset).toBe(PRESET_WORKER_READONLY)
+    expect(workerCreateCall?.agentOptions?.maxSteps).toBe(DEFAULTS.taskMaxSteps)
+
+    // Worker ownership is registered synchronously during execution
+    expect(dafeiyu.resolveOwnership(workerSessionId)?.role).toBe('worker')
+
+    // Emit worker turn/end with needs_input block and raw token counts
+    emitDsh('session/event', { id: workerSessionId }, {
+      type: 'turn/end',
+      text: 'Need input\n```dafeiyu-needs-input\n{"question":"Proceed with plan B?"}\n```',
+      usage: { inputTokens: 100, cachedTokens: 20, outputTokens: 25 },
+    })
+    await new Promise((r) => setTimeout(r, 25))
+
+    // Worker ownership unregistered and AgentHandle disposed immediately after exit (C26)
+    expect(dafeiyu.resolveOwnership(workerSessionId)).toBeUndefined()
+    expect(agents.disposedIds).toContain(workerSessionId)
+
+    // Check runs & output endpoints + attention list + answer endpoint
+    const runsRes = await web.dispatch({
+      method: 'GET',
+      url: `/__dafeiyu/tasks/${c1.id}/runs`,
+      headers: { host: '127.0.0.1:3080' },
+    })
+    expect(runsRes.status).toBe(200)
+    expect(runsRes.json?.runs[0]?.usage?.billableEquivalentTokens).toBe(107)
+
+    const outputRes = await web.dispatch({
+      method: 'GET',
+      url: `/__dafeiyu/runs/${runId}/output`,
+      headers: { host: '127.0.0.1:3080' },
+    })
+    expect(outputRes.status).toBe(200)
+    expect(outputRes.json?.output).toContain('Proceed with plan B?')
+
+    const attListRes = await web.dispatch({
+      method: 'GET',
+      url: '/__dafeiyu/attention',
+      headers: { host: '127.0.0.1:3080' },
+    })
+    expect(attListRes.status).toBe(200)
+    expect(attListRes.json?.items.some((a: any) => a.kind === 'question')).toBe(true)
+
+    const answerRes = await web.dispatch({
+      method: 'POST',
+      url: `/__dafeiyu/tasks/${c1.id}/answer`,
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+      body: JSON.stringify({ answer: 'Yes, use plan B' }),
+    })
+    expect(answerRes.status).toBe(200)
+    const resumedRunId = answerRes.json?.run?.id as string
+    const resumedSessId = answerRes.json?.run?.externalRef as string
+
+    // Cancel resumed task via HTTP
+    const cancelRes = await web.dispatch({
+      method: 'POST',
+      url: `/__dafeiyu/tasks/${c1.id}/cancel`,
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+    })
+    expect(cancelRes.status).toBe(200)
+    expect(cancelRes.json?.card?.status).toBe('cancelled')
+    expect(resumedRunId).toBeTruthy()
+    expect(resumedSessId).toBeTruthy()
+
+    // PATCH /__dafeiyu/settings
+    const settingsRes = await web.dispatch({
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+      body: JSON.stringify({ displayName: 'WhaleSteward' }),
+    })
+    expect(settingsRes.status).toBe(200)
+    expect(settingsRes.json?.settings?.displayName).toBe('WhaleSteward')
+
+    // Rotate segment (first close Steward's open turn from the system wakeup) and verify archived segment is readonly
+    const seg1 = dafeiyu.segments.getActiveSegment()!
+    emitDsh('session/event', { id: seg1.sessionId }, { type: 'turn/end' })
+    await new Promise((r) => setTimeout(r, 15))
+    await dafeiyu.segments.rotateSegment('manual')
+    expect(dafeiyu.resolveOwnership(seg1.sessionId)?.accessMode).toBe('readonly')
+    const createTool = tools.registered.get('dafeiyu_create_task')!
+    await expect(
+      createTool.execute({ title: 'From archived' }, { agent: { session: { id: seg1.sessionId } } }),
+    ).rejects.toThrow(/active Steward segment/i)
+
+    // Quiet-hours deferral records DeferredNotification and calls inject (no Steward wakeup)
+    await dafeiyu.store.updateSettings({ quietHours: { start: '00:00', end: '23:59' } })
+    const seg2Id = dafeiyu.segments.getActiveSegment()!.sessionId
+    const stewardFollowupsBefore = agents.followups.filter((f) => f.sessionId === seg2Id).length
+    const injectsBefore = agents.injects.filter((f) => f.sessionId === seg2Id).length
+    const t3 = (await dafeiyu.createTask({ title: 'Quiet fail task', origin: 'manual', isCandidate: false })).card!
+    await dafeiyu.dispatchTask({
+      taskCardId: t3.id,
+      prompt: 'Fail quietly',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    const quietRun = dafeiyu.tasks.listRuns(t3.id)[0]!
+    emitDsh('session/event', { id: quietRun.externalRef }, { type: 'turn/end', error: 'Boom' })
+    await new Promise((r) => setTimeout(r, 25))
+    expect(agents.followups.filter((f) => f.sessionId === seg2Id).length).toBe(stewardFollowupsBefore)
+    expect(agents.injects.filter((f) => f.sessionId === seg2Id).length).toBeGreaterThan(injectsBefore)
+    expect(dafeiyu.store.table('deferred_notifications').list().length).toBeGreaterThan(0)
+
+    // agent/disposed cleans up tracked per-agent disposer immediately
+    let customDisposed = false
+    dafeiyu.trackAgentDisposer('tracked_sess_x', () => {
+      customDisposed = true
+    })
+    emitDsh('agent/disposed', { session: { id: 'tracked_sess_x' } })
+    expect(customDisposed).toBe(true)
+
+    await stewardFiber.dispose()
+  })
+
+  it('POST /__dafeiyu/lease/takeover reclaims lease from dead PID while passive', async () => {
+    // 99999999 is non-existent PID; defaultIsPidAlive returns false -> wait, OwnerLease.start()
+    // immediately reclaims dead PIDs. To test takeover while passive, use a live PID first,
+    // then overwrite the lease file on disk with a dead PID and call /__dafeiyu/lease/takeover.
+    const { web, temp, dafeiyu } = await bootHarness({ foreignOwnerPid: process.pid })
+    expect(dafeiyu.lease.status().isOwner).toBe(false)
+
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'dead_inst',
+        pid: 999_999_999,
+        hostKind: 'dsh',
+        acquiredAt: Date.now() - 1000,
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+
+    const takeoverRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/lease/takeover',
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+    })
+    expect(takeoverRes.status).toBe(200)
+    expect(takeoverRes.json?.ok).toBe(true)
+    expect(dafeiyu.lease.status().isOwner).toBe(true)
+  })
+})

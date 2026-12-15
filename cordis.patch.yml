@@ -1,0 +1,106 @@
+- insert:
+    - id: dafeiyu
+      name: dsh-dafeiyu
+
+    - id: preset-dafeiyu-steward
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dafeiyu-steward
+        order: 90
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                You are Dafeiyu, the user's continuous personal steward powered by {{model}}.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: dafeiyu-policy
+            name: dsh-dafeiyu/policy
+            config:
+              role: steward
+
+    - id: preset-dafeiyu-worker-readonly
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dafeiyu-worker-readonly
+        order: 91
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                You are a read-only Dafeiyu worker agent executing a single bounded task in {{cwd}}.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              write: false
+              edit: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: false
+          - id: dafeiyu-policy
+            name: dsh-dafeiyu/policy
+            config:
+              role: worker-readonly
+
+    - id: preset-dafeiyu-worker-write
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dafeiyu-worker-write
+        order: 92
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                You are a workspace-write Dafeiyu worker agent executing a single bounded task in {{cwd}}.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: bash-sandbox
+            name: '@deepseek-ai/dsh-bash-sandbox'
+            disabled: !!js process.platform === 'win32'
+            config:
+              timeoutMs: 5000
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+            config:
+              timeoutMs: 5000
+          - id: pwsh-sandbox
+            name: '@deepseek-ai/dsh-pwsh-sandbox'
+            disabled: !!js process.platform !== 'win32'
+            config:
+              timeoutMs: 5000
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+            config:
+              timeoutMs: 5000
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+            config:
+              waitTimeoutMs: 5000
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+          - id: worker-compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+          - id: dafeiyu-policy
+            name: dsh-dafeiyu/policy
+            config:
+              role: worker-write

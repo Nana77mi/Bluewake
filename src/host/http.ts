@@ -1,0 +1,682 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { z } from 'zod'
+import { API_PREFIX } from '../shared/constants.js'
+import {
+  modelRefSchema,
+  settingsStateSchema,
+  taskCardStatusSchema,
+  type SettingsState,
+  type StewardSegment,
+  type TaskCard,
+  type TaskCardStatus,
+  type TaskRun,
+} from '../shared/schemas.js'
+import type { DshWebRoute, DshWebServerService } from './adapter.js'
+import type { LeaseStatus } from './lease.js'
+import type { DafeiyuServiceApi } from './tools.js'
+
+export interface DafeiyuBootstrapState {
+  onboarded: boolean
+  lease: LeaseStatus
+  activeSegment: StewardSegment | null
+  segments: StewardSegment[]
+  counts: {
+    totalTasks: number
+    activeTasks: number
+    runningTasks: number
+    candidateTasks: number
+    waitingHumanTasks: number
+    openAttention: number
+    byStatus: Record<TaskCardStatus, number>
+  }
+  settings: SettingsState
+}
+
+export interface DafeiyuHttpHost extends DafeiyuServiceApi {
+  getBootstrapState(): DafeiyuBootstrapState
+  completeOnboarding(patch: Partial<SettingsState>): Promise<{
+    state: DafeiyuBootstrapState
+    activeSegment: StewardSegment
+  }>
+  onLeaseAcquired(): Promise<void>
+}
+
+const MAX_BODY_BYTES = 1024 * 1024
+
+const onboardBodySchema = z
+  .object({
+    displayName: z.string().trim().min(1).max(80).optional(),
+    language: z.enum(['zh', 'en']).optional(),
+    timezone: z.string().trim().min(1).optional(),
+    allowlistRoots: z.array(z.string().trim().min(1)).optional(),
+    quietHours: z
+      .object({
+        start: z.string().trim().min(1),
+        end: z.string().trim().min(1),
+      })
+      .optional(),
+    models: z
+      .object({
+        primary: modelRefSchema.optional(),
+        handoff: modelRefSchema.optional(),
+        fallbacks: z.array(modelRefSchema).optional(),
+      })
+      .optional(),
+    enabledSources: z.record(z.string(), z.boolean()).optional(),
+    stewardFallbackEnabled: z.boolean().optional(),
+    enginePaths: z.record(z.string(), z.string()).optional(),
+  })
+  .strict()
+
+const rotateBodySchema = z
+  .object({
+    reason: z.enum(['manual', 'daily_rollover']).optional(),
+  })
+  .strict()
+
+const createTaskBodySchema = z
+  .object({
+    title: z.string().trim().min(1),
+    description: z.string().optional(),
+    priority: z.enum(['low', 'normal', 'high']).optional(),
+    engine: z.enum(['dsh', 'codex', 'agy', 'manual']).optional(),
+    cwd: z.string().optional(),
+    tags: z.array(z.string()).optional(),
+    followUpAt: z.string().optional(),
+    isCandidate: z.boolean().optional(),
+    sourceRef: z.string().optional(),
+  })
+  .strict()
+
+const patchTaskBodySchema = z
+  .object({
+    title: z.string().trim().min(1).optional(),
+    description: z.string().optional(),
+    status: taskCardStatusSchema.optional(),
+    priority: z.enum(['low', 'normal', 'high']).optional(),
+    engine: z.enum(['dsh', 'codex', 'agy', 'manual']).optional(),
+    cwd: z.string().optional(),
+    tags: z.array(z.string()).optional(),
+    progressNote: z.string().optional(),
+    followUpAt: z.string().optional(),
+  })
+  .strict()
+
+const dispatchTaskBodySchema = z
+  .object({
+    prompt: z.string().trim().min(1).optional(),
+    engine: z.enum(['dsh', 'codex', 'agy']).optional(),
+    cwd: z.string().trim().min(1).optional(),
+    permissionTier: z.enum(['readonly', 'workspace-write']).optional(),
+    title: z.string().trim().min(1).optional(),
+    description: z.string().optional(),
+  })
+  .strict()
+
+const answerBodySchema = z
+  .object({
+    answer: z.string().trim().min(1),
+  })
+  .strict()
+
+const resolveAttentionBodySchema = z
+  .object({
+    decision: z.enum(['allow_once', 'allow_and_add', 'deny', 'dismiss', 'answer']),
+    answer: z.string().optional(),
+  })
+  .strict()
+
+const patchSettingsBodySchema = settingsStateSchema.partial().strict()
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly extra?: Record<string, unknown>,
+  ) {
+    super(message)
+  }
+}
+
+function getHeader(req: IncomingMessage, name: string): string | undefined {
+  const raw = req.headers[name.toLowerCase()]
+  if (typeof raw === 'string') return raw
+  if (Array.isArray(raw)) return raw[0]
+  return undefined
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body)
+  res.statusCode = status
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-store')
+  res.end(payload)
+}
+
+function assertCsrf(req: IncomingMessage): void {
+  const secFetchSite = getHeader(req, 'sec-fetch-site')?.trim().toLowerCase()
+  if (secFetchSite === 'cross-site') {
+    throw new HttpError(403, 'csrf_failed', 'Cross-site request rejected')
+  }
+
+  const origin = getHeader(req, 'origin')?.trim()
+  const host = getHeader(req, 'host')?.trim()
+
+  if (origin) {
+    if (!host || origin === 'null') {
+      throw new HttpError(403, 'csrf_failed', 'Invalid Origin header')
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(origin)
+    } catch {
+      throw new HttpError(403, 'csrf_failed', 'Malformed Origin header')
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new HttpError(403, 'csrf_failed', 'Unsupported Origin protocol')
+    }
+    if (parsed.host.toLowerCase() !== host.toLowerCase()) {
+      throw new HttpError(403, 'csrf_failed', 'Origin host mismatch')
+    }
+    return
+  }
+
+  const csrfToken = getHeader(req, 'x-dafeiyu-csrf')?.trim()
+  if (csrfToken !== '1') {
+    throw new HttpError(403, 'csrf_failed', 'Missing Origin or X-Dafeiyu-CSRF: 1 header')
+  }
+}
+
+function assertOwnerLease(service: DafeiyuHttpHost): void {
+  const leaseStatus = service.lease.status()
+  if (!leaseStatus.isOwner) {
+    throw new HttpError(409, 'passive_mode', 'Host is in passive mode', {
+      ownerPid: leaseStatus.current?.pid,
+    })
+  }
+}
+
+async function readJsonBody(req: IncomingMessage, allowEmpty = false): Promise<unknown> {
+  const raw = await new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    let done = false
+
+    const cleanup = () => {
+      req.removeListener('data', onData)
+      req.removeListener('end', onEnd)
+      req.removeListener('error', onError)
+    }
+
+    const fail = (err: unknown) => {
+      if (done) return
+      done = true
+      cleanup()
+      reject(err)
+    }
+
+    const onData = (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      total += buf.length
+      if (total > MAX_BODY_BYTES) {
+        fail(new HttpError(413, 'payload_too_large', 'Request body exceeds 1 MiB limit'))
+        return
+      }
+      chunks.push(buf)
+    }
+
+    const onEnd = () => {
+      if (done) return
+      done = true
+      cleanup()
+      resolve(Buffer.concat(chunks).toString('utf8').trim())
+    }
+
+    const onError = (err: unknown) => {
+      fail(err)
+    }
+
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+  })
+
+  if (!raw) {
+    if (allowEmpty) return {}
+    throw new HttpError(400, 'invalid_json', 'Request body is required')
+  }
+
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new HttpError(400, 'invalid_json', 'Request body must be valid JSON')
+  }
+}
+
+function parseWithSchema<T>(schema: z.ZodType<T>, raw: unknown): T {
+  const parsed = schema.safeParse(raw)
+  if (!parsed.success) {
+    throw new HttpError(400, 'validation_error', 'Invalid request body', {
+      details: parsed.error.issues,
+    })
+  }
+  return parsed.data
+}
+
+function decodeSafeParam(raw: string, label: string): string {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(raw)
+  } catch {
+    throw new HttpError(400, 'invalid_parameter', `Invalid ${label} encoding`)
+  }
+  if (
+    !decoded ||
+    decoded === '.' ||
+    decoded === '..' ||
+    decoded.includes('/') ||
+    decoded.includes('\\') ||
+    decoded.includes('..')
+  ) {
+    throw new HttpError(400, 'invalid_parameter', `Invalid ${label}`)
+  }
+  return decoded
+}
+
+function parseUrl(req: IncomingMessage): URL {
+  const rawUrl = req.url ?? '/'
+  return new URL(rawUrl, 'http://localhost')
+}
+
+function handleCaughtError(res: ServerResponse, err: unknown): void {
+  if (err instanceof HttpError) {
+    sendJson(res, err.status, {
+      error: err.code,
+      code: err.code,
+      message: err.message,
+      ...(err.extra ?? {}),
+    })
+    return
+  }
+
+  const message = err instanceof Error ? err.message : 'Request failed'
+  if (/not found/i.test(message)) {
+    sendJson(res, 404, { error: 'not_found', message })
+    return
+  }
+  if (
+    /illegal|invalid|required|expected|cannot|must not|already|expired|missing|escapes/i.test(
+      message,
+    )
+  ) {
+    sendJson(res, 400, { error: 'bad_request', message })
+    return
+  }
+  sendJson(res, 500, { error: 'internal_error', message: 'Internal server error' })
+}
+
+function wrapHandler(
+  fn: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void>,
+): DshWebRoute['handler'] {
+  return async (req: IncomingMessage, res: ServerResponse) => {
+    try {
+      const url = parseUrl(req)
+      await fn(req, res, url)
+    } catch (err) {
+      handleCaughtError(res, err)
+    }
+  }
+}
+
+/**
+ * Register all authenticated `/__dafeiyu/*` HTTP routes onto `ctx.webServer`.
+ * Every route declares `auth: 'required'`; every non-GET route enforces CSRF Origin / X-Dafeiyu-CSRF
+ * and passive-mode `409` protection (except `/__dafeiyu/lease/takeover`).
+ */
+export function registerDafeiyuHttpRoutes(
+  webServer: DshWebServerService,
+  service: DafeiyuHttpHost,
+): () => void {
+  const routes: DshWebRoute[] = [
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/state`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        sendJson(res, 200, service.getBootstrapState())
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/onboard`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        const raw = await readJsonBody(req, true)
+        const body = parseWithSchema(onboardBodySchema, raw)
+        const currentSettings = service.store.getSettings()
+        const patch: Partial<SettingsState> = {
+          ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
+          ...(body.language !== undefined ? { language: body.language } : {}),
+          ...(body.timezone !== undefined ? { timezone: body.timezone } : {}),
+          ...(body.allowlistRoots !== undefined ? { allowlistRoots: body.allowlistRoots } : {}),
+          ...(body.quietHours !== undefined ? { quietHours: body.quietHours } : {}),
+          ...(body.enabledSources !== undefined ? { enabledSources: body.enabledSources } : {}),
+          ...(body.stewardFallbackEnabled !== undefined
+            ? { stewardFallbackEnabled: body.stewardFallbackEnabled }
+            : {}),
+          ...(body.enginePaths !== undefined ? { enginePaths: body.enginePaths } : {}),
+          ...(body.models !== undefined
+            ? {
+                models: {
+                  ...currentSettings.models,
+                  ...body.models,
+                  fallbacks: body.models.fallbacks ?? currentSettings.models.fallbacks,
+                },
+              }
+            : {}),
+        }
+        const out = await service.completeOnboarding(patch)
+        sendJson(res, 200, { ok: true, ...out })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/settings`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'PATCH') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        const raw = await readJsonBody(req)
+        const patch = parseWithSchema(patchSettingsBodySchema, raw)
+        const settings = await service.store.updateSettings(patch)
+        sendJson(res, 200, { settings })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/lease/takeover`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        const acquired = await service.lease.forceTakeoverIfDead()
+        if (!acquired) {
+          const cur = service.lease.status()
+          throw new HttpError(409, 'lease_held', 'Lease is still held by a live host process', {
+            ownerPid: cur.current?.pid,
+          })
+        }
+        await service.onLeaseAcquired()
+        sendJson(res, 200, { ok: true, lease: service.lease.status() })
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/segments`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        const sub = url.pathname.slice(`${API_PREFIX}/segments`.length)
+
+        if (sub === '/rotate') {
+          if (req.method !== 'POST') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          assertCsrf(req)
+          assertOwnerLease(service)
+          const raw = await readJsonBody(req, true)
+          const body = parseWithSchema(rotateBodySchema, raw)
+          const segment = await service.segments.rotateSegment(body.reason ?? 'manual')
+          sendJson(res, 200, { segment })
+          return
+        }
+
+        const handoffMatch = sub.match(/^\/([^/]+)\/handoff$/)
+        if (handoffMatch) {
+          if (req.method !== 'GET') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          const segmentId = decodeSafeParam(handoffMatch[1]!, 'segmentId')
+          const seg = service.segments.listSegments().find((s) => s.id === segmentId)
+          if (!seg) {
+            throw new HttpError(404, 'not_found', `Segment "${segmentId}" not found`)
+          }
+          const relPath =
+            seg.handoffFile ?? `segments/handoff-${String(seg.seq).padStart(4, '0')}.md`
+          const markdown = await service.store.readRelativeFile(relPath)
+          if (markdown === null) {
+            throw new HttpError(404, 'not_found', `Handoff file for "${segmentId}" not found`)
+          }
+          sendJson(res, 200, {
+            segmentId: seg.id,
+            seq: seg.seq,
+            handoffFile: relPath,
+            markdown,
+          })
+          return
+        }
+
+        throw new HttpError(404, 'not_found', 'Unknown segments endpoint')
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/tasks`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        const sub = url.pathname.slice(`${API_PREFIX}/tasks`.length)
+
+        if (sub === '' || sub === '/') {
+          if (req.method === 'GET') {
+            const statusParam = url.searchParams.get('status')
+            const engineParam = url.searchParams.get('engine') ?? undefined
+            let statuses: TaskCardStatus[] | undefined
+            if (statusParam) {
+              const rawStatuses = statusParam
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+              statuses = parseWithSchema(z.array(taskCardStatusSchema), rawStatuses)
+            }
+            const tasks = service.tasks.listCards({
+              ...(statuses ? { status: statuses } : {}),
+              ...(engineParam ? { engine: engineParam } : {}),
+            })
+            sendJson(res, 200, { tasks })
+            return
+          }
+
+          if (req.method === 'POST') {
+            assertCsrf(req)
+            assertOwnerLease(service)
+            const raw = await readJsonBody(req)
+            const body = parseWithSchema(createTaskBodySchema, raw)
+            const result = await service.createTask({
+              ...body,
+              origin: 'manual',
+              isCandidate: body.isCandidate ?? false,
+            })
+            sendJson(res, 201, result)
+            return
+          }
+
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+
+        const actionMatch = sub.match(/^\/([^/]+)(?:\/(dispatch|cancel|accept|dismiss|answer|runs))?$/)
+        if (!actionMatch) {
+          throw new HttpError(404, 'not_found', 'Unknown tasks endpoint')
+        }
+
+        const taskId = decodeSafeParam(actionMatch[1]!, 'taskId')
+        const action = actionMatch[2]
+
+        if (!action) {
+          if (req.method !== 'PATCH') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          assertCsrf(req)
+          assertOwnerLease(service)
+          const raw = await readJsonBody(req)
+          const patch = parseWithSchema(patchTaskBodySchema, raw)
+          const card = await service.updateTask(taskId, patch)
+          sendJson(res, 200, { card })
+          return
+        }
+
+        if (action === 'runs') {
+          if (req.method !== 'GET') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          const card = service.tasks.getCard(taskId)
+          if (!card) {
+            throw new HttpError(404, 'not_found', `TaskCard "${taskId}" not found`)
+          }
+          const runs: TaskRun[] = service.tasks.listRuns(taskId)
+          sendJson(res, 200, { runs })
+          return
+        }
+
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+
+        if (action === 'dispatch') {
+          const card: TaskCard | undefined = service.tasks.getCard(taskId)
+          if (!card) {
+            throw new HttpError(404, 'not_found', `TaskCard "${taskId}" not found`)
+          }
+          const raw = await readJsonBody(req, true)
+          const body = parseWithSchema(dispatchTaskBodySchema, raw)
+          const activeSeg = service.segments.getActiveSegment()
+          const ownership = activeSeg ? service.resolveOwnership(activeSeg.sessionId) : undefined
+          const engine =
+            body.engine ?? (card.engine === 'manual' ? 'dsh' : card.engine)
+          const result = await service.dispatchTask({
+            taskCardId: card.id,
+            title: body.title ?? card.title,
+            description: body.description ?? card.description,
+            prompt: body.prompt ?? (card.description || card.title),
+            engine,
+            cwd: body.cwd ?? card.cwd ?? service.store.paths.workspaceDir,
+            permissionTier: body.permissionTier ?? 'readonly',
+            origin: 'user',
+            accessMode: ownership?.accessMode ?? 'workspace-write',
+          })
+          sendJson(res, 200, result)
+          return
+        }
+
+        if (action === 'cancel') {
+          const card = await service.cancelTask(taskId)
+          sendJson(res, 200, { card })
+          return
+        }
+
+        if (action === 'accept') {
+          const card = await service.tasks.acceptCandidate(taskId)
+          sendJson(res, 200, { card })
+          return
+        }
+
+        if (action === 'dismiss') {
+          await service.tasks.dismissCandidate(taskId)
+          sendJson(res, 200, { ok: true })
+          return
+        }
+
+        if (action === 'answer') {
+          const raw = await readJsonBody(req)
+          const body = parseWithSchema(answerBodySchema, raw)
+          const run = await service.tasks.answerQuestion(taskId, body.answer)
+          sendJson(res, 200, { run })
+          return
+        }
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/runs`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        const sub = url.pathname.slice(`${API_PREFIX}/runs`.length)
+        const match = sub.match(/^\/([^/]+)\/output$/)
+        if (!match) {
+          throw new HttpError(404, 'not_found', 'Unknown runs endpoint')
+        }
+        const runId = decodeSafeParam(match[1]!, 'runId')
+        const { run, output } = await service.readRunOutput(runId)
+        sendJson(res, 200, { runId: run.id, run, output })
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/attention`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        const sub = url.pathname.slice(`${API_PREFIX}/attention`.length)
+
+        if (sub === '' || sub === '/') {
+          if (req.method !== 'GET') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          const rawStatus = url.searchParams.get('status')
+          const status = rawStatus === 'all' ? 'all' : 'open'
+          const items = service.tasks.listAttention(status)
+          sendJson(res, 200, { items })
+          return
+        }
+
+        const resolveMatch = sub.match(/^\/([^/]+)\/resolve$/)
+        if (resolveMatch) {
+          if (req.method !== 'POST') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          assertCsrf(req)
+          assertOwnerLease(service)
+          const attId = decodeSafeParam(resolveMatch[1]!, 'attentionId')
+          const raw = await readJsonBody(req)
+          const body = parseWithSchema(resolveAttentionBodySchema, raw)
+          const item = await service.tasks.resolveAttention(attId, body)
+          sendJson(res, 200, { item })
+          return
+        }
+
+        throw new HttpError(404, 'not_found', 'Unknown attention endpoint')
+      }),
+    },
+  ]
+
+  const disposers = routes.map((route) => webServer.register(route))
+  let disposed = false
+
+  return () => {
+    if (disposed) return
+    disposed = true
+    for (let i = disposers.length - 1; i >= 0; i -= 1) {
+      try {
+        disposers[i]!()
+      } catch {
+        // Best-effort route cleanup
+      }
+    }
+  }
+}

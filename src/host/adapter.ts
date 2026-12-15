@@ -1,0 +1,1009 @@
+import os from 'node:os'
+import path from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import { DEFAULTS, PRESET_STEWARD } from '../shared/constants.js'
+import { createId } from '../shared/ids.js'
+import {
+  computeBillableEquivalentTokens,
+  type ExecutorProbeResult,
+  type TaskRun,
+  type TurnOrigin,
+} from '../shared/schemas.js'
+import type { DshSessionRunner } from './executors/dsh-executor.js'
+import { buildHandoffPrompt } from './prompts.js'
+import type { SegmentHostBridge } from './segments.js'
+import type { SentinelEnv, SessionAccessMode, SessionOwnership } from './sentinel.js'
+import {
+  dafeiyuDomainSchemas,
+  dafeiyuDomainSpec,
+  type DafeiyuStore,
+  type DafeiyuTables,
+  type DomainTableHandle,
+  type StorageDomainHandle,
+} from './storage.js'
+
+export interface DshKvTable<K extends string = string, V = unknown> {
+  get(key: K): V | undefined
+  entries(): Iterable<[K, V]>
+  keys?(): Iterable<K>
+  readonly size?: number
+  put(key: K, value: V): Promise<void>
+  update(key: K, fn: (cur: V) => V): Promise<V>
+  delete(key: K): Promise<boolean>
+  list?(): V[]
+}
+
+export interface DshDomainInstance {
+  table<K extends string = string, V = unknown>(name: string): DshKvTable<K, V>
+  close(): Promise<void>
+}
+
+export interface DshStorageDomainService {
+  open(spec: unknown): Promise<DshDomainInstance>
+}
+
+export interface DshHomePathsService {
+  resolveDshHome?(): string
+  dshHome?: string
+}
+
+export interface DshWorkspaceService {
+  getCwd?(): string
+  cwd?: string
+}
+
+export interface DshSessionHeader {
+  origin?: string
+  agentPreset?: string
+  cwd?: string
+  sandbox?: string
+  permissionMode?: string
+  approval?: string
+}
+
+export interface DshSession {
+  id: string
+  header?: DshSessionHeader
+  events?: unknown[]
+  getEvents?(): unknown[]
+}
+
+export interface DshUserMessage {
+  id: string
+  role: 'user'
+  content: Array<{ type: 'text'; text: string }>
+  metadata?: Record<string, unknown>
+}
+
+export interface DshAgent {
+  id?: string
+  session: DshSession
+  ctx?: Context
+  options?: {
+    provider?: string
+    model?: string
+    reasoningEffort?: string
+    maxTokens?: number
+    maxSteps?: number
+    [key: string]: unknown
+  }
+  status?: string
+  inject(msg: DshUserMessage | unknown): void | Promise<void>
+  followup(msg: DshUserMessage | unknown): void | Promise<void>
+  cancel?(): void | Promise<void>
+  abort?(): void | Promise<void>
+  waitForIdle?(): Promise<void>
+}
+
+export interface DshAgentHandle {
+  agent: DshAgent
+  dispose(): Promise<void>
+}
+
+export interface DshCreateAgentOptions {
+  readonly sessionId: string
+  readonly meta?: {
+    readonly cwd?: string
+    readonly parentSession?: string
+    readonly origin?: 'subagent' | 'side' | 'rewind'
+    readonly agentPreset?: string
+  }
+  readonly agentOptions?: Record<string, unknown>
+  readonly signal?: AbortSignal
+  readonly setup?: (agentCtx: Context, agent: DshAgent) => void | Promise<void>
+}
+
+export interface DshAgentsService {
+  create(opts: DshCreateAgentOptions): Promise<DshAgentHandle>
+  resume?(opts: DshCreateAgentOptions): Promise<DshAgentHandle>
+  get?(sessionId: string): DshAgent | undefined
+}
+
+export interface DshSessionControllerService {
+  archive?(sessionId: string): Promise<void>
+  cancel?(sessionId: string): Promise<void>
+  prompt?(sessionId: string, ...args: unknown[]): Promise<unknown>
+  get?(sessionId: string): unknown
+}
+
+export interface DshTokenMeterService {
+  measure(session: DshSession): { totalTokens: number; surfaceTokens: number }
+  contextPressure(session: DshSession): { pressureTokens?: number; contextWindow?: number }
+}
+
+export interface DshCompactionService {
+  compactNow(agent: DshAgent, signal: AbortSignal): Promise<unknown>
+}
+
+export interface DshStreamChunk {
+  type: string
+  delta?: string
+  text?: string
+  reason?: { kind?: string; failure?: unknown }
+  error?: unknown
+}
+
+export interface DshLlmService {
+  prepareCall(
+    config: { provider?: string; model?: string; reasoningEffort?: string; maxTokens?: number },
+    signal?: AbortSignal,
+  ): Promise<{
+    config: Record<string, unknown>
+    context?: { contextWindow?: number }
+    stream(opts: Record<string, unknown>): AsyncIterable<DshStreamChunk>
+  }>
+  resolveModelInfo?(
+    provider: string,
+    model: string,
+    signal?: AbortSignal,
+  ): Promise<{ context?: { contextWindow?: number } }>
+}
+
+export interface DshToolOutputDefinition {
+  schema: Record<string, unknown>
+  render(args: unknown, value: unknown): Array<{ type: 'text'; text: string }>
+}
+
+export interface DshToolDefinition {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  output: DshToolOutputDefinition
+  execute(args: unknown, exec: DshToolRunContext): Promise<unknown>
+}
+
+export interface DshToolExecution {
+  readonly callId?: string
+  readonly rootCallId?: string
+  readonly name: string
+  readonly arguments?: unknown
+  readonly args?: unknown
+  readonly agent?: DshAgent
+  readonly session?: DshSession
+  readonly sessionId?: string
+  readonly signal?: AbortSignal
+}
+
+export interface DshToolRunContext extends DshToolExecution {
+  deferContext?(context: DshUserMessage): void
+}
+
+export type DshPreToolDecision =
+  | { kind: 'allow' }
+  | { kind: 'deny'; reason: string; info?: unknown }
+  | { kind: 'cancel' }
+  | { kind: 'ask'; reason: string; displayReason?: string }
+
+export type DshApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+
+export interface DshApprovalRequest {
+  readonly agent?: DshAgent
+  readonly sessionId?: string
+  readonly toolName: string
+  readonly callId?: string
+  readonly reason: string
+  readonly displayReason?: string
+  readonly signal?: AbortSignal
+}
+
+export interface DshToolsService {
+  register(def: DshToolDefinition): () => void
+  guard(fn: (exec: Readonly<DshToolExecution>) => string | { reason: string } | undefined): () => void
+  restrict?(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void
+}
+
+export interface DshApprovalService {
+  policy?: 'ask' | 'never'
+  getPolicy?(agent?: DshAgent): 'ask' | 'never'
+}
+
+export interface DshSystemPromptService {
+  section(opts: {
+    name: string
+    order: number
+    text: string | (() => string)
+    interpolate?: boolean
+  }): () => void
+}
+
+export interface DshWebRoute {
+  kind: 'exact' | 'prefix'
+  path: string
+  auth?: 'anonymous' | 'required' | 'deny'
+  handler: (req: any, res: any, peer?: unknown) => void | Promise<void>
+}
+
+export interface DshWebServerService {
+  register(route: DshWebRoute): () => void
+}
+
+interface DshStorageDomainModule {
+  domainTable<K extends string, V>(schema: unknown): unknown
+  defineDomain<S>(spec: S): S
+}
+
+const DSH_STORAGE_DOMAIN_PKG = '@deepseek-ai/dsh-storage-domain'
+
+/** Open `dafeiyu_v1` via `@deepseek-ai/dsh-storage-domain` when present, adapting `KvTable.entries()` to `.list()`. */
+export async function openDafeiyuStorageDomain(
+  storageDomain: DshStorageDomainService,
+): Promise<StorageDomainHandle> {
+  let specToOpen: unknown = dafeiyuDomainSpec
+  try {
+    const mod = (await import(
+      /* @vite-ignore */ DSH_STORAGE_DOMAIN_PKG
+    )) as Partial<DshStorageDomainModule>
+    if (typeof mod.domainTable === 'function' && typeof mod.defineDomain === 'function') {
+      const tables: Record<string, unknown> = {}
+      for (const [tableName, schema] of Object.entries(dafeiyuDomainSchemas)) {
+        tables[tableName] = mod.domainTable(schema)
+      }
+      specToOpen = mod.defineDomain({
+        name: dafeiyuDomainSpec.name,
+        version: dafeiyuDomainSpec.version,
+        invalidRecords: 'backup-and-skip',
+        tables,
+      })
+    }
+  } catch {
+    // Host-provided `@deepseek-ai/dsh-storage-domain` is externalized outside live DSH runtime.
+  }
+
+  const domain = await storageDomain.open(specToOpen)
+
+  return {
+    table<K extends keyof DafeiyuTables>(name: K): DomainTableHandle<DafeiyuTables[K]> {
+      const raw = domain.table<string, DafeiyuTables[K]>(String(name))
+      return {
+        get(key: string): DafeiyuTables[K] | undefined {
+          return raw.get(key)
+        },
+        list(): DafeiyuTables[K][] {
+          if (typeof raw.list === 'function') {
+            return raw.list()
+          }
+          return Array.from(raw.entries(), ([, value]) => value)
+        },
+        async put(key: string, value: DafeiyuTables[K]): Promise<void> {
+          await raw.put(key, value)
+        },
+        async update(
+          key: string,
+          fn: (cur: DafeiyuTables[K]) => DafeiyuTables[K],
+        ): Promise<DafeiyuTables[K]> {
+          return raw.update(key, fn)
+        },
+        async delete(key: string): Promise<boolean> {
+          return raw.delete(key)
+        },
+      }
+    },
+    async close(): Promise<void> {
+      await domain.close()
+    },
+  }
+}
+
+/** Resolve `$DSH_HOME` via DSH `homePaths` service or standard env/OS fallback. */
+export function resolveDshHome(ctx: Context): string {
+  const homePaths = getOptionalService<DshHomePathsService>(ctx, 'homePaths')
+  const fromService = homePaths?.resolveDshHome?.() ?? homePaths?.dshHome
+  if (typeof fromService === 'string' && fromService.trim().length > 0) {
+    return fromService.trim()
+  }
+  const fromEnv = process.env.DSH_HOME
+  if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) {
+    return fromEnv.trim()
+  }
+  return path.join(os.homedir(), '.dsh')
+}
+
+/** Safely read an optional Cordis service without throwing if unregistered. */
+export function getOptionalService<T = unknown>(ctx: Context, name: string): T | undefined {
+  const maybeReflectCtx = ctx as unknown as { get?: (n: string) => unknown }
+  if (typeof maybeReflectCtx.get === 'function') {
+    try {
+      return maybeReflectCtx.get(name) as T | undefined
+    } catch {
+      return undefined
+    }
+  }
+  const direct = (ctx as unknown as Record<string, unknown>)[name]
+  return direct as T | undefined
+}
+
+export function createDshUserMessage(text: string, origin?: TurnOrigin): DshUserMessage {
+  return {
+    id: createId('msg'),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    ...(origin ? { metadata: { origin } } : {}),
+  }
+}
+
+function normalizeUsage(raw: unknown): TaskRun['usage'] {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  const inputTokens = Number(r.inputTokens ?? r.promptTokens ?? r.input_tokens ?? 0)
+  const cachedTokens = Number(r.cachedTokens ?? r.cacheReadTokens ?? r.cached_tokens ?? 0)
+  const outputTokens = Number(r.outputTokens ?? r.completionTokens ?? r.output_tokens ?? 0)
+  if (!Number.isFinite(inputTokens) || !Number.isFinite(cachedTokens) || !Number.isFinite(outputTokens)) {
+    return null
+  }
+  if (inputTokens === 0 && cachedTokens === 0 && outputTokens === 0) {
+    return null
+  }
+  const safeIn = Math.max(0, inputTokens)
+  const safeCached = Math.max(0, cachedTokens)
+  const safeOut = Math.max(0, outputTokens)
+  const cost = typeof r.estimatedCostUsd === 'number' && r.estimatedCostUsd >= 0 ? r.estimatedCostUsd : undefined
+  return {
+    inputTokens: safeIn,
+    cachedTokens: safeCached,
+    outputTokens: safeOut,
+    billableEquivalentTokens: computeBillableEquivalentTokens({
+      inputTokens: safeIn,
+      cachedTokens: safeCached,
+      outputTokens: safeOut,
+    }),
+    ...(cost !== undefined ? { estimatedCostUsd: cost } : {}),
+  }
+}
+
+function extractTextFromAssistantPayload(payload: unknown): string {
+  if (typeof payload === 'string') return payload
+  if (!payload || typeof payload !== 'object') return ''
+  const rec = payload as Record<string, unknown>
+  if (typeof rec.text === 'string') return rec.text
+  if (typeof rec.outputText === 'string') return rec.outputText
+  if (typeof rec.finalText === 'string') return rec.finalText
+  if (Array.isArray(rec.content)) {
+    return rec.content
+      .map((block) => {
+        if (typeof block === 'string') return block
+        if (block && typeof block === 'object' && typeof (block as Record<string, unknown>).text === 'string') {
+          return (block as Record<string, unknown>).text as string
+        }
+        return ''
+      })
+      .filter(Boolean)
+      .join('\n')
+  }
+  return ''
+}
+
+function extractLastAssistantTextFromSession(session: DshSession): string {
+  const events = session.getEvents?.() ?? session.events
+  if (!Array.isArray(events)) return ''
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const evt = events[i]
+    if (!evt || typeof evt !== 'object') continue
+    const rec = evt as Record<string, unknown>
+    if (rec.type === 'assistant/message' || rec.role === 'assistant') {
+      const text = extractTextFromAssistantPayload(rec.message ?? rec)
+      if (text) return text
+    }
+  }
+  return ''
+}
+
+function extractUsageFromSession(session: DshSession): TaskRun['usage'] {
+  const events = session.getEvents?.() ?? session.events
+  if (!Array.isArray(events)) return null
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const evt = events[i]
+    if (!evt || typeof evt !== 'object') continue
+    const rec = evt as Record<string, unknown>
+    if (rec.usage) {
+      const u = normalizeUsage(rec.usage)
+      if (u) return u
+    }
+  }
+  return null
+}
+
+function parseHandoffOneLine(markdown: string): string {
+  const match = markdown.match(/##\s*5\.\s*One-Line Summary\s*\r?\n+([^\r\n]+)/i)
+  if (match?.[1]) {
+    return match[1].trim()
+  }
+  const firstNonHeading = markdown
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0 && !l.startsWith('#'))
+  return firstNonHeading ?? 'Segment handoff completed.'
+}
+
+function mapAccessModeFromHeader(header?: DshSessionHeader): SessionAccessMode | undefined {
+  const mode = header?.sandbox ?? header?.permissionMode
+  if (mode === 'danger-full-access' || mode === 'workspace-write' || mode === 'readonly') {
+    return mode
+  }
+  if (mode === 'read-only') {
+    return 'readonly'
+  }
+  return undefined
+}
+
+export interface DshRuntimeAdapterOptions {
+  ctx: Context
+  store: DafeiyuStore
+  isArchivedStewardSession: (sessionId: string) => boolean
+  onActiveSegmentChanged?: (sessionId: string) => void
+  getHandoffContext: (sessionId: string) => {
+    segmentSeq: number
+    activeCards: any[]
+    openAttention: any[]
+  }
+}
+
+/**
+ * Coordinates DSH `0.3.0-rc.2` runtime primitives (`agents`, `tokenMeter`, `compaction`, `llm`,
+ * `sessionController`, `systemPrompt`) and guarantees `AgentHandle` + per-agent disposer cleanup (`C26`).
+ */
+export class DshRuntimeAdapter {
+  private readonly ctx: Context
+  private readonly store: DafeiyuStore
+  private readonly isArchivedStewardSession: (sessionId: string) => boolean
+  private readonly onActiveSegmentChangedCb?: (sessionId: string) => void
+  private readonly getHandoffContext: DshRuntimeAdapterOptions['getHandoffContext']
+
+  readonly agentHandles = new Map<string, DshAgentHandle>()
+  readonly agentDisposers = new Map<string, () => void>()
+  readonly ownershipMap = new Map<string, SessionOwnership>()
+  readonly frozenPrompts = new Map<string, string>()
+
+  private readonly turnEndListeners = new Map<string, Set<(event: unknown) => void>>()
+  private readonly activeSendSessions = new Set<string>()
+  private disposed = false
+
+  constructor(opts: DshRuntimeAdapterOptions) {
+    this.ctx = opts.ctx
+    this.store = opts.store
+    this.isArchivedStewardSession = opts.isArchivedStewardSession
+    this.onActiveSegmentChangedCb = opts.onActiveSegmentChanged
+    this.getHandoffContext = opts.getHandoffContext
+  }
+
+  getSentinelEnv(): SentinelEnv {
+    return {
+      homeDir: os.homedir(),
+      dshHome: this.store.paths.dshHome,
+      platform: process.platform,
+    }
+  }
+
+  registerOwnership(sessionId: string, ownership: SessionOwnership): void {
+    this.ownershipMap.set(sessionId, ownership)
+  }
+
+  unregisterOwnership(sessionId: string): void {
+    this.ownershipMap.delete(sessionId)
+  }
+
+  resolveOwnership(sessionId: string, agent?: DshAgent): SessionOwnership | undefined {
+    if (!sessionId) return undefined
+
+    if (this.isArchivedStewardSession(sessionId)) {
+      return {
+        role: 'steward',
+        turnOrigin: 'user',
+        accessMode: 'readonly',
+        permissionTier: 'readonly',
+        cwd: this.store.paths.workspaceDir,
+      }
+    }
+
+    const recorded = this.ownershipMap.get(sessionId)
+    if (!recorded) return undefined
+
+    if (recorded.role === 'steward') {
+      const liveHeader = agent?.session?.header ?? this.getAgent(sessionId)?.session?.header
+      const headerMode = mapAccessModeFromHeader(liveHeader)
+      const accessMode = headerMode ?? recorded.accessMode
+      return {
+        ...recorded,
+        accessMode,
+      }
+    }
+
+    return recorded
+  }
+
+  getAgent(sessionId: string): DshAgent | undefined {
+    const handle = this.agentHandles.get(sessionId)
+    if (handle) return handle.agent
+    return getOptionalService<DshAgentsService>(this.ctx, 'agents')?.get?.(sessionId)
+  }
+
+  getStewardFrozenPrompt(sessionId: string): string | undefined {
+    return this.frozenPrompts.get(sessionId)
+  }
+
+  trackAgentDisposer(sessionId: string, disposer: () => void): void {
+    const prev = this.agentDisposers.get(sessionId)
+    let cleaned = false
+    this.agentDisposers.set(sessionId, () => {
+      if (cleaned) return
+      cleaned = true
+      try {
+        disposer()
+      } finally {
+        prev?.()
+      }
+    })
+  }
+
+  cleanupAgent(sessionId: string): void {
+    const disposer = this.agentDisposers.get(sessionId)
+    this.agentDisposers.delete(sessionId)
+    if (disposer) {
+      try {
+        disposer()
+      } catch {
+        // Best-effort disposer cleanup
+      }
+    }
+    this.turnEndListeners.delete(sessionId)
+  }
+
+  async disposeWorkerSession(sessionId: string): Promise<void> {
+    this.cleanupAgent(sessionId)
+    this.activeSendSessions.delete(sessionId)
+    const handle = this.agentHandles.get(sessionId)
+    this.agentHandles.delete(sessionId)
+    if (handle) {
+      await handle.dispose().catch(() => {})
+    }
+  }
+
+  handleAgentDisposed(sessionId: string): void {
+    this.cleanupAgent(sessionId)
+    this.activeSendSessions.delete(sessionId)
+    this.agentHandles.delete(sessionId)
+    this.frozenPrompts.delete(sessionId)
+    const owned = this.ownershipMap.get(sessionId)
+    if (owned?.role === 'worker') {
+      this.ownershipMap.delete(sessionId)
+    }
+  }
+
+  notifyTurnEnd(sessionId: string, event: unknown): void {
+    const listeners = this.turnEndListeners.get(sessionId)
+    if (!listeners || listeners.size === 0) return
+    for (const cb of Array.from(listeners)) {
+      try {
+        cb(event)
+      } catch {
+        // Ignore listener errors
+      }
+    }
+  }
+
+  private getModelOptions(): Record<string, unknown> {
+    const settings = this.store.getSettings()
+    const primary = settings.models.primary
+    if (!primary) return {}
+    return {
+      provider: primary.provider,
+      model: primary.model,
+      ...(primary.reasoningEffort ? { reasoningEffort: primary.reasoningEffort } : {}),
+    }
+  }
+
+  createSegmentHostBridge(callbacks: {
+    onBeforeWake: (sessionId: string, origin: TurnOrigin) => void
+    onWakeFailed: (sessionId: string) => void
+  }): SegmentHostBridge {
+    return {
+      createStewardSession: async ({ cwd, frozenPrompt }) => {
+        const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
+        if (!agents) {
+          throw new Error('DSH agents service is unavailable')
+        }
+        const sessionId = createId('steward')
+        this.frozenPrompts.set(sessionId, frozenPrompt)
+
+        let handle: DshAgentHandle
+        try {
+          handle = await agents.create({
+            sessionId,
+            meta: {
+              cwd,
+              origin: 'side',
+              agentPreset: PRESET_STEWARD,
+            },
+            agentOptions: {
+              ...this.getModelOptions(),
+            },
+            setup: async (agentCtx) => {
+              const sysPrompt = getOptionalService<DshSystemPromptService>(agentCtx, 'systemPrompt')
+              if (sysPrompt?.section) {
+                const disposeSection = sysPrompt.section({
+                  name: 'dafeiyu-steward-frozen',
+                  order: 20,
+                  text: frozenPrompt,
+                  interpolate: false,
+                })
+                this.trackAgentDisposer(sessionId, disposeSection)
+              }
+            },
+          })
+        } catch (err) {
+          this.frozenPrompts.delete(sessionId)
+          this.cleanupAgent(sessionId)
+          throw err
+        }
+
+        this.agentHandles.set(sessionId, handle)
+        return { sessionId }
+      },
+
+      measureTokens: async (sessionId) => {
+        const agent = this.getAgent(sessionId)
+        const tokenMeter = getOptionalService<DshTokenMeterService>(this.ctx, 'tokenMeter')
+        if (!agent || !tokenMeter) return null
+
+        const measured = tokenMeter.measure(agent.session)
+        let contextWindow = tokenMeter.contextPressure(agent.session)?.contextWindow
+
+        if (!contextWindow || contextWindow <= 0) {
+          const llm = getOptionalService<DshLlmService>(this.ctx, 'llm')
+          const provider = agent.options?.provider ?? this.store.getSettings().models.primary?.provider
+          const model = agent.options?.model ?? this.store.getSettings().models.primary?.model
+          if (llm?.resolveModelInfo && provider && model) {
+            const info = await llm.resolveModelInfo(provider, model).catch(() => undefined)
+            contextWindow = info?.context?.contextWindow
+          }
+        }
+
+        if (!contextWindow || contextWindow <= 0) return null
+        return {
+          totalTokens: measured.totalTokens,
+          surfaceTokens: measured.surfaceTokens,
+          contextWindow,
+        }
+      },
+
+      compactSession: async (sessionId) => {
+        const agent = this.getAgent(sessionId)
+        const compaction = getOptionalService<DshCompactionService>(this.ctx, 'compaction')
+        if (!agent || !compaction) {
+          return { ok: false, error: 'DSH compaction service or agent unavailable' }
+        }
+        try {
+          const res = await compaction.compactNow(agent, new AbortController().signal)
+          if (!res) {
+            return { ok: false, error: 'compactNow returned null' }
+          }
+          return { ok: true }
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      },
+
+      summarizeForHandoff: async (sessionId) => {
+        const llm = getOptionalService<DshLlmService>(this.ctx, 'llm')
+        const settings = this.store.getSettings()
+        const agent = this.getAgent(sessionId)
+        const modelCfg = settings.models.handoff ?? settings.models.primary
+        const provider = modelCfg?.provider ?? agent?.options?.provider
+        const model = modelCfg?.model ?? agent?.options?.model
+        if (!llm?.prepareCall || !provider || !model) {
+          throw new Error('LLM handoff summarizer unavailable')
+        }
+
+        const handoffCtx = this.getHandoffContext(sessionId)
+        const prompt = buildHandoffPrompt(handoffCtx)
+        const ac = new AbortController()
+        const prepared = await llm.prepareCall(
+          {
+            provider,
+            model,
+            ...(modelCfg?.reasoningEffort ? { reasoningEffort: modelCfg.reasoningEffort } : {}),
+            maxTokens: 2048,
+          },
+          ac.signal,
+        )
+
+        let markdown = ''
+        let terminalReason: string | undefined
+        let terminalFailure: unknown
+
+        for await (const chunk of prepared.stream({
+          ...prepared.config,
+          system: 'Summarize the Steward session cleanly using the exact 5-section Markdown structure.',
+          messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+          signal: ac.signal,
+        })) {
+          if (typeof chunk.delta === 'string') {
+            markdown += chunk.delta
+          } else if (typeof chunk.text === 'string' && chunk.type !== 'finish') {
+            markdown += chunk.text
+          }
+          if (chunk.type === 'finish') {
+            terminalReason = chunk.reason?.kind
+            terminalFailure = chunk.reason?.failure
+          }
+        }
+
+        if (terminalReason && terminalReason !== 'stop' && terminalReason !== 'max-tokens') {
+          throw new Error(
+            `Handoff LLM stream finished abnormally (${terminalReason}): ${String(terminalFailure ?? '')}`,
+          )
+        }
+        if (!markdown.trim()) {
+          throw new Error('Handoff LLM returned empty output')
+        }
+
+        return {
+          markdown,
+          oneLine: parseHandoffOneLine(markdown),
+        }
+      },
+
+      archiveSession: async (sessionId) => {
+        this.cleanupAgent(sessionId)
+        const handle = this.agentHandles.get(sessionId)
+        this.agentHandles.delete(sessionId)
+        this.frozenPrompts.delete(sessionId)
+        if (handle) {
+          await handle.dispose().catch(() => {})
+        }
+        const sessionController = getOptionalService<DshSessionControllerService>(
+          this.ctx,
+          'sessionController',
+        )
+        await sessionController?.archive?.(sessionId).catch(() => {})
+      },
+
+      deliverMessage: async (sessionId, text, opts) => {
+        let agent = this.getAgent(sessionId)
+        if (!agent) {
+          const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
+          if (agents?.resume) {
+            const handle = await agents.resume({
+              sessionId,
+              meta: {
+                cwd: this.store.paths.workspaceDir,
+                origin: 'side',
+                agentPreset: PRESET_STEWARD,
+              },
+              agentOptions: {
+                ...this.getModelOptions(),
+              },
+            })
+            this.agentHandles.set(sessionId, handle)
+            agent = handle.agent
+          }
+        }
+
+        if (!agent) {
+          throw new Error(`Steward agent "${sessionId}" is not live`)
+        }
+
+        const msg = createDshUserMessage(text, opts.origin)
+        if (!opts.wake) {
+          await agent.inject(msg)
+          return
+        }
+
+        // CRITICAL (Review Focus #4): mark turn origin strictly BEFORE waking the agent
+        // so system-initiated wakeups never inherit 'user' ahead of tool guards.
+        callbacks.onBeforeWake(sessionId, opts.origin)
+        try {
+          await agent.followup(msg)
+        } catch (err) {
+          callbacks.onWakeFailed(sessionId)
+          throw err
+        }
+      },
+
+      detachSessionListeners: (sessionId) => {
+        this.cleanupAgent(sessionId)
+      },
+
+      onActiveSegmentChanged: (seg) => {
+        this.onActiveSegmentChangedCb?.(seg.sessionId)
+      },
+    }
+  }
+
+  createDshSessionRunner(): DshSessionRunner {
+    return {
+      probe: async (): Promise<ExecutorProbeResult> => {
+        const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
+        if (!agents) {
+          return { available: false, reason: 'DSH agents service unavailable' }
+        }
+        return { available: true }
+      },
+
+      createWorkerSession: async ({ presetId, cwd }) => {
+        const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
+        if (!agents) {
+          throw new Error('DSH agents service unavailable')
+        }
+        const sessionId = createId('wkr')
+        let handle: DshAgentHandle
+        try {
+          handle = await agents.create({
+            sessionId,
+            meta: {
+              cwd,
+              origin: 'side',
+              agentPreset: presetId,
+            },
+            agentOptions: {
+              ...this.getModelOptions(),
+              maxSteps: DEFAULTS.taskMaxSteps,
+            },
+            setup: async (agentCtx, agent) => {
+              let stepCount = 0
+              const stopStepWatch = agentCtx.on('session/event' as never, ((
+                _sess: unknown,
+                evt: { type?: string } | undefined,
+              ) => {
+                if (evt?.type === 'step/end') {
+                  stepCount += 1
+                  if (stepCount >= DEFAULTS.taskMaxSteps) {
+                    void agent.cancel?.()
+                  }
+                }
+              }) as never)
+              this.trackAgentDisposer(sessionId, stopStepWatch)
+            },
+          })
+        } catch (err) {
+          this.cleanupAgent(sessionId)
+          throw err
+        }
+
+        this.agentHandles.set(sessionId, handle)
+        return { sessionId }
+      },
+
+      sendAndWait: async (sessionId, prompt, signal) => {
+        const agent = this.getAgent(sessionId)
+        if (!agent) {
+          throw new Error(`Worker session "${sessionId}" is not live`)
+        }
+        if (signal.aborted) {
+          throw new Error(`Worker session "${sessionId}" aborted before send`)
+        }
+
+        let setListener = this.turnEndListeners.get(sessionId)
+        if (!setListener) {
+          setListener = new Set()
+          this.turnEndListeners.set(sessionId, setListener)
+        }
+
+        let cleanupWaiter!: () => void
+        const resultPromise = new Promise<{
+          text: string
+          usage: TaskRun['usage']
+          sessionId: string
+        }>((resolve, reject) => {
+          let settled = false
+          const cleanup = () => {
+            setListener?.delete(onTurnEnd)
+            signal.removeEventListener('abort', onAbort)
+          }
+          cleanupWaiter = () => {
+            settled = true
+            cleanup()
+          }
+          const onAbort = () => {
+            if (settled) return
+            settled = true
+            cleanup()
+            void agent.cancel?.()
+            reject(new Error(`Worker session "${sessionId}" aborted`))
+          }
+          const onTurnEnd = (event: unknown) => {
+            if (settled) return
+            settled = true
+            cleanup()
+            const rec = (event && typeof event === 'object' ? event : {}) as Record<string, unknown>
+            if (rec.error || rec.reason === 'error') {
+              reject(new Error(String(rec.error ?? 'Worker turn failed')))
+              return
+            }
+            const text =
+              extractTextFromAssistantPayload(rec.message ?? rec.output ?? rec) ||
+              extractLastAssistantTextFromSession(agent.session)
+            const usage = normalizeUsage(rec.usage) ?? extractUsageFromSession(agent.session)
+            resolve({ text, usage, sessionId })
+          }
+
+          setListener.add(onTurnEnd)
+          signal.addEventListener('abort', onAbort, { once: true })
+        })
+
+        this.activeSendSessions.add(sessionId)
+        try {
+          await agent.followup(createDshUserMessage(prompt))
+          return await resultPromise
+        } catch (err) {
+          cleanupWaiter()
+          resultPromise.catch(() => {})
+          throw err
+        } finally {
+          this.activeSendSessions.delete(sessionId)
+        }
+      },
+
+      cancelSession: async (sessionId) => {
+        const agent = this.getAgent(sessionId)
+        await agent?.cancel?.()
+        const sessionController = getOptionalService<DshSessionControllerService>(
+          this.ctx,
+          'sessionController',
+        )
+        await sessionController?.cancel?.(sessionId).catch(() => {})
+        if (!this.activeSendSessions.has(sessionId)) {
+          await this.disposeWorkerSession(sessionId)
+        }
+      },
+
+      archiveOrDisposeSession: async (sessionId) => {
+        this.cleanupAgent(sessionId)
+        const handle = this.agentHandles.get(sessionId)
+        this.agentHandles.delete(sessionId)
+        if (handle) {
+          await handle.dispose().catch(() => {})
+        }
+        const sessionController = getOptionalService<DshSessionControllerService>(
+          this.ctx,
+          'sessionController',
+        )
+        await sessionController?.archive?.(sessionId).catch(() => {})
+      },
+    }
+  }
+
+  async disposeAll(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+
+    for (const sessionId of Array.from(this.agentDisposers.keys())) {
+      this.cleanupAgent(sessionId)
+    }
+
+    const handles = Array.from(this.agentHandles.values())
+    this.agentHandles.clear()
+    this.frozenPrompts.clear()
+    this.ownershipMap.clear()
+    this.turnEndListeners.clear()
+
+    await Promise.allSettled(handles.map((h) => h.dispose()))
+  }
+}
+
+export function getActiveSessionId(ctx: Context): string | undefined {
+  const agent = getOptionalService<DshAgent>(ctx, 'agent')
+  if (agent?.session?.id) return agent.session.id
+  const session = getOptionalService<DshSession>(ctx, 'session')
+  if (session?.id) return session.id
+  return getOptionalService<string>(ctx, 'sessionId')
+}
