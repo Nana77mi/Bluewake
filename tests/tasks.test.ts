@@ -1,0 +1,796 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULTS } from '../src/shared/constants.js'
+import type {
+  ExecutorAdapter,
+  ExecutorRunHandle,
+  ExecutorRunRequest,
+  ExecutorRunResult,
+} from '../src/shared/schemas.js'
+import { createDafeiyuRegistries } from '../src/host/registry.js'
+import { Sentinel, type SessionOwnership } from '../src/host/sentinel.js'
+import { TaskManager, type TaskManagerEvent } from '../src/host/tasks.js'
+import { createTestStore, type TestStoreContext } from './setup.js'
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+interface FakeRunController {
+  req: ExecutorRunRequest
+  sessionId: string
+  deferred: ReturnType<typeof createDeferred<ExecutorRunResult>>
+}
+
+function createControlledExecutor(id = 'dsh') {
+  const active = new Map<string, FakeRunController>()
+  const startedOrder: string[] = []
+  const cancelledIds: string[] = []
+  const prunedRefs: string[] = []
+
+  const executor: ExecutorAdapter = {
+    id,
+    label: id.toUpperCase(),
+    supportsResume: true,
+    probe: async () => ({ available: true }),
+    start: async (req: ExecutorRunRequest): Promise<ExecutorRunHandle> => {
+      const deferred = createDeferred<ExecutorRunResult>()
+      const sessionId = `sess_${req.runId}`
+      startedOrder.push(req.runId)
+      active.set(req.runId, { req, sessionId, deferred })
+      req.signal.addEventListener(
+        'abort',
+        () => {
+          deferred.reject(new Error('Aborted'))
+        },
+        { once: true },
+      )
+      return {
+        runId: req.runId,
+        externalRef: sessionId,
+        result: deferred.promise,
+      }
+    },
+    cancel: async (runId: string) => {
+      cancelledIds.push(runId)
+      const entry = active.get(runId)
+      if (entry) {
+        entry.deferred.reject(new Error('Cancelled'))
+      }
+    },
+    pruneSession: async (externalRef: string) => {
+      prunedRefs.push(externalRef)
+    },
+  }
+
+  return {
+    executor,
+    active,
+    startedOrder,
+    cancelledIds,
+    prunedRefs,
+    resolveRun(runId: string, result: Partial<ExecutorRunResult> & { text: string }) {
+      const entry = active.get(runId)
+      if (!entry) throw new Error(`No active run ${runId}`)
+      entry.deferred.resolve({
+        outcome: result.outcome ?? 'succeeded',
+        text: result.text,
+        questionText: result.questionText,
+        usage: result.usage ?? null,
+        externalRef: result.externalRef ?? entry.sessionId,
+      })
+    },
+    rejectRun(runId: string, err: Error) {
+      const entry = active.get(runId)
+      if (!entry) throw new Error(`No active run ${runId}`)
+      entry.deferred.reject(err)
+    },
+  }
+}
+
+async function flushAsync() {
+  for (let i = 0; i < 6; i += 1) {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+}
+
+describe('TaskManager', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    vi.useRealTimers()
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  async function setupManager(opts?: {
+    allowlistRoots?: string[]
+    now?: () => number
+    taskMaxWallMs?: number
+    onEvent?: (evt: TaskManagerEvent) => void
+    ownershipMap?: Map<string, SessionOwnership>
+  }) {
+    const ctx: TestStoreContext = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const allowedRoot = path.join(ctx.dshHome, 'allowed')
+    await fs.mkdir(allowedRoot, { recursive: true })
+    await ctx.store.updateSettings({
+      allowlistRoots: opts?.allowlistRoots ?? [allowedRoot],
+    })
+
+    const registries = createDafeiyuRegistries()
+    const dshCtrl = createControlledExecutor('dsh')
+    const codexCtrl = createControlledExecutor('codex')
+    registries.executors.register(dshCtrl.executor)
+    registries.executors.register(codexCtrl.executor)
+
+    const sentinel = new Sentinel()
+    const events: TaskManagerEvent[] = []
+    const ownershipMap = opts?.ownershipMap ?? new Map<string, SessionOwnership>()
+
+    const manager = new TaskManager({
+      store: ctx.store,
+      registries,
+      sentinel,
+      now: opts?.now,
+      taskMaxWallMs: opts?.taskMaxWallMs,
+      ownershipRegistry: {
+        register: (sessionId, ownership) => ownershipMap.set(sessionId, ownership),
+        unregister: (sessionId) => ownershipMap.delete(sessionId),
+      },
+      onEvent: (evt) => {
+        events.push(evt)
+        opts?.onEvent?.(evt)
+      },
+    })
+    cleanups.push(() => manager.dispose())
+
+    return { ctx, allowedRoot, registries, sentinel, manager, dshCtrl, codexCtrl, events, ownershipMap }
+  }
+
+  it('enforces global 3+1 priority queue (3 bg + 1 user-reserved, 2nd user queues ahead of pending system)', async () => {
+    const { manager, allowedRoot, dshCtrl } = await setupManager()
+
+    const s1 = await manager.dispatchTask({
+      title: 'Sys 1',
+      prompt: 's1',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    const s2 = await manager.dispatchTask({
+      title: 'Sys 2',
+      prompt: 's2',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    const s3 = await manager.dispatchTask({
+      title: 'Sys 3',
+      prompt: 's3',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    const s4 = await manager.dispatchTask({
+      title: 'Sys 4',
+      prompt: 's4',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+
+    expect(s1.status).toBe('running')
+    expect(s2.status).toBe('running')
+    expect(s3.status).toBe('running')
+    expect(s4.status).toBe('queued')
+    expect(manager.listRuns(s4.card.id)[0]?.status).toBe('queued')
+
+    // 1st user run takes the 4th reserved slot immediately
+    const u1 = await manager.dispatchTask({
+      title: 'User 1',
+      prompt: 'u1',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(u1.status).toBe('running')
+
+    // 2nd user run queues ahead of pending s4
+    const u2 = await manager.dispatchTask({
+      title: 'User 2',
+      prompt: 'u2',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(u2.status).toBe('queued')
+
+    // Finish s1 -> u2 must start before s4
+    dshCtrl.resolveRun(s1.run!.id, { text: 's1 done' })
+    await flushAsync()
+
+    expect(manager.listRuns(u2.card.id)[0]?.status).toBe('running')
+    expect(manager.listRuns(s4.card.id)[0]?.status).toBe('queued')
+
+    // Finish u2 -> s4 now starts in freed bg slot
+    dshCtrl.resolveRun(u2.run!.id, { text: 'u2 done' })
+    await flushAsync()
+
+    expect(manager.listRuns(s4.card.id)[0]?.status).toBe('running')
+  })
+
+  it('enforces single-active-run invariant, system readonly gate, and agy M1 rejection', async () => {
+    const { manager, allowedRoot } = await setupManager()
+
+    const first = await manager.dispatchTask({
+      title: 'Single run card',
+      prompt: 'do work',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(first.status).toBe('running')
+
+    const second = await manager.dispatchTask({
+      taskCardId: first.card.id,
+      prompt: 'duplicate dispatch',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(second.status).toBe('rejected')
+
+    // System turn cannot dispatch workspace-write even under danger-full-access
+    const sysWrite = await manager.dispatchTask({
+      title: 'System write attempt',
+      prompt: 'write files',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'workspace-write',
+      origin: 'system',
+      accessMode: 'danger-full-access',
+    })
+    expect(sysWrite.status).toBe('rejected')
+
+    // agy placeholder rejects by default in M1
+    const agyRes = await manager.dispatchTask({
+      title: 'Agy attempt',
+      prompt: 'run agy',
+      engine: 'agy',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(agyRes.status).toBe('rejected')
+  })
+
+  it('handles needs_input -> waiting_human -> slot release -> answerQuestion and guards ended cards', async () => {
+    const { manager, allowedRoot, dshCtrl } = await setupManager()
+
+    const r1 = await manager.dispatchTask({
+      title: 'Interactive task',
+      prompt: 'Initial prompt',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    const s2 = await manager.dispatchTask({
+      title: 'Bg 2',
+      prompt: 'p2',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    const s3 = await manager.dispatchTask({
+      title: 'Bg 3',
+      prompt: 'p3',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    const s4 = await manager.dispatchTask({
+      title: 'Bg 4 queued',
+      prompt: 'p4',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    expect(s2.status).toBe('running')
+    expect(s3.status).toBe('running')
+    expect(s4.status).toBe('queued')
+
+    // r1 emits needs_input -> moves to waiting_human, opens question attention, frees bg slot for s4
+    dshCtrl.resolveRun(r1.run!.id, {
+      outcome: 'needs_input',
+      questionText: 'Use PostgreSQL or SQLite?',
+      text: 'Question asked',
+    })
+    await flushAsync()
+
+    const updatedCard = manager.getCard(r1.card.id)!
+    expect(updatedCard.status).toBe('waiting_human')
+    expect(updatedCard.pendingQuestion?.question).toBe('Use PostgreSQL or SQLite?')
+    expect(manager.listRuns(s4.card.id)[0]?.status).toBe('running')
+
+    const openAtts = manager.listAttention('open')
+    const qAtt = openAtts.find((a) => a.kind === 'question' && a.relatedId === r1.card.id)
+    expect(qAtt).toBeDefined()
+
+    // Answer question -> resolves attention and queues a new TaskRun with answer appended
+    const resumedRun = await manager.answerQuestion(r1.card.id, 'Use SQLite')
+    expect(resumedRun.id).not.toBe(r1.run!.id)
+    expect(resumedRun.prompt).toContain('Initial prompt')
+    expect(resumedRun.prompt).toContain('Use SQLite')
+    expect(manager.listAttention('open').find((a) => a.id === qAtt!.id)).toBeUndefined()
+
+    // Answering again when no longer waiting_human must fail
+    await expect(manager.answerQuestion(r1.card.id, 'Duplicate')).rejects.toThrow()
+  })
+
+  it('deduplicates candidates and records dismissed sourceRefs', async () => {
+    const { manager } = await setupManager()
+
+    const c1 = await manager.createCard({
+      title: 'Follow up PR #42',
+      description: 'Review PR #42',
+      origin: 'watcher',
+      sourceRef: 'github:pr:42',
+      isCandidate: true,
+    })
+    expect(c1.deduplicated).toBe(false)
+    expect(c1.card?.status).toBe('candidate')
+
+    const c2 = await manager.createCard({
+      title: 'Duplicate PR #42',
+      description: 'Duplicate',
+      origin: 'watcher',
+      sourceRef: 'github:pr:42',
+      isCandidate: true,
+    })
+    expect(c2.deduplicated).toBe(true)
+    expect(c2.card?.id).toBe(c1.card?.id)
+
+    await manager.dismissCandidate(c1.card!.id)
+    expect(manager.getCard(c1.card!.id)?.status).toBe('cancelled')
+
+    const c3 = await manager.createCard({
+      title: 'Re-proposed PR #42',
+      description: 'Should be suppressed',
+      origin: 'watcher',
+      sourceRef: 'github:pr:42',
+      isCandidate: true,
+    })
+    expect(c3).toEqual({ card: null, deduplicated: true })
+
+    // Legal vs illegal updateCard state transitions
+    const todoCreated = await manager.createCard({
+      title: 'Candidate to accept',
+      origin: 'watcher',
+      sourceRef: 'github:pr:43',
+      isCandidate: true,
+    })
+    await expect(
+      manager.updateCard(todoCreated.card!.id, { status: 'done' }),
+    ).rejects.toThrow()
+
+    const accepted = await manager.acceptCandidate(todoCreated.card!.id)
+    expect(accepted.status).toBe('todo')
+    expect(accepted.isCandidate).toBe(false)
+  })
+
+  it('triggers followUpAt up to 3 times with 1h -> 2h -> 4h backoff and guards duplicate same-nowMs ticks', async () => {
+    let nowMs = Date.parse('2026-12-01T10:00:00.000Z')
+    const { manager, events } = await setupManager({ now: () => nowMs })
+
+    const created = await manager.createCard({
+      title: 'Waiting watch card',
+      origin: 'manual',
+      isCandidate: false,
+    })
+    await manager.updateCard(created.card!.id, { status: 'waiting_watch' })
+
+    const t0 = Date.parse('2026-12-01T11:00:00.000Z')
+    await manager.scheduleFollowUp(created.card!.id, new Date(t0).toISOString())
+
+    // Before due -> nothing
+    expect(await manager.tickFollowUps(t0 - 1)).toHaveLength(0)
+
+    // Tick 1 at t0 -> count=1, next followUpAt = t0 + 1h
+    const f1 = await manager.tickFollowUps(t0)
+    expect(f1).toHaveLength(1)
+    expect(f1[0]!.followUpCount).toBe(1)
+    expect(Date.parse(f1[0]!.followUpAt!)).toBe(t0 + 1 * DEFAULTS.followUpBaseDelayMs)
+
+    // Duplicate tick at same nowMs must NOT double-increment
+    expect(await manager.tickFollowUps(t0)).toHaveLength(0)
+    expect(manager.getCard(created.card!.id)?.followUpCount).toBe(1)
+
+    // Tick 2 at t0 + 1h -> count=2, next followUpAt = t1 + 2h
+    const t1 = t0 + 1 * DEFAULTS.followUpBaseDelayMs
+    const f2 = await manager.tickFollowUps(t1)
+    expect(f2).toHaveLength(1)
+    expect(f2[0]!.followUpCount).toBe(2)
+    expect(Date.parse(f2[0]!.followUpAt!)).toBe(t1 + 2 * DEFAULTS.followUpBaseDelayMs)
+
+    // Tick 3 at t1 + 2h -> count=3, clears followUpAt after 3rd
+    const t2 = t1 + 2 * DEFAULTS.followUpBaseDelayMs
+    const f3 = await manager.tickFollowUps(t2)
+    expect(f3).toHaveLength(1)
+    expect(f3[0]!.followUpCount).toBe(3)
+    expect(f3[0]!.followUpAt).toBeUndefined()
+
+    // 4th tick even +4h later -> stops
+    const t3 = t2 + 4 * DEFAULTS.followUpBaseDelayMs
+    expect(await manager.tickFollowUps(t3)).toHaveLength(0)
+    expect(events.filter((e) => e.kind === 'followup.due')).toHaveLength(3)
+  })
+
+  it('reconciles crashed runs idempotently on owner start', async () => {
+    const { ctx, manager, allowedRoot } = await setupManager()
+
+    const cReadonly = await manager.createCard({
+      title: 'Readonly running',
+      origin: 'steward_split',
+      isCandidate: false,
+    })
+    await manager.updateCard(cReadonly.card!.id, { status: 'running' })
+    await ctx.store.table('task_runs').put('run_ro_crash', {
+      id: 'run_ro_crash',
+      taskCardId: cReadonly.card!.id,
+      engine: 'dsh',
+      prompt: 'ro',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+    })
+
+    const cWrite = await manager.createCard({
+      title: 'Write running',
+      origin: 'manual',
+      isCandidate: false,
+    })
+    await manager.updateCard(cWrite.card!.id, { status: 'running' })
+    await ctx.store.table('task_runs').put('run_rw_crash', {
+      id: 'run_rw_crash',
+      taskCardId: cWrite.card!.id,
+      engine: 'dsh',
+      prompt: 'rw',
+      cwd: allowedRoot,
+      permissionTier: 'workspace-write',
+      origin: 'user',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+    })
+
+    const cCodex = await manager.createCard({
+      title: 'Codex queued',
+      origin: 'manual',
+      isCandidate: false,
+    })
+    await ctx.store.table('task_runs').put('run_codex_crash', {
+      id: 'run_codex_crash',
+      taskCardId: cCodex.card!.id,
+      engine: 'codex',
+      prompt: 'codex',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      status: 'queued',
+    })
+
+    const res1 = await manager.reconcileOnOwnerStart()
+    expect(res1).toEqual({ requeued: 1, interrupted: 2 })
+
+    expect(ctx.store.table('task_runs').get('run_ro_crash')?.status).toBe('queued')
+    expect(ctx.store.table('task_runs').get('run_rw_crash')?.status).toBe('interrupted')
+    expect(ctx.store.table('task_runs').get('run_codex_crash')?.status).toBe('interrupted')
+    expect(manager.getCard(cWrite.card!.id)?.status).toBe('blocked')
+    expect(manager.getCard(cCodex.card!.id)?.status).toBe('blocked')
+
+    const recoveryAtts = manager.listAttention('open').filter((a) => a.kind === 'recovery_needed')
+    expect(recoveryAtts).toHaveLength(2)
+
+    // Idempotent second call
+    const res2 = await manager.reconcileOnOwnerStart()
+    expect(res2).toEqual({ requeued: 0, interrupted: 0 })
+    expect(manager.listAttention('open').filter((a) => a.kind === 'recovery_needed')).toHaveLength(2)
+  })
+
+  it('prunes old DSH sessions after 30 days while keeping runs/<id>.md intact', async () => {
+    const nowMs = Date.parse('2026-12-31T00:00:00.000Z')
+    const { ctx, manager, allowedRoot, dshCtrl } = await setupManager({ now: () => nowMs })
+
+    const card = (await manager.createCard({ title: 'Old task', origin: 'manual', isCandidate: false })).card!
+    const oldRunId = 'run_old_35d'
+    const newRunId = 'run_new_5d'
+
+    const oldFile = await ctx.store.writeRunOutput(oldRunId, 'Full old output preserved')
+    const newFile = await ctx.store.writeRunOutput(newRunId, 'Recent output')
+
+    await ctx.store.table('task_runs').put(oldRunId, {
+      id: oldRunId,
+      taskCardId: card.id,
+      engine: 'dsh',
+      prompt: 'old',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      status: 'succeeded',
+      externalRef: 'sess_old_35d',
+      resultFile: oldFile,
+      endedAt: new Date(nowMs - 35 * 86_400_000).toISOString(),
+    })
+
+    await ctx.store.table('task_runs').put(newRunId, {
+      id: newRunId,
+      taskCardId: card.id,
+      engine: 'dsh',
+      prompt: 'new',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      status: 'succeeded',
+      externalRef: 'sess_new_5d',
+      resultFile: newFile,
+      endedAt: new Date(nowMs - 5 * 86_400_000).toISOString(),
+    })
+
+    const prunedCount = await manager.pruneOldTaskSessions(nowMs)
+    expect(prunedCount).toBe(1)
+    expect(dshCtrl.prunedRefs).toEqual(['sess_old_35d'])
+    expect(ctx.store.table('task_runs').get(oldRunId)?.sessionPruned).toBe(true)
+    expect(ctx.store.table('task_runs').get(newRunId)?.sessionPruned).toBeUndefined()
+
+    // Output file remains intact on disk
+    expect(await fs.readFile(oldFile, 'utf8')).toBe('Full old output preserved')
+  })
+
+  it('handles cwd_allowlist, approval attention forwarding, duplicate resolution guard, output normalization, timeout, and ownership cleanup', async () => {
+    const ownershipMap = new Map<string, SessionOwnership>()
+    const { ctx, manager, allowedRoot, sentinel, dshCtrl, events } = await setupManager({
+      taskMaxWallMs: 50,
+      ownershipMap,
+    })
+    const outsideDir = path.join(ctx.dshHome, 'outside-project')
+    await fs.mkdir(outsideDir, { recursive: true })
+
+    // Outside allowlist -> awaiting_allowlist
+    const blockedRes = await manager.dispatchTask({
+      title: 'Outside cwd',
+      prompt: 'scan outside',
+      engine: 'dsh',
+      cwd: outsideDir,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(blockedRes.status).toBe('awaiting_allowlist')
+    expect(blockedRes.attention?.kind).toBe('cwd_allowlist')
+    expect(blockedRes.card.status).toBe('blocked')
+
+    // allow_once dispatches without adding to allowlistRoots
+    await manager.resolveAttention(blockedRes.attention!.id, { decision: 'allow_once' })
+    expect(ctx.store.getSettings().allowlistRoots).not.toContain(outsideDir)
+    const run1 = manager.listRuns(blockedRes.card.id)[0]!
+    expect(run1.status).toBe('running')
+    expect(ownershipMap.get(run1.externalRef!)).toMatchObject({
+      role: 'worker',
+      taskCardId: blockedRes.card.id,
+      taskRunId: run1.id,
+    })
+
+    // Duplicate resolution throws
+    await expect(
+      manager.resolveAttention(blockedRes.attention!.id, { decision: 'deny' }),
+    ).rejects.toThrow()
+
+    // Complete run with long multiline output -> normalized <= 400 chars, full text in runs/<id>.md
+    const longText = 'Hello\n\n  world   '.repeat(50)
+    dshCtrl.resolveRun(run1.id, { text: longText })
+    await flushAsync()
+
+    const finishedRun = manager.listRuns(blockedRes.card.id)[0]!
+    expect(finishedRun.status).toBe('succeeded')
+    expect(finishedRun.resultSummary!.length).toBeLessThanOrEqual(400)
+    expect(finishedRun.resultSummary).not.toContain('\n')
+    expect(await fs.readFile(finishedRun.resultFile!, 'utf8')).toBe(longText)
+    expect(ownershipMap.has(run1.externalRef!)).toBe(false)
+
+    // allow_and_add persists cwd into settings.allowlistRoots
+    const secondOutside = path.join(ctx.dshHome, 'outside-two')
+    await fs.mkdir(secondOutside, { recursive: true })
+    const blocked2 = await manager.dispatchTask({
+      title: 'Outside 2',
+      prompt: 'timeout test',
+      engine: 'dsh',
+      cwd: secondOutside,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    await manager.resolveAttention(blocked2.attention!.id, { decision: 'allow_and_add' })
+    expect(ctx.store.getSettings().allowlistRoots).toContain(secondOutside)
+
+    // Wait for 50ms wall-clock timeout
+    await new Promise((r) => setTimeout(r, 90))
+    const timedOutRun = manager.listRuns(blocked2.card.id)[0]!
+    expect(timedOutRun.status).toBe('timed_out')
+    expect(dshCtrl.cancelledIds).toContain(timedOutRun.id)
+    expect(events.some((e) => e.kind === 'task.failed' && e.run?.id === timedOutRun.id)).toBe(true)
+
+    // Approval attention forwards to sentinel.resolvePendingApproval
+    const approvalPromise = sentinel.createPendingApproval('appr_1', 10_000)
+    await ctx.store.table('attention_items').put('att_appr_1', {
+      id: 'att_appr_1',
+      kind: 'approval',
+      title: 'Approve command',
+      summary: 'git commit',
+      relatedId: 'appr_1',
+      payload: { approvalId: 'appr_1' },
+      status: 'open',
+      createdAt: new Date().toISOString(),
+    })
+    await manager.resolveAttention('att_appr_1', { decision: 'allow_once' })
+    expect(await approvalPromise).toBe('allowed-once')
+
+    // cancelCard cancels running run and releases slot
+    const cCancel = await manager.dispatchTask({
+      title: 'Cancel me',
+      prompt: 'long work',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    const cancelledCard = await manager.cancelCard(cCancel.card.id)
+    expect(cancelledCard.status).toBe('cancelled')
+    expect(manager.listRuns(cCancel.card.id)[0]?.status).toBe('cancelled')
+  })
+
+  it('enforces 3+1 and single-active-run under concurrent Promise.all dispatches, releases slots on failure/cancel, and delegates question resolveAttention', async () => {
+    const ownershipMap = new Map<string, SessionOwnership>()
+    const { manager, allowedRoot, dshCtrl } = await setupManager({ ownershipMap })
+
+    // 4 concurrent system dispatches via Promise.all -> exactly 3 running, 1 queued
+    const batch = await Promise.all([
+      manager.dispatchTask({
+        title: 'Concurrent S1',
+        prompt: 'p1',
+        engine: 'dsh',
+        cwd: allowedRoot,
+        permissionTier: 'readonly',
+        origin: 'system',
+        accessMode: 'workspace-write',
+      }),
+      manager.dispatchTask({
+        title: 'Concurrent S2',
+        prompt: 'p2',
+        engine: 'dsh',
+        cwd: allowedRoot,
+        permissionTier: 'readonly',
+        origin: 'system',
+        accessMode: 'workspace-write',
+      }),
+      manager.dispatchTask({
+        title: 'Concurrent S3',
+        prompt: 'p3',
+        engine: 'dsh',
+        cwd: allowedRoot,
+        permissionTier: 'readonly',
+        origin: 'system',
+        accessMode: 'workspace-write',
+      }),
+      manager.dispatchTask({
+        title: 'Concurrent S4',
+        prompt: 'p4',
+        engine: 'dsh',
+        cwd: allowedRoot,
+        permissionTier: 'readonly',
+        origin: 'system',
+        accessMode: 'workspace-write',
+      }),
+    ])
+    expect(batch.filter((r) => r.status === 'running')).toHaveLength(3)
+    expect(batch.filter((r) => r.status === 'queued')).toHaveLength(1)
+    const queuedRes = batch.find((r) => r.status === 'queued')!
+
+    // Cancelling the queued card removes it from queue without starting it
+    await manager.cancelCard(queuedRes.card.id)
+    expect(manager.getCard(queuedRes.card.id)?.status).toBe('cancelled')
+    expect(manager.listRuns(queuedRes.card.id)[0]?.status).toBe('cancelled')
+
+    // Concurrent dispatch on the same card -> one succeeds, one rejected
+    const sharedCard = (await manager.createCard({ title: 'Shared', origin: 'manual', isCandidate: false })).card!
+    const [dA, dB] = await Promise.all([
+      manager.dispatchTask({
+        taskCardId: sharedCard.id,
+        prompt: 'first',
+        engine: 'dsh',
+        cwd: allowedRoot,
+        permissionTier: 'readonly',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      }),
+      manager.dispatchTask({
+        taskCardId: sharedCard.id,
+        prompt: 'second',
+        engine: 'dsh',
+        cwd: allowedRoot,
+        permissionTier: 'readonly',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      }),
+    ])
+    expect([dA.status, dB.status].sort()).toEqual(['rejected', 'running'])
+
+    // Failing a running run frees slot & cleans up ownership
+    const runningUser = dA.status === 'running' ? dA : dB
+    expect(ownershipMap.has(runningUser.run!.externalRef!)).toBe(true)
+    dshCtrl.rejectRun(runningUser.run!.id, new Error('Worker crashed'))
+    await flushAsync()
+
+    expect(manager.getCard(sharedCard.id)?.status).toBe('failed')
+    expect(manager.listRuns(sharedCard.id)[0]?.status).toBe('failed')
+    expect(ownershipMap.has(runningUser.run!.externalRef!)).toBe(false)
+
+    // resolveAttention({ decision: 'answer', answer }) delegates to answerQuestion
+    const runningSys = batch.find((r) => r.status === 'running')!
+    dshCtrl.resolveRun(runningSys.run!.id, {
+      outcome: 'needs_input',
+      questionText: 'Pick A or B?',
+      text: 'Need choice',
+    })
+    await flushAsync()
+
+    const qAtt = manager
+      .listAttention('open')
+      .find((a) => a.kind === 'question' && a.relatedId === runningSys.card.id)!
+    expect(qAtt).toBeDefined()
+
+    const resolved = await manager.resolveAttention(qAtt.id, {
+      decision: 'answer',
+      answer: 'Pick B',
+    })
+    expect(resolved.status).toBe('resolved')
+    expect(manager.listRuns(runningSys.card.id)).toHaveLength(2)
+    expect(manager.listRuns(runningSys.card.id)[1]?.prompt).toContain('Pick B')
+  })
+})

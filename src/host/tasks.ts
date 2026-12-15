@@ -1,0 +1,1702 @@
+import { DEFAULTS } from '../shared/constants.js'
+import { createId } from '../shared/ids.js'
+import { normalizeFsPath } from '../shared/paths.js'
+import type {
+  AttentionItem,
+  ExecutorAdapter,
+  ExecutorRunHandle,
+  ExecutorRunResult,
+  PermissionTier,
+  TaskCard,
+  TaskCardStatus,
+  TaskRun,
+  TurnOrigin,
+} from '../shared/schemas.js'
+import type { DafeiyuRegistries } from './registry.js'
+import type { Sentinel, SessionAccessMode, SessionOwnership } from './sentinel.js'
+import type { DafeiyuStore } from './storage.js'
+
+export type TaskManagerEventKind =
+  | 'task.queued'
+  | 'task.started'
+  | 'task.completed'
+  | 'task.failed'
+  | 'task.cancelled'
+  | 'attention.opened'
+  | 'attention.resolved'
+  | 'followup.due'
+
+export interface TaskManagerEvent {
+  kind: TaskManagerEventKind
+  card: TaskCard
+  run?: TaskRun
+  attention?: AttentionItem
+}
+
+export interface WorkerOwnershipRegistry {
+  register(sessionId: string, ownership: SessionOwnership): void
+  unregister(sessionId: string): void
+}
+
+export interface TaskManagerOptions {
+  store: DafeiyuStore
+  registries: DafeiyuRegistries
+  sentinel: Sentinel
+  now?: () => number
+  platform?: NodeJS.Platform
+  taskMaxWallMs?: number
+  ownershipRegistry?: WorkerOwnershipRegistry
+  onEvent?: (evt: TaskManagerEvent) => void | Promise<void>
+}
+
+export interface CreateCardInput {
+  title: string
+  description?: string
+  priority?: TaskCard['priority']
+  engine?: TaskCard['engine']
+  cwd?: string
+  origin: TaskCard['origin']
+  sourceRef?: string
+  isCandidate: boolean
+  tags?: string[]
+  followUpAt?: string
+  progressNote?: string
+}
+
+export interface UpdateCardPatch {
+  title?: string
+  description?: string
+  status?: TaskCardStatus
+  priority?: TaskCard['priority']
+  engine?: TaskCard['engine']
+  cwd?: string
+  tags?: string[]
+  followUpAt?: string | undefined
+  followUpCount?: number
+  progressNote?: string | undefined
+  pendingQuestion?: TaskCard['pendingQuestion'] | undefined
+  latestRunId?: string | undefined
+  isCandidate?: boolean
+}
+
+export interface DispatchTaskRequest {
+  taskCardId?: string
+  title?: string
+  description?: string
+  prompt: string
+  engine: string
+  cwd: string
+  permissionTier: PermissionTier
+  origin: TurnOrigin
+  accessMode: SessionAccessMode
+}
+
+export interface DispatchTaskResult {
+  card: TaskCard
+  run?: TaskRun
+  attention?: AttentionItem
+  status: 'queued' | 'running' | 'awaiting_allowlist' | 'awaiting_approval' | 'rejected'
+  reason?: string
+}
+
+export interface AttentionResolutionInput {
+  decision: 'allow_once' | 'allow_and_add' | 'deny' | 'dismiss' | 'answer'
+  answer?: string
+}
+
+interface ActiveRunEntry {
+  runId: string
+  cardId: string
+  origin: TurnOrigin
+  engine: TaskRun['engine']
+  permissionTier: PermissionTier
+  cwd: string
+  abortController: AbortController
+  externalRef?: string
+  timer?: ReturnType<typeof globalThis.setTimeout>
+  startPersistPromise?: Promise<void>
+  settlingPromise?: Promise<void>
+  settled: boolean
+  cancelled: boolean
+  timedOut: boolean
+}
+
+interface QueuedRunEntry {
+  runId: string
+  cardId: string
+  origin: TurnOrigin
+  engine: TaskRun['engine']
+}
+
+const ACTIVE_CARD_STATUSES = new Set<TaskCardStatus>([
+  'candidate',
+  'todo',
+  'running',
+  'waiting_human',
+  'waiting_watch',
+  'blocked',
+  'review',
+])
+
+const FOLLOWUP_ELIGIBLE_STATUSES = new Set<TaskCardStatus>([
+  'waiting_watch',
+  'waiting_human',
+  'blocked',
+])
+
+const LEGAL_CARD_TRANSITIONS: Record<TaskCardStatus, ReadonlySet<TaskCardStatus>> = {
+  candidate: new Set(['todo', 'cancelled']),
+  todo: new Set(['running', 'blocked', 'waiting_human', 'waiting_watch', 'review', 'done', 'cancelled']),
+  running: new Set(['todo', 'waiting_human', 'waiting_watch', 'blocked', 'review', 'done', 'failed', 'cancelled']),
+  waiting_human: new Set(['todo', 'running', 'blocked', 'waiting_watch', 'review', 'done', 'failed', 'cancelled']),
+  waiting_watch: new Set(['todo', 'running', 'waiting_human', 'blocked', 'review', 'done', 'failed', 'cancelled']),
+  blocked: new Set(['todo', 'running', 'waiting_human', 'waiting_watch', 'review', 'done', 'failed', 'cancelled']),
+  review: new Set(['todo', 'running', 'waiting_human', 'waiting_watch', 'blocked', 'done', 'failed', 'cancelled']),
+  failed: new Set(['todo', 'running', 'cancelled']),
+  done: new Set(),
+  cancelled: new Set(),
+}
+
+const SUMMARY_MAX_CHARS = 400
+const MS_PER_DAY = 24 * 60 * 60 * 1000
+
+function normalizeResultSummary(text: string): string {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (normalized.length <= SUMMARY_MAX_CHARS) return normalized
+  return normalized.slice(0, SUMMARY_MAX_CHARS)
+}
+
+function isRunEngine(engine: string): engine is TaskRun['engine'] {
+  return engine === 'dsh' || engine === 'codex' || engine === 'agy'
+}
+
+/**
+ * Host service managing `TaskCard` lifecycle, `3 + 1` priority execution queue,
+ * `AttentionItem` resolution, follow-up reminders, crash recovery, and session pruning.
+ */
+export class TaskManager {
+  private readonly store: DafeiyuStore
+  private readonly registries: DafeiyuRegistries
+  private readonly sentinel: Sentinel
+  private readonly now: () => number
+  private readonly platform: NodeJS.Platform
+  private readonly taskMaxWallMs: number
+  private readonly ownershipRegistry?: WorkerOwnershipRegistry
+  private readonly onEvent?: (evt: TaskManagerEvent) => void | Promise<void>
+
+  private readonly runningRuns = new Map<string, ActiveRunEntry>()
+  private readonly activeCardRuns = new Map<string, string>()
+  private readonly pendingCardDispatches = new Set<string>()
+  private readonly answeringCardIds = new Set<string>()
+  private readonly resolvingAttentionIds = new Set<string>()
+  private readonly queuedUserRuns: QueuedRunEntry[] = []
+  private readonly queuedSystemRuns: QueuedRunEntry[] = []
+
+  private draining = false
+  private drainRequested = false
+  private disposed = false
+  private reconcileDrainTimer: ReturnType<typeof globalThis.setTimeout> | undefined
+
+  constructor(options: TaskManagerOptions) {
+    this.store = options.store
+    this.registries = options.registries
+    this.sentinel = options.sentinel
+    this.now = options.now ?? (() => Date.now())
+    this.platform = options.platform ?? process.platform
+    this.taskMaxWallMs = options.taskMaxWallMs ?? DEFAULTS.taskMaxWallMs
+    this.ownershipRegistry = options.ownershipRegistry
+    this.onEvent = options.onEvent
+  }
+
+  private nowIso(nowMs: number = this.now()): string {
+    return new Date(nowMs).toISOString()
+  }
+
+  private emitEvent(evt: TaskManagerEvent): void {
+    if (!this.onEvent) return
+    try {
+      const maybePromise = this.onEvent(evt)
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+        void (maybePromise as Promise<void>).catch(() => {})
+      }
+    } catch {
+      // Event subscribers must never break task state transitions.
+    }
+  }
+
+  private totalRunningCount(): number {
+    return this.runningRuns.size
+  }
+
+  private runningSystemCount(): number {
+    let count = 0
+    for (const entry of this.runningRuns.values()) {
+      if (entry.origin === 'system') count += 1
+    }
+    return count
+  }
+
+  private canStartOrigin(origin: TurnOrigin): boolean {
+    const totalCap = DEFAULTS.taskConcurrencyBg + DEFAULTS.taskConcurrencyUserReserve
+    if (this.totalRunningCount() >= totalCap) return false
+    if (origin === 'system') {
+      return this.runningSystemCount() < DEFAULTS.taskConcurrencyBg
+    }
+    return true
+  }
+
+  private isRunQueued(runId: string): boolean {
+    return (
+      this.queuedUserRuns.some((q) => q.runId === runId) ||
+      this.queuedSystemRuns.some((q) => q.runId === runId)
+    )
+  }
+
+  private enqueueEntry(entry: QueuedRunEntry): void {
+    if (entry.origin === 'user') {
+      this.queuedUserRuns.push(entry)
+    } else {
+      this.queuedSystemRuns.push(entry)
+    }
+  }
+
+  private removeQueuedByRunId(runId: string): QueuedRunEntry | undefined {
+    const uIdx = this.queuedUserRuns.findIndex((q) => q.runId === runId)
+    if (uIdx !== -1) {
+      return this.queuedUserRuns.splice(uIdx, 1)[0]
+    }
+    const sIdx = this.queuedSystemRuns.findIndex((q) => q.runId === runId)
+    if (sIdx !== -1) {
+      return this.queuedSystemRuns.splice(sIdx, 1)[0]
+    }
+    return undefined
+  }
+
+  private clearRunTimer(entry: ActiveRunEntry): void {
+    if (entry.timer !== undefined) {
+      globalThis.clearTimeout(entry.timer)
+      entry.timer = undefined
+    }
+  }
+
+  private registerWorkerOwnership(entry: ActiveRunEntry): void {
+    if (!entry.externalRef || !this.ownershipRegistry) return
+    this.ownershipRegistry.register(entry.externalRef, {
+      role: 'worker',
+      turnOrigin: entry.origin,
+      accessMode: entry.permissionTier === 'workspace-write' ? 'workspace-write' : 'readonly',
+      cwd: entry.cwd,
+      permissionTier: entry.permissionTier,
+      taskCardId: entry.cardId,
+      taskRunId: entry.runId,
+    })
+  }
+
+  private unregisterWorkerOwnership(entry: ActiveRunEntry): void {
+    if (!entry.externalRef || !this.ownershipRegistry) return
+    this.ownershipRegistry.unregister(entry.externalRef)
+  }
+
+  listCards(filter?: { status?: TaskCardStatus[]; engine?: string }): TaskCard[] {
+    const all = this.store.table('task_cards').list()
+    return all
+      .filter((card) => {
+        if (filter?.status && filter.status.length > 0 && !filter.status.includes(card.status)) {
+          return false
+        }
+        if (filter?.engine && card.engine !== filter.engine) {
+          return false
+        }
+        return true
+      })
+      .sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  getCard(id: string): TaskCard | undefined {
+    return this.store.table('task_cards').get(id)
+  }
+
+  async createCard(input: CreateCardInput): Promise<{ card: TaskCard | null; deduplicated: boolean }> {
+    const nowMs = this.now()
+    const nowIso = this.nowIso(nowMs)
+
+    if (input.isCandidate && input.sourceRef) {
+      const dismissed = this.store.table('dismissed_refs').get(input.sourceRef)
+      if (dismissed) {
+        return { card: null, deduplicated: true }
+      }
+      const existing = this.store
+        .table('task_cards')
+        .list()
+        .find((c) => c.sourceRef === input.sourceRef && ACTIVE_CARD_STATUSES.has(c.status))
+      if (existing) {
+        return { card: existing, deduplicated: true }
+      }
+    }
+
+    const card: TaskCard = {
+      id: createId('tc', nowMs),
+      title: input.title,
+      description: input.description ?? '',
+      status: input.isCandidate ? 'candidate' : 'todo',
+      priority: input.priority ?? 'normal',
+      engine: input.engine ?? 'dsh',
+      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      origin: input.origin,
+      ...(input.sourceRef !== undefined ? { sourceRef: input.sourceRef } : {}),
+      isCandidate: input.isCandidate,
+      followUpCount: 0,
+      ...(input.followUpAt !== undefined ? { followUpAt: input.followUpAt } : {}),
+      ...(input.progressNote !== undefined ? { progressNote: input.progressNote } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      tags: input.tags ? [...input.tags] : [],
+    }
+
+    await this.store.table('task_cards').put(card.id, card)
+    return { card, deduplicated: false }
+  }
+
+  async updateCard(id: string, patch: UpdateCardPatch): Promise<TaskCard> {
+    const existing = this.store.table('task_cards').get(id)
+    if (!existing) {
+      throw new Error(`TaskCard "${id}" not found`)
+    }
+
+    if (patch.status !== undefined && patch.status !== existing.status) {
+      const allowedTargets = LEGAL_CARD_TRANSITIONS[existing.status]
+      if (!allowedTargets.has(patch.status)) {
+        throw new Error(`Illegal TaskCard status transition: "${existing.status}" -> "${patch.status}"`)
+      }
+    }
+
+    const nowIso = this.nowIso()
+    return this.store.table('task_cards').update(id, (cur) => ({
+      ...cur,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.description !== undefined ? { description: patch.description } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
+      ...(patch.engine !== undefined ? { engine: patch.engine } : {}),
+      ...(patch.cwd !== undefined ? { cwd: patch.cwd } : {}),
+      ...(patch.tags !== undefined ? { tags: [...patch.tags] } : {}),
+      ...(Object.prototype.hasOwnProperty.call(patch, 'followUpAt')
+        ? { followUpAt: patch.followUpAt }
+        : {}),
+      ...(patch.followUpCount !== undefined ? { followUpCount: patch.followUpCount } : {}),
+      ...(Object.prototype.hasOwnProperty.call(patch, 'progressNote')
+        ? { progressNote: patch.progressNote }
+        : {}),
+      ...(Object.prototype.hasOwnProperty.call(patch, 'pendingQuestion')
+        ? { pendingQuestion: patch.pendingQuestion }
+        : {}),
+      ...(Object.prototype.hasOwnProperty.call(patch, 'latestRunId')
+        ? { latestRunId: patch.latestRunId }
+        : {}),
+      ...(patch.isCandidate !== undefined ? { isCandidate: patch.isCandidate } : {}),
+      updatedAt: nowIso,
+    }))
+  }
+
+  async acceptCandidate(id: string): Promise<TaskCard> {
+    const existing = this.store.table('task_cards').get(id)
+    if (!existing) {
+      throw new Error(`TaskCard "${id}" not found`)
+    }
+    if (existing.status !== 'candidate') {
+      throw new Error(`TaskCard "${id}" is "${existing.status}", expected "candidate"`)
+    }
+    return this.updateCard(id, { status: 'todo', isCandidate: false })
+  }
+
+  async dismissCandidate(id: string): Promise<void> {
+    const existing = this.store.table('task_cards').get(id)
+    if (!existing) {
+      throw new Error(`TaskCard "${id}" not found`)
+    }
+    if (existing.status !== 'candidate') {
+      throw new Error(`TaskCard "${id}" is "${existing.status}", expected "candidate"`)
+    }
+
+    const nowMs = this.now()
+    const nowIso = this.nowIso(nowMs)
+    await this.updateCard(id, { status: 'cancelled' })
+
+    if (existing.sourceRef) {
+      await this.store.table('dismissed_refs').put(existing.sourceRef, {
+        sourceRef: existing.sourceRef,
+        dismissedAt: nowIso,
+      })
+    }
+
+    const fbId = createId('fb', nowMs)
+    await this.store.table('feedback_events').put(fbId, {
+      id: fbId,
+      kind: 'candidate_dismissed',
+      refId: existing.id,
+      ...(existing.sourceRef ? { detail: existing.sourceRef } : {}),
+      createdAt: nowIso,
+    })
+  }
+
+  async dispatchTask(req: DispatchTaskRequest): Promise<DispatchTaskResult> {
+    return this.dispatchTaskInternal(req, { bypassCwdAllowlistOnce: false })
+  }
+
+  private async dispatchTaskInternal(
+    req: DispatchTaskRequest,
+    opts: { bypassCwdAllowlistOnce: boolean },
+  ): Promise<DispatchTaskResult> {
+    if (this.disposed) {
+      throw new Error('TaskManager is disposed')
+    }
+
+    const lockKey = req.taskCardId
+    if (lockKey) {
+      if (this.pendingCardDispatches.has(lockKey)) {
+        const existing = this.store.table('task_cards').get(lockKey)
+        if (!existing) throw new Error(`TaskCard "${lockKey}" not found`)
+        return {
+          card: existing,
+          status: 'rejected',
+          reason: `TaskCard "${lockKey}" dispatch is already in progress`,
+        }
+      }
+      this.pendingCardDispatches.add(lockKey)
+    }
+
+    try {
+      const nowMs = this.now()
+      const nowIso = this.nowIso(nowMs)
+
+      let card: TaskCard
+      if (req.taskCardId) {
+        const found = this.store.table('task_cards').get(req.taskCardId)
+        if (!found) {
+          throw new Error(`TaskCard "${req.taskCardId}" not found`)
+        }
+        card = found
+      } else {
+        const created = await this.createCard({
+          title: req.title?.trim() || req.prompt.slice(0, 80).trim() || 'Untitled task',
+          description: req.description ?? req.prompt,
+          engine: isRunEngine(req.engine) ? req.engine : 'manual',
+          cwd: req.cwd,
+          origin: req.origin === 'system' ? 'steward_split' : 'manual',
+          isCandidate: false,
+        })
+        card = created.card!
+      }
+
+      if (card.status === 'done' || card.status === 'cancelled' || card.status === 'candidate') {
+        return {
+          card,
+          status: 'rejected',
+          reason: `Cannot dispatch TaskCard in status "${card.status}"`,
+        }
+      }
+
+      const hasStoredActiveRun = this.store
+        .table('task_runs')
+        .list()
+        .some((r) => r.taskCardId === card.id && (r.status === 'running' || r.status === 'queued'))
+      if (this.activeCardRuns.has(card.id) || hasStoredActiveRun) {
+        return {
+          card,
+          status: 'rejected',
+          reason: `TaskCard "${card.id}" already has an active run`,
+        }
+      }
+
+      const callerOwnership: SessionOwnership = {
+        role: 'steward',
+        turnOrigin: req.origin,
+        accessMode: req.accessMode,
+      }
+      const guard = this.sentinel.evaluateSyncGuard(
+        callerOwnership,
+        'dafeiyu_dispatch_task',
+        {
+          permissionTier: req.permissionTier,
+          cwd: req.cwd,
+          engine: req.engine,
+        },
+        {
+          homeDir: '',
+          dshHome: this.store.paths.dshHome,
+          platform: this.platform,
+        },
+      )
+      if (!guard.allow || (req.origin === 'system' && req.permissionTier !== 'readonly')) {
+        return {
+          card,
+          status: 'rejected',
+          reason: guard.reason ?? 'System-initiated turns cannot dispatch non-readonly tasks',
+        }
+      }
+
+      if (req.engine === 'agy') {
+        return {
+          card,
+          status: 'rejected',
+          reason: 'Engine "agy" is disabled by default in M1',
+        }
+      }
+
+      if (!isRunEngine(req.engine)) {
+        return {
+          card,
+          status: 'rejected',
+          reason: `Unsupported execution engine "${req.engine}"`,
+        }
+      }
+
+      const executor = this.registries.executors.get(req.engine)
+      if (!executor) {
+        return {
+          card,
+          status: 'rejected',
+          reason: `No executor registered for engine "${req.engine}"`,
+        }
+      }
+
+      if (!opts.bypassCwdAllowlistOnce) {
+        const settings = this.store.getSettings()
+        const cwdCheck = this.sentinel.checkCwdDispatch(
+          callerOwnership,
+          req.cwd,
+          settings.allowlistRoots,
+          this.platform,
+        )
+        if (!cwdCheck.allowed) {
+          if (!cwdCheck.requiresAllowlistPrompt) {
+            return {
+              card,
+              status: 'rejected',
+              reason: cwdCheck.reason,
+            }
+          }
+
+          const blockedCard = await this.updateCard(card.id, {
+            status: 'blocked',
+            cwd: card.cwd ?? req.cwd,
+          })
+          const attention: AttentionItem = {
+            id: createId('att', nowMs),
+            kind: 'cwd_allowlist',
+            title: `Allow working directory for "${blockedCard.title}"`,
+            summary: cwdCheck.reason,
+            relatedId: blockedCard.id,
+            payload: {
+              cwd: req.cwd,
+              dispatchReq: { ...req, taskCardId: blockedCard.id },
+            },
+            status: 'open',
+            createdAt: nowIso,
+          }
+          await this.store.table('attention_items').put(attention.id, attention)
+          this.emitEvent({ kind: 'attention.opened', card: blockedCard, attention })
+          return {
+            card: blockedCard,
+            attention,
+            status: 'awaiting_allowlist',
+            reason: cwdCheck.reason,
+          }
+        }
+      } else if (!normalizeFsPath(req.cwd, this.platform)) {
+        return {
+          card,
+          status: 'rejected',
+          reason: 'Target working directory is empty or invalid',
+        }
+      }
+
+      const run: TaskRun = {
+        id: createId('run', nowMs),
+        taskCardId: card.id,
+        engine: req.engine,
+        prompt: req.prompt,
+        cwd: req.cwd,
+        permissionTier: req.permissionTier,
+        origin: req.origin,
+        status: 'queued',
+      }
+      await this.store.table('task_runs').put(run.id, run)
+      this.activeCardRuns.set(card.id, run.id)
+
+      if (this.canStartOrigin(req.origin)) {
+        const launchRes = await this.launchRun(run, card)
+        if (!launchRes.launched) {
+          return {
+            card: launchRes.card,
+            run: launchRes.run,
+            status: 'rejected',
+            reason: launchRes.reason ?? 'Failed to start run',
+          }
+        }
+        return {
+          card: launchRes.card,
+          run: launchRes.run,
+          status: 'running',
+        }
+      }
+
+      this.enqueueEntry({
+        runId: run.id,
+        cardId: card.id,
+        origin: run.origin,
+        engine: run.engine,
+      })
+
+      const queuedCard = await this.store.table('task_cards').update(card.id, (cur) => ({
+        ...cur,
+        status: 'todo',
+        cwd: cur.cwd ?? req.cwd,
+        latestRunId: run.id,
+        pendingQuestion: undefined,
+        updatedAt: nowIso,
+      }))
+      this.emitEvent({ kind: 'task.queued', card: queuedCard, run })
+      return {
+        card: queuedCard,
+        run,
+        status: 'queued',
+      }
+    } finally {
+      if (lockKey) {
+        this.pendingCardDispatches.delete(lockKey)
+      }
+    }
+  }
+
+  private async launchRun(
+    run: TaskRun,
+    card: TaskCard,
+  ): Promise<{ card: TaskCard; run: TaskRun; launched: boolean; reason?: string }> {
+    const executor = this.registries.executors.get(run.engine)
+    if (!executor) {
+      if (this.activeCardRuns.get(card.id) === run.id) {
+        this.activeCardRuns.delete(card.id)
+      }
+      const failedRun = await this.store.table('task_runs').update(run.id, (cur) => ({
+        ...cur,
+        status: 'failed',
+        endedAt: this.nowIso(),
+        errorRaw: `No executor registered for engine "${run.engine}"`,
+      }))
+      const failedCard = await this.store.table('task_cards').update(card.id, (cur) => ({
+        ...cur,
+        status: 'failed',
+        updatedAt: this.nowIso(),
+      }))
+      return {
+        card: failedCard,
+        run: failedRun,
+        launched: false,
+        reason: failedRun.errorRaw,
+      }
+    }
+
+    const abortController = new AbortController()
+    const entry: ActiveRunEntry = {
+      runId: run.id,
+      cardId: card.id,
+      origin: run.origin,
+      engine: run.engine,
+      permissionTier: run.permissionTier,
+      cwd: run.cwd,
+      abortController,
+      settled: false,
+      cancelled: false,
+      timedOut: false,
+    }
+
+    // Reserve slot synchronously before any async I/O.
+    this.runningRuns.set(run.id, entry)
+    this.activeCardRuns.set(card.id, run.id)
+
+    const startedAt = this.nowIso()
+    let runningRun: TaskRun
+    let runningCard: TaskCard
+    try {
+      runningRun = await this.store.table('task_runs').update(run.id, (cur) => ({
+        ...cur,
+        status: 'running',
+        startedAt,
+      }))
+      runningCard = await this.store.table('task_cards').update(card.id, (cur) => ({
+        ...cur,
+        status: 'running',
+        cwd: cur.cwd ?? run.cwd,
+        latestRunId: run.id,
+        pendingQuestion: undefined,
+        updatedAt: startedAt,
+      }))
+    } catch (err) {
+      this.releaseActiveEntry(entry)
+      throw err
+    }
+
+    if (entry.cancelled || this.disposed) {
+      await this.settleCancelledBeforeHandle(entry)
+      return {
+        card: this.store.table('task_cards').get(card.id) ?? runningCard,
+        run: this.store.table('task_runs').get(run.id) ?? runningRun,
+        launched: false,
+        reason: 'Run cancelled before start',
+      }
+    }
+
+    const timer = globalThis.setTimeout(() => {
+      const p = this.handleTimeout(entry, executor)
+      if (!entry.settlingPromise) {
+        entry.settlingPromise = p
+      }
+      void p
+    }, this.taskMaxWallMs)
+    ;(timer as { unref?: () => void } | undefined)?.unref?.()
+    entry.timer = timer
+
+    let handle: ExecutorRunHandle
+    try {
+      handle = await executor.start({
+        runId: run.id,
+        taskCardId: card.id,
+        prompt: run.prompt,
+        cwd: run.cwd,
+        permissionTier: run.permissionTier,
+        origin: run.origin,
+        signal: abortController.signal,
+        maxSteps: DEFAULTS.taskMaxSteps,
+        maxWallMs: this.taskMaxWallMs,
+      })
+    } catch (err) {
+      if (entry.cancelled || entry.timedOut) {
+        return {
+          card: this.store.table('task_cards').get(card.id) ?? runningCard,
+          run: this.store.table('task_runs').get(run.id) ?? runningRun,
+          launched: false,
+          reason: err instanceof Error ? err.message : String(err),
+        }
+      }
+      await this.settleFailed(entry, err)
+      return {
+        card: this.store.table('task_cards').get(card.id) ?? runningCard,
+        run: this.store.table('task_runs').get(run.id) ?? runningRun,
+        launched: false,
+        reason: err instanceof Error ? err.message : String(err),
+      }
+    }
+
+    if (entry.cancelled || entry.timedOut || this.disposed) {
+      handle.result.catch(() => {})
+      await executor.cancel(run.id).catch(() => {})
+      if (!entry.settled) {
+        await this.settleCancelledBeforeHandle(entry)
+      }
+      return {
+        card: this.store.table('task_cards').get(card.id) ?? runningCard,
+        run: this.store.table('task_runs').get(run.id) ?? runningRun,
+        launched: false,
+        reason: 'Run cancelled or timed out during start',
+      }
+    }
+
+    if (handle.externalRef) {
+      entry.externalRef = handle.externalRef
+      this.registerWorkerOwnership(entry)
+    }
+
+    const persistStart = (async () => {
+      if (handle.externalRef) {
+        runningRun = await this.store.table('task_runs').update(run.id, (cur) => ({
+          ...cur,
+          externalRef: handle.externalRef,
+        }))
+      }
+    })()
+    entry.startPersistPromise = persistStart
+
+    // Attach settlement listener synchronously so fast rejections never go unhandled.
+    handle.result.then(
+      (res) => {
+        const p = this.settleOutcome(entry, res)
+        entry.settlingPromise = p
+        void p
+      },
+      (err) => {
+        const p = this.settleFailureOrIgnore(entry, err)
+        entry.settlingPromise = p
+        void p
+      },
+    )
+
+    await persistStart
+    if (!entry.settled) {
+      this.emitEvent({ kind: 'task.started', card: runningCard, run: runningRun })
+    }
+
+    return { card: runningCard, run: runningRun, launched: true }
+  }
+
+  private async settleCancelledBeforeHandle(entry: ActiveRunEntry): Promise<void> {
+    if (entry.settled) return
+    entry.settled = true
+    const nowIso = this.nowIso()
+    try {
+      await this.store.table('task_runs').update(entry.runId, (cur) => ({
+        ...cur,
+        status: 'cancelled',
+        endedAt: nowIso,
+      }))
+    } finally {
+      this.releaseActiveEntry(entry)
+    }
+    await this.drainQueue()
+  }
+
+  private releaseActiveEntry(entry: ActiveRunEntry): void {
+    this.clearRunTimer(entry)
+    this.unregisterWorkerOwnership(entry)
+    this.runningRuns.delete(entry.runId)
+    if (this.activeCardRuns.get(entry.cardId) === entry.runId) {
+      this.activeCardRuns.delete(entry.cardId)
+    }
+  }
+
+  private async settleOutcome(entry: ActiveRunEntry, res: ExecutorRunResult): Promise<void> {
+    if (entry.settled || entry.cancelled || entry.timedOut) return
+    entry.settled = true
+
+    if (entry.startPersistPromise) {
+      await entry.startPersistPromise.catch(() => {})
+    }
+
+    const nowMs = this.now()
+    const nowIso = this.nowIso(nowMs)
+
+    let settledCard: TaskCard | undefined
+    let settledRun: TaskRun | undefined
+    let openedAttention: AttentionItem | undefined
+    let eventKind: TaskManagerEventKind = 'task.completed'
+
+    try {
+      const resultFile = await this.store.writeRunOutput(entry.runId, res.text)
+      const resultSummary = normalizeResultSummary(res.text)
+      const externalRef = res.externalRef ?? entry.externalRef
+
+      if (res.outcome === 'needs_input') {
+        const questionText = res.questionText?.trim() || 'Input required'
+        settledRun = await this.store.table('task_runs').update(entry.runId, (cur) => ({
+          ...cur,
+          status: 'needs_input',
+          ...(externalRef ? { externalRef } : {}),
+          endedAt: nowIso,
+          resultSummary,
+          resultFile,
+          questionText,
+          usage: res.usage ?? null,
+        }))
+
+        settledCard = await this.store.table('task_cards').update(entry.cardId, (cur) => ({
+          ...cur,
+          status: 'waiting_human',
+          pendingQuestion: {
+            question: questionText,
+            runId: entry.runId,
+            askedAt: nowIso,
+          },
+          updatedAt: nowIso,
+        }))
+
+        openedAttention = {
+          id: createId('att', nowMs),
+          kind: 'question',
+          title: `Question from "${settledCard.title}"`,
+          summary: questionText,
+          relatedId: settledCard.id,
+          payload: {
+            taskCardId: settledCard.id,
+            taskRunId: settledRun.id,
+            question: questionText,
+          },
+          status: 'open',
+          createdAt: nowIso,
+        }
+        await this.store.table('attention_items').put(openedAttention.id, openedAttention)
+        eventKind = 'attention.opened'
+      } else {
+        settledRun = await this.store.table('task_runs').update(entry.runId, (cur) => ({
+          ...cur,
+          status: 'succeeded',
+          ...(externalRef ? { externalRef } : {}),
+          endedAt: nowIso,
+          resultSummary,
+          resultFile,
+          usage: res.usage ?? null,
+        }))
+
+        settledCard = await this.store.table('task_cards').update(entry.cardId, (cur) => ({
+          ...cur,
+          status: 'done',
+          pendingQuestion: undefined,
+          followUpAt: undefined,
+          updatedAt: nowIso,
+        }))
+        eventKind = 'task.completed'
+      }
+    } finally {
+      this.releaseActiveEntry(entry)
+    }
+
+    if (settledCard && settledRun) {
+      this.emitEvent({
+        kind: eventKind,
+        card: settledCard,
+        run: settledRun,
+        ...(openedAttention ? { attention: openedAttention } : {}),
+      })
+    }
+
+    await this.drainQueue()
+  }
+
+  private async settleFailureOrIgnore(entry: ActiveRunEntry, err: unknown): Promise<void> {
+    if (entry.settled || entry.cancelled || entry.timedOut) return
+    await this.settleFailed(entry, err)
+  }
+
+  private async settleFailed(entry: ActiveRunEntry, err: unknown): Promise<void> {
+    if (entry.settled) return
+    entry.settled = true
+
+    if (entry.startPersistPromise) {
+      await entry.startPersistPromise.catch(() => {})
+    }
+
+    const nowMs = this.now()
+    const nowIso = this.nowIso(nowMs)
+    const errorMessage = err instanceof Error ? err.message : String(err)
+
+    let failedRun: TaskRun | undefined
+    let failedCard: TaskCard | undefined
+    let attention: AttentionItem | undefined
+
+    try {
+      failedRun = await this.store.table('task_runs').update(entry.runId, (cur) => ({
+        ...cur,
+        status: 'failed',
+        endedAt: nowIso,
+        errorRaw: errorMessage,
+      }))
+
+      failedCard = await this.store.table('task_cards').update(entry.cardId, (cur) => ({
+        ...cur,
+        status: 'failed',
+        updatedAt: nowIso,
+      }))
+
+      attention = {
+        id: createId('att', nowMs),
+        kind: 'task_failed',
+        title: `Task failed: "${failedCard.title}"`,
+        summary: errorMessage,
+        relatedId: failedCard.id,
+        payload: {
+          taskCardId: failedCard.id,
+          taskRunId: failedRun.id,
+          error: errorMessage,
+        },
+        status: 'open',
+        createdAt: nowIso,
+      }
+      await this.store.table('attention_items').put(attention.id, attention)
+    } finally {
+      this.releaseActiveEntry(entry)
+    }
+
+    if (failedCard && failedRun) {
+      this.emitEvent({
+        kind: 'task.failed',
+        card: failedCard,
+        run: failedRun,
+        ...(attention ? { attention } : {}),
+      })
+    }
+
+    await this.drainQueue()
+  }
+
+  private async handleTimeout(entry: ActiveRunEntry, executor: ExecutorAdapter): Promise<void> {
+    if (entry.settled || entry.cancelled || this.disposed) return
+    entry.timedOut = true
+    entry.settled = true
+
+    entry.abortController.abort(new Error(`TaskRun "${entry.runId}" timed out after ${this.taskMaxWallMs}ms`))
+    await executor.cancel(entry.runId).catch(() => {})
+
+    if (entry.startPersistPromise) {
+      await entry.startPersistPromise.catch(() => {})
+    }
+
+    const nowMs = this.now()
+    const nowIso = this.nowIso(nowMs)
+    const errorMessage = `Timed out after ${this.taskMaxWallMs}ms`
+
+    let timedOutRun: TaskRun | undefined
+    let failedCard: TaskCard | undefined
+    let attention: AttentionItem | undefined
+
+    try {
+      timedOutRun = await this.store.table('task_runs').update(entry.runId, (cur) => ({
+        ...cur,
+        status: 'timed_out',
+        endedAt: nowIso,
+        errorRaw: errorMessage,
+      }))
+
+      failedCard = await this.store.table('task_cards').update(entry.cardId, (cur) => ({
+        ...cur,
+        status: 'failed',
+        updatedAt: nowIso,
+      }))
+
+      attention = {
+        id: createId('att', nowMs),
+        kind: 'task_failed',
+        title: `Task timed out: "${failedCard.title}"`,
+        summary: errorMessage,
+        relatedId: failedCard.id,
+        payload: {
+          taskCardId: failedCard.id,
+          taskRunId: timedOutRun.id,
+          error: errorMessage,
+        },
+        status: 'open',
+        createdAt: nowIso,
+      }
+      await this.store.table('attention_items').put(attention.id, attention)
+    } finally {
+      this.releaseActiveEntry(entry)
+    }
+
+    if (failedCard && timedOutRun) {
+      this.emitEvent({
+        kind: 'task.failed',
+        card: failedCard,
+        run: timedOutRun,
+        ...(attention ? { attention } : {}),
+      })
+    }
+
+    await this.drainQueue()
+  }
+
+  private async drainQueue(): Promise<void> {
+    if (this.draining) {
+      this.drainRequested = true
+      return
+    }
+    this.draining = true
+
+    try {
+      while (!this.disposed) {
+        this.drainRequested = false
+        let picked: QueuedRunEntry | undefined
+
+        if (this.canStartOrigin('user')) {
+          const idx = this.queuedUserRuns.findIndex((q) => Boolean(this.registries.executors.get(q.engine)))
+          if (idx !== -1) {
+            picked = this.queuedUserRuns.splice(idx, 1)[0]
+          }
+        }
+
+        if (!picked && this.canStartOrigin('system')) {
+          const idx = this.queuedSystemRuns.findIndex((q) => Boolean(this.registries.executors.get(q.engine)))
+          if (idx !== -1) {
+            picked = this.queuedSystemRuns.splice(idx, 1)[0]
+          }
+        }
+
+        if (!picked) break
+
+        const run = this.store.table('task_runs').get(picked.runId)
+        const card = this.store.table('task_cards').get(picked.cardId)
+        if (!run || !card || run.status !== 'queued') {
+          if (this.activeCardRuns.get(picked.cardId) === picked.runId) {
+            this.activeCardRuns.delete(picked.cardId)
+          }
+          continue
+        }
+
+        await this.launchRun(run, card)
+      }
+    } finally {
+      this.draining = false
+      if (this.drainRequested && !this.disposed) {
+        void this.drainQueue()
+      }
+    }
+  }
+
+  async answerQuestion(taskCardId: string, answer: string): Promise<TaskRun> {
+    const trimmedAnswer = answer.trim()
+    if (!trimmedAnswer) {
+      throw new Error('Answer text must not be empty')
+    }
+    if (this.answeringCardIds.has(taskCardId)) {
+      throw new Error(`Answer submission for TaskCard "${taskCardId}" is already in progress`)
+    }
+    this.answeringCardIds.add(taskCardId)
+
+    try {
+      const card = this.store.table('task_cards').get(taskCardId)
+      if (!card) {
+        throw new Error(`TaskCard "${taskCardId}" not found`)
+      }
+      if (card.status !== 'waiting_human' || !card.pendingQuestion?.question) {
+        throw new Error(`TaskCard "${taskCardId}" is not waiting_human with a pending question`)
+      }
+      if (this.activeCardRuns.has(taskCardId)) {
+        throw new Error(`TaskCard "${taskCardId}" already has an active run`)
+      }
+
+      const prevRunId = card.pendingQuestion.runId ?? card.latestRunId
+      const prevRun = prevRunId ? this.store.table('task_runs').get(prevRunId) : undefined
+
+      const nowIso = this.nowIso()
+      const openQuestionAtts = this.store
+        .table('attention_items')
+        .list()
+        .filter(
+          (a) =>
+            a.status === 'open' &&
+            a.kind === 'question' &&
+            (a.relatedId === taskCardId || a.payload?.taskCardId === taskCardId),
+        )
+
+      for (const att of openQuestionAtts) {
+        await this.store.table('attention_items').update(att.id, (cur) => ({
+          ...cur,
+          status: 'resolved',
+          resolvedAt: nowIso,
+          resolution: trimmedAnswer,
+        }))
+      }
+
+      const questionPrompt = card.pendingQuestion.question
+      await this.updateCard(taskCardId, {
+        status: 'todo',
+        pendingQuestion: undefined,
+      })
+
+      const basePrompt = prevRun?.prompt ?? card.description
+      const resumedPrompt = [
+        basePrompt,
+        '',
+        `Previous question: ${questionPrompt}`,
+        `User answer: ${trimmedAnswer}`,
+      ].join('\n')
+
+      const engine = prevRun?.engine ?? (isRunEngine(card.engine) ? card.engine : 'dsh')
+      const cwd = prevRun?.cwd ?? card.cwd ?? this.store.paths.workspaceDir
+      const permissionTier: PermissionTier = prevRun?.permissionTier ?? 'readonly'
+      const origin: TurnOrigin = prevRun?.origin ?? 'user'
+
+      const res = await this.dispatchTaskInternal(
+        {
+          taskCardId: card.id,
+          prompt: resumedPrompt,
+          engine,
+          cwd,
+          permissionTier,
+          origin,
+          accessMode: permissionTier === 'workspace-write' ? 'workspace-write' : 'readonly',
+        },
+        { bypassCwdAllowlistOnce: true },
+      )
+
+      if (!res.run) {
+        throw new Error(res.reason ?? `Failed to queue resumed TaskRun for "${taskCardId}"`)
+      }
+      return res.run
+    } finally {
+      this.answeringCardIds.delete(taskCardId)
+    }
+  }
+
+  async cancelCard(taskCardId: string): Promise<TaskCard> {
+    const card = this.store.table('task_cards').get(taskCardId)
+    if (!card) {
+      throw new Error(`TaskCard "${taskCardId}" not found`)
+    }
+    if (card.status === 'done') {
+      throw new Error(`Cannot cancel completed TaskCard "${taskCardId}"`)
+    }
+    if (card.status === 'cancelled') {
+      return card
+    }
+
+    const nowIso = this.nowIso()
+    let cancelledRun: TaskRun | undefined
+
+    const activeRunId = this.activeCardRuns.get(taskCardId)
+    if (activeRunId) {
+      const queued = this.removeQueuedByRunId(activeRunId)
+      if (queued) {
+        this.activeCardRuns.delete(taskCardId)
+        cancelledRun = await this.store.table('task_runs').update(queued.runId, (cur) => ({
+          ...cur,
+          status: 'cancelled',
+          endedAt: nowIso,
+        }))
+      } else {
+        const entry = this.runningRuns.get(activeRunId)
+        if (entry && entry.settled && entry.settlingPromise) {
+          await entry.settlingPromise
+          const refreshedCard = this.store.table('task_cards').get(taskCardId)
+          if (!refreshedCard) throw new Error(`TaskCard "${taskCardId}" not found`)
+          if (refreshedCard.status === 'done') {
+            throw new Error(`Cannot cancel completed TaskCard "${taskCardId}"`)
+          }
+          if (refreshedCard.status === 'cancelled') {
+            return refreshedCard
+          }
+        } else if (entry && !entry.settled) {
+          entry.cancelled = true
+          entry.settled = true
+          entry.abortController.abort(new Error(`TaskCard "${taskCardId}" cancelled`))
+          const executor = this.registries.executors.get(entry.engine)
+          await executor?.cancel(entry.runId).catch(() => {})
+          if (entry.startPersistPromise) {
+            await entry.startPersistPromise.catch(() => {})
+          }
+          try {
+            cancelledRun = await this.store.table('task_runs').update(entry.runId, (cur) => ({
+              ...cur,
+              status: 'cancelled',
+              endedAt: nowIso,
+            }))
+          } finally {
+            this.releaseActiveEntry(entry)
+          }
+        }
+      }
+    }
+
+    const openAtts = this.store
+      .table('attention_items')
+      .list()
+      .filter((a) => a.status === 'open' && a.relatedId === taskCardId)
+    for (const att of openAtts) {
+      await this.store.table('attention_items').update(att.id, (cur) => ({
+        ...cur,
+        status: 'dismissed',
+        resolvedAt: nowIso,
+        resolution: 'card_cancelled',
+      }))
+    }
+
+    const updatedCard = await this.updateCard(taskCardId, {
+      status: 'cancelled',
+      pendingQuestion: undefined,
+      followUpAt: undefined,
+    })
+
+    this.emitEvent({
+      kind: 'task.cancelled',
+      card: updatedCard,
+      ...(cancelledRun ? { run: cancelledRun } : {}),
+    })
+
+    await this.drainQueue()
+    return updatedCard
+  }
+
+  listRuns(taskCardId: string): TaskRun[] {
+    return this.store
+      .table('task_runs')
+      .list()
+      .filter((r) => r.taskCardId === taskCardId)
+      .sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  listAttention(status: 'open' | 'all' = 'open'): AttentionItem[] {
+    const all = this.store.table('attention_items').list()
+    return (status === 'all' ? all : all.filter((a) => a.status === 'open')).sort((a, b) =>
+      a.id.localeCompare(b.id),
+    )
+  }
+
+  async resolveAttention(id: string, resolution: AttentionResolutionInput): Promise<AttentionItem> {
+    if (this.resolvingAttentionIds.has(id)) {
+      throw new Error(`AttentionItem "${id}" resolution is already in progress`)
+    }
+    this.resolvingAttentionIds.add(id)
+
+    try {
+      const item = this.store.table('attention_items').get(id)
+      if (!item) {
+        throw new Error(`AttentionItem "${id}" not found`)
+      }
+      if (item.status !== 'open') {
+        throw new Error(`AttentionItem "${id}" is already "${item.status}"`)
+      }
+
+      const nowMs = this.now()
+      const nowIso = this.nowIso(nowMs)
+      if (item.expiresAt !== undefined) {
+        const expMs = Date.parse(item.expiresAt)
+        if (!Number.isNaN(expMs) && expMs <= nowMs) {
+          await this.store.table('attention_items').update(id, (cur) => ({
+            ...cur,
+            status: 'expired',
+            resolvedAt: nowIso,
+          }))
+          throw new Error(`AttentionItem "${id}" has expired`)
+        }
+      }
+
+      if (item.kind === 'question') {
+        if (resolution.decision === 'answer') {
+          const answer = resolution.answer?.trim()
+          if (!answer) {
+            throw new Error('Answer text is required for "question" attention item')
+          }
+          const taskCardId =
+            (typeof item.payload?.taskCardId === 'string' ? item.payload.taskCardId : undefined) ??
+            item.relatedId
+          if (!taskCardId) {
+            throw new Error(`AttentionItem "${id}" has no associated taskCardId`)
+          }
+          await this.answerQuestion(taskCardId, answer)
+          const updated = this.store.table('attention_items').get(id)!
+          const card = this.store.table('task_cards').get(taskCardId)
+          if (card) {
+            this.emitEvent({ kind: 'attention.resolved', card, attention: updated })
+          }
+          return updated
+        }
+        if (resolution.decision !== 'dismiss' && resolution.decision !== 'deny') {
+          throw new Error(`Invalid decision "${resolution.decision}" for "question" attention item`)
+        }
+        const dismissed = await this.store.table('attention_items').update(id, (cur) => ({
+          ...cur,
+          status: resolution.decision === 'dismiss' ? 'dismissed' : 'resolved',
+          resolvedAt: nowIso,
+          resolution: resolution.decision,
+        }))
+        return dismissed
+      }
+
+      if (resolution.decision === 'answer') {
+        throw new Error(`Decision "answer" is only valid for "question" attention items`)
+      }
+
+      if (item.kind === 'cwd_allowlist') {
+        const payload = item.payload as
+          | { cwd?: unknown; dispatchReq?: DispatchTaskRequest }
+          | undefined
+
+        if (resolution.decision === 'allow_once' || resolution.decision === 'allow_and_add') {
+          if (typeof payload?.cwd !== 'string' || !payload.dispatchReq) {
+            throw new Error(`AttentionItem "${id}" is missing cwd_allowlist payload`)
+          }
+          const targetCard = payload.dispatchReq.taskCardId
+            ? this.store.table('task_cards').get(payload.dispatchReq.taskCardId)
+            : undefined
+          if (payload.dispatchReq.taskCardId && !targetCard) {
+            throw new Error(`TaskCard "${payload.dispatchReq.taskCardId}" not found`)
+          }
+          if (targetCard && this.activeCardRuns.has(targetCard.id)) {
+            throw new Error(`TaskCard "${targetCard.id}" already has an active run`)
+          }
+
+          if (resolution.decision === 'allow_and_add') {
+            const settings = this.store.getSettings()
+            const targetNorm = normalizeFsPath(payload.cwd, this.platform)
+            const alreadyListed = settings.allowlistRoots.some(
+              (root) => normalizeFsPath(root, this.platform) === targetNorm,
+            )
+            if (!alreadyListed) {
+              await this.store.updateSettings({
+                allowlistRoots: [...settings.allowlistRoots, payload.cwd],
+              })
+            }
+          }
+
+          const updated = await this.store.table('attention_items').update(id, (cur) => ({
+            ...cur,
+            status: 'resolved',
+            resolvedAt: nowIso,
+            resolution: resolution.decision,
+          }))
+
+          const card = payload.dispatchReq.taskCardId
+            ? this.store.table('task_cards').get(payload.dispatchReq.taskCardId)
+            : undefined
+          if (card && card.status === 'blocked') {
+            await this.updateCard(card.id, { status: 'todo' })
+          }
+
+          const dispatchRes = await this.dispatchTaskInternal(payload.dispatchReq, {
+            bypassCwdAllowlistOnce: resolution.decision === 'allow_once',
+          })
+          this.emitEvent({
+            kind: 'attention.resolved',
+            card: dispatchRes.card,
+            ...(dispatchRes.run ? { run: dispatchRes.run } : {}),
+            attention: updated,
+          })
+          return updated
+        }
+
+        const updated = await this.store.table('attention_items').update(id, (cur) => ({
+          ...cur,
+          status: resolution.decision === 'dismiss' ? 'dismissed' : 'resolved',
+          resolvedAt: nowIso,
+          resolution: resolution.decision,
+        }))
+        return updated
+      }
+
+      if (item.kind === 'approval') {
+        const approvalId =
+          (typeof item.payload?.approvalId === 'string' ? item.payload.approvalId : undefined) ??
+          item.relatedId ??
+          item.id
+        const allowed =
+          resolution.decision === 'allow_once' || resolution.decision === 'allow_and_add'
+        this.sentinel.resolvePendingApproval(approvalId, allowed ? 'allowed-once' : 'denied')
+
+        const updated = await this.store.table('attention_items').update(id, (cur) => ({
+          ...cur,
+          status: resolution.decision === 'dismiss' ? 'dismissed' : 'resolved',
+          resolvedAt: nowIso,
+          resolution: resolution.decision,
+        }))
+        return updated
+      }
+
+      const updated = await this.store.table('attention_items').update(id, (cur) => ({
+        ...cur,
+        status: resolution.decision === 'dismiss' ? 'dismissed' : 'resolved',
+        resolvedAt: nowIso,
+        resolution: resolution.decision,
+      }))
+      return updated
+    } finally {
+      this.resolvingAttentionIds.delete(id)
+    }
+  }
+
+  async scheduleFollowUp(taskCardId: string, followUpAtIso: string): Promise<TaskCard> {
+    if (Number.isNaN(Date.parse(followUpAtIso))) {
+      throw new Error(`Invalid followUpAt ISO timestamp: "${followUpAtIso}"`)
+    }
+    return this.updateCard(taskCardId, {
+      followUpAt: followUpAtIso,
+      followUpCount: 0,
+    })
+  }
+
+  async tickFollowUps(nowMs: number = this.now()): Promise<TaskCard[]> {
+    const cards = this.store.table('task_cards').list()
+    const triggered: TaskCard[] = []
+    const nowIso = this.nowIso(nowMs)
+
+    for (const card of cards) {
+      if (!FOLLOWUP_ELIGIBLE_STATUSES.has(card.status)) continue
+      if (!card.followUpAt) continue
+      if (card.followUpCount >= DEFAULTS.followUpMaxReminders) continue
+
+      const dueMs = Date.parse(card.followUpAt)
+      if (Number.isNaN(dueMs) || dueMs > nowMs) continue
+
+      const nextCount = card.followUpCount + 1
+      const hasMore = nextCount < DEFAULTS.followUpMaxReminders
+      const delayMs = DEFAULTS.followUpBaseDelayMs * 2 ** card.followUpCount
+      const nextFollowUpAt = hasMore ? new Date(nowMs + delayMs).toISOString() : undefined
+
+      const updated = await this.store.table('task_cards').update(card.id, (cur) => ({
+        ...cur,
+        followUpCount: nextCount,
+        followUpAt: nextFollowUpAt,
+        updatedAt: nowIso,
+      }))
+      triggered.push(updated)
+      this.emitEvent({ kind: 'followup.due', card: updated })
+    }
+
+    return triggered
+  }
+
+  async reconcileOnOwnerStart(): Promise<{ requeued: number; interrupted: number }> {
+    const runs = this.store.table('task_runs').list()
+    const nowMs = this.now()
+    const nowIso = this.nowIso(nowMs)
+
+    let requeued = 0
+    let interrupted = 0
+
+    for (const run of runs) {
+      if (run.status !== 'queued' && run.status !== 'running') continue
+      if (this.runningRuns.has(run.id) || this.isRunQueued(run.id)) continue
+
+      if (run.engine === 'dsh' && run.permissionTier === 'readonly') {
+        await this.store.table('task_runs').update(run.id, (cur) => ({
+          ...cur,
+          status: 'queued',
+          endedAt: undefined,
+        }))
+
+        const card = this.store.table('task_cards').get(run.taskCardId)
+        if (card && card.status === 'running') {
+          await this.store.table('task_cards').update(card.id, (cur) => ({
+            ...cur,
+            status: 'todo',
+            updatedAt: nowIso,
+          }))
+        }
+
+        this.activeCardRuns.set(run.taskCardId, run.id)
+        this.enqueueEntry({
+          runId: run.id,
+          cardId: run.taskCardId,
+          origin: run.origin,
+          engine: run.engine,
+        })
+        requeued += 1
+        continue
+      }
+
+      const interruptedRun = await this.store.table('task_runs').update(run.id, (cur) => ({
+        ...cur,
+        status: 'interrupted',
+        endedAt: nowIso,
+      }))
+
+      let updatedCard = this.store.table('task_cards').get(run.taskCardId)
+      if (updatedCard && updatedCard.status !== 'done' && updatedCard.status !== 'cancelled') {
+        updatedCard = await this.store.table('task_cards').update(updatedCard.id, (cur) => ({
+          ...cur,
+          status: 'blocked',
+          updatedAt: nowIso,
+        }))
+      }
+
+      const existingRecovery = this.store
+        .table('attention_items')
+        .list()
+        .some(
+          (a) =>
+            a.status === 'open' &&
+            a.kind === 'recovery_needed' &&
+            a.payload?.taskRunId === run.id,
+        )
+
+      if (!existingRecovery) {
+        const attention: AttentionItem = {
+          id: createId('att', nowMs),
+          kind: 'recovery_needed',
+          title: `Recovery needed for "${updatedCard?.title ?? run.taskCardId}"`,
+          summary: `Run ${run.id} (${run.engine}, ${run.permissionTier}) was interrupted by host restart`,
+          relatedId: updatedCard?.id ?? run.taskCardId,
+          payload: {
+            taskCardId: run.taskCardId,
+            taskRunId: run.id,
+            engine: run.engine,
+            permissionTier: run.permissionTier,
+          },
+          status: 'open',
+          createdAt: nowIso,
+        }
+        await this.store.table('attention_items').put(attention.id, attention)
+        if (updatedCard) {
+          this.emitEvent({
+            kind: 'attention.opened',
+            card: updatedCard,
+            run: interruptedRun,
+            attention,
+          })
+        }
+      }
+
+      interrupted += 1
+    }
+
+    if (requeued > 0 && !this.disposed && !this.reconcileDrainTimer) {
+      const timer = globalThis.setTimeout(() => {
+        this.reconcileDrainTimer = undefined
+        if (!this.disposed) {
+          void this.drainQueue()
+        }
+      }, 0)
+      ;(timer as { unref?: () => void } | undefined)?.unref?.()
+      this.reconcileDrainTimer = timer
+    }
+
+    return { requeued, interrupted }
+  }
+
+  async pruneOldTaskSessions(nowMs: number = this.now()): Promise<number> {
+    const retentionDays = this.store.getSettings().retentionDays.taskSessions
+    const cutoffMs = nowMs - retentionDays * MS_PER_DAY
+    const runs = this.store.table('task_runs').list()
+    let pruned = 0
+
+    for (const run of runs) {
+      if (run.engine !== 'dsh') continue
+      if (run.sessionPruned) continue
+      if (run.status === 'queued' || run.status === 'running') continue
+
+      const timestamp = run.endedAt ?? run.startedAt
+      if (!timestamp) continue
+      const tsMs = Date.parse(timestamp)
+      if (Number.isNaN(tsMs) || tsMs >= cutoffMs) continue
+
+      if (run.externalRef) {
+        const executor = this.registries.executors.get(run.engine)
+        if (!executor?.pruneSession) continue
+        await executor.pruneSession(run.externalRef)
+      }
+
+      await this.store.table('task_runs').update(run.id, (cur) => ({
+        ...cur,
+        sessionPruned: true,
+      }))
+      pruned += 1
+    }
+
+    return pruned
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+
+    if (this.reconcileDrainTimer !== undefined) {
+      globalThis.clearTimeout(this.reconcileDrainTimer)
+      this.reconcileDrainTimer = undefined
+    }
+
+    this.queuedUserRuns.length = 0
+    this.queuedSystemRuns.length = 0
+
+    const entries = Array.from(this.runningRuns.values())
+    this.runningRuns.clear()
+    this.activeCardRuns.clear()
+
+    await Promise.all(
+      entries.map(async (entry) => {
+        entry.cancelled = true
+        entry.settled = true
+        this.clearRunTimer(entry)
+        this.unregisterWorkerOwnership(entry)
+        entry.abortController.abort(new Error('TaskManager disposed'))
+        const executor = this.registries.executors.get(entry.engine)
+        await executor?.cancel(entry.runId).catch(() => {})
+      }),
+    )
+  }
+}
