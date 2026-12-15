@@ -442,4 +442,236 @@ describe('Sentinel security gate & approval tracker', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     expect(onTimeoutCancel).not.toHaveBeenCalled()
   })
+
+  it('blocks quote-desync, inline subcommands, attached redirections, and unbalanced shell quotes (Critical #1)', () => {
+    const sentinel = new Sentinel()
+
+    // Apostrophe inside double quotes must not disable $(...) / backtick extraction
+    for (const worker of [readonlyWorker, writeWorker]) {
+      expect(
+        sentinel.evaluateSyncGuard(worker, 'tool-bash', { command: 'echo "it\'s $(rm -rf /)"' }, posixEnv).allow,
+      ).toBe(false)
+      expect(
+        sentinel.evaluatePreExecute(worker, 'tool-bash', { command: 'echo "don\'t $(cat /home/alice/.ssh/id_rsa)"' }, posixEnv)
+          .action,
+      ).toBe('deny')
+      expect(
+        sentinel.evaluatePreExecute(worker, 'tool-bash', { command: 'echo "it\'s `rm -rf /`"' }, posixEnv).action,
+      ).toBe('deny')
+    }
+
+    // Inline scripts and recursive path inspection
+    expect(
+      sentinel.evaluateSyncGuard(writeWorker, 'tool-bash', { command: 'bash -c "cat /home/alice/.ssh/id_rsa"' }, posixEnv)
+        .allow,
+    ).toBe(false)
+    expect(
+      sentinel.evaluatePreExecute(writeWorker, 'tool-bash', { command: 'echo "$(cat /home/alice/.ssh/id_rsa)"' }, posixEnv)
+        .action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(
+        writeWorker,
+        'tool-bash',
+        { command: 'echo "$(cat /home/alice/.dsh/owner.lease)"' },
+        posixEnv,
+      ).action,
+    ).toBe('deny')
+
+    // Combined shell flags, unquoted multi-token inline scripts, and ;/| inside $(...)
+    expect(sentinel.isDeniedShellCommand('bash -xc "rm -rf /"').denied).toBe(true)
+    expect(sentinel.isDeniedShellCommand('cmd /c rm -rf /').denied).toBe(true)
+    expect(sentinel.isDeniedShellCommand('pwsh -Command Remove-Item -Recurse -Force C:\\Windows').denied).toBe(true)
+    expect(sentinel.isDeniedShellCommand('echo $(git status; rm -rf /)').denied).toBe(true)
+    expect(sentinel.isDeniedShellCommand('echo "$(echo "nested $(rm -rf /)")"').denied).toBe(true)
+
+    // Attached redirections without spaces
+    expect(
+      sentinel.evaluatePreExecute(writeWorker, 'tool-bash', { command: 'cat</home/alice/.ssh/id_rsa' }, posixEnv).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(writeWorker, 'tool-bash', { command: 'echo x>/home/alice/.dsh/owner.lease' }, posixEnv)
+        .action,
+    ).toBe('deny')
+
+    // Unbalanced quotes / unclosed $(...) must fail closed (never readonly/allow)
+    expect(sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'echo "unterminated' }, posixEnv).action).toBe(
+      'ask',
+    )
+    expect(sentinel.evaluatePreExecute(writeWorker, 'tool-bash', { command: 'echo $(ls' }, posixEnv).action).toBe('ask')
+  })
+
+  it('fails closed on unrecognized tool-fs ops and inspects nested/expanded path args (Critical #2)', () => {
+    const sentinel = new Sentinel()
+
+    // Unrecognized tool-fs ops are denied on readonly and require ask on workspace-write
+    expect(
+      sentinel.evaluateSyncGuard(readonlyWorker, 'tool-fs-rename', { from: 'a.ts', to: 'b.ts' }, posixEnv).allow,
+    ).toBe(false)
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-fs-symlink', { source: 'a.ts', target: 'b.ts' }, posixEnv).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-fs', { action: 'chmod', path: 'src/index.ts' }, posixEnv).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(writeWorker, 'tool-fs', { action: 'chmod', path: 'src/index.ts' }, posixEnv).action,
+    ).toBe('ask')
+    expect(
+      sentinel.evaluatePreExecute(writeWorker, 'tool-fs-symlink', { source: 'a.ts', target: 'b.ts' }, posixEnv).action,
+    ).toBe('ask')
+
+    // Nested objects & expanded path keys still enforce isSensitivePath
+    expect(
+      sentinel.evaluateSyncGuard(
+        writeWorker,
+        'tool-fs',
+        { action: 'edit', edits: [{ path: '/home/alice/.ssh/id_rsa' }] },
+        posixEnv,
+      ).allow,
+    ).toBe(false)
+    expect(
+      sentinel.evaluateSyncGuard(
+        writeWorker,
+        'tool-fs-read',
+        { files: [{ path: '/home/alice/.dsh/owner.lease' }] },
+        posixEnv,
+      ).allow,
+    ).toBe(false)
+    expect(
+      sentinel.evaluatePreExecute(
+        writeWorker,
+        'tool-fs-rename',
+        { from: 'a.ts', to: '/home/alice/.ssh/id_rsa' },
+        posixEnv,
+      ).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(
+        writeWorker,
+        'tool-fs-read',
+        { dir: '/home/alice/.dsh/memory' },
+        posixEnv,
+      ).action,
+    ).toBe('deny')
+  })
+
+  it('blocks Windows drive-root-relative, cross-drive relative, and attached-flag path bypasses (Important #1)', () => {
+    const sentinel = new Sentinel()
+    const winRepoWorker: SessionOwnership = {
+      ...writeWorker,
+      cwd: 'C:\\Users\\alice\\repo',
+    }
+
+    // Drive-root-relative \Users\alice\.ssh\id_rsa anchored to C:
+    expect(
+      sentinel.evaluatePreExecute(winRepoWorker, 'tool-fs-read', { path: '\\Users\\alice\\.ssh\\id_rsa' }, winEnv).action,
+    ).toBe('deny')
+
+    // Cross-drive drive-relative D:.ssh\id_rsa and D:foo fail closed
+    expect(
+      sentinel.evaluateSyncGuard(winRepoWorker, 'tool-fs-read', { path: 'D:.ssh\\id_rsa' }, winEnv).allow,
+    ).toBe(false)
+    expect(
+      sentinel.evaluatePreExecute(winRepoWorker, 'tool-fs-read', { path: 'D:foo' }, winEnv).action,
+    ).toBe('deny')
+
+    // Attached short flags like git -C/home/alice/.ssh and grep -f/home/alice/.ssh/id_rsa
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'git -C/home/alice/.ssh status' }, posixEnv).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(
+        readonlyWorker,
+        'tool-bash',
+        { command: 'grep -f/home/alice/.ssh/id_rsa pat src/' },
+        posixEnv,
+      ).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'git -C/tmp status' }, posixEnv).action,
+    ).toBe('ask')
+  })
+
+  it('fixes git branch/tag/-c, Remove-Item /, /dev/null boundary, and nice/env wrappers (Important #2)', () => {
+    const sentinel = new Sentinel()
+
+    // git branch/tag mutations & git -c / --config-env must not be readonly/allow
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'git branch new-feature' }, posixEnv).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'git branch -f main HEAD~1' }, posixEnv).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'git tag v1.0.0' }, posixEnv).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'git branch -a' }, posixEnv).action,
+    ).toBe('allow')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'git tag -l "v*"' }, posixEnv).action,
+    ).toBe('allow')
+    expect(
+      sentinel.evaluatePreExecute(
+        readonlyWorker,
+        'tool-bash',
+        { command: 'git -c core.sshCommand=evil status' },
+        posixEnv,
+      ).action,
+    ).toBe('ask')
+    expect(
+      sentinel.evaluatePreExecute(
+        writeWorker,
+        'tool-bash',
+        { command: 'git --config-env core.fsmonitor=X status' },
+        posixEnv,
+      ).action,
+    ).toBe('ask')
+
+    // PowerShell Remove-Item / and unnormalized traversal /home /Users
+    expect(sentinel.isDeniedShellCommand('Remove-Item -Recurse -Force /').denied).toBe(true)
+    expect(sentinel.isDeniedShellCommand('rm -rf /tmp/../').denied).toBe(true)
+    expect(sentinel.isDeniedShellCommand('rm -rf /Users/alice').denied).toBe(true)
+    expect(sentinel.isDeniedShellCommand('rm -rf /home').denied).toBe(true)
+
+    // /dev/null boundary in redirections
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'echo x > /dev/null' }, posixEnv).action,
+    ).toBe('allow')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'echo x > /dev/null/../evil' }, posixEnv).action,
+    ).toBe('deny')
+
+    // nice and env -C / env -S wrappers
+    expect(sentinel.isDeniedShellCommand('nice -n 10 rm -rf /').denied).toBe(true)
+    expect(sentinel.isDeniedShellCommand('env -S "rm -rf /"').denied).toBe(true)
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'env -C /home/alice/.ssh ls' }, posixEnv).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'env -C /tmp ls' }, posixEnv).action,
+    ).toBe('ask')
+  })
+
+  it('unrefs approval timer and settles denied even if onTimeout throws (Important #3)', async () => {
+    const unref = vi.fn()
+    let scheduledCb: (() => void) | undefined
+    const customTimer = { unref } as unknown as ReturnType<typeof globalThis.setTimeout>
+    const sentinel = new Sentinel({
+      setTimeout: (cb) => {
+        scheduledCb = cb
+        return customTimer
+      },
+      clearTimeout: vi.fn(),
+    })
+
+    const promise = sentinel.createPendingApproval('apr_throw', 1_000, () => {
+      throw new Error('onTimeout failed')
+    })
+
+    expect(unref).toHaveBeenCalledTimes(1)
+    expect(() => scheduledCb?.()).toThrow('onTimeout failed')
+    await expect(promise).resolves.toBe('denied')
+  })
 })

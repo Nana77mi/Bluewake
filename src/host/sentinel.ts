@@ -34,10 +34,28 @@ export interface SentinelTimerDeps {
 
 type ApprovalOutcome = 'allowed-once' | 'denied'
 type ShellKind = 'readonly' | 'test' | 'mutating' | 'unknown'
+type FsOp = 'read' | 'write' | 'unknown'
 
 interface PendingApprovalEntry {
   resolve: (outcome: ApprovalOutcome) => void
   clearTimer: () => void
+}
+
+interface ParsedSegment {
+  tokens: string[]
+  redirectionTargets: string[]
+  hasFileRedirection: boolean
+}
+
+interface ParsedShell {
+  segments: ParsedSegment[]
+  inlineSubcommands: string[]
+  hasParseError: boolean
+}
+
+interface ResolvedToolPath {
+  resolved: string
+  ambiguousDriveRelative?: boolean
 }
 
 const SHELL_TOOL_NAMES = new Set([
@@ -176,7 +194,6 @@ const READONLY_UNIX_VERBS = new Set([
   'uname',
   'whoami',
   'id',
-  'env',
   'printenv',
   'date',
   'tree',
@@ -307,17 +324,39 @@ const REMOTE_PIPE_EXEC_PATTERNS = [
 ]
 
 const SENSITIVE_SHELL_HOME_PATTERN =
-  /(?:^|[\s"'=(])(?:~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE)[/\\](?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.azure|\.npmrc|\.netrc|\.git-credentials|\.config[/\\](?:gh|gcloud))(?:[/\\]|$|\s|["')])/i
+  /(?:^|[\s"'=(<>])(?:~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE)[/\\](?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.azure|\.npmrc|\.netrc|\.git-credentials|\.config[/\\](?:gh|gcloud))(?:[/\\]|$|\s|["');|&])/i
 
-const PATH_ARG_KEYS = ['path', 'file_path', 'filePath', 'target', 'cwd', 'destination', 'dest', 'source', 'src'] as const
-const PATH_ARRAY_ARG_KEYS = ['paths', 'files'] as const
+const PATH_ARG_KEYS = new Set([
+  'path',
+  'file_path',
+  'filePath',
+  'file',
+  'target',
+  'cwd',
+  'destination',
+  'dest',
+  'source',
+  'src',
+  'from',
+  'to',
+  'dir',
+  'directory',
+  'oldPath',
+  'newPath',
+  'old_path',
+  'new_path',
+  'root',
+  'baseDir',
+])
+
+const PATH_ARRAY_KEYS = new Set(['paths', 'files', 'targets', 'directories'])
 
 function normalizeVerb(raw: string): string {
   const base = raw.split(/[/\\]/).pop() ?? raw
   return base.toLowerCase().replace(/\.exe$/, '')
 }
 
-function skipEnvAssignments(tokens: string[]): string[] {
+function skipEnvAssignments(tokens: readonly string[]): string[] {
   let idx = 0
   while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
     idx += 1
@@ -326,19 +365,41 @@ function skipEnvAssignments(tokens: string[]): string[] {
 }
 
 /** Unwrap env/command/nohup/time/nice prefixes when they wrap another executable. */
-function unwrapCommandTokens(rawTokens: string[]): string[] {
+function unwrapCommandTokens(rawTokens: readonly string[]): { tokens: string[]; envSplitString?: string; unparseableWrapper?: boolean } {
   let tokens = skipEnvAssignments(rawTokens)
-  while (tokens.length > 1) {
+  while (tokens.length > 0) {
     const verb = normalizeVerb(tokens[0])
     if (verb === 'env') {
+      if (tokens.length === 1) return { tokens: ['env'] }
       let i = 1
       while (i < tokens.length) {
         const tok = tokens[i]
-        if (tok === '-u' || tok === '--unset') {
+        if (tok === '-u' || tok === '--unset' || tok === '-C' || tok === '--chdir') {
           i += 2
           continue
         }
-        if (tok.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        if (tok === '-S' || tok === '--split-string') {
+          if (i + 1 >= tokens.length) return { tokens, unparseableWrapper: true }
+          return { tokens: ['env'], envSplitString: tokens[i + 1] }
+        }
+        if (tok.startsWith('--split-string=')) {
+          return { tokens: ['env'], envSplitString: tok.slice('--split-string='.length) }
+        }
+        if (tok.startsWith('-S') && tok.length > 2) {
+          return { tokens: ['env'], envSplitString: tok.slice(2) }
+        }
+        if (tok.startsWith('--chdir=') || tok.startsWith('--unset=')) {
+          i += 1
+          continue
+        }
+        if (tok === '-i' || tok === '--ignore-environment' || tok === '-0' || tok === '--null') {
+          i += 1
+          continue
+        }
+        if (tok.startsWith('-')) {
+          return { tokens, unparseableWrapper: true }
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
           i += 1
           continue
         }
@@ -348,7 +409,27 @@ function unwrapCommandTokens(rawTokens: string[]): string[] {
         tokens = tokens.slice(i)
         continue
       }
-      return ['env']
+      return { tokens: ['env'] }
+    }
+    if (verb === 'nice') {
+      let i = 1
+      while (i < tokens.length) {
+        const tok = tokens[i]
+        if (tok === '-n' || tok === '--adjustment') {
+          i += 2
+          continue
+        }
+        if (/^-\d+$/.test(tok) || /^--adjustment=/.test(tok) || /^-n\d+$/.test(tok)) {
+          i += 1
+          continue
+        }
+        break
+      }
+      if (i < tokens.length) {
+        tokens = skipEnvAssignments(tokens.slice(i))
+        continue
+      }
+      break
     }
     if (verb === 'command') {
       if (tokens.slice(1).some((t) => t === '-v' || t === '-V')) break
@@ -366,214 +447,382 @@ function unwrapCommandTokens(rawTokens: string[]): string[] {
     }
     break
   }
-  return tokens
+  return { tokens }
 }
 
-/** Split a shell command string on unquoted control operators (`&&`, `||`, `;`, `|`, `&`, newline). */
-function splitShellSegments(command: string): string[] {
-  const segments: string[] = []
-  let current = ''
+/** Find matching `)` for `(` or `$(`, respecting quotes and nested parens/backticks. */
+function findBalancedParen(src: string, openParenIdx: number): number {
+  let depth = 1
   let quote: "'" | '"' | null = null
+  for (let i = openParenIdx + 1; i < src.length; i += 1) {
+    const ch = src[i]
+    const next = src[i + 1]
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && (next === '"' || next === '\\' || next === '$' || next === '`')) {
+        i += 1
+        continue
+      }
+      if (ch === '"') {
+        quote = null
+        continue
+      }
+      if (ch === '$' && next === '(') {
+        const nestedClose = findBalancedParen(src, i + 1)
+        if (nestedClose === -1) return -1
+        i = nestedClose
+        continue
+      }
+      if (ch === '`') {
+        const btEnd = findClosingBacktick(src, i + 1)
+        if (btEnd === -1) return -1
+        i = btEnd
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (ch === '`') {
+      const btEnd = findClosingBacktick(src, i + 1)
+      if (btEnd === -1) return -1
+      i = btEnd
+      continue
+    }
+    if (ch === '(') depth += 1
+    else if (ch === ')') {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function findClosingBacktick(src: string, startIdx: number): number {
+  for (let i = startIdx; i < src.length; i += 1) {
+    if (src[i] === '\\' && src[i + 1] === '`') {
+      i += 1
+      continue
+    }
+    if (src[i] === '`') return i
+  }
+  return -1
+}
+
+function decodeUtf16Base64(b64: string): string | null {
+  try {
+    const buf = Buffer.from(b64, 'base64')
+    if (buf.length === 0 || buf.length % 2 !== 0) return null
+    return buf.toString('utf16le')
+  } catch {
+    return null
+  }
+}
+
+/** Single-pass quote-aware shell scanner for segments, redirections, and inline subcommands. */
+function scanShellCommand(command: string): ParsedShell {
+  const segments: ParsedSegment[] = []
+  const inlineSubcommands: string[] = []
+  let hasParseError = false
+
+  let tokens: string[] = []
+  let redirectionTargets: string[] = []
+  let hasFileRedirection = false
+  let curToken = ''
+  let hasToken = false
+  let pendingRedirect: '>' | '<' | 'heredoc' | null = null
+  let quote: "'" | '"' | null = null
+
+  const flushToken = () => {
+    if (!hasToken && curToken.length === 0) return
+    if (pendingRedirect === '>' || pendingRedirect === '<') {
+      redirectionTargets.push(curToken)
+      if (pendingRedirect === '>' && curToken !== '/dev/null') {
+        hasFileRedirection = true
+      }
+    } else if (pendingRedirect === 'heredoc') {
+      // Heredoc delimiter (e.g. <<EOF), not a filesystem path
+    } else {
+      tokens.push(curToken)
+    }
+    curToken = ''
+    hasToken = false
+    pendingRedirect = null
+  }
+
+  const flushSegment = () => {
+    flushToken()
+    if (tokens.length > 0 || redirectionTargets.length > 0 || hasFileRedirection) {
+      segments.push({ tokens, redirectionTargets, hasFileRedirection })
+    }
+    tokens = []
+    redirectionTargets = []
+    hasFileRedirection = false
+    pendingRedirect = null
+  }
 
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i]
     const next = command[i + 1]
 
-    if (quote) {
-      if (ch === '\\' && quote === '"' && (next === '"' || next === '\\')) {
-        current += ch + next
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      else curToken += ch
+      continue
+    }
+
+    if (quote === '"') {
+      if (ch === '\\' && (next === '"' || next === '\\' || next === '$' || next === '`')) {
+        curToken += next
         i += 1
         continue
       }
-      if (ch === quote) {
-        quote = null
-      }
-      current += ch
-      continue
-    }
-
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      current += ch
-      continue
-    }
-
-    if (ch === '\r' || ch === '\n' || ch === ';') {
-      if (current.trim()) segments.push(current.trim())
-      current = ''
-      continue
-    }
-
-    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-      if (current.trim()) segments.push(current.trim())
-      current = ''
-      i += 1
-      continue
-    }
-
-    if (ch === '|') {
-      if (current.trim()) segments.push(current.trim())
-      current = ''
-      continue
-    }
-
-    if (ch === '&') {
-      const prev = i > 0 ? command[i - 1] : ''
-      if (prev !== '>' && prev !== '<' && next !== '>') {
-        if (current.trim()) segments.push(current.trim())
-        current = ''
-        continue
-      }
-    }
-
-    current += ch
-  }
-
-  if (current.trim()) segments.push(current.trim())
-  return segments
-}
-
-/** Tokenize a single shell segment respecting quotes while preserving Windows backslashes. */
-function tokenizeSegment(segment: string): string[] {
-  const tokens: string[] = []
-  let current = ''
-  let quote: "'" | '"' | null = null
-  let hasToken = false
-
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]
-    const next = segment[i + 1]
-
-    if (quote) {
-      if (ch === '\\' && quote === '"' && (next === '"' || next === '\\')) {
-        current += next
-        i += 1
-        continue
-      }
-      if (ch === quote) {
+      if (ch === '"') {
         quote = null
         continue
       }
-      current += ch
+      if (ch === '$' && next === '(') {
+        const closeIdx = findBalancedParen(command, i + 1)
+        if (closeIdx === -1) {
+          hasParseError = true
+          curToken += command.slice(i)
+          break
+        }
+        const inner = command.slice(i + 2, closeIdx).trim()
+        if (inner) inlineSubcommands.push(inner)
+        curToken += command.slice(i, closeIdx + 1)
+        i = closeIdx
+        continue
+      }
+      if (ch === '`') {
+        const closeIdx = findClosingBacktick(command, i + 1)
+        if (closeIdx === -1) {
+          hasParseError = true
+          curToken += command.slice(i)
+          break
+        }
+        const inner = command.slice(i + 1, closeIdx).trim()
+        if (inner) inlineSubcommands.push(inner)
+        curToken += command.slice(i, closeIdx + 1)
+        i = closeIdx
+        continue
+      }
+      curToken += ch
       continue
     }
 
+    // Outside quotes
     if (ch === "'" || ch === '"') {
       quote = ch
       hasToken = true
       continue
     }
 
-    if (/\s/.test(ch)) {
-      if (hasToken || current.length > 0) {
-        tokens.push(current)
-        current = ''
-        hasToken = false
+    if (ch === '\\' && next && `'"\`$();|&<> `.includes(next)) {
+      hasToken = true
+      curToken += next
+      i += 1
+      continue
+    }
+
+    if (ch === '$' && next === '(') {
+      const closeIdx = findBalancedParen(command, i + 1)
+      if (closeIdx === -1) {
+        hasParseError = true
+        hasToken = true
+        curToken += command.slice(i)
+        break
       }
+      const inner = command.slice(i + 2, closeIdx).trim()
+      if (inner) inlineSubcommands.push(inner)
+      hasToken = true
+      curToken += command.slice(i, closeIdx + 1)
+      i = closeIdx
+      continue
+    }
+
+    if (ch === '`') {
+      const closeIdx = findClosingBacktick(command, i + 1)
+      if (closeIdx === -1) {
+        hasParseError = true
+        hasToken = true
+        curToken += command.slice(i)
+        break
+      }
+      const inner = command.slice(i + 1, closeIdx).trim()
+      if (inner) inlineSubcommands.push(inner)
+      hasToken = true
+      curToken += command.slice(i, closeIdx + 1)
+      i = closeIdx
+      continue
+    }
+
+    // Subshell group `(...)` at segment start
+    if (ch === '(' && tokens.length === 0 && !hasToken && curToken.length === 0) {
+      const closeIdx = findBalancedParen(command, i)
+      if (closeIdx === -1) {
+        hasParseError = true
+        break
+      }
+      const inner = command.slice(i + 1, closeIdx).trim()
+      if (inner) inlineSubcommands.push(inner)
+      i = closeIdx
+      continue
+    }
+
+    if (ch === '\r' || ch === '\n' || ch === ';') {
+      flushSegment()
+      continue
+    }
+
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      flushSegment()
+      i += 1
+      continue
+    }
+
+    if (ch === '|') {
+      flushSegment()
+      continue
+    }
+
+    if (ch === '&') {
+      if (next === '>') {
+        flushToken()
+        pendingRedirect = '>'
+        if (command[i + 2] === '>') i += 2
+        else i += 1
+        continue
+      }
+      flushSegment()
+      continue
+    }
+
+    if (ch === '>' || ch === '<') {
+      const isFdPrefix = !hasToken || /^[0-9]+$/.test(curToken)
+      if (isFdPrefix && (curToken === '1' || curToken === '2' || curToken === '')) {
+        curToken = ''
+        hasToken = false
+      } else {
+        flushToken()
+      }
+
+      if (ch === '>' && next === '&' && (command[i + 2] === '1' || command[i + 2] === '2')) {
+        i += 2
+        continue
+      }
+      if (ch === '>') {
+        pendingRedirect = '>'
+        if (next === '>') i += 1
+        continue
+      }
+      if (next === '<') {
+        pendingRedirect = 'heredoc'
+        if (command[i + 2] === '<') i += 2
+        else i += 1
+        continue
+      }
+      pendingRedirect = '<'
+      continue
+    }
+
+    if (/\s/.test(ch)) {
+      flushToken()
       continue
     }
 
     hasToken = true
-    current += ch
+    curToken += ch
   }
 
-  if (hasToken || current.length > 0) {
-    tokens.push(current)
+  if (quote !== null) {
+    hasParseError = true
   }
-  return tokens
-}
+  flushSegment()
 
-function hasFileRedirection(segment: string): boolean {
-  let quote: "'" | '"' | null = null
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]
-    if (quote) {
-      if (ch === quote) quote = null
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      continue
-    }
-    if (ch === '>') {
-      const rest = segment.slice(i + 1).trimStart()
-      if (rest.startsWith('&1') || rest.startsWith('&2') || rest.startsWith('/dev/null') || rest.startsWith('>&1') || rest.startsWith('>&2')) {
-        continue
-      }
-      return true
-    }
-  }
-  return false
-}
-
-function extractInlineSubcommands(command: string, segments: readonly string[]): string[] {
-  const nested: string[] = []
-
-  // Extract $(...) and `...` outside single quotes
-  let inSingle = false
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]
-    if (ch === "'") {
-      inSingle = !inSingle
-      continue
-    }
-    if (inSingle) continue
-
-    if (ch === '$' && command[i + 1] === '(') {
-      let depth = 1
-      let j = i + 2
-      while (j < command.length && depth > 0) {
-        if (command[j] === '(') depth += 1
-        else if (command[j] === ')') depth -= 1
-        j += 1
-      }
-      if (depth === 0) {
-        const inner = command.slice(i + 2, j - 1).trim()
-        if (inner) nested.push(inner)
-        i = j - 1
-      }
-    } else if (ch === '`') {
-      const end = command.indexOf('`', i + 1)
-      if (end > i + 1) {
-        const inner = command.slice(i + 1, end).trim()
-        if (inner) nested.push(inner)
-        i = end
-      }
-    }
-  }
-
-  // Extract sh -c / bash -c / cmd /c / pwsh -Command inline scripts
+  // Extract wrapped scripts (`bash -c`, `bash -xc`, `cmd /c`, `pwsh -Command`, `pwsh -EncodedCommand`, `env -S`)
   for (const seg of segments) {
-    const tokens = unwrapCommandTokens(tokenizeSegment(seg))
-    if (tokens.length < 3) continue
-    const verb = normalizeVerb(tokens[0])
-    if (['sh', 'bash', 'zsh', 'dash', 'ksh', 'cmd', 'pwsh', 'powershell'].includes(verb)) {
-      for (let i = 1; i < tokens.length - 1; i += 1) {
-        const flag = tokens[i].toLowerCase()
-        if (flag === '-c' || flag === '/c' || flag === '-command' || flag === '-lc') {
-          nested.push(tokens[i + 1])
+    const unwrapped = unwrapCommandTokens(seg.tokens)
+    if (unwrapped.envSplitString) {
+      inlineSubcommands.push(unwrapped.envSplitString)
+    }
+    if (unwrapped.unparseableWrapper) {
+      hasParseError = true
+    }
+    const toks = unwrapped.tokens
+    if (toks.length < 2) continue
+    const verb = normalizeVerb(toks[0])
+    if (['sh', 'bash', 'zsh', 'dash', 'ksh'].includes(verb)) {
+      for (let i = 1; i < toks.length; i += 1) {
+        const flag = toks[i].toLowerCase()
+        if (flag === '--command' || /^-[a-z]*c[a-z]*$/.test(flag)) {
+          if (i + 1 < toks.length) inlineSubcommands.push(toks[i + 1])
+          else hasParseError = true
+          break
+        }
+      }
+    } else if (verb === 'cmd') {
+      for (let i = 1; i < toks.length; i += 1) {
+        const flag = toks[i].toLowerCase()
+        if (flag === '/c' || flag === '/k') {
+          if (i + 1 < toks.length) inlineSubcommands.push(toks.slice(i + 1).join(' '))
+          else hasParseError = true
+          break
+        }
+      }
+    } else if (verb === 'pwsh' || verb === 'powershell') {
+      for (let i = 1; i < toks.length; i += 1) {
+        const flag = toks[i].toLowerCase()
+        if (flag === '-command' || flag === '-c') {
+          if (i + 1 < toks.length) inlineSubcommands.push(toks.slice(i + 1).join(' '))
+          else hasParseError = true
+          break
+        }
+        if (flag === '-encodedcommand' || flag === '-enc') {
+          const decoded = i + 1 < toks.length ? decodeUtf16Base64(toks[i + 1]) : null
+          if (decoded) inlineSubcommands.push(decoded)
+          else hasParseError = true
           break
         }
       }
     }
   }
 
-  return nested
+  return { segments, inlineSubcommands, hasParseError }
 }
 
-function extractGitSubcommand(tokens: readonly string[]): { subcommand: string; args: string[] } | null {
+function extractGitSubcommand(tokens: readonly string[]): { subcommand: string; args: string[]; hasUnsafeConfig: boolean } | null {
   let i = 1
+  let hasUnsafeConfig = false
   while (i < tokens.length) {
     const tok = tokens[i]
-    if (tok === '-C' || tok === '-c' || tok === '--git-dir' || tok === '--work-tree' || tok === '--namespace') {
+    if (tok === '-c' || tok === '--config-env') {
+      hasUnsafeConfig = true
       i += 2
+      continue
+    }
+    if (tok.startsWith('-c') || tok.startsWith('--config-env=')) {
+      hasUnsafeConfig = true
+      i += 1
+      continue
+    }
+    if (tok === '-C' || tok === '--git-dir' || tok === '--work-tree' || tok === '--namespace') {
+      i += 2
+      continue
+    }
+    if (tok.startsWith('-C') || tok.startsWith('--git-dir=') || tok.startsWith('--work-tree=') || tok.startsWith('--namespace=')) {
+      i += 1
       continue
     }
     if (tok.startsWith('-')) {
       i += 1
       continue
     }
-    return { subcommand: tok.toLowerCase(), args: tokens.slice(i + 1) }
+    return { subcommand: tok.toLowerCase(), args: tokens.slice(i + 1), hasUnsafeConfig }
   }
   return null
 }
@@ -588,32 +837,51 @@ function isDestructiveDeleteTarget(rawTarget: string): boolean {
   if (!cleaned) return false
   const posixLike = cleaned.replaceAll('\\', '/')
 
-  if (/^\/+\*?$/.test(posixLike)) return true
   if (/^(?:~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE)(?:\/\*?)?$/i.test(posixLike)) return true
 
-  if (
-    /^\/(?:bin|boot|dev|etc|lib|lib64|opt|proc|root|sbin|sys|usr|var|system|library|applications)(?:\/.*)?$/i.test(
-      posixLike,
-    )
-  ) {
-    return true
+  if (/^[a-z]:\//i.test(posixLike)) {
+    const normalizedWin = path.win32.normalize(cleaned).replaceAll('\\', '/').replace(/\/$/, '')
+    if (/^[a-z]:(?:\/\*?)?$/i.test(normalizedWin)) return true
+    if (/^[a-z]:\/(?:windows|system32|program files(?:\s*\(x86\))?|users)(?:\/.*)?$/i.test(normalizedWin)) {
+      return true
+    }
+    return false
   }
 
-  if (/^[a-z]:\/\*?$/i.test(posixLike)) return true
-  if (/^[a-z]:\/(?:windows|system32|program files(?:\s*\(x86\))?|users)(?:\/.*)?$/i.test(posixLike)) {
-    return true
+  if (posixLike.startsWith('/')) {
+    const normalized = path.posix.normalize(posixLike)
+    if (/^\/+\*?$/.test(normalized)) return true
+    if (
+      /^\/(?:bin|boot|dev|etc|lib|lib64|opt|proc|root|sbin|sys|usr|var|system|library|applications)(?:\/.*)?$/i.test(
+        normalized,
+      )
+    ) {
+      return true
+    }
+    if (/^\/(?:home|users)(?:\/[^/]+)?\/?\*?$/i.test(normalized)) {
+      return true
+    }
   }
 
   return false
 }
 
-function checkDeniedSegment(segment: string): { denied: boolean; rule?: string } {
-  if (SENSITIVE_SHELL_HOME_PATTERN.test(segment)) {
-    return { denied: true, rule: 'sensitive_path' }
+function checkDeniedSegment(seg: ParsedSegment): { denied: boolean; rule?: string } {
+  for (const target of seg.redirectionTargets) {
+    if (SENSITIVE_SHELL_HOME_PATTERN.test(target)) {
+      return { denied: true, rule: 'sensitive_path' }
+    }
   }
 
-  const tokens = unwrapCommandTokens(tokenizeSegment(segment))
+  const unwrapped = unwrapCommandTokens(seg.tokens)
+  const tokens = unwrapped.tokens
   if (tokens.length === 0) return { denied: false }
+
+  for (const tok of tokens) {
+    if (SENSITIVE_SHELL_HOME_PATTERN.test(tok)) {
+      return { denied: true, rule: 'sensitive_path' }
+    }
+  }
 
   const verb = normalizeVerb(tokens[0])
   const args = tokens.slice(1)
@@ -647,16 +915,17 @@ function checkDeniedSegment(segment: string): { denied: boolean; rule?: string }
     }
   }
 
-  if (verb === 'remove-item' || verb === 'ri' || verb === 'del' || verb === 'erase' || verb === 'rd' || verb === 'rmdir') {
-    const hasRecursive = args.some((a) => /^-(?:r|recurse|s)$/i.test(a) || /^\/s$/i.test(a))
-    if (hasRecursive && args.some((a) => !a.startsWith('-') && !a.startsWith('/') && isDestructiveDeleteTarget(a))) {
+  if (verb === 'remove-item' || verb === 'ri') {
+    const hasRecursive = args.some((a) => /^-(?:r|recurse)$/i.test(a))
+    if (hasRecursive && args.some((a) => !a.startsWith('-') && isDestructiveDeleteTarget(a))) {
       return { denied: true, rule: 'destructive_delete' }
     }
-    if (
-      (verb === 'del' || verb === 'erase' || verb === 'rd' || verb === 'rmdir') &&
-      args.some((a) => /^\/[sqf]/i.test(a)) &&
-      args.some((a) => !a.startsWith('/') && isDestructiveDeleteTarget(a))
-    ) {
+  }
+
+  if (verb === 'del' || verb === 'erase' || verb === 'rd' || verb === 'rmdir') {
+    const isWinSwitch = (a: string) => /^\/[sqfapSQFAP](?:$|:)/.test(a)
+    const hasRecursive = args.some((a) => /^\/[sqf]/i.test(a) || /^-(?:r|s)$/i.test(a))
+    if (hasRecursive && args.some((a) => !a.startsWith('-') && !isWinSwitch(a) && isDestructiveDeleteTarget(a))) {
       return { denied: true, rule: 'destructive_delete' }
     }
   }
@@ -719,24 +988,82 @@ function checkDeniedSegment(segment: string): { denied: boolean; rule?: string }
   return { denied: false }
 }
 
-function classifySingleSegment(segment: string): ShellKind {
-  if (hasFileRedirection(segment)) {
-    return 'mutating'
+function isReadonlyGitBranch(args: readonly string[]): boolean {
+  const mutatingFlags = new Set([
+    '-d',
+    '-D',
+    '-m',
+    '-M',
+    '-c',
+    '-C',
+    '-f',
+    '--force',
+    '--delete',
+    '--move',
+    '--copy',
+    '--set-upstream-to',
+    '-u',
+    '--unset-upstream',
+    '--edit-description',
+  ])
+  const valueTakingFlags = new Set(['--contains', '--no-contains', '--merged', '--no-merged', '--points-at', '--sort', '--format'])
+  let expectPattern = false
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]
+    if (mutatingFlags.has(arg) || arg.startsWith('--set-upstream-to=')) return false
+    if (arg === '-l' || arg === '--list') {
+      expectPattern = true
+      continue
+    }
+    if (valueTakingFlags.has(arg)) {
+      i += 1
+      continue
+    }
+    if (arg.startsWith('-')) continue
+    if (!expectPattern) return false
   }
+  return true
+}
 
-  const tokens = unwrapCommandTokens(tokenizeSegment(segment))
+function isReadonlyGitTag(args: readonly string[]): boolean {
+  const mutatingFlags = new Set(['-d', '--delete', '-a', '--annotate', '-s', '--sign', '-f', '--force', '-u', '-m', '-F'])
+  const valueTakingFlags = new Set(['--contains', '--no-contains', '--merged', '--no-merged', '--points-at', '--sort', '--format', '-n'])
+  let listOrVerifyMode = false
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]
+    if (mutatingFlags.has(arg)) return false
+    if (arg === '-l' || arg === '--list' || arg === '-v' || arg === '--verify') {
+      listOrVerifyMode = true
+      continue
+    }
+    if (valueTakingFlags.has(arg)) {
+      i += 1
+      continue
+    }
+    if (arg.startsWith('-')) continue
+    if (!listOrVerifyMode) return false
+  }
+  return true
+}
+
+function classifySingleSegment(seg: ParsedSegment): ShellKind {
+  if (seg.hasFileRedirection) return 'mutating'
+
+  const unwrapped = unwrapCommandTokens(seg.tokens)
+  if (unwrapped.unparseableWrapper) return 'unknown'
+  const tokens = unwrapped.tokens
   if (tokens.length === 0) return 'readonly'
 
   const verb = normalizeVerb(tokens[0])
   const args = tokens.slice(1)
 
+  if (verb === 'env') {
+    return args.length === 0 ? 'readonly' : 'unknown'
+  }
   if (verb === 'command' && args.some((a) => a === '-v' || a === '-V')) {
     return 'readonly'
   }
-
-  if (MUTATING_SHELL_VERBS.has(verb)) {
-    return 'mutating'
-  }
+  if (MUTATING_SHELL_VERBS.has(verb)) return 'mutating'
 
   if (verb === 'find') {
     const hasMutatingFlag = args.some((a) =>
@@ -759,34 +1086,22 @@ function classifySingleSegment(segment: string): ShellKind {
     if (!git) {
       return args.some((a) => a === '--version' || a === '-v' || a === '--help') ? 'readonly' : 'unknown'
     }
+    if (git.hasUnsafeConfig) return 'unknown'
     if (READONLY_GIT_SUBCOMMANDS.has(git.subcommand)) return 'readonly'
-    if (git.subcommand === 'branch') {
-      const mutatesBranch = git.args.some((a) =>
-        ['-d', '-D', '-m', '-M', '-c', '-C', '--delete', '--move', '--copy'].includes(a),
-      )
-      return mutatesBranch ? 'mutating' : 'readonly'
-    }
-    if (git.subcommand === 'tag') {
-      const mutatesTag = git.args.some((a) => ['-d', '--delete', '-a', '-s', '-f'].includes(a))
-      return mutatesTag ? 'mutating' : 'readonly'
-    }
-    if (git.subcommand === 'stash') {
-      return git.args[0] === 'list' || git.args[0] === 'show' ? 'readonly' : 'mutating'
-    }
+    if (git.subcommand === 'branch') return isReadonlyGitBranch(git.args) ? 'readonly' : 'mutating'
+    if (git.subcommand === 'tag') return isReadonlyGitTag(git.args) ? 'readonly' : 'mutating'
+    if (git.subcommand === 'stash') return git.args[0] === 'list' || git.args[0] === 'show' ? 'readonly' : 'mutating'
     if (git.subcommand === 'remote') {
       return git.args.length === 0 || git.args[0] === '-v' || git.args[0] === 'show' ? 'readonly' : 'mutating'
     }
     if (git.subcommand === 'config') {
-      const isRead = git.args.some((a) => ['--get', '--get-all', '--list', '-l'].includes(a))
-      return isRead ? 'readonly' : 'mutating'
+      return git.args.some((a) => ['--get', '--get-all', '--list', '-l'].includes(a)) ? 'readonly' : 'mutating'
     }
     if (MUTATING_GIT_SUBCOMMANDS.has(git.subcommand)) return 'mutating'
     return 'unknown'
   }
 
-  if (TEST_RUNNERS.has(verb)) {
-    return 'test'
-  }
+  if (TEST_RUNNERS.has(verb)) return 'test'
 
   if (verb === 'npm' || verb === 'pnpm' || verb === 'yarn' || verb === 'bun') {
     const sub = args[0]?.toLowerCase()
@@ -803,40 +1118,34 @@ function classifySingleSegment(segment: string): ShellKind {
     return 'unknown'
   }
 
-  if (verb === 'npx' && args[0] && TEST_RUNNERS.has(args[0].toLowerCase())) {
-    return 'test'
-  }
+  if (verb === 'npx' && args[0] && TEST_RUNNERS.has(args[0].toLowerCase())) return 'test'
   if ((verb === 'python' || verb === 'python3') && args[0] === '-m' && ['pytest', 'unittest'].includes(args[1] ?? '')) {
     return 'test'
   }
   if ((verb === 'go' || verb === 'cargo' || verb === 'dotnet' || verb === 'mvn' || verb === 'gradle' || verb === 'gradlew') && args[0] === 'test') {
     return 'test'
   }
-  if (verb === 'cargo' && args[0] === 'check') {
-    return 'test'
-  }
-  if ((verb === 'node' || verb === 'tsc') && args.some((a) => a === '--version' || a === '-v')) {
-    return 'readonly'
-  }
+  if (verb === 'cargo' && args[0] === 'check') return 'test'
+  if ((verb === 'node' || verb === 'tsc') && args.some((a) => a === '--version' || a === '-v')) return 'readonly'
 
   return 'unknown'
 }
 
-function classifyShellCommand(command: string): ShellKind {
-  const segments = splitShellSegments(command)
-  if (segments.length === 0) return 'unknown'
+function classifyShellCommand(command: string, depth = 0): ShellKind {
+  if (depth > 8) return 'unknown'
+  const parsed = scanShellCommand(command)
+  if (parsed.hasParseError || parsed.segments.length === 0) return 'unknown'
 
-  const inlineScripts = extractInlineSubcommands(command, segments)
   const rank: Record<ShellKind, number> = { readonly: 0, test: 1, unknown: 2, mutating: 3 }
   let worst: ShellKind = 'readonly'
 
-  for (const seg of segments) {
+  for (const seg of parsed.segments) {
     const kind = classifySingleSegment(seg)
     if (rank[kind] > rank[worst]) worst = kind
   }
 
-  for (const inner of inlineScripts) {
-    const kind = classifyShellCommand(inner)
+  for (const inner of parsed.inlineSubcommands) {
+    const kind = classifyShellCommand(inner, depth + 1)
     if (rank[kind] > rank[worst]) worst = kind
   }
 
@@ -865,19 +1174,52 @@ function expandEnvPath(rawPath: string, env: SentinelEnv, platform: NodeJS.Platf
   return trimmed
 }
 
-function resolveToolPath(rawPath: string, cwd: string | undefined, env: SentinelEnv): string {
-  const platform = env.platform ?? process.platform
-  const pathImpl = platform === 'win32' ? path.win32 : path.posix
-  const expanded = expandEnvPath(rawPath, env, platform)
-  if (!expanded) return ''
+function extractWin32DriveRoot(p: string | undefined): string | undefined {
+  if (!p) return undefined
+  const match = p.match(/^(?:\\\\\?\\|\/\/\?\/)?([a-zA-Z]):[/\\]/)
+  return match ? `${match[1]}:\\` : undefined
+}
 
-  if (pathImpl.isAbsolute(expanded) || expanded.startsWith('\\\\?\\') || expanded.startsWith('//?/')) {
-    return expanded
+function resolveToolPath(rawPath: string, cwd: string | undefined, env: SentinelEnv): ResolvedToolPath | null {
+  const platform = env.platform ?? process.platform
+  const expanded = expandEnvPath(rawPath, env, platform)
+  if (!expanded) return null
+
+  if (platform === 'win32') {
+    if (expanded.startsWith('\\\\?\\') || expanded.startsWith('//?/') || expanded.startsWith('\\\\') || expanded.startsWith('//')) {
+      return { resolved: expanded }
+    }
+
+    const driveRel = expanded.match(/^([a-zA-Z]):(?![/\\])(.*)$/)
+    if (driveRel) {
+      const targetDrive = driveRel[1].toLowerCase()
+      const cwdDrive = extractWin32DriveRoot(cwd)?.[0]?.toLowerCase()
+      if (cwd && cwdDrive === targetDrive) {
+        return { resolved: driveRel[2] ? path.win32.resolve(cwd, driveRel[2]) : cwd }
+      }
+      return { resolved: expanded, ambiguousDriveRelative: true }
+    }
+
+    if (/^[/\\](?![/\\])/.test(expanded)) {
+      const anchorRoot =
+        extractWin32DriveRoot(cwd) ?? extractWin32DriveRoot(env.homeDir) ?? extractWin32DriveRoot(env.dshHome)
+      if (!anchorRoot) {
+        return { resolved: expanded, ambiguousDriveRelative: true }
+      }
+      return { resolved: path.win32.resolve(anchorRoot, expanded.slice(1)) }
+    }
+
+    if (/^[a-zA-Z]:[/\\]/.test(expanded)) {
+      return { resolved: expanded }
+    }
+
+    return { resolved: cwd ? path.win32.resolve(cwd, expanded) : expanded }
   }
-  if (cwd) {
-    return pathImpl.resolve(cwd, expanded)
+
+  if (path.posix.isAbsolute(expanded)) {
+    return { resolved: expanded }
   }
-  return expanded
+  return { resolved: cwd ? path.posix.resolve(cwd, expanded) : expanded }
 }
 
 function extractShellCommand(args: Record<string, unknown>): string {
@@ -885,30 +1227,32 @@ function extractShellCommand(args: Record<string, unknown>): string {
   return typeof raw === 'string' ? raw : ''
 }
 
-function extractFsOperation(toolName: string, args: Record<string, unknown>): 'read' | 'write' | null {
+function extractFsOperation(toolName: string, args: Record<string, unknown>): FsOp | null {
   const lower = toolName.toLowerCase()
   if (FS_READ_TOOL_NAMES.has(lower)) return 'read'
   if (FS_WRITE_TOOL_NAMES.has(lower)) return 'write'
   if (lower !== 'tool-fs' && !lower.startsWith('tool-fs')) return null
 
-  const op = args.action ?? args.operation ?? args.mode ?? args.op ?? args.type
-  if (typeof op === 'string') {
-    const opLower = op.toLowerCase()
-    if (FS_WRITE_OPS.has(opLower)) return 'write'
-    if (FS_READ_OPS.has(opLower)) return 'read'
+  if (lower !== 'tool-fs') {
+    return 'unknown'
   }
 
-  if (
+  const hasWritePayload =
     args.content !== undefined ||
     args.newText !== undefined ||
     args.oldText !== undefined ||
     args.edits !== undefined ||
     args.patch !== undefined
-  ) {
-    return 'write'
+
+  const op = args.action ?? args.operation ?? args.mode ?? args.op ?? args.type
+  if (typeof op === 'string') {
+    const opLower = op.toLowerCase()
+    if (FS_WRITE_OPS.has(opLower)) return 'write'
+    if (FS_READ_OPS.has(opLower) && !hasWritePayload) return 'read'
+    return 'unknown'
   }
 
-  return 'read'
+  return hasWritePayload ? 'write' : 'unknown'
 }
 
 function extractWebOperation(toolName: string, args: Record<string, unknown>): 'search' | 'fetch' | null {
@@ -928,49 +1272,84 @@ function extractWebOperation(toolName: string, args: Record<string, unknown>): '
   return 'fetch'
 }
 
-function extractRawPathsFromArgs(args: Record<string, unknown>): string[] {
+function extractRawPathsFromArgs(value: unknown, depth = 0): string[] {
+  if (depth > 4 || !value || typeof value !== 'object') return []
   const found: string[] = []
-  for (const key of PATH_ARG_KEYS) {
-    const val = args[key]
-    if (typeof val === 'string' && val.trim()) {
-      found.push(val.trim())
-    }
-  }
-  for (const key of PATH_ARRAY_ARG_KEYS) {
-    const val = args[key]
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        if (typeof item === 'string' && item.trim()) {
-          found.push(item.trim())
-        }
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string' && item.trim()) {
+        found.push(item.trim())
+      } else if (item && typeof item === 'object') {
+        found.push(...extractRawPathsFromArgs(item, depth + 1))
       }
+    }
+    return found
+  }
+
+  const record = value as Record<string, unknown>
+  for (const [key, val] of Object.entries(record)) {
+    if (PATH_ARG_KEYS.has(key) && typeof val === 'string' && val.trim()) {
+      found.push(val.trim())
+    } else if (PATH_ARRAY_KEYS.has(key) && Array.isArray(val)) {
+      found.push(...extractRawPathsFromArgs(val, depth + 1))
+    } else if (Array.isArray(val) || (val && typeof val === 'object')) {
+      found.push(...extractRawPathsFromArgs(val, depth + 1))
     }
   }
   return found
 }
 
-function extractShellPathTokens(command: string): string[] {
+function looksLikePathValue(value: string): boolean {
+  if (!value || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) return false
+  return (
+    value.includes('/') ||
+    value.includes('\\') ||
+    value.startsWith('~') ||
+    value === '.' ||
+    value === '..' ||
+    /^[a-zA-Z]:/.test(value) ||
+    /^(?:\$\{?(?:HOME|DSH_HOME)\}?|%(?:USERPROFILE|DSH_HOME)%|\$env:(?:USERPROFILE|DSH_HOME))/i.test(value)
+  )
+}
+
+function extractShellPathTokens(command: string, depth = 0): string[] {
+  if (depth > 8) return []
+  const parsed = scanShellCommand(command)
   const candidates: string[] = []
-  for (const seg of splitShellSegments(command)) {
-    const tokens = skipEnvAssignments(tokenizeSegment(seg))
-    for (let i = 1; i < tokens.length; i += 1) {
-      const tok = tokens[i]
+
+  for (const seg of parsed.segments) {
+    for (const target of seg.redirectionTargets) {
+      if (target && target !== '/dev/null') candidates.push(target)
+    }
+
+    for (let i = 1; i < seg.tokens.length; i += 1) {
+      const tok = seg.tokens[i]
       if (!tok || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(tok)) continue
+
       const eqIdx = tok.startsWith('-') ? tok.indexOf('=') : -1
-      const value = eqIdx !== -1 ? tok.slice(eqIdx + 1) : tok
-      if (!value || (tok.startsWith('-') && eqIdx === -1)) continue
-      if (
-        value.includes('/') ||
-        value.includes('\\') ||
-        value.startsWith('~') ||
-        value === '.' ||
-        value === '..' ||
-        /^(?:\$\{?(?:HOME|DSH_HOME)\}?|%(?:USERPROFILE|DSH_HOME)%|\$env:(?:USERPROFILE|DSH_HOME))/i.test(value)
-      ) {
-        candidates.push(value)
+      if (eqIdx !== -1) {
+        const val = tok.slice(eqIdx + 1)
+        if (looksLikePathValue(val)) candidates.push(val)
+        continue
+      }
+
+      if (tok.startsWith('-') && !tok.startsWith('--') && tok.length > 2) {
+        const attached = tok.slice(2)
+        if (looksLikePathValue(attached)) candidates.push(attached)
+        continue
+      }
+
+      if (!tok.startsWith('-') && looksLikePathValue(tok)) {
+        candidates.push(tok)
       }
     }
   }
+
+  for (const inner of parsed.inlineSubcommands) {
+    candidates.push(...extractShellPathTokens(inner, depth + 1))
+  }
+
   return candidates
 }
 
@@ -984,8 +1363,8 @@ export class Sentinel {
   }
 
   /** Check whether a shell command violates the non-overridable built-in deny floor. */
-  isDeniedShellCommand(command: string): { denied: boolean; rule?: string } {
-    if (!command.trim()) return { denied: false }
+  isDeniedShellCommand(command: string, depth = 0): { denied: boolean; rule?: string } {
+    if (!command.trim() || depth > 8) return { denied: false }
 
     for (const pattern of REMOTE_PIPE_EXEC_PATTERNS) {
       if (pattern.test(command)) {
@@ -993,18 +1372,47 @@ export class Sentinel {
       }
     }
 
-    const segments = splitShellSegments(command)
-    for (const seg of segments) {
+    const parsed = scanShellCommand(command)
+    for (const seg of parsed.segments) {
       const res = checkDeniedSegment(seg)
       if (res.denied) return res
     }
 
-    for (const nested of extractInlineSubcommands(command, segments)) {
-      const res = this.isDeniedShellCommand(nested)
+    for (const nested of parsed.inlineSubcommands) {
+      const res = this.isDeniedShellCommand(nested, depth + 1)
       if (res.denied) return res
     }
 
     return { denied: false }
+  }
+
+  private checkPathList(
+    rawPaths: readonly string[],
+    ownership: SessionOwnership,
+    env: SentinelEnv,
+    enforceDenyFloor: boolean,
+  ): { deniedReason?: string; deniedCode?: string; resolvedPaths: string[] } {
+    const resolvedPaths: string[] = []
+    for (const rawPath of rawPaths) {
+      const res = resolveToolPath(rawPath, ownership.cwd, env)
+      if (!res) continue
+      if (res.ambiguousDriveRelative) {
+        return {
+          deniedCode: 'DENY_FLOOR_AMBIGUOUS_DRIVE_PATH',
+          deniedReason: `Cross-drive relative path is denied: ${rawPath}`,
+          resolvedPaths,
+        }
+      }
+      if (enforceDenyFloor && isSensitivePath(res.resolved, env)) {
+        return {
+          deniedCode: 'DENY_FLOOR_SENSITIVE_PATH',
+          deniedReason: `Access to sensitive path is denied: ${rawPath}`,
+          resolvedPaths,
+        }
+      }
+      resolvedPaths.push(res.resolved)
+    }
+    return { resolvedPaths }
   }
 
   /** Synchronous tool guard for `ctx.tools.guard()` (blocks forbidden system-turn tools, deny floor, and readonly writes). */
@@ -1053,15 +1461,9 @@ export class Sentinel {
           ...(typeof args.cwd === 'string' && args.cwd.trim() ? [args.cwd.trim()] : []),
           ...extractShellPathTokens(cmd),
         ]
-        for (const rawPath of shellPaths) {
-          const resolved = resolveToolPath(rawPath, ownership.cwd, env)
-          if (resolved && isSensitivePath(resolved, env)) {
-            return {
-              allow: false,
-              code: 'DENY_FLOOR_SENSITIVE_PATH',
-              reason: `Access to sensitive path is denied: ${rawPath}`,
-            }
-          }
+        const pathCheck = this.checkPathList(shellPaths, ownership, env, true)
+        if (pathCheck.deniedReason) {
+          return { allow: false, code: pathCheck.deniedCode, reason: pathCheck.deniedReason }
         }
       }
 
@@ -1079,23 +1481,15 @@ export class Sentinel {
 
     const fsOp = extractFsOperation(toolName, args)
     if (fsOp !== null) {
-      if (enforceDenyFloor) {
-        for (const rawPath of extractRawPathsFromArgs(args)) {
-          const resolved = resolveToolPath(rawPath, ownership.cwd, env)
-          if (resolved && isSensitivePath(resolved, env)) {
-            return {
-              allow: false,
-              code: 'DENY_FLOOR_SENSITIVE_PATH',
-              reason: `Access to sensitive path is denied: ${rawPath}`,
-            }
-          }
-        }
+      const pathCheck = this.checkPathList(extractRawPathsFromArgs(args), ownership, env, enforceDenyFloor)
+      if (pathCheck.deniedReason) {
+        return { allow: false, code: pathCheck.deniedCode, reason: pathCheck.deniedReason }
       }
-      if (readOnly && fsOp === 'write') {
+      if (readOnly && (fsOp === 'write' || fsOp === 'unknown')) {
         return {
           allow: false,
           code: 'READONLY_WRITE_DENIED',
-          reason: 'Read-only session cannot write or edit files',
+          reason: `Read-only session cannot execute ${fsOp} filesystem operation`,
         }
       }
     }
@@ -1134,9 +1528,8 @@ export class Sentinel {
 
     const fsOp = extractFsOperation(toolName, args)
     if (fsOp !== null) {
-      const resolvedPaths = extractRawPathsFromArgs(args)
-        .map((p) => resolveToolPath(p, ownership.cwd, env))
-        .filter(Boolean)
+      const pathCheck = this.checkPathList(extractRawPathsFromArgs(args), ownership, env, false)
+      const resolvedPaths = pathCheck.resolvedPaths
       const allInCwd =
         Boolean(ownership.cwd) &&
         resolvedPaths.length > 0 &&
@@ -1146,6 +1539,9 @@ export class Sentinel {
         return allInCwd
           ? finalize('allow')
           : finalize('ask', 'Reading outside worker cwd requires approval')
+      }
+      if (fsOp === 'unknown') {
+        return finalize('ask', `Unrecognized filesystem operation on "${toolName}" requires approval`)
       }
       return allInCwd
         ? finalize('checkpoint')
@@ -1168,10 +1564,12 @@ export class Sentinel {
         ...(typeof args.cwd === 'string' && args.cwd.trim() ? [args.cwd.trim()] : []),
         ...extractShellPathTokens(cmd),
       ]
+      const pathCheck = this.checkPathList(shellPaths, ownership, env, false)
       const pathsInsideCwd =
         shellPaths.length === 0 ||
         (Boolean(ownership.cwd) &&
-          shellPaths.every((raw) => isPathWithinRoot(resolveToolPath(raw, ownership.cwd, env), ownership.cwd!, platform)))
+          pathCheck.resolvedPaths.length === shellPaths.length &&
+          pathCheck.resolvedPaths.every((p) => isPathWithinRoot(p, ownership.cwd!, platform)))
 
       if (kind === 'readonly') {
         return pathsInsideCwd
@@ -1234,8 +1632,13 @@ export class Sentinel {
     }
 
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      onTimeout?.()
-      return Promise.resolve('denied')
+      return new Promise<ApprovalOutcome>((resolve) => {
+        try {
+          onTimeout?.()
+        } finally {
+          resolve('denied')
+        }
+      })
     }
 
     return new Promise<ApprovalOutcome>((resolve) => {
@@ -1244,9 +1647,14 @@ export class Sentinel {
 
       const timer = setTimer(() => {
         if (!this.pending.delete(id)) return
-        onTimeout?.()
-        resolve('denied')
+        try {
+          onTimeout?.()
+        } finally {
+          resolve('denied')
+        }
       }, timeoutMs)
+
+      ;(timer as { unref?: () => void } | undefined)?.unref?.()
 
       this.pending.set(id, {
         resolve,
