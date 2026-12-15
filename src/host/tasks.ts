@@ -1,6 +1,6 @@
 import { DEFAULTS } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
-import { normalizeFsPath } from '../shared/paths.js'
+import { isPathWithinRoot, normalizeFsPath } from '../shared/paths.js'
 import type {
   AttentionItem,
   ExecutorAdapter,
@@ -755,7 +755,7 @@ export class TaskManager {
       if (entry.settled || entry.cancelled || entry.settlingPromise || this.disposed) return
       const p = this.handleTimeout(entry, executor)
       entry.settlingPromise = p
-      void p
+      p.catch(() => {})
     }, this.taskMaxWallMs)
     ;(timer as { unref?: () => void } | undefined)?.unref?.()
     entry.timer = timer
@@ -835,13 +835,13 @@ export class TaskManager {
         if (entry.settled || entry.cancelled || entry.timedOut || entry.settlingPromise) return
         const p = this.settleOutcome(entry, res)
         entry.settlingPromise = p
-        void p
+        p.catch(() => {})
       },
       (err) => {
         if (entry.settled || entry.cancelled || entry.timedOut || entry.settlingPromise) return
         const p = this.settleFailureOrIgnore(entry, err)
         entry.settlingPromise = p
-        void p
+        p.catch(() => {})
       },
     )
 
@@ -1333,7 +1333,10 @@ export class TaskManager {
             await this.drainQueue()
             return finalizedCard
           })()
-          entry.settlingPromise = cancelPromise.then(() => undefined)
+          entry.settlingPromise = cancelPromise.then(
+            () => undefined,
+            () => undefined,
+          )
           return cancelPromise
         }
       }
@@ -1463,10 +1466,16 @@ export class TaskManager {
           | undefined
 
         if (resolution.decision === 'allow_once' || resolution.decision === 'allow_and_add') {
-          if (typeof payload?.cwd !== 'string' || !normalizeFsPath(payload.cwd, this.platform) || !payload.dispatchReq) {
+          const normPayloadCwd =
+            typeof payload?.cwd === 'string' ? normalizeFsPath(payload.cwd, this.platform) : ''
+          if (!normPayloadCwd || !payload?.dispatchReq) {
             throw new Error(`AttentionItem "${id}" is missing valid cwd_allowlist payload`)
           }
           const dispatchReq = payload.dispatchReq
+          if (!isPathWithinRoot(dispatchReq.cwd, payload.cwd as string, this.platform)) {
+            throw new Error(`AttentionItem "${id}" dispatchReq.cwd does not match allowlist payload cwd`)
+          }
+
           const targetCard = dispatchReq.taskCardId
             ? this.store.table('task_cards').get(dispatchReq.taskCardId)
             : undefined
@@ -1480,43 +1489,27 @@ export class TaskManager {
             }
           }
 
-          const settings = this.store.getSettings()
-          const prevAllowlist = [...settings.allowlistRoots]
-          let addedAllowlist = false
-
-          if (resolution.decision === 'allow_and_add') {
-            const targetNorm = normalizeFsPath(payload.cwd, this.platform)
-            const alreadyListed = prevAllowlist.some(
-              (root) => normalizeFsPath(root, this.platform) === targetNorm,
-            )
-            if (!alreadyListed) {
-              await this.store.updateSettings({
-                allowlistRoots: [...prevAllowlist, payload.cwd],
-              })
-              addedAllowlist = true
-            }
-          }
-
-          let dispatchRes: DispatchTaskResult
-          try {
-            dispatchRes = await this.dispatchTaskInternal(dispatchReq, {
-              bypassCwdAllowlistOnce: resolution.decision === 'allow_once',
-            })
-          } catch (err) {
-            if (addedAllowlist) {
-              await this.store.updateSettings({ allowlistRoots: prevAllowlist }).catch(() => {})
-            }
-            throw err
-          }
+          const dispatchRes = await this.dispatchTaskInternal(dispatchReq, {
+            bypassCwdAllowlistOnce: true,
+          })
 
           if ((dispatchRes.status !== 'running' && dispatchRes.status !== 'queued') || !dispatchRes.run) {
-            if (addedAllowlist) {
-              await this.store.updateSettings({ allowlistRoots: prevAllowlist }).catch(() => {})
-            }
             throw new Error(
               dispatchRes.reason ??
                 `Failed to dispatch task for attention "${id}" (${dispatchRes.status})`,
             )
+          }
+
+          if (resolution.decision === 'allow_and_add') {
+            const currentSettings = this.store.getSettings()
+            const alreadyListed = currentSettings.allowlistRoots.some(
+              (root) => normalizeFsPath(root, this.platform) === normPayloadCwd,
+            )
+            if (!alreadyListed) {
+              await this.store.updateSettings({
+                allowlistRoots: [...currentSettings.allowlistRoots, payload.cwd as string],
+              })
+            }
           }
 
           const updated = await this.store.table('attention_items').update(id, (cur) => ({

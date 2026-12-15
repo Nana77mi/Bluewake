@@ -971,4 +971,145 @@ describe('TaskManager', () => {
     expect(cardAfterReject.pendingQuestion?.question).toBe('Confirm target?')
     expect(ctx.store.table('attention_items').get(qAtt.id)?.status).toBe('open')
   })
+
+  it('does not emit unhandledRejection when cancelPromise rejects and preserves concurrent allowlistRoots updates on allow_and_add', async () => {
+    const ctx: TestStoreContext = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const allowedRoot = path.join(ctx.dshHome, 'allowed')
+    const outsideRoot = path.join(ctx.dshHome, 'outside-concurrent')
+    const concurrentRoot = path.join(ctx.dshHome, 'concurrent-added')
+    await fs.mkdir(allowedRoot, { recursive: true })
+    await fs.mkdir(outsideRoot, { recursive: true })
+    await fs.mkdir(concurrentRoot, { recursive: true })
+    await ctx.store.updateSettings({ allowlistRoots: [allowedRoot] })
+
+    const registries = createDafeiyuRegistries()
+    let startGate: ReturnType<typeof createDeferred<void>> | undefined
+    const dshExecutor: ExecutorAdapter = {
+      id: 'dsh',
+      label: 'DSH',
+      supportsResume: true,
+      probe: async () => ({ available: true }),
+      start: async (req) => {
+        if (startGate) {
+          await startGate.promise
+        }
+        const deferred = createDeferred<ExecutorRunResult>()
+        req.signal.addEventListener('abort', () => deferred.reject(new Error('Aborted')), { once: true })
+        return { runId: req.runId, externalRef: `sess_${req.runId}`, result: deferred.promise }
+      },
+      cancel: async () => {},
+    }
+    registries.executors.register(dshExecutor)
+
+    const sentinel = new Sentinel()
+    const manager = new TaskManager({ store: ctx.store, registries, sentinel })
+    cleanups.push(() => manager.dispose())
+
+    // 1. Rejection inside cancelPromise must not produce an unhandledRejection on entry.settlingPromise
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const r1 = await manager.dispatchTask({
+        title: 'Fail cancelCard',
+        prompt: 'work',
+        engine: 'dsh',
+        cwd: allowedRoot,
+        permissionTier: 'readonly',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      })
+      const origTable = ctx.store.table.bind(ctx.store)
+      const tableSpy = vi.spyOn(ctx.store, 'table').mockImplementation(((name: string) => {
+        const handle = origTable(name as never)
+        if (name === 'task_runs') {
+          return {
+            ...handle,
+            update: async () => {
+              throw new Error('Simulated cancel store failure')
+            },
+          }
+        }
+        return handle
+      }) as typeof ctx.store.table)
+
+      await expect(manager.cancelCard(r1.card.id)).rejects.toThrow('Simulated cancel store failure')
+      tableSpy.mockRestore()
+      await flushAsync()
+      expect(unhandled).toHaveLength(0)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    // 2. allow_and_add re-reads current settings after dispatch succeeds so concurrent edits are preserved
+    const blocked = await manager.dispatchTask({
+      title: 'Allowlist concurrent test',
+      prompt: 'outside',
+      engine: 'dsh',
+      cwd: outsideRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(blocked.status).toBe('awaiting_allowlist')
+
+    startGate = createDeferred<void>()
+    const resolvePromise = manager.resolveAttention(blocked.attention!.id, {
+      decision: 'allow_and_add',
+    })
+    await flushAsync()
+
+    // While dispatch is in flight, allowlistRoots has NOT been prematurely mutated
+    expect(ctx.store.getSettings().allowlistRoots).toEqual([allowedRoot])
+
+    // Concurrent settings update arrives while dispatch is awaiting executor.start()
+    await ctx.store.updateSettings({
+      allowlistRoots: [...ctx.store.getSettings().allowlistRoots, concurrentRoot],
+    })
+
+    startGate.resolve()
+    startGate = undefined
+    const resolved = await resolvePromise
+    expect(resolved.status).toBe('resolved')
+    expect(ctx.store.getSettings().allowlistRoots).toEqual([
+      allowedRoot,
+      concurrentRoot,
+      outsideRoot,
+    ])
+
+    // 3. Mismatched dispatchReq.cwd inside cwd_allowlist payload is rejected without mutating settings
+    const mismatchAttId = 'att_mismatch'
+    await ctx.store.table('attention_items').put(mismatchAttId, {
+      id: mismatchAttId,
+      kind: 'cwd_allowlist',
+      title: 'Mismatched payload',
+      summary: 'mismatch',
+      relatedId: blocked.card.id,
+      payload: {
+        cwd: path.join(ctx.dshHome, 'other-dir'),
+        dispatchReq: {
+          title: 'Mismatch',
+          prompt: 'p',
+          engine: 'dsh',
+          cwd: path.join(ctx.dshHome, 'different-dir'),
+          permissionTier: 'readonly',
+          origin: 'user',
+          accessMode: 'workspace-write',
+        },
+      },
+      status: 'open',
+      createdAt: new Date().toISOString(),
+    })
+    await expect(
+      manager.resolveAttention(mismatchAttId, { decision: 'allow_and_add' }),
+    ).rejects.toThrow(/dispatchReq\.cwd/)
+    expect(ctx.store.getSettings().allowlistRoots).toEqual([
+      allowedRoot,
+      concurrentRoot,
+      outsideRoot,
+    ])
+  })
 })
