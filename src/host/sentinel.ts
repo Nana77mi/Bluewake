@@ -576,6 +576,11 @@ function scanShellCommand(command: string): ParsedShell {
     }
 
     if (quote === '"') {
+      if (ch === '\\' && next === '\\' && curToken === '' && command[i + 2] && !'"\\$`'.includes(command[i + 2])) {
+        curToken += '\\\\'
+        i += 1
+        continue
+      }
       if (ch === '\\' && (next === '"' || next === '\\' || next === '$' || next === '`')) {
         curToken += next
         i += 1
@@ -622,10 +627,30 @@ function scanShellCommand(command: string): ParsedShell {
       continue
     }
 
-    if (ch === '\\' && next && `'"\`$();|&<> `.includes(next)) {
+    if (ch === '\\') {
+      let slashCount = 1
+      while (command[i + slashCount] === '\\') slashCount += 1
+      const after = command[i + slashCount]
+      const isWinUncPrefix =
+        !hasToken &&
+        curToken === '' &&
+        slashCount === 2 &&
+        after !== undefined &&
+        !`'"\`$();|&<> `.includes(after)
+      if (!isWinUncPrefix && after && `'"\`$();|&<> `.includes(after)) {
+        hasToken = true
+        curToken += '\\'.repeat(Math.floor(slashCount / 2))
+        if (slashCount % 2 === 1) {
+          curToken += after
+          i += slashCount
+        } else {
+          i += slashCount - 1
+        }
+        continue
+      }
       hasToken = true
-      curToken += next
-      i += 1
+      curToken += '\\'.repeat(slashCount)
+      i += slashCount - 1
       continue
     }
 
@@ -704,15 +729,21 @@ function scanShellCommand(command: string): ParsedShell {
 
     if (ch === '>' || ch === '<') {
       const isFdPrefix = !hasToken || /^[0-9]+$/.test(curToken)
-      if (isFdPrefix && (curToken === '1' || curToken === '2' || curToken === '')) {
+      if (isFdPrefix && (curToken === '0' || curToken === '1' || curToken === '2' || curToken === '')) {
         curToken = ''
         hasToken = false
       } else {
         flushToken()
       }
 
-      if (ch === '>' && next === '&' && (command[i + 2] === '1' || command[i + 2] === '2')) {
-        i += 2
+      if (next === '&') {
+        const fdDupMatch = command.slice(i + 2).match(/^(\s*(?:[0-9]+|-))(?=$|[\s;|&<>()])/)
+        if (fdDupMatch) {
+          i += 1 + fdDupMatch[1].length
+          continue
+        }
+        pendingRedirect = ch
+        i += 1
         continue
       }
       if (ch === '>') {

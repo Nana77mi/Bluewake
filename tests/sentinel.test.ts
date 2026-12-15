@@ -674,4 +674,95 @@ describe('Sentinel security gate & approval tracker', () => {
     expect(() => scheduledCb?.()).toThrow('onTimeout failed')
     await expect(promise).resolves.toBe('denied')
   })
+
+  it('blocks double-backslash escape bypasses while preserving Windows paths (Round 2 Critical #1)', () => {
+    const sentinel = new Sentinel()
+
+    for (const command of [
+      'echo \\\\; rm -rf /',
+      'echo \\\\\\\\; rm -rf /',
+      'echo \\\\$(rm -rf /)',
+      'echo \\\\`rm -rf /`',
+      'echo "\\\\$(rm -rf /)"',
+      'echo "\\\\`rm -rf /`"',
+    ]) {
+      expect(sentinel.isDeniedShellCommand(command).denied, `expected denied: ${command}`).toBe(true)
+      expect(sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command }, posixEnv).action).toBe('deny')
+    }
+
+    // Normal Windows paths and \\?\ extended prefixes must remain intact
+    const winRepoWorker: SessionOwnership = {
+      ...readonlyWorker,
+      cwd: 'D:\\Projects\\foo',
+    }
+    expect(
+      sentinel.evaluatePreExecute(
+        winRepoWorker,
+        'tool-pwsh',
+        { command: 'Get-Content C:\\Users\\alice\\.ssh\\id_rsa' },
+        winEnv,
+      ).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(
+        winRepoWorker,
+        'tool-pwsh',
+        { command: 'Get-Content \\\\?\\C:\\Users\\alice\\.ssh\\id_rsa' },
+        winEnv,
+      ).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(
+        winRepoWorker,
+        'tool-pwsh',
+        { command: 'Get-Content "\\\\?\\C:\\Users\\alice\\.ssh\\id_rsa"' },
+        winEnv,
+      ).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluatePreExecute(
+        winRepoWorker,
+        'tool-pwsh',
+        { command: 'Get-Content \\\\?\\D:\\Projects\\foo\\README.md' },
+        winEnv,
+      ).action,
+    ).toBe('allow')
+  })
+
+  it('catches >& and <& file redirections without splitting segments while allowing fd duplication (Round 2 Important #2)', () => {
+    const sentinel = new Sentinel()
+
+    for (const command of [
+      'echo x >& /home/alice/.dsh/owner.lease',
+      'echo x >&/home/alice/.dsh/owner.lease',
+      'echo x 2>&/home/alice/.dsh/owner.lease',
+      'cat <& /home/alice/.ssh/id_rsa',
+      'cat <&/home/alice/.ssh/id_rsa',
+    ]) {
+      expect(
+        sentinel.evaluateSyncGuard(writeWorker, 'tool-bash', { command }, posixEnv).allow,
+        `syncGuard should block: ${command}`,
+      ).toBe(false)
+      expect(
+        sentinel.evaluatePreExecute(writeWorker, 'tool-bash', { command }, posixEnv).action,
+        `preExecute should deny: ${command}`,
+      ).toBe('deny')
+    }
+
+    // Non-sensitive file redirection with >& is mutating -> ask on workspace-write, deny on readonly
+    expect(
+      sentinel.evaluatePreExecute(writeWorker, 'tool-bash', { command: 'echo x >& /tmp/out.txt' }, posixEnv).action,
+    ).toBe('ask')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'echo x >& /tmp/out.txt' }, posixEnv).action,
+    ).toBe('deny')
+
+    // Standard fd duplication remains readonly -> allow
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'git status 2>&1' }, posixEnv).action,
+    ).toBe('allow')
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'echo x >&2' }, posixEnv).action,
+    ).toBe('allow')
+  })
 })
