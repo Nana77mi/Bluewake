@@ -77,7 +77,8 @@ export function isPathWithinAnyRoot(
 
 /**
  * Flag credential directories/files under `homeDir` and all `dshHome` locations
- * outside `$DSH_HOME/dafeiyu` (so workers may still operate inside `$DSH_HOME/dafeiyu/workspace`).
+ * outside `$DSH_HOME/dafeiyu/workspace` (so workers may operate inside `$DSH_HOME/dafeiyu/workspace`
+ * while plugin-internal state such as `owner.lease`, `memory/`, `snapshots/`, `recaps/`, and `segments/` remains protected).
  */
 export function isSensitivePath(
   target: string,
@@ -96,8 +97,8 @@ export function isSensitivePath(
   }
 
   if (ctx.dshHome && isPathWithinRoot(target, ctx.dshHome, platform)) {
-    const dafeiyuRoot = pathImpl.join(ctx.dshHome, 'dafeiyu')
-    if (!isPathWithinRoot(target, dafeiyuRoot, platform)) {
+    const dafeiyuWorkspaceRoot = pathImpl.join(ctx.dshHome, 'dafeiyu', 'workspace')
+    if (!isPathWithinRoot(target, dafeiyuWorkspaceRoot, platform)) {
       return true
     }
   }

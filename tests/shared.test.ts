@@ -61,7 +61,7 @@ describe('shared schemas and helpers', () => {
     expect(isPathWithinRoot('/home/u/repo/src/index.ts', '/home/u/repo', 'linux')).toBe(true)
   })
 
-  it('flags credential directories and DSH credentials/config as sensitive paths while allowing dshHome/dafeiyu [Review Focus #1]', () => {
+  it('flags credential directories and DSH credentials/config/internal state as sensitive while allowing dshHome/dafeiyu/workspace [Review Focus #1]', () => {
     const ctx = { homeDir: 'C:\\Users\\Alice', dshHome: 'C:\\Users\\Alice\\.dsh', platform: 'win32' as const }
     expect(isSensitivePath('c:/users/alice/.ssh/id_ed25519', ctx)).toBe(true)
     expect(isSensitivePath('C:\\Users\\Alice\\.aws\\credentials', ctx)).toBe(true)
@@ -70,7 +70,12 @@ describe('shared schemas and helpers', () => {
     expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\sessions\\s1\\session.jsonl', ctx)).toBe(true)
     expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\dafeiyu\\..\\profiles\\x.yml', ctx)).toBe(true)
     expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\dafeiyu-evil\\secret', ctx)).toBe(true)
-    expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\dafeiyu\\workspace\\file.txt', ctx)).toBe(false)
+    expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\dafeiyu\\owner.lease', ctx)).toBe(true)
+    expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\dafeiyu\\memory\\USER.md', ctx)).toBe(true)
+    expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\dafeiyu\\workspace-evil\\x', ctx)).toBe(true)
+    expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\dafeiyu\\workspace\\..\\owner.lease', ctx)).toBe(true)
+    expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\dafeiyu\\workspace', ctx)).toBe(false)
+    expect(isSensitivePath('C:\\Users\\Alice\\.dsh\\dafeiyu\\workspace\\app\\index.ts', ctx)).toBe(false)
     expect(isSensitivePath('C:\\Users\\Alice\\projects\\app\\index.ts', ctx)).toBe(false)
   })
 
