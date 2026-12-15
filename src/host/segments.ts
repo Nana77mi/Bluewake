@@ -57,6 +57,7 @@ interface BufferedInput {
 }
 
 interface PendingDeferredRotation {
+  sessionId: string
   reason: SegmentRotateReason
   nowMs?: number
   promise: Promise<StewardSegment>
@@ -196,8 +197,12 @@ export class SegmentManager {
     }
   }
 
+  private isInFlightRotation(): boolean {
+    return this.rotationPromise !== null || this.flushingBuffer
+  }
+
   private isRotationActive(): boolean {
-    if (this.rotationPromise !== null || this.flushingBuffer) return true
+    if (this.isInFlightRotation()) return true
     return this.store.table('segments').list().some((s) => s.status === 'rotating')
   }
 
@@ -298,14 +303,18 @@ export class SegmentManager {
 
   /** Return the single currently active Steward segment, or `undefined` if none/rotating. */
   getActiveSegment(): StewardSegment | undefined {
+    const segments = this.listSegments()
+    if (segments.some((s) => s.status === 'rotating')) {
+      return undefined
+    }
     const meta = this.store.getMeta()
     if (meta.activeSegmentId) {
-      const candidate = this.store.table('segments').get(meta.activeSegmentId)
+      const candidate = segments.find((s) => s.id === meta.activeSegmentId)
       if (candidate?.status === 'active') {
         return candidate
       }
     }
-    const active = this.listSegments().filter((s) => s.status === 'active')
+    const active = segments.filter((s) => s.status === 'active')
     return active.length > 0 ? active[active.length - 1] : undefined
   }
 
@@ -370,6 +379,7 @@ export class SegmentManager {
     const stuckRotating = this.listSegments().some((s) => s.status === 'rotating')
     if (stuckRotating) {
       await this.recoverOnOwnerStart()
+      this.assertNotDisposed()
       const recovered = this.getActiveSegment()
       if (recovered) {
         return recovered
@@ -383,6 +393,7 @@ export class SegmentManager {
     let handoffMarkdown: string | undefined
     if (lastArchived?.handoffFile) {
       const loaded = await this.store.readRelativeFile(lastArchived.handoffFile).catch(() => null)
+      this.assertNotDisposed()
       if (loaded) {
         handoffMarkdown = loaded
       }
@@ -390,6 +401,8 @@ export class SegmentManager {
 
     const settings = this.store.getSettings()
     const memory = await this.store.readMemorySnapshot()
+    this.assertNotDisposed()
+
     const frozenPrompt = buildStewardFrozenPrompt({
       memory: { user: memory.user, memory: memory.memory, habits: memory.habits },
       ...(handoffMarkdown ? { handoffMarkdown } : {}),
@@ -403,6 +416,16 @@ export class SegmentManager {
       frozenPrompt,
     })
 
+    if (this.disposed) {
+      try {
+        this.bridge.detachSessionListeners(created.sessionId)
+      } catch {
+        // Best-effort cleanup on disposal.
+      }
+      await this.bridge.archiveSession(created.sessionId).catch(() => {})
+      throw new Error('SegmentManager is disposed')
+    }
+
     const nowMs = this.now()
     const nowIso = new Date(nowMs).toISOString()
     const seg: StewardSegment = {
@@ -415,16 +438,22 @@ export class SegmentManager {
       turnCount: 0,
     }
 
+    const prevMeta = this.store.getMeta()
     try {
       await this.store.table('segments').put(seg.id, seg)
-      const meta = this.store.getMeta()
       await this.store.saveMeta({
-        ...meta,
+        ...prevMeta,
         activeSegmentId: seg.id,
       })
+      this.assertNotDisposed()
     } catch (err) {
       await this.store.table('segments').delete(seg.id).catch(() => {})
-      this.bridge.detachSessionListeners(created.sessionId)
+      await this.store.saveMeta(prevMeta).catch(() => {})
+      try {
+        this.bridge.detachSessionListeners(created.sessionId)
+      } catch {
+        // Best-effort cleanup on failed segment creation.
+      }
       await this.bridge.archiveSession(created.sessionId).catch(() => {})
       throw err
     }
@@ -574,6 +603,16 @@ export class SegmentManager {
       }
 
       return { action: 'compacted', segment: currentSeg }
+    } catch (err) {
+      if (this.evaluatingTurnEndSessionId === sessionId) {
+        this.evaluatingTurnEndSessionId = null
+      }
+      if (this.pendingRotation && this.pendingRotation.sessionId === sessionId) {
+        const pending = this.pendingRotation
+        this.pendingRotation = null
+        pending.reject(err)
+      }
+      throw err
     } finally {
       if (this.evaluatingTurnEndSessionId === sessionId) {
         this.evaluatingTurnEndSessionId = null
@@ -617,12 +656,20 @@ export class SegmentManager {
       return this.rotationPromise
     }
 
-    const active = this.getActiveSegment()
+    let active = this.getActiveSegment()
     if (!active) {
-      if (this.isRotationActive()) {
+      if (this.isInFlightRotation()) {
         throw new Error('Segment rotation is already in progress')
       }
-      return this.ensureActiveSegment()
+      const hadStuckRotating = this.listSegments().some((s) => s.status === 'rotating')
+      const ensured = await this.ensureActiveSegment()
+      if (this.rotationPromise) {
+        return this.rotationPromise
+      }
+      if (!hadStuckRotating) {
+        return ensured
+      }
+      active = this.getActiveSegment() ?? ensured
     }
 
     // Never rotate mid-turn or while onTurnEnd is evaluating compaction; defer until turn-end finishes.
@@ -636,15 +683,19 @@ export class SegmentManager {
         resolve = res
         reject = rej
       })
-      this.pendingRotation = { reason, nowMs, promise, resolve, reject }
+      // Prevent unhandled rejection warnings if an error occurs before a caller awaits this deferred promise.
+      promise.catch(() => {})
+      this.pendingRotation = { sessionId: active.sessionId, reason, nowMs, promise, resolve, reject }
       return promise
     }
 
-    const rotationOp = this.executeRotation(active, reason, nowMs ?? this.now()).finally(() => {
+    let rotationOp!: Promise<StewardSegment>
+    const clearRotationRef = () => {
       if (this.rotationPromise === rotationOp) {
         this.rotationPromise = null
       }
-    })
+    }
+    rotationOp = this.executeRotation(active, reason, nowMs ?? this.now(), clearRotationRef)
     this.rotationPromise = rotationOp
     return rotationOp
   }
@@ -653,106 +704,148 @@ export class SegmentManager {
     oldSeg: StewardSegment,
     reason: SegmentRotateReason,
     nowMs: number,
+    clearRotationRef: () => void,
   ): Promise<StewardSegment> {
     const nowIso = new Date(nowMs).toISOString()
     const settings = this.store.getSettings()
 
-    // Step 1: Mark current segment as 'rotating' so concurrent enqueueInput calls buffer.
-    await this.store.table('segments').update(oldSeg.id, (cur) => ({
-      ...cur,
-      status: 'rotating',
-    }))
-
     let writtenHandoffPath: string | undefined
     let createdSessionId: string | undefined
     let createdSegmentId: string | undefined
+    let committedNewSeg: StewardSegment
 
     try {
-      // Step 2: Generate HANDOFF.md (LLM summarizer with deterministic 5-section fallback).
-      const activeCards = this.listActiveCardsForHandoff()
-      const openAttention = this.listOpenAttentionForHandoff()
-      const conclusions = this.conclusionsBySegment.get(oldSeg.id) ?? []
-      const deterministic = buildDeterministicHandoff({
-        segmentSeq: oldSeg.seq,
-        activeCards,
-        openAttention,
-        recentConclusions: conclusions,
-      })
-
-      let handoffMarkdown = deterministic.markdown
-      let handoffOneLine = deterministic.oneLine
       try {
-        const llmSummary = await this.bridge.summarizeForHandoff(oldSeg.sessionId)
-        if (llmSummary && llmSummary.markdown && llmSummary.markdown.trim().length > 0) {
-          handoffMarkdown = llmSummary.markdown
-          handoffOneLine = normalizeOneLine(llmSummary.oneLine ?? '', deterministic.oneLine)
+        // Step 1: Mark current segment as 'rotating' so new enqueueInput calls buffer,
+        // then wait for any in-flight idle delivery to settle before summarizing/archiving oldSeg.
+        await this.store.table('segments').update(oldSeg.id, (cur) => ({
+          ...cur,
+          status: 'rotating',
+        }))
+        await this.idleDeliveryChain.catch(() => {})
+        this.assertNotDisposed()
+
+        // Step 2: Generate HANDOFF.md (LLM summarizer with deterministic 5-section fallback).
+        const activeCards = this.listActiveCardsForHandoff()
+        const openAttention = this.listOpenAttentionForHandoff()
+        const conclusions = this.conclusionsBySegment.get(oldSeg.id) ?? []
+        const deterministic = buildDeterministicHandoff({
+          segmentSeq: oldSeg.seq,
+          activeCards,
+          openAttention,
+          recentConclusions: conclusions,
+        })
+
+        let handoffMarkdown = deterministic.markdown
+        let handoffOneLine = deterministic.oneLine
+        try {
+          const llmSummary = await this.bridge.summarizeForHandoff(oldSeg.sessionId)
+          if (llmSummary && llmSummary.markdown && llmSummary.markdown.trim().length > 0) {
+            handoffMarkdown = llmSummary.markdown
+            handoffOneLine = normalizeOneLine(llmSummary.oneLine ?? '', deterministic.oneLine)
+          }
+        } catch {
+          // Guaranteed fallback to deterministic 5-section HANDOFF.md.
         }
-      } catch {
-        // Guaranteed fallback to deterministic 5-section HANDOFF.md.
+
+        const handoffRel = formatHandoffRelativePath(oldSeg.seq)
+        writtenHandoffPath = await this.store.writeHandoff(oldSeg.seq, handoffMarkdown)
+        this.assertNotDisposed()
+
+        // Step 3: Create fresh DSH Steward session with frozen memory snapshot + new HANDOFF.md.
+        const memory = await this.store.readMemorySnapshot()
+        const frozenPrompt = buildStewardFrozenPrompt({
+          memory: { user: memory.user, memory: memory.memory, habits: memory.habits },
+          handoffMarkdown,
+          displayName: settings.displayName,
+          timezone: settings.timezone,
+        })
+
+        const maxSeq = this.listSegments().reduce((acc, s) => Math.max(acc, s.seq), oldSeg.seq)
+        const nextSeq = maxSeq + 1
+        const created = await this.bridge.createStewardSession({
+          cwd: this.store.paths.workspaceDir,
+          title: `${settings.displayName} #${String(nextSeq).padStart(4, '0')}`,
+          frozenPrompt,
+        })
+        createdSessionId = created.sessionId
+        this.assertNotDisposed()
+
+        // Step 4: Atomic pointer swap in storageDomain.
+        const newSeg: StewardSegment = {
+          id: createId('seg', nowMs),
+          seq: nextSeq,
+          sessionId: createdSessionId,
+          status: 'active',
+          createdAt: nowIso,
+          compactionCount: 0,
+          turnCount: 0,
+        }
+        createdSegmentId = newSeg.id
+        await this.store.table('segments').put(newSeg.id, newSeg)
+
+        await this.store.table('segments').update(oldSeg.id, (cur) => ({
+          ...cur,
+          status: 'archived',
+          rotatedAt: nowIso,
+          rotateReason: reason,
+          handoffFile: handoffRel,
+          summaryOneLine: handoffOneLine,
+        }))
+
+        const meta = this.store.getMeta()
+        await this.store.saveMeta({
+          ...meta,
+          activeSegmentId: newSeg.id,
+          ...(reason === 'daily_rollover'
+            ? { lastDailyRolloverDate: formatIanaDate(nowMs, settings.timezone) }
+            : {}),
+        })
+        committedNewSeg = newSeg
+      } catch (err) {
+        // Step 6: Rollback on Steps 1-4 failure — old segment returns to 'active' and receives buffered inputs.
+        await this.idleDeliveryChain.catch(() => {})
+        if (createdSegmentId) {
+          await this.store.table('segments').delete(createdSegmentId).catch(() => {})
+        }
+        if (createdSessionId) {
+          try {
+            this.bridge.detachSessionListeners(createdSessionId)
+          } catch {
+            // Best-effort cleanup of aborted new session.
+          }
+          await this.bridge.archiveSession(createdSessionId).catch(() => {})
+        }
+        if (writtenHandoffPath) {
+          await fs.rm(writtenHandoffPath, { force: true }).catch(() => {})
+        }
+
+        await this.store
+          .table('segments')
+          .update(oldSeg.id, () => ({
+            ...oldSeg,
+            status: 'active',
+          }))
+          .catch(() => oldSeg)
+
+        const meta = this.store.getMeta()
+        if (meta.activeSegmentId !== oldSeg.id) {
+          await this.store.saveMeta({ ...meta, activeSegmentId: oldSeg.id }).catch(() => {})
+        }
+
+        this.registerActiveOwnership(oldSeg.sessionId)
+        await this.drainBufferAndClearRotation(oldSeg.sessionId, clearRotationRef)
+        throw err
       }
 
-      const handoffRel = formatHandoffRelativePath(oldSeg.seq)
-      writtenHandoffPath = await this.store.writeHandoff(oldSeg.seq, handoffMarkdown)
-      this.assertNotDisposed()
-
-      // Step 3: Create fresh DSH Steward session with frozen memory snapshot + new HANDOFF.md.
-      const memory = await this.store.readMemorySnapshot()
-      const frozenPrompt = buildStewardFrozenPrompt({
-        memory: { user: memory.user, memory: memory.memory, habits: memory.habits },
-        handoffMarkdown,
-        displayName: settings.displayName,
-        timezone: settings.timezone,
-      })
-
-      const maxSeq = this.listSegments().reduce((acc, s) => Math.max(acc, s.seq), oldSeg.seq)
-      const nextSeq = maxSeq + 1
-      const created = await this.bridge.createStewardSession({
-        cwd: this.store.paths.workspaceDir,
-        title: `${settings.displayName} #${String(nextSeq).padStart(4, '0')}`,
-        frozenPrompt,
-      })
-      createdSessionId = created.sessionId
-      this.assertNotDisposed()
-
-      // Step 4: Atomic pointer swap in storageDomain.
-      const newSeg: StewardSegment = {
-        id: createId('seg', nowMs),
-        seq: nextSeq,
-        sessionId: createdSessionId,
-        status: 'active',
-        createdAt: nowIso,
-        compactionCount: 0,
-        turnCount: 0,
-      }
-      createdSegmentId = newSeg.id
-      await this.store.table('segments').put(newSeg.id, newSeg)
-
-      await this.store.table('segments').update(oldSeg.id, (cur) => ({
-        ...cur,
-        status: 'archived',
-        rotatedAt: nowIso,
-        rotateReason: reason,
-        handoffFile: handoffRel,
-        summaryOneLine: handoffOneLine,
-      }))
-
-      const meta = this.store.getMeta()
-      await this.store.saveMeta({
-        ...meta,
-        activeSegmentId: newSeg.id,
-        ...(reason === 'daily_rollover'
-          ? { lastDailyRolloverDate: formatIanaDate(nowMs, settings.timezone) }
-          : {}),
-      })
-
-      // Step 5: Post-commit cleanup, ownership transition, and FIFO buffered input delivery.
+      // Step 5: Post-commit cleanup, ownership transition, UI notification, and FIFO buffered input delivery.
       const inheritedAccessMode = this.sessionAccessModes.get(oldSeg.sessionId)
       if (inheritedAccessMode) {
-        this.sessionAccessModes.set(newSeg.sessionId, inheritedAccessMode)
+        this.sessionAccessModes.set(committedNewSeg.sessionId, inheritedAccessMode)
       }
       this.cleanupSessionState(oldSeg)
       this.registerArchivedOwnership(oldSeg.sessionId)
-      this.registerActiveOwnership(newSeg.sessionId)
+      this.registerActiveOwnership(committedNewSeg.sessionId)
 
       try {
         this.bridge.detachSessionListeners(oldSeg.sessionId)
@@ -760,59 +853,46 @@ export class SegmentManager {
         // Post-commit listener cleanup must not break active swap.
       }
       await this.bridge.archiveSession(oldSeg.sessionId).catch(() => {})
-
-      this.bridge.onActiveSegmentChanged?.(newSeg)
-      await this.flushInputBuffer(newSeg.sessionId)
-      return newSeg
-    } catch (err) {
-      // Step 6: Rollback on Steps 2-4 failure — old segment returns to 'active' and receives buffered inputs.
-      if (createdSegmentId) {
-        await this.store.table('segments').delete(createdSegmentId).catch(() => {})
+      try {
+        this.bridge.onActiveSegmentChanged?.(committedNewSeg)
+      } catch {
+        // Post-commit notification errors must not roll back or drop buffered inputs.
       }
-      if (createdSessionId) {
-        try {
-          this.bridge.detachSessionListeners(createdSessionId)
-        } catch {
-          // Best-effort cleanup of aborted new session.
-        }
-        await this.bridge.archiveSession(createdSessionId).catch(() => {})
-      }
-      if (writtenHandoffPath) {
-        await fs.rm(writtenHandoffPath, { force: true }).catch(() => {})
-      }
-
-      await this.store
-        .table('segments')
-        .update(oldSeg.id, () => ({
-          ...oldSeg,
-          status: 'active',
-        }))
-        .catch(() => oldSeg)
-
-      const meta = this.store.getMeta()
-      if (meta.activeSegmentId !== oldSeg.id) {
-        await this.store.saveMeta({ ...meta, activeSegmentId: oldSeg.id }).catch(() => {})
-      }
-
-      this.registerActiveOwnership(oldSeg.sessionId)
-      await this.flushInputBuffer(oldSeg.sessionId)
-      throw err
+      await this.drainBufferAndClearRotation(committedNewSeg.sessionId, clearRotationRef)
+      return committedNewSeg
+    } finally {
+      this.flushingBuffer = false
+      clearRotationRef()
     }
   }
 
-  private async flushInputBuffer(targetSessionId: string): Promise<void> {
+  private async drainBufferAndClearRotation(
+    targetSessionId: string,
+    clearRotationRef: () => void,
+  ): Promise<void> {
     this.flushingBuffer = true
     try {
-      while (this.inputBuffer.length > 0 && !this.disposed) {
-        const next = this.inputBuffer.shift()!
-        try {
-          await this.bridge.deliverMessage(targetSessionId, next.text, next.opts)
-        } catch {
-          // Continue flushing subsequent buffered messages so no remaining inputs are dropped.
+      while (!this.disposed) {
+        while (this.inputBuffer.length > 0 && !this.disposed) {
+          const next = this.inputBuffer.shift()!
+          try {
+            await this.bridge.deliverMessage(targetSessionId, next.text, next.opts)
+          } catch {
+            // Continue flushing subsequent buffered messages so no remaining inputs are dropped.
+          }
         }
+        // Clear both flags synchronously together when the buffer is drained so no microtask gap
+        // between flushingBuffer=false and rotationPromise=null can strand late enqueueInput calls.
+        this.flushingBuffer = false
+        clearRotationRef()
+        if (this.inputBuffer.length === 0 || this.disposed) {
+          break
+        }
+        this.flushingBuffer = true
       }
     } finally {
       this.flushingBuffer = false
+      clearRotationRef()
     }
   }
 

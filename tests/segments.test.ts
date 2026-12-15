@@ -751,4 +751,406 @@ describe('prompts & SegmentManager', () => {
 
     manager2.dispose()
   })
+
+  it('[Fix Round 1 / Critical #1] does not strand inputs arriving in the post-flush microtask continuation on success or rollback', async () => {
+    // Success path: enqueue triggered from a continuation attached to the last buffered delivery
+    {
+      const ctx = await createTestStore()
+      cleanups.push(ctx.cleanup)
+
+      const handoffGate = createDeferred<void>()
+      const deliverGate = createDeferred<void>()
+      const delivered: Array<{ sessionId: string; text: string }> = []
+      let manager!: SegmentManager
+      let nextSid = 1
+
+      const bridge: SegmentHostBridge = {
+        createStewardSession: async () => ({ sessionId: `s-${nextSid++}` }),
+        measureTokens: async () => null,
+        compactSession: async () => ({ ok: true }),
+        summarizeForHandoff: async () => {
+          await handoffGate.promise
+          return { markdown: '## 1. Active\n- None\n## 2. Attention\n- None\n## 3. Conclusions\n- None\n## 4. Questions\n- None\n## 5. Summary\nDone.', oneLine: 'Done.' }
+        },
+        archiveSession: async () => {},
+        deliverMessage: async (sessionId, text) => {
+          delivered.push({ sessionId, text })
+          if (text === 'buffered-last') {
+            await deliverGate.promise
+          }
+        },
+        detachSessionListeners: () => {},
+      }
+
+      manager = new SegmentManager({ store: ctx.store, bridge })
+      await manager.ensureActiveSegment()
+
+      const rotPromise = manager.rotateSegment('manual')
+      await flushAsync()
+      await manager.enqueueInput('buffered-last', { wake: true, origin: 'user' })
+      handoffGate.resolve()
+      await flushAsync()
+
+      // Attach continuation after await deliverMessage registered its .then so it runs
+      // in the exact microtask right after drainBufferAndClearRotation resumes.
+      void deliverGate.promise.then(() => {
+        void manager.enqueueInput('post-flush-microtask', { wake: true, origin: 'user' })
+      })
+      deliverGate.resolve()
+
+      const seg2 = await rotPromise
+      await flushAsync()
+
+      expect(delivered).toEqual([
+        { sessionId: seg2.sessionId, text: 'buffered-last' },
+        { sessionId: seg2.sessionId, text: 'post-flush-microtask' },
+      ])
+    }
+
+    // Rollback path: enqueue triggered right after buffered delivery during rollback
+    {
+      const ctx = await createTestStore()
+      cleanups.push(ctx.cleanup)
+
+      const createGate = createDeferred<void>()
+      const deliverRollbackGate = createDeferred<void>()
+      const delivered: Array<{ sessionId: string; text: string }> = []
+      let manager!: SegmentManager
+      let calls = 0
+
+      const bridge: SegmentHostBridge = {
+        createStewardSession: async () => {
+          calls += 1
+          if (calls === 1) return { sessionId: 's-old' }
+          await createGate.promise
+          throw new Error('create failed')
+        },
+        measureTokens: async () => null,
+        compactSession: async () => ({ ok: true }),
+        summarizeForHandoff: async () => ({ markdown: '', oneLine: '' }),
+        archiveSession: async () => {},
+        deliverMessage: async (sessionId, text) => {
+          delivered.push({ sessionId, text })
+          if (text === 'buffered-rollback') {
+            await deliverRollbackGate.promise
+          }
+        },
+        detachSessionListeners: () => {},
+      }
+
+      manager = new SegmentManager({ store: ctx.store, bridge })
+      await manager.ensureActiveSegment()
+
+      const rotPromise = manager.rotateSegment('manual')
+      const rotFailure = rotPromise.catch((err) => err as Error)
+      await flushAsync()
+      await manager.enqueueInput('buffered-rollback', { wake: true, origin: 'user' })
+      createGate.resolve()
+      await flushAsync()
+
+      void deliverRollbackGate.promise.then(() => {
+        void manager.enqueueInput('post-rollback-microtask', { wake: true, origin: 'user' })
+      })
+      deliverRollbackGate.resolve()
+
+      const err = await rotFailure
+      expect(err).toBeInstanceOf(Error)
+      if (!(err instanceof Error)) throw new Error('Expected rotation error')
+      expect(err.message).toBe('create failed')
+      await flushAsync()
+
+      expect(delivered).toEqual([
+        { sessionId: 's-old', text: 'buffered-rollback' },
+        { sessionId: 's-old', text: 'post-rollback-microtask' },
+      ])
+    }
+
+    // Per-item delivery error during flush does not drop subsequent buffered messages or lose origin
+    {
+      const ctx = await createTestStore()
+      cleanups.push(ctx.cleanup)
+
+      const handoffGate = createDeferred<void>()
+      const delivered: Array<{ sessionId: string; text: string; origin: TurnOrigin }> = []
+      let nextSid = 1
+      const bridge: SegmentHostBridge = {
+        createStewardSession: async () => ({ sessionId: `s-${nextSid++}` }),
+        measureTokens: async () => null,
+        compactSession: async () => ({ ok: true }),
+        summarizeForHandoff: async () => {
+          await handoffGate.promise
+          return { markdown: '## 5. Summary\nOK', oneLine: 'OK' }
+        },
+        archiveSession: async () => {},
+        deliverMessage: async (sessionId, text, opts) => {
+          if (text === 'bad-msg') {
+            throw new Error('transient delivery failure')
+          }
+          delivered.push({ sessionId, text, origin: opts.origin })
+        },
+        detachSessionListeners: () => {},
+      }
+
+      const manager = new SegmentManager({ store: ctx.store, bridge })
+      await manager.ensureActiveSegment()
+
+      const rotPromise = manager.rotateSegment('manual')
+      await flushAsync()
+      await manager.enqueueInput('bad-msg', { wake: true, origin: 'user' })
+      await manager.enqueueInput('good-msg', { wake: false, origin: 'system' })
+      handoffGate.resolve()
+
+      const seg2 = await rotPromise
+      expect(delivered).toEqual([{ sessionId: seg2.sessionId, text: 'good-msg', origin: 'system' }])
+    }
+  })
+
+  it('[Fix Round 1 / Important #1] isolates post-commit onActiveSegmentChanged failure from Step 2-4 rollback', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+
+    let throwOnSecondNotify = false
+    let notifyCount = 0
+    const fake = createFakeBridge()
+    const bridge: SegmentHostBridge = {
+      ...fake.bridge,
+      onActiveSegmentChanged: (seg) => {
+        notifyCount += 1
+        fake.bridge.onActiveSegmentChanged?.(seg)
+        if (throwOnSecondNotify && notifyCount === 2) {
+          throw new Error('UI callback failed')
+        }
+      },
+    }
+
+    const handoffGate = createDeferred<void>()
+    bridge.summarizeForHandoff = async (sid) => {
+      fake.summarizedSessions.push(sid)
+      await handoffGate.promise
+      return { markdown: '## 5. Summary\nHandoff OK', oneLine: 'Handoff OK' }
+    }
+
+    const manager = new SegmentManager({ store: ctx.store, bridge })
+    const seg1 = await manager.ensureActiveSegment()
+    throwOnSecondNotify = true
+
+    const rotPromise = manager.rotateSegment('manual')
+    await flushAsync()
+    await manager.enqueueInput('after-commit-msg', { wake: true, origin: 'user' })
+    handoffGate.resolve()
+
+    const seg2 = await rotPromise
+    expect(seg2.seq).toBe(2)
+    expect(seg2.status).toBe('active')
+    expect(ctx.store.table('segments').get(seg1.id)?.status).toBe('archived')
+    expect(ctx.store.getMeta().activeSegmentId).toBe(seg2.id)
+    expect(fake.deliveredMessages).toEqual([
+      { sessionId: seg2.sessionId, text: 'after-commit-msg', opts: { wake: true, origin: 'user' } },
+    ])
+    const handoffRel = ctx.store.table('segments').get(seg1.id)?.handoffFile!
+    expect(await fs.readFile(path.join(ctx.paths.root, handoffRel), 'utf8')).toContain('Handoff OK')
+  })
+
+  it('[Fix Round 1 / Important #2] settles deferred pendingRotation when onTurnEnd throws and does not wedge future rotations', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+
+    const measureStarted = createDeferred<void>()
+    const measureGate = createDeferred<never>()
+    let failMeasure = true
+
+    const fake = createFakeBridge({
+      measureTokens: async () => {
+        if (failMeasure) {
+          measureStarted.resolve()
+          return measureGate.promise
+        }
+        return { totalTokens: 100, surfaceTokens: 100, contextWindow: 1000 }
+      },
+    })
+
+    const manager = new SegmentManager({ store: ctx.store, bridge: fake.bridge })
+    const seg1 = await manager.ensureActiveSegment()
+
+    manager.markTurnStart(seg1.sessionId, 'user')
+    const endPromise = manager.onTurnEnd(seg1.sessionId)
+    await measureStarted.promise
+
+    // Request rotation while onTurnEnd is mid-evaluation
+    const deferredRot = manager.rotateSegment('manual')
+
+    failMeasure = false
+    measureGate.reject(new Error('token meter boom'))
+
+    await expect(endPromise).rejects.toThrow('token meter boom')
+    await expect(deferredRot).rejects.toThrow('token meter boom')
+
+    // Subsequent manual rotation is NOT wedged and rotates cleanly
+    const seg2 = await manager.rotateSegment('manual')
+    expect(seg2.seq).toBe(2)
+    expect(manager.getActiveSegment()?.id).toBe(seg2.id)
+  })
+
+  it('[Fix Round 1 / Important #3] getActiveSegment hides orphan active records while rotating, and ensureActiveSegment/rotateSegment recover stuck state on cold start', async () => {
+    // Case A: ensureActiveSegment() recovers stuck rotating + discards uncommitted orphan active
+    {
+      const ctx = await createTestStore()
+      cleanups.push(ctx.cleanup)
+
+      await ctx.store.table('segments').put('seg_rot', {
+        id: 'seg_rot',
+        seq: 1,
+        sessionId: 'sess-rot',
+        status: 'rotating',
+        createdAt: '2026-12-15T01:00:00.000Z',
+        compactionCount: 0,
+      })
+      await ctx.store.table('segments').put('seg_orphan', {
+        id: 'seg_orphan',
+        seq: 2,
+        sessionId: 'sess-orphan',
+        status: 'active',
+        createdAt: '2026-12-15T01:01:00.000Z',
+        compactionCount: 0,
+      })
+      const meta = ctx.store.getMeta()
+      await ctx.store.saveMeta({ ...meta, activeSegmentId: 'seg_rot' })
+
+      const fake = createFakeBridge()
+      const manager = new SegmentManager({ store: ctx.store, bridge: fake.bridge })
+
+      expect(manager.getActiveSegment()).toBeUndefined()
+
+      const active = await manager.ensureActiveSegment()
+      expect(active.id).toBe('seg_rot')
+      expect(active.status).toBe('active')
+      expect(ctx.store.table('segments').get('seg_orphan')).toBeUndefined()
+      expect(fake.archivedSessions).toContain('sess-orphan')
+    }
+
+    // Case B: cold-start rotateSegment('manual') recovers stuck rotating segment and rotates cleanly
+    {
+      const ctx = await createTestStore()
+      cleanups.push(ctx.cleanup)
+
+      await ctx.store.table('segments').put('seg_rot', {
+        id: 'seg_rot',
+        seq: 1,
+        sessionId: 'sess-rot',
+        status: 'rotating',
+        createdAt: '2026-12-15T01:00:00.000Z',
+        compactionCount: 0,
+      })
+      const meta = ctx.store.getMeta()
+      await ctx.store.saveMeta({ ...meta, activeSegmentId: 'seg_rot' })
+
+      const fake = createFakeBridge()
+      const manager = new SegmentManager({ store: ctx.store, bridge: fake.bridge })
+
+      const nextSeg = await manager.rotateSegment('manual')
+      expect(nextSeg.seq).toBe(2)
+      expect(nextSeg.status).toBe('active')
+      expect(ctx.store.table('segments').get('seg_rot')?.status).toBe('archived')
+    }
+  })
+
+  it('[Fix Round 1 / Important #4] dispose during ensureActiveSegment cleans up created DSH session without mutating store or notifying listeners', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+
+    const createStarted = createDeferred<void>()
+    const createGate = createDeferred<{ sessionId: string }>()
+    const fake = createFakeBridge({
+      createStewardSession: async () => {
+        createStarted.resolve()
+        return createGate.promise
+      },
+    })
+    const ownershipMap = new Map<string, SessionOwnership>()
+    const manager = new SegmentManager({
+      store: ctx.store,
+      bridge: fake.bridge,
+      ownershipRegistry: {
+        register: (sid, o) => ownershipMap.set(sid, o),
+        unregister: (sid) => ownershipMap.delete(sid),
+      },
+    })
+
+    const ensurePromise = manager.ensureActiveSegment()
+    await createStarted.promise
+
+    manager.dispose()
+    createGate.resolve({ sessionId: 'orphan-created-sess' })
+
+    await expect(ensurePromise).rejects.toThrow('SegmentManager is disposed')
+    expect(ctx.store.table('segments').list()).toEqual([])
+    expect(ctx.store.getMeta().activeSegmentId).toBeUndefined()
+    expect(fake.detachedSessions).toEqual(['orphan-created-sess'])
+    expect(fake.archivedSessions).toEqual(['orphan-created-sess'])
+    expect(fake.activeChanged).toEqual([])
+    expect(ownershipMap.size).toBe(0)
+  })
+
+  it('[Fix Round 1 / Important #5] serializes in-flight idle enqueueInput delivery before rotation summarizes/archives old segment', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+
+    const idleStarted = createDeferred<void>()
+    const idleGate = createDeferred<void>()
+    const events: string[] = []
+    let manager!: SegmentManager
+    let nextSid = 1
+
+    const bridge: SegmentHostBridge = {
+      createStewardSession: async () => ({ sessionId: `s-${nextSid++}` }),
+      measureTokens: async () => null,
+      compactSession: async () => ({ ok: true }),
+      summarizeForHandoff: async (sid) => {
+        events.push(`summarize:${sid}`)
+        return { markdown: '## 5. Summary\nDone', oneLine: 'Done' }
+      },
+      archiveSession: async (sid) => {
+        events.push(`archive:${sid}`)
+      },
+      deliverMessage: async (sid, text) => {
+        events.push(`deliver-start:${sid}:${text}`)
+        if (text === 'idle-inflight') {
+          idleStarted.resolve()
+          await idleGate.promise
+          // Nested enqueueInput while old segment is already marked rotating must buffer without deadlocking
+          await manager.enqueueInput('nested-during-idle', { wake: false, origin: 'system' })
+        }
+        events.push(`deliver-end:${sid}:${text}`)
+      },
+      detachSessionListeners: () => {},
+    }
+
+    manager = new SegmentManager({ store: ctx.store, bridge })
+    const seg1 = await manager.ensureActiveSegment()
+
+    const idlePromise = manager.enqueueInput('idle-inflight', { wake: true, origin: 'user' })
+    await idleStarted.promise
+
+    const rotPromise = manager.rotateSegment('manual')
+    await flushAsync()
+    // summarizeForHandoff must NOT run until in-flight idle delivery finishes
+    expect(events).toEqual([`deliver-start:${seg1.sessionId}:idle-inflight`])
+
+    await manager.enqueueInput('mid-rot-msg', { wake: true, origin: 'user' })
+    idleGate.resolve()
+
+    await idlePromise
+    const seg2 = await rotPromise
+
+    expect(events).toEqual([
+      `deliver-start:${seg1.sessionId}:idle-inflight`,
+      `deliver-end:${seg1.sessionId}:idle-inflight`,
+      `summarize:${seg1.sessionId}`,
+      `archive:${seg1.sessionId}`,
+      `deliver-start:${seg2.sessionId}:mid-rot-msg`,
+      `deliver-end:${seg2.sessionId}:mid-rot-msg`,
+      `deliver-start:${seg2.sessionId}:nested-during-idle`,
+      `deliver-end:${seg2.sessionId}:nested-during-idle`,
+    ])
+  })
 })
