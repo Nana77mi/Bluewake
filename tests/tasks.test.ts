@@ -1252,4 +1252,117 @@ describe('TaskManager', () => {
     // Queued runs launch (respecting 3+1 global queue limits: 3 system + 1 user = 4 started immediately)
     expect(dshCtrl.startedOrder).toHaveLength(4)
   })
+
+  it('[Task 7 Fix Round 3 / Important #2] reconcileOnOwnerStart halts mid-loop immediately when suspendOnLeaseLoss() fires across async store updates', async () => {
+    const ctx: TestStoreContext = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const allowedRoot = path.join(ctx.dshHome, 'allowed')
+    await fs.mkdir(allowedRoot, { recursive: true })
+    await ctx.store.updateSettings({ allowlistRoots: [allowedRoot] })
+
+    const registries = createDafeiyuRegistries()
+    const dshCtrl = createControlledExecutor('dsh')
+    registries.executors.register(dshCtrl.executor)
+    const sentinel = new Sentinel()
+    const events: TaskManagerEvent[] = []
+
+    const manager = new TaskManager({
+      store: ctx.store,
+      registries,
+      sentinel,
+      onEvent: (evt) => {
+        events.push(evt)
+      },
+    })
+    cleanups.push(() => manager.dispose())
+
+    // Seed 3 crash-recovered runs: 2 requeueable dsh/readonly + 1 workspace-write (would become interrupted + recovery_needed)
+    const c1 = (await manager.createCard({ title: 'Recover RO 1', origin: 'manual', isCandidate: false })).card!
+    const c2 = (await manager.createCard({ title: 'Recover RO 2', origin: 'manual', isCandidate: false })).card!
+    const c3 = (await manager.createCard({ title: 'Recover RW 3', origin: 'manual', isCandidate: false })).card!
+
+    await ctx.store.table('task_cards').update(c1.id, (cur) => ({ ...cur, status: 'running' }))
+    await ctx.store.table('task_cards').update(c2.id, (cur) => ({ ...cur, status: 'running' }))
+    await ctx.store.table('task_cards').update(c3.id, (cur) => ({ ...cur, status: 'running' }))
+
+    await ctx.store.table('task_runs').put('run_rec_1', {
+      id: 'run_rec_1',
+      taskCardId: c1.id,
+      engine: 'dsh',
+      prompt: 'p1',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+    })
+    await ctx.store.table('task_runs').put('run_rec_2', {
+      id: 'run_rec_2',
+      taskCardId: c2.id,
+      engine: 'dsh',
+      prompt: 'p2',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+    })
+    await ctx.store.table('task_runs').put('run_rec_3', {
+      id: 'run_rec_3',
+      taskCardId: c3.id,
+      engine: 'dsh',
+      prompt: 'p3',
+      cwd: allowedRoot,
+      permissionTier: 'workspace-write',
+      origin: 'user',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+    })
+
+    // Intercept the first task_runs.update() await inside reconcileOnOwnerStart and invoke suspendOnLeaseLoss() before it resolves
+    let interceptActive = true
+    const origTable = ctx.store.table.bind(ctx.store)
+    vi.spyOn(ctx.store, 'table').mockImplementation(((name: any) => {
+      const handle = origTable(name)
+      if (name === 'task_runs' && interceptActive) {
+        const origUpdate = handle.update.bind(handle)
+        return {
+          ...handle,
+          update: async (key: string, updater: any) => {
+            if (interceptActive) {
+              interceptActive = false
+              void manager.suspendOnLeaseLoss()
+            }
+            return origUpdate(key, updater)
+          },
+        }
+      }
+      return handle
+    }) as any)
+
+    const partial = await manager.reconcileOnOwnerStart()
+    // Stopped immediately after the first run's task_runs.update without updating c1 card, enqueuing, or touching run_rec_2/run_rec_3
+    expect(partial).toEqual({ requeued: 0, interrupted: 0 })
+    expect(manager.getCard(c1.id)?.status).toBe('running')
+    expect(ctx.store.table('task_runs').get('run_rec_2')?.status).toBe('running')
+    expect(ctx.store.table('task_runs').get('run_rec_3')?.status).toBe('running')
+    expect(manager.listAttention('open')).toHaveLength(0)
+    expect(events).toHaveLength(0)
+
+    // No reconcileDrainTimer should have been scheduled while suspended
+    await new Promise((r) => setTimeout(r, 60))
+    await flushAsync()
+    expect(dshCtrl.startedOrder).toHaveLength(0)
+
+    // After regaining ownership, a clean reconcileOnOwnerStart() recovers all 3 runs cleanly
+    vi.restoreAllMocks()
+    const recovered = await manager.reconcileOnOwnerStart()
+    expect(recovered).toEqual({ requeued: 2, interrupted: 1 })
+    expect(manager.getCard(c3.id)?.status).toBe('blocked')
+    expect(manager.listAttention('open').filter((a) => a.kind === 'recovery_needed')).toHaveLength(1)
+
+    await new Promise((r) => setTimeout(r, 60))
+    await flushAsync()
+    expect(dshCtrl.startedOrder).toEqual(['run_rec_1', 'run_rec_2'])
+  })
 })

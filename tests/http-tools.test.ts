@@ -1646,4 +1646,224 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
 
     await workerFiber.dispose()
   })
+
+  it('[Fix Round 3 / Important #1] serializes rapid lease demote -> re-acquire and acquire -> demote -> re-acquire without destroying newly recovered workers', async () => {
+    const { ctx, temp, agents, dafeiyu, emitDsh, serviceFiber } = await bootHarness()
+    const workerFiber = ctx.plugin(policyPlugin, { role: 'worker-readonly' })
+    await workerFiber
+    await dafeiyu.store.updateSettings({ allowlistRoots: [dafeiyu.store.paths.workspaceDir] })
+
+    // --- Interleaving A: Slow disposeAllWorkers() during demotion + rapid re-acquisition ---
+    const card1 = (await dafeiyu.createTask({ title: 'Rapid reclaim 1', origin: 'manual', isCandidate: false })).card!
+    const run1 = await dafeiyu.dispatchTask({
+      taskCardId: card1.id,
+      prompt: 'Run 1',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(run1.status).toBe('running')
+    const oldWorkerSid = run1.run!.externalRef!
+
+    const adapter = (dafeiyu as any).adapter
+    const origDisposeAllWorkers = adapter.disposeAllWorkers.bind(adapter)
+    let markDisposeStarted!: () => void
+    const disposeStarted = new Promise<void>((r) => {
+      markDisposeStarted = r
+    })
+    let releaseDispose!: () => void
+    const disposeGate = new Promise<void>((r) => {
+      releaseDispose = r
+    })
+    let blockDisposeOnce = true
+    adapter.disposeAllWorkers = async () => {
+      if (blockDisposeOnce) {
+        blockDisposeOnce = false
+        markDisposeStarted()
+        await disposeGate
+      }
+      return origDisposeAllWorkers()
+    }
+
+    const createdBeforeDemote = agents.createdCalls.length
+
+    // Demote -> disposeAllWorkers() blocks inside leaseTransitionChain
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'foreign_live_1',
+        pid: process.pid,
+        hostKind: 'dsh',
+        acquiredAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    await dafeiyu.lease.tick()
+    expect(dafeiyu.lease.status().isOwner).toBe(false)
+    await disposeStarted
+
+    // Rapidly reclaim lease BEFORE old-worker disposal completes!
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'dead_owner_1',
+        pid: 999_999_999,
+        hostKind: 'dsh',
+        acquiredAt: Date.now() - 1000,
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    expect(await dafeiyu.lease.forceTakeoverIfDead()).toBe(true)
+
+    // Queued acquire must wait behind old-worker disposal on leaseTransitionChain
+    await new Promise((r) => setTimeout(r, 25))
+    expect(agents.createdCalls.length).toBe(createdBeforeDemote)
+
+    // Let old-worker disposal finish -> queued acquire recovers run1 onto fresh worker
+    releaseDispose()
+    await (dafeiyu as any).leaseTransitionChain
+    await new Promise((r) => setTimeout(r, 140))
+
+    expect(agents.disposedIds).toContain(oldWorkerSid)
+    expect(agents.service.get(oldWorkerSid)).toBeUndefined()
+    const newWorkersA = agents.createdCalls.slice(createdBeforeDemote)
+    expect(newWorkersA).toHaveLength(1)
+    const freshSidA = newWorkersA[0]!.sessionId
+    expect(freshSidA).not.toBe(oldWorkerSid)
+    // Freshly recovered worker must NOT be destroyed by the earlier demote's disposeAllWorkers
+    expect(agents.service.get(freshSidA)).toBeDefined()
+    expect(agents.disposedIds).not.toContain(freshSidA)
+
+    emitDsh('session/event', { id: freshSidA }, { type: 'turn/end', reason: { kind: 'stop' }, text: 'Done A' })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(dafeiyu.tasks.getCard(card1.id)?.status).toBe('done')
+
+    // --- Interleaving B: Acquire #1 paused mid-reconcile -> demote -> rapid re-acquire -> release ---
+    const card2 = (await dafeiyu.createTask({ title: 'Rapid flip 2', origin: 'manual', isCandidate: false })).card!
+    const run2 = await dafeiyu.dispatchTask({
+      taskCardId: card2.id,
+      prompt: 'Run 2',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    expect(run2.status).toBe('running')
+
+    // Cleanly demote once so card2/run2 remain 'running' on disk awaiting owner reconciliation
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'foreign_live_2',
+        pid: process.pid,
+        hostKind: 'dsh',
+        acquiredAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    await dafeiyu.lease.tick()
+    await (dafeiyu as any).leaseTransitionChain
+
+    // Pause the next task_runs.update() inside reconcileOnOwnerStart()
+    let markReconcilePaused!: () => void
+    const reconcilePaused = new Promise<void>((r) => {
+      markReconcilePaused = r
+    })
+    let releaseReconcileUpdate!: () => void
+    const reconcileUpdateGate = new Promise<void>((r) => {
+      releaseReconcileUpdate = r
+    })
+    let pauseNextUpdate = true
+    const origTable = dafeiyu.store.table.bind(dafeiyu.store)
+    const tableSpy = vi.spyOn(dafeiyu.store, 'table').mockImplementation(((name: any) => {
+      const handle = origTable(name)
+      if (name === 'task_runs' && pauseNextUpdate) {
+        const origUpdate = handle.update.bind(handle)
+        return {
+          ...handle,
+          update: async (key: string, updater: any) => {
+            if (pauseNextUpdate) {
+              pauseNextUpdate = false
+              markReconcilePaused()
+              await reconcileUpdateGate
+            }
+            return origUpdate(key, updater)
+          },
+        }
+      }
+      return handle
+    }) as any)
+
+    const createdBeforeFlip = agents.createdCalls.length
+
+    // Trigger Acquire #1 and wait until it pauses mid-reconcile
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'dead_owner_2',
+        pid: 999_999_999,
+        hostKind: 'dsh',
+        acquiredAt: Date.now() - 1000,
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    expect(await dafeiyu.lease.forceTakeoverIfDead()).toBe(true)
+    await reconcilePaused
+
+    // While Acquire #1 is paused: demote -> immediately re-acquire!
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'foreign_live_3',
+        pid: process.pid,
+        hostKind: 'dsh',
+        acquiredAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    await dafeiyu.lease.tick()
+    expect(dafeiyu.lease.status().isOwner).toBe(false)
+
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'dead_owner_3',
+        pid: 999_999_999,
+        hostKind: 'dsh',
+        acquiredAt: Date.now() - 1000,
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    expect(await dafeiyu.lease.forceTakeoverIfDead()).toBe(true)
+
+    // Unblock Acquire #1's paused store update -> Acquire #1 halts immediately, demote disposes, Acquire #2 recovers!
+    releaseReconcileUpdate()
+    await (dafeiyu as any).leaseTransitionChain
+    await new Promise((r) => setTimeout(r, 140))
+    tableSpy.mockRestore()
+
+    const newWorkersB = agents.createdCalls.slice(createdBeforeFlip)
+    expect(newWorkersB).toHaveLength(1)
+    const freshSidB = newWorkersB[0]!.sessionId
+    expect(agents.service.get(freshSidB)).toBeDefined()
+    expect(agents.disposedIds).not.toContain(freshSidB)
+
+    emitDsh('session/event', { id: freshSidB }, { type: 'turn/end', reason: { kind: 'stop' }, text: 'Done B' })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(dafeiyu.tasks.getCard(card2.id)?.status).toBe('done')
+
+    // Ensure stop() drains leaseTransitionChain cleanly without deadlocking
+    await workerFiber.dispose()
+    await serviceFiber.dispose()
+    expect((dafeiyu as any).domain).toBeNull()
+  })
 })

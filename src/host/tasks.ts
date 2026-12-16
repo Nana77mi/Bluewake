@@ -1645,7 +1645,15 @@ export class TaskManager {
   }
 
   async reconcileOnOwnerStart(): Promise<{ requeued: number; interrupted: number }> {
+    if (this.disposed) {
+      return { requeued: 0, interrupted: 0 }
+    }
     this.suspended = false
+    if (this.reconcileDrainTimer !== undefined) {
+      globalThis.clearTimeout(this.reconcileDrainTimer)
+      this.reconcileDrainTimer = undefined
+    }
+
     const runs = this.store.table('task_runs').list()
     const nowMs = this.now()
     const nowIso = this.nowIso(nowMs)
@@ -1654,25 +1662,33 @@ export class TaskManager {
     let interrupted = 0
 
     for (const run of runs) {
+      if (this.suspended || this.disposed) {
+        return { requeued, interrupted }
+      }
       if (run.status !== 'queued' && run.status !== 'running') continue
       if (this.runningRuns.has(run.id) || this.isRunQueued(run.id)) continue
 
       if (run.engine === 'dsh' && run.permissionTier === 'readonly') {
+        if (this.suspended || this.disposed) return { requeued, interrupted }
         await this.store.table('task_runs').update(run.id, (cur) => ({
           ...cur,
           status: 'queued',
           endedAt: undefined,
         }))
+        if (this.suspended || this.disposed) return { requeued, interrupted }
 
         const card = this.store.table('task_cards').get(run.taskCardId)
         if (card && card.status === 'running') {
+          if (this.suspended || this.disposed) return { requeued, interrupted }
           await this.store.table('task_cards').update(card.id, (cur) => ({
             ...cur,
             status: 'todo',
             updatedAt: nowIso,
           }))
+          if (this.suspended || this.disposed) return { requeued, interrupted }
         }
 
+        if (this.suspended || this.disposed) return { requeued, interrupted }
         this.activeCardRuns.set(run.taskCardId, run.id)
         this.enqueueEntry({
           runId: run.id,
@@ -1684,19 +1700,23 @@ export class TaskManager {
         continue
       }
 
+      if (this.suspended || this.disposed) return { requeued, interrupted }
       const interruptedRun = await this.store.table('task_runs').update(run.id, (cur) => ({
         ...cur,
         status: 'interrupted',
         endedAt: nowIso,
       }))
+      if (this.suspended || this.disposed) return { requeued, interrupted }
 
       let updatedCard = this.store.table('task_cards').get(run.taskCardId)
       if (updatedCard && updatedCard.status !== 'done' && updatedCard.status !== 'cancelled') {
+        if (this.suspended || this.disposed) return { requeued, interrupted }
         updatedCard = await this.store.table('task_cards').update(updatedCard.id, (cur) => ({
           ...cur,
           status: 'blocked',
           updatedAt: nowIso,
         }))
+        if (this.suspended || this.disposed) return { requeued, interrupted }
       }
 
       const existingRecovery = this.store
@@ -1725,7 +1745,9 @@ export class TaskManager {
           status: 'open',
           createdAt: nowIso,
         }
+        if (this.suspended || this.disposed) return { requeued, interrupted }
         await this.store.table('attention_items').put(attention.id, attention)
+        if (this.suspended || this.disposed) return { requeued, interrupted }
         if (updatedCard) {
           this.emitEvent({
             kind: 'attention.opened',
