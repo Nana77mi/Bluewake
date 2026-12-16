@@ -61,6 +61,17 @@ export interface RunWatcherOptions {
   confirmOverwrite?: boolean
 }
 
+export class WatcherAlreadyRunningError extends Error {
+  readonly code = 'watcher_already_running'
+  readonly watcherId: string
+
+  constructor(watcherId: string) {
+    super(`Watcher "${watcherId}" is already running`)
+    this.name = 'WatcherAlreadyRunningError'
+    this.watcherId = watcherId
+  }
+}
+
 const TERMINAL_CARD_STATUSES = new Set(['done', 'failed', 'cancelled'])
 const MAX_PROMPT_ITEMS = 80
 const MAX_ITEM_EXCERPT_CHARS = 400
@@ -96,26 +107,26 @@ function isAbortError(err: unknown, signal: AbortSignal): boolean {
   return false
 }
 
-async function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  // Suppress late rejections if the signal aborts before the underlying promise settles
+  promise.catch(() => {})
   if (signal.aborted) {
     throw createAbortError(signal.reason)
   }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(createAbortError(signal.reason))
+  let onAbort: (() => void) | undefined
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      onAbort = () => {
+        reject(createAbortError(signal.reason))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      promise.then(resolve, reject)
+    })
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort)
     }
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (val) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(val)
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(err)
-      },
-    )
-  })
+  }
 }
 
 function subtractCalendarDays(dateStr: string, days: number): string {
@@ -308,7 +319,9 @@ function buildUserPrompt(opts: {
   targetDate: string
   items: ActivityItem[]
 }): string {
-  const bounded = opts.items.slice(0, MAX_PROMPT_ITEMS).map((item) => ({
+  const omitted = Math.max(0, opts.items.length - MAX_PROMPT_ITEMS)
+  const slice = omitted > 0 ? opts.items.slice(-MAX_PROMPT_ITEMS) : opts.items
+  const bounded = slice.map((item) => ({
     sourceId: item.sourceId,
     sourceRef: item.sourceRef,
     timestamp: item.timestamp,
@@ -320,13 +333,18 @@ function buildUserPrompt(opts: {
     ...(item.kind ? { kind: item.kind } : {}),
   }))
 
-  return [
+  const lines = [
     `Watcher ID: ${opts.watcher.id}`,
     `Trigger: ${JSON.stringify(opts.trigger)}`,
     `Target Date: ${opts.targetDate}`,
     `Activity Items (${opts.items.length} total, showing ${bounded.length}):`,
-    JSON.stringify(bounded, null, 2),
-  ].join('\n\n')
+  ]
+  if (omitted > 0) {
+    lines.push(`Note: ${omitted} earlier item(s) omitted; showing the ${bounded.length} most recent items.`)
+  }
+  lines.push(JSON.stringify(bounded, null, 2))
+
+  return lines.join('\n\n')
 }
 
 function buildSchemaRepairPrompt(
@@ -359,9 +377,13 @@ export class WatcherRunner {
 
   private epoch = 0
   private activeCount = 0
-  private readonly activeRunsByWatcher = new Map<string, Set<string>>()
+  private readonly activeRunByWatcher = new Map<string, string>()
   private readonly activeControllers = new Map<string, AbortController>()
-  private readonly waitQueue: Array<{ resolve: () => void; reject: (err: Error) => void }> = []
+  private readonly waitQueue: Array<{
+    epoch: number
+    resolve: () => void
+    reject: (err: Error) => void
+  }> = []
 
   constructor(private readonly deps: WatcherRunnerDeps) {
     this.concurrency = Math.max(1, deps.concurrency ?? DEFAULTS.watcherConcurrency)
@@ -369,7 +391,7 @@ export class WatcherRunner {
   }
 
   isRunning(watcherId: string): boolean {
-    return (this.activeRunsByWatcher.get(watcherId)?.size ?? 0) > 0
+    return this.activeRunByWatcher.has(watcherId)
   }
 
   /** Abort all in-flight and queued watcher runs (e.g. on lease demotion or shutdown). */
@@ -382,35 +404,26 @@ export class WatcherRunner {
       waiter.reject(abortErr)
     }
 
-    for (const controller of this.activeControllers.values()) {
+    // Snapshot controllers and let each run's finally release its own slot and map entries
+    const controllers = Array.from(this.activeControllers.values())
+    for (const controller of controllers) {
       controller.abort(abortErr)
     }
-    this.activeControllers.clear()
-    this.activeRunsByWatcher.clear()
   }
 
-  private async acquireSlot(watcherId: string, runId: string, runEpoch: number): Promise<void> {
+  private async acquireSlot(runEpoch: number): Promise<void> {
     if (runEpoch !== this.epoch) {
       throw createAbortError('WatcherRunner aborted')
     }
-    let set = this.activeRunsByWatcher.get(watcherId)
-    if (!set) {
-      set = new Set<string>()
-      this.activeRunsByWatcher.set(watcherId, set)
-    }
-    set.add(runId)
 
     if (this.activeCount < this.concurrency) {
       this.activeCount += 1
       return
     }
+
     await new Promise<void>((resolve, reject) => {
-      this.waitQueue.push({ resolve, reject })
+      this.waitQueue.push({ epoch: runEpoch, resolve, reject })
     })
-    if (runEpoch !== this.epoch) {
-      throw createAbortError('WatcherRunner aborted')
-    }
-    this.activeCount += 1
   }
 
   private releaseSlot(
@@ -422,20 +435,24 @@ export class WatcherRunner {
     if (this.activeControllers.get(runId) === controller) {
       this.activeControllers.delete(runId)
     }
-    const set = this.activeRunsByWatcher.get(watcherId)
-    if (set) {
-      set.delete(runId)
-      if (set.size === 0) {
-        this.activeRunsByWatcher.delete(watcherId)
-      }
+    if (this.activeRunByWatcher.get(watcherId) === runId) {
+      this.activeRunByWatcher.delete(watcherId)
     }
 
     if (!slotAcquired) return
-    this.activeCount = Math.max(0, this.activeCount - 1)
-    if (this.waitQueue.length > 0 && this.activeCount < this.concurrency) {
+
+    while (this.waitQueue.length > 0) {
       const next = this.waitQueue.shift()!
+      if (next.epoch !== this.epoch) {
+        next.reject(createAbortError('WatcherRunner aborted'))
+        continue
+      }
+      // Direct slot handoff: keep activeCount unchanged
       next.resolve()
+      return
     }
+
+    this.activeCount = Math.max(0, this.activeCount - 1)
   }
 
   private async emitAttention(input: CreateAttentionInput, nowMs: number): Promise<AttentionItem> {
@@ -489,29 +506,43 @@ export class WatcherRunner {
   }
 
   async run(watcherId: string, opts: RunWatcherOptions): Promise<WatcherEnvelope> {
-    const initialWatcher = this.deps.watcherStore.get(watcherId)
-    if (!initialWatcher) {
+    if (this.activeRunByWatcher.has(watcherId)) {
+      throw new WatcherAlreadyRunningError(watcherId)
+    }
+    if (!this.deps.watcherStore.get(watcherId)) {
       throw new Error(`Watcher "${watcherId}" not found`)
     }
 
     const runEpoch = this.epoch
     const runId = createId('wrun', this.now())
     const controller = new AbortController()
+    this.activeRunByWatcher.set(watcherId, runId)
+
     let slotAcquired = false
     let wallTimer: ReturnType<typeof globalThis.setTimeout> | undefined
 
     try {
-      await this.acquireSlot(watcherId, runId, runEpoch)
+      await this.acquireSlot(runEpoch)
       slotAcquired = true
+
+      if (runEpoch !== this.epoch) {
+        throw createAbortError('WatcherRunner aborted')
+      }
+
+      const freshWatcher = this.deps.watcherStore.get(watcherId)
+      if (!freshWatcher) {
+        throw new Error(`Watcher "${watcherId}" not found`)
+      }
+
       this.activeControllers.set(runId, controller)
 
-      const maxWallMs = initialWatcher.budget.maxWallMsPerRun ?? M2_DEFAULTS.watcherMaxWallMs
+      const maxWallMs = freshWatcher.budget.maxWallMsPerRun ?? M2_DEFAULTS.watcherMaxWallMs
       wallTimer = globalThis.setTimeout(() => {
         controller.abort(new Error(`Watcher "${watcherId}" exceeded maxWallMs (${maxWallMs}ms)`))
       }, maxWallMs)
       wallTimer.unref?.()
 
-      return await this.executeRun(initialWatcher, runId, runEpoch, controller.signal, opts)
+      return await this.executeRun(freshWatcher, runId, runEpoch, controller.signal, opts)
     } finally {
       if (wallTimer !== undefined) {
         globalThis.clearTimeout(wallTimer)
@@ -566,11 +597,13 @@ export class WatcherRunner {
           status: 'budget_tripped',
           summary: `Skipped due to ${budgetCheck.reason ?? 'budget_cap'}`,
         })
+        assertActive()
         await this.deps.watcherStore.writeRun(watcher.id, today, {
           ...envelope,
           trigger: opts.trigger,
           createdAt: nowIso,
         })
+        assertActive()
         await this.deps.watcherStore.update(watcher.id, {
           lastRunAt: nowIso,
           lastStatus: 'budget_tripped',
@@ -586,7 +619,7 @@ export class WatcherRunner {
 
     if (watcher.outputPolicy.writeDailyRecap) {
       if (targetDate === today) {
-        const collected = await raceWithSignal(
+        const collected = await raceWithAbort(
           collectSources({
             store: this.deps.store,
             registry: this.deps.sourceRegistry,
@@ -602,15 +635,17 @@ export class WatcherRunner {
           (id) => !collected.bySource[id]?.skippedDisabled,
         )
       } else if (!(await this.deps.pool.hasDate(targetDate))) {
+        assertActive()
         throw new RecapConflictError('activity_expired', targetDate)
       }
+      assertActive()
       items = await this.deps.pool.readDate(targetDate)
       assertActive()
       if (sourcesUsed.length === 0) {
         sourcesUsed = Array.from(new Set(items.map((item) => item.sourceId)))
       }
     } else if (watcher.sources === 'all-enabled') {
-      const collected = await raceWithSignal(
+      const collected = await raceWithAbort(
         collectSources({
           store: this.deps.store,
           registry: this.deps.sourceRegistry,
@@ -627,6 +662,7 @@ export class WatcherRunner {
         watcher.id,
         recentDates,
         settings.timezone,
+        MAX_PROMPT_ITEMS,
       )
       assertActive()
       items = unconsumed.items
@@ -647,7 +683,7 @@ export class WatcherRunner {
           { config: s.config, exclude: s.exclude },
         ]),
       )
-      const collected = await raceWithSignal(
+      const collected = await raceWithAbort(
         collectSources({
           store: this.deps.store,
           registry: this.deps.sourceRegistry,
@@ -681,12 +717,15 @@ export class WatcherRunner {
         summary: 'No new activity items',
         ...(watcher.outputPolicy.writeDailyRecap ? { recapDate: targetDate } : {}),
       })
+      assertActive()
       await this.deps.watcherStore.writeRun(watcher.id, today, {
         ...envelope,
         trigger: opts.trigger,
         createdAt: nowIso,
       })
+      assertActive()
       await commitWatermark?.()
+      assertActive()
       await this.deps.watcherStore.update(watcher.id, {
         lastRunAt: nowIso,
         lastStatus: 'noop',
@@ -726,7 +765,7 @@ export class WatcherRunner {
     for (const candidate of candidates) {
       assertActive()
       try {
-        const firstRes = await raceWithSignal(
+        const firstRes = await raceWithAbort(
           this.deps.structuredLlm({
             system: systemPrompt,
             prompt: userPrompt,
@@ -746,7 +785,7 @@ export class WatcherRunner {
           assertActive()
           const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr)
           const repairPrompt = buildSchemaRepairPrompt(userPrompt, firstRes.text, parseMsg)
-          const repairRes = await raceWithSignal(
+          const repairRes = await raceWithAbort(
             this.deps.structuredLlm({
               system: systemPrompt,
               prompt: repairPrompt,
@@ -784,6 +823,7 @@ export class WatcherRunner {
 
     if (!llmOut) {
       if (totalUsage !== null) {
+        assertActive()
         await this.deps.budget.recordAutonomous({
           tokens: totalUsage.billableEquivalentTokens,
           watcherId: watcher.id,
@@ -804,12 +844,13 @@ export class WatcherRunner {
         usage: totalUsage,
       })
 
+      assertActive()
       await this.deps.watcherStore.writeRun(watcher.id, today, {
         ...envelope,
         trigger: opts.trigger,
         createdAt: nowIso,
       })
-
+      assertActive()
       await this.deps.watcherStore.update(watcher.id, {
         lastRunAt: nowIso,
         lastStatus: 'error',
@@ -817,8 +858,10 @@ export class WatcherRunner {
         lastError: errorMsg,
         ...(shouldDemote ? { mode: 'observe' } : {}),
       })
+      assertActive()
 
       if (shouldDemote) {
+        assertActive()
         await this.emitAttention(
           {
             kind: 'watcher_demoted',
@@ -881,6 +924,11 @@ export class WatcherRunner {
       },
     }
 
+    const notifyOn = watcher.outputPolicy.notifyOn
+    const shouldNotifyOutput =
+      (notifyOn === 'always' && llmOut.status !== 'noop') ||
+      (notifyOn === 'actionable' && llmOut.status === 'actionable')
+
     if (effectiveMode === 'observe') {
       if (watcher.outputPolicy.writeDailyRecap && llmOut.markdown) {
         assertActive()
@@ -894,6 +942,7 @@ export class WatcherRunner {
           automatic: isAutoTrigger,
           confirmOverwrite: opts.confirmOverwrite,
         })
+        assertActive()
         if (recapRes.skippedConflict) {
           wouldDo.push(`recap: skipped overwriting user-edited recap for ${targetDate}`)
         }
@@ -905,7 +954,7 @@ export class WatcherRunner {
         }
       }
 
-      if (llmOut.status !== 'noop') {
+      if (shouldNotifyOutput) {
         wouldDo.push(...this.deps.sinkDispatcher.describeWouldDo(watcherOutputEvent, dispatchOpts))
       }
     } else {
@@ -921,6 +970,7 @@ export class WatcherRunner {
           automatic: isAutoTrigger,
           confirmOverwrite: opts.confirmOverwrite,
         })
+        assertActive()
         if (recapRes.skippedConflict) {
           wouldDo.push(`recap: skipped overwriting user-edited recap for ${targetDate}`)
           assertActive()
@@ -937,6 +987,7 @@ export class WatcherRunner {
             },
             nowMs,
           )
+          assertActive()
         } else {
           assertActive()
           await this.deps.sinkDispatcher.dispatch(
@@ -953,6 +1004,7 @@ export class WatcherRunner {
             },
             dispatchOpts,
           )
+          assertActive()
         }
       }
 
@@ -969,13 +1021,17 @@ export class WatcherRunner {
             isCandidate: true,
             tags: card.tags ?? [],
           })
+          assertActive()
         }
       }
 
-      if (llmOut.status !== 'noop') {
+      if (shouldNotifyOutput) {
         assertActive()
-        await this.deps.sinkDispatcher.dispatch(watcherOutputEvent, dispatchOpts)
-        didNotify = true
+        const dispatchResult = await this.deps.sinkDispatcher.dispatch(watcherOutputEvent, dispatchOpts)
+        assertActive()
+        didNotify = dispatchResult.delivered.some(
+          (id) => id !== 'panel' || llmOut.status === 'actionable',
+        )
       }
     }
 
@@ -1010,6 +1066,7 @@ export class WatcherRunner {
       usage: totalUsage,
     })
 
+    assertActive()
     await this.deps.watcherStore.writeRun(watcher.id, today, {
       ...envelope,
       trigger: opts.trigger,

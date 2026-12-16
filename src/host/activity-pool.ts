@@ -222,11 +222,13 @@ export class ActivityPool {
   /**
    * Read unconsumed items across `dates` for `watcherId`.
    * Watermark (`pool:watcher:${watcherId}`) is only persisted when the returned `commit()` is called.
+   * When `maxItems` is specified, stops collecting at `maxItems` so remaining items stay unconsumed for later runs.
    */
   async readUnconsumedForWatcher(
     watcherId: string,
     dates: readonly string[],
     timezone: string,
+    maxItems?: number,
   ): Promise<{ items: ActivityItem[]; commit: () => Promise<void> }> {
     const scopeKey = `watcher:${watcherId}`
     const cursorKey = `pool:${scopeKey}`
@@ -234,12 +236,20 @@ export class ActivityPool {
     const seenKeys = new Set<string>(extractSeenKeys(existing?.cursor))
     const existingLastDate = extractLastDate(existing?.cursor)
 
+    const limit =
+      maxItems !== undefined && maxItems >= 0 ? Math.floor(maxItems) : Number.POSITIVE_INFINITY
     const items: ActivityItem[] = []
     const newlySeenKeys: string[] = []
 
     for (const date of dates) {
+      if (items.length >= limit) {
+        break
+      }
       const dayItems = await this.readDate(date)
       for (const item of dayItems) {
+        if (items.length >= limit) {
+          break
+        }
         const { key } = computeActivityDedupKey(item)
         if (seenKeys.has(key)) {
           continue

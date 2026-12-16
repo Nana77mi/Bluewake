@@ -12,7 +12,11 @@ import { createPanelSink, type CreateAttentionInput } from '../src/host/sinks/pa
 import { DafeiyuPaths, DafeiyuStore, createInMemoryDomain } from '../src/host/storage.js'
 import { BUILTIN_TEMPLATES, SEEDED_WATCHER_IDS } from '../src/host/templates.js'
 import { WatcherStore } from '../src/host/watcher-store.js'
-import { WatcherRunner, type StructuredLlmRunner } from '../src/host/watchers.js'
+import {
+  WatcherAlreadyRunningError,
+  WatcherRunner,
+  type StructuredLlmRunner,
+} from '../src/host/watchers.js'
 import { createId } from '../src/shared/ids.js'
 import {
   createDefaultSettings,
@@ -779,6 +783,290 @@ describe('WatcherRunner', () => {
     expect(runs).toHaveLength(3)
     expect(await h.watcherStore.delete('w-pool')).toBe(true)
     expect(h.watcherStore.get('w-pool')).toBeUndefined()
+  })
+
+  it('rejects overlapping concurrent runs for the same watcher with WatcherAlreadyRunningError', async () => {
+    let releaseLlm!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseLlm = resolve
+    })
+
+    const h = await createTestHarness({
+      sourceItems: [makeActivity()],
+      structuredLlm: async () => {
+        await gate
+        return {
+          text: JSON.stringify({ status: 'digest', headline: 'done' }),
+          usage: makeUsage(20),
+        }
+      },
+    })
+
+    await h.watcherStore.create({
+      id: 'w-dup',
+      templateId: 'blank-watcher',
+      mode: 'observe',
+    })
+
+    const firstRun = h.runner.run('w-dup', { trigger: { kind: 'schedule' } })
+    await expect(
+      h.runner.run('w-dup', { trigger: { kind: 'manual' } }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof WatcherAlreadyRunningError &&
+        err.code === 'watcher_already_running' &&
+        err.watcherId === 'w-dup',
+    )
+
+    releaseLlm()
+    const env = await firstRun
+    expect(env.status).toBe('observed')
+    expect(h.runner.isRunning('w-dup')).toBe(false)
+  })
+
+  it('direct slot handoff never exceeds 2-slot concurrency under microtask interleaving', async () => {
+    let active = 0
+    let maxConcurrent = 0
+    const resolvers = new Map<string, () => void>()
+
+    const h = await createTestHarness({
+      sourceItems: [makeActivity()],
+      structuredLlm: async ({ prompt }) => {
+        active += 1
+        maxConcurrent = Math.max(maxConcurrent, active)
+        const id = /Watcher ID:\s*(\S+)/.exec(prompt)?.[1] ?? 'unknown'
+        await new Promise<void>((resolve) => {
+          resolvers.set(id, resolve)
+        })
+        active -= 1
+        return {
+          text: JSON.stringify({ status: 'digest', headline: id }),
+          usage: makeUsage(10),
+        }
+      },
+    })
+
+    for (const id of ['s1', 's2', 's3', 's4']) {
+      await h.watcherStore.create({
+        id,
+        templateId: 'blank-watcher',
+        mode: 'observe',
+        sources: [{ sourceId: 'git' }],
+      })
+    }
+
+    const p1 = h.runner.run('s1', { trigger: { kind: 'schedule' } })
+    const p2 = h.runner.run('s2', { trigger: { kind: 'schedule' } })
+    const p3 = h.runner.run('s3', { trigger: { kind: 'schedule' } })
+
+    await new Promise((r) => setTimeout(r, 20))
+    expect(active).toBe(2)
+
+    // Resolve s2 and immediately enqueue s4 in the same turn before s3's continuation runs
+    resolvers.get('s2')!()
+    const p4 = h.runner.run('s4', { trigger: { kind: 'schedule' } })
+
+    await new Promise((r) => setTimeout(r, 20))
+    expect(maxConcurrent).toBe(2)
+
+    resolvers.get('s1')!()
+    await new Promise((r) => setTimeout(r, 20))
+    resolvers.get('s3')?.()
+    await new Promise((r) => setTimeout(r, 20))
+    resolvers.get('s4')?.()
+
+    const results = await Promise.all([p1, p2, p3, p4])
+    expect(results.map((r) => r.status)).toEqual(['observed', 'observed', 'observed', 'observed'])
+    expect(maxConcurrent).toBe(2)
+  })
+
+  it('abortAll() with an uncooperative LLM promise releases slot and allows fresh re-acquired run', async () => {
+    let callNum = 0
+    let rejectUncooperative!: (err: Error) => void
+
+    const h = await createTestHarness({
+      sourceItems: [makeActivity()],
+      structuredLlm: async () => {
+        callNum += 1
+        if (callNum === 1) {
+          return new Promise((_, reject) => {
+            rejectUncooperative = reject
+          })
+        }
+        return {
+          text: JSON.stringify({ status: 'digest', headline: 'Fresh run after re-acquire' }),
+          usage: makeUsage(30),
+        }
+      },
+    })
+
+    await h.watcherStore.create({
+      id: 'w-reacquire',
+      templateId: 'blank-watcher',
+      mode: 'observe',
+      sources: [{ sourceId: 'git' }],
+    })
+
+    const abortedRun = h.runner.run('w-reacquire', { trigger: { kind: 'schedule' } })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(h.runner.isRunning('w-reacquire')).toBe(true)
+
+    h.runner.abortAll()
+    await expect(abortedRun).rejects.toThrow(/abort/i)
+    expect(h.runner.isRunning('w-reacquire')).toBe(false)
+
+    // Late rejection from uncooperative LLM must not cause unhandledRejection or affect fresh run
+    rejectUncooperative(new Error('late failure after abort'))
+
+    const freshRun = await h.runner.run('w-reacquire', { trigger: { kind: 'manual' } })
+    expect(freshRun.status).toBe('observed')
+    expect(freshRun.summary).toBe('Fresh run after re-acquire')
+  })
+
+  it('uses fresh watcher state after queuing and rejects if deleted while queued', async () => {
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+
+    const h = await createTestHarness({
+      sourceItems: [makeActivity()],
+      structuredLlm: async ({ prompt }) => {
+        const id = /Watcher ID:\s*(\S+)/.exec(prompt)?.[1] ?? ''
+        if (id === 'q1') {
+          await firstGate
+        }
+        return {
+          text: JSON.stringify({ status: 'actionable', headline: `ran-${id}` }),
+          usage: makeUsage(25),
+        }
+      },
+    })
+
+    for (const id of ['q1', 'q2', 'q3', 'q4']) {
+      await h.watcherStore.create({
+        id,
+        templateId: 'blank-watcher',
+        mode: 'observe',
+        sources: [{ sourceId: 'git' }],
+      })
+    }
+
+    const p1 = h.runner.run('q1', { trigger: { kind: 'schedule' } })
+    const p2 = h.runner.run('q2', { trigger: { kind: 'schedule' } })
+    const p3 = h.runner.run('q3', { trigger: { kind: 'schedule' } })
+    const p4 = h.runner.run('q4', { trigger: { kind: 'schedule' } })
+    const p4Assertion = expect(p4).rejects.toThrow(/not found/i)
+
+    // Mutate q3 to auto and delete q4 while both are queued
+    await h.watcherStore.update('q3', { mode: 'auto' })
+    await h.watcherStore.delete('q4')
+
+    releaseFirst()
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+    expect(r1.status).toBe('observed')
+    expect(r2.status).toBe('observed')
+    expect(r3.status).toBe('ok')
+    await p4Assertion
+  })
+
+  it('delivers and commits only the first 80 unconsumed items when >80 exist in ActivityPool', async () => {
+    const items: ActivityItem[] = Array.from({ length: 95 }, (_, idx) =>
+      makeActivity({
+        id: `act_${String(idx).padStart(3, '0')}`,
+        sourceRef: `git:commit:${idx}`,
+        title: `Commit ${idx}`,
+        timestamp: `2026-12-16T10:${String(Math.floor(idx / 60)).padStart(2, '0')}:${String(idx % 60).padStart(2, '0')}.000Z`,
+      }),
+    )
+
+    const seenBatches: number[] = []
+    const h = await createTestHarness({
+      sourceItems: items,
+      structuredLlm: async ({ prompt }) => {
+        const match = /Activity Items \((\d+) total, showing (\d+)\)/.exec(prompt)
+        seenBatches.push(Number(match?.[1] ?? 0))
+        return {
+          text: JSON.stringify({ status: 'digest', headline: 'batch processed' }),
+          usage: makeUsage(40),
+        }
+      },
+    })
+
+    await h.watcherStore.create({
+      id: 'w-batch80',
+      templateId: 'blank-watcher',
+      mode: 'observe',
+      sources: 'all-enabled',
+    })
+
+    const r1 = await h.runner.run('w-batch80', { trigger: { kind: 'schedule' } })
+    expect(r1.status).toBe('observed')
+
+    // Second run with no new source items still receives remaining 15 unconsumed items from pool
+    h.sourceItemsRef.value = []
+    const r2 = await h.runner.run('w-batch80', { trigger: { kind: 'schedule' } })
+    expect(r2.status).toBe('observed')
+
+    // Third run sees 0 remaining items
+    const r3 = await h.runner.run('w-batch80', { trigger: { kind: 'schedule' } })
+    expect(r3.status).toBe('noop')
+
+    expect(seenBatches).toEqual([80, 15])
+  })
+
+  it('does not dispatch watcher.output or update lastNotifiedAt on digest under notifyOn: actionable', async () => {
+    const h = await createTestHarness({
+      sourceItems: [makeActivity()],
+      structuredLlm: async () => ({
+        text: JSON.stringify({ status: 'digest', headline: 'Quiet digest' }),
+        usage: makeUsage(30),
+      }),
+    })
+
+    await h.store.table('sink_connections').put('conn_wh', {
+      id: 'conn_wh',
+      sinkId: 'webhook',
+      label: 'Team Hook',
+      config: { url: 'https://example.com/hook' },
+      enabled: true,
+    })
+
+    await h.watcherStore.create({
+      id: 'w-digest',
+      templateId: 'blank-watcher',
+      mode: 'auto',
+      outputPolicy: { notifyOn: 'actionable', createCandidateCards: false },
+      sinkBindings: [{ connectionId: 'conn_wh', events: ['watcher.output'] }],
+    })
+
+    const env = await h.runner.run('w-digest', { trigger: { kind: 'schedule' } })
+    expect(env.status).toBe('ok')
+    expect(h.deliveredSinkEvents).toHaveLength(0)
+    expect(h.wakeCalls).toHaveLength(0)
+    expect(h.watcherStore.get('w-digest')?.lastNotifiedAt).toBeUndefined()
+  })
+
+  it('writeRun racing delete(id) does not recreate the deleted watcher directory', async () => {
+    const h = await createTestHarness()
+    await h.watcherStore.create({
+      id: 'w-race-del',
+      templateId: 'blank-watcher',
+      mode: 'observe',
+    })
+
+    const delPromise = h.watcherStore.delete('w-race-del')
+    const writePromise = h.watcherStore.writeRun('w-race-del', '2026-12-16', {
+      runId: 'wrun_race',
+      watcherId: 'w-race-del',
+      status: 'observed',
+      summary: 'Should not recreate dir',
+      trigger: { kind: 'manual' },
+      createdAt: '2026-12-16T12:00:00.000Z',
+    })
+
+    await Promise.all([delPromise, writePromise])
+    await expect(fs.access(h.paths.watcherDir('w-race-del'))).rejects.toThrow()
   })
 })
 

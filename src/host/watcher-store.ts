@@ -203,21 +203,23 @@ export class WatcherStore {
   }
 
   async seedDefaults(timezone: string): Promise<void> {
-    const tz = timezone || 'UTC'
-    const dailyTpl = getBuiltinTemplate(SEEDED_WATCHER_IDS.dailyRecap)!
-    const dotTpl = getBuiltinTemplate(SEEDED_WATCHER_IDS.dotCompanion)!
+    return this.enqueueWrite(async () => {
+      const tz = timezone || 'UTC'
+      const dailyTpl = getBuiltinTemplate(SEEDED_WATCHER_IDS.dailyRecap)!
+      const dotTpl = getBuiltinTemplate(SEEDED_WATCHER_IDS.dotCompanion)!
 
-    await this.seedOne(SEEDED_WATCHER_IDS.dailyRecap, dailyTpl, {
-      schedule: { ...dailyTpl.defaultSchedule, timezone: tz },
-    })
+      await this.seedOneUnlocked(SEEDED_WATCHER_IDS.dailyRecap, dailyTpl, {
+        schedule: { ...dailyTpl.defaultSchedule, timezone: tz },
+      })
 
-    await this.seedOne(SEEDED_WATCHER_IDS.dotCompanion, dotTpl, {
-      schedule: { ...dotTpl.defaultSchedule, timezone: tz },
-      cooldownMinutes: dotTpl.defaultCooldownMinutes ?? M2_DEFAULTS.cooldownMinutes,
+      await this.seedOneUnlocked(SEEDED_WATCHER_IDS.dotCompanion, dotTpl, {
+        schedule: { ...dotTpl.defaultSchedule, timezone: tz },
+        cooldownMinutes: dotTpl.defaultCooldownMinutes ?? M2_DEFAULTS.cooldownMinutes,
+      })
     })
   }
 
-  private async seedOne(
+  private async seedOneUnlocked(
     id: string,
     tpl: TemplateDefinition,
     overrides: Partial<CreateWatcherInput>,
@@ -236,7 +238,7 @@ export class WatcherStore {
       return
     }
 
-    await this.create({
+    await this.createUnlocked({
       id,
       name: tpl.name,
       templateId: tpl.id,
@@ -253,106 +255,113 @@ export class WatcherStore {
   }
 
   async create(input: CreateWatcherInput): Promise<WatcherInstance> {
-    return this.enqueueWrite(async () => {
-      const nowMs = this.now()
-      const templateId = input.templateId ?? 'blank-watcher'
-      const tpl = this.lookupTemplate(templateId)
-      if (!tpl) {
-        throw new Error(`Unknown watcher template: "${templateId}"`)
-      }
+    return this.enqueueWrite(() => this.createUnlocked(input))
+  }
 
-      const id = input.id?.trim() || createId('w', nowMs)
-      const configPath = this.store.paths.watcherConfigFile(id)
-      if (this.watchers.has(id) || (await fileExists(configPath))) {
-        throw new Error(`Watcher "${id}" already exists`)
-      }
+  private async createUnlocked(input: CreateWatcherInput): Promise<WatcherInstance> {
+    const nowMs = this.now()
+    const templateId = input.templateId ?? 'blank-watcher'
+    const tpl = this.lookupTemplate(templateId)
+    if (!tpl) {
+      throw new Error(`Unknown watcher template: "${templateId}"`)
+    }
 
-      const settingsTz = this.store.getSettings().timezone || 'UTC'
-      const schedule: WatcherInstance['schedule'] = {
-        ...tpl.defaultSchedule,
-        timezone: settingsTz,
-        ...(input.schedule ?? {}),
-      }
-      const nextRunAt = computeNextRunAt(schedule, nowMs) ?? undefined
+    const id = input.id?.trim() || createId('w', nowMs)
+    const configPath = this.store.paths.watcherConfigFile(id)
+    if (this.watchers.has(id) || (await fileExists(configPath))) {
+      throw new Error(`Watcher "${id}" already exists`)
+    }
 
-      const candidate = stripUndefinedKeys({
-        id,
-        name: input.name ?? tpl.name,
-        templateId: tpl.id,
-        templateVersion: input.templateVersion ?? tpl.version,
-        description: input.description ?? tpl.description,
-        mode: input.mode ?? 'observe',
-        schedule,
-        sources: input.sources ?? tpl.defaultSources ?? 'all-enabled',
-        sinkBindings: input.sinkBindings ? structuredClone(input.sinkBindings) : [],
-        model: input.model ? structuredClone(input.model) : undefined,
-        budget: {
-          maxWallMsPerRun: input.budget?.maxWallMsPerRun ?? M2_DEFAULTS.watcherMaxWallMs,
-          maxDailyTokens: input.budget?.maxDailyTokens ?? DEFAULTS.watcherDailyTokenCap,
-        },
-        outputPolicy: {
-          ...tpl.defaultOutputPolicy,
-          ...(input.outputPolicy ?? {}),
-        },
-        nextRunAt,
-        consecutiveFailures: 0,
-        triggers: input.triggers ?? tpl.defaultTriggers,
-        cooldownMinutes: input.cooldownMinutes ?? tpl.defaultCooldownMinutes,
-        allowEmptyRun: input.allowEmptyRun,
-      })
+    const settingsTz = this.store.getSettings().timezone || 'UTC'
+    const schedule: WatcherInstance['schedule'] = {
+      ...tpl.defaultSchedule,
+      timezone: settingsTz,
+      ...(input.schedule ?? {}),
+    }
+    const nextRunAt = computeNextRunAt(schedule, nowMs) ?? undefined
 
-      const parsed = watcherInstanceSchema.parse(candidate)
-      await fs.mkdir(this.store.paths.watcherRunsDir(id), { recursive: true })
-      await atomicWriteFile(configPath, `${JSON.stringify(parsed, null, 2)}\n`)
-
-      const promptPath = this.store.paths.watcherPromptFile(id)
-      if (!(await fileExists(promptPath))) {
-        await atomicWriteFile(promptPath, input.prompt ?? tpl.defaultPrompt)
-      }
-
-      const habitsPath = this.store.paths.watcherHabitsFile(id)
-      if (!(await fileExists(habitsPath))) {
-        await atomicWriteFile(habitsPath, input.habits ?? `# ${parsed.name} Habits\n`)
-      }
-
-      this.watchers.set(id, parsed)
-      return structuredClone(parsed)
+    const candidate = stripUndefinedKeys({
+      id,
+      name: input.name ?? tpl.name,
+      templateId: tpl.id,
+      templateVersion: input.templateVersion ?? tpl.version,
+      description: input.description ?? tpl.description,
+      mode: input.mode ?? 'observe',
+      schedule,
+      sources: input.sources ?? tpl.defaultSources ?? 'all-enabled',
+      sinkBindings: input.sinkBindings ? structuredClone(input.sinkBindings) : [],
+      model: input.model ? structuredClone(input.model) : undefined,
+      budget: {
+        maxWallMsPerRun: input.budget?.maxWallMsPerRun ?? M2_DEFAULTS.watcherMaxWallMs,
+        maxDailyTokens: input.budget?.maxDailyTokens ?? DEFAULTS.watcherDailyTokenCap,
+      },
+      outputPolicy: {
+        ...tpl.defaultOutputPolicy,
+        ...(input.outputPolicy ?? {}),
+      },
+      nextRunAt,
+      consecutiveFailures: 0,
+      triggers: input.triggers ?? tpl.defaultTriggers,
+      cooldownMinutes: input.cooldownMinutes ?? tpl.defaultCooldownMinutes,
+      allowEmptyRun: input.allowEmptyRun,
     })
+
+    const parsed = watcherInstanceSchema.parse(candidate)
+    await fs.mkdir(this.store.paths.watcherRunsDir(id), { recursive: true })
+    await atomicWriteFile(configPath, `${JSON.stringify(parsed, null, 2)}\n`)
+
+    const promptPath = this.store.paths.watcherPromptFile(id)
+    if (!(await fileExists(promptPath))) {
+      await atomicWriteFile(promptPath, input.prompt ?? tpl.defaultPrompt)
+    }
+
+    const habitsPath = this.store.paths.watcherHabitsFile(id)
+    if (!(await fileExists(habitsPath))) {
+      await atomicWriteFile(habitsPath, input.habits ?? `# ${parsed.name} Habits\n`)
+    }
+
+    this.watchers.set(id, parsed)
+    return structuredClone(parsed)
   }
 
   async update(
     id: string,
     patch: Partial<WatcherInstance> & { prompt?: string },
   ): Promise<WatcherInstance> {
-    return this.enqueueWrite(async () => {
-      const existing = this.watchers.get(id)
-      if (!existing) {
-        throw new Error(`Watcher "${id}" not found`)
-      }
+    return this.enqueueWrite(() => this.updateUnlocked(id, patch))
+  }
 
-      const { prompt, ...restPatch } = patch
-      const mergedRaw: Record<string, unknown> = { ...existing, ...restPatch, id }
+  private async updateUnlocked(
+    id: string,
+    patch: Partial<WatcherInstance> & { prompt?: string },
+  ): Promise<WatcherInstance> {
+    const existing = this.watchers.get(id)
+    if (!existing) {
+      throw new Error(`Watcher "${id}" not found`)
+    }
 
-      if (
-        restPatch.schedule !== undefined &&
-        !sameSchedule(existing.schedule, restPatch.schedule) &&
-        restPatch.nextRunAt === undefined
-      ) {
-        mergedRaw.nextRunAt = computeNextRunAt(restPatch.schedule, this.now()) ?? undefined
-      }
+    const { prompt, ...restPatch } = patch
+    const mergedRaw: Record<string, unknown> = { ...existing, ...restPatch, id }
 
-      const cleaned = stripUndefinedKeys(mergedRaw)
-      const parsed = watcherInstanceSchema.parse(cleaned)
-      const configPath = this.store.paths.watcherConfigFile(id)
+    if (
+      restPatch.schedule !== undefined &&
+      !sameSchedule(existing.schedule, restPatch.schedule) &&
+      restPatch.nextRunAt === undefined
+    ) {
+      mergedRaw.nextRunAt = computeNextRunAt(restPatch.schedule, this.now()) ?? undefined
+    }
 
-      if (prompt !== undefined) {
-        await atomicWriteFile(this.store.paths.watcherPromptFile(id), prompt)
-      }
-      await atomicWriteFile(configPath, `${JSON.stringify(parsed, null, 2)}\n`)
+    const cleaned = stripUndefinedKeys(mergedRaw)
+    const parsed = watcherInstanceSchema.parse(cleaned)
+    const configPath = this.store.paths.watcherConfigFile(id)
 
-      this.watchers.set(id, parsed)
-      return structuredClone(parsed)
-    })
+    if (prompt !== undefined) {
+      await atomicWriteFile(this.store.paths.watcherPromptFile(id), prompt)
+    }
+    await atomicWriteFile(configPath, `${JSON.stringify(parsed, null, 2)}\n`)
+
+    this.watchers.set(id, parsed)
+    return structuredClone(parsed)
   }
 
   async delete(id: string): Promise<boolean> {
@@ -365,49 +374,51 @@ export class WatcherStore {
   }
 
   async syncFromSettings(settings: SettingsState): Promise<void> {
-    const m2 = resolveM2Settings(settings)
-    const tz = settings.timezone || 'UTC'
+    return this.enqueueWrite(async () => {
+      const m2 = resolveM2Settings(settings)
+      const tz = settings.timezone || 'UTC'
 
-    const daily = this.watchers.get(SEEDED_WATCHER_IDS.dailyRecap)
-    if (daily) {
-      const nextExpr = parseDailyRecapCron(m2.dailyRecapTime)
-      const nextSchedule: WatcherInstance['schedule'] = {
-        ...daily.schedule,
-        kind: 'cron',
-        expression: nextExpr,
-        timezone: tz,
+      const daily = this.watchers.get(SEEDED_WATCHER_IDS.dailyRecap)
+      if (daily) {
+        const nextExpr = parseDailyRecapCron(m2.dailyRecapTime)
+        const nextSchedule: WatcherInstance['schedule'] = {
+          ...daily.schedule,
+          kind: 'cron',
+          expression: nextExpr,
+          timezone: tz,
+        }
+        if (!sameSchedule(daily.schedule, nextSchedule)) {
+          await this.updateUnlocked(SEEDED_WATCHER_IDS.dailyRecap, { schedule: nextSchedule })
+        }
       }
-      if (!sameSchedule(daily.schedule, nextSchedule)) {
-        await this.update(SEEDED_WATCHER_IDS.dailyRecap, { schedule: nextSchedule })
-      }
-    }
 
-    const dot = this.watchers.get(SEEDED_WATCHER_IDS.dotCompanion)
-    if (dot) {
-      const nextExpr = `${m2.proactive.intervalMinutes}m`
-      const nextSchedule: WatcherInstance['schedule'] = {
-        ...dot.schedule,
-        kind: 'interval',
-        expression: nextExpr,
-        timezone: tz,
-      }
-      const nextTriggers: NonNullable<WatcherInstance['triggers']> = ['schedule']
-      if (m2.proactive.wakeOnAgentIdle) nextTriggers.push('agent_idle')
-      if (m2.proactive.wakeOnFileBurst) nextTriggers.push('file_burst')
-      const nextCooldown = m2.proactive.cooldownMinutes
+      const dot = this.watchers.get(SEEDED_WATCHER_IDS.dotCompanion)
+      if (dot) {
+        const nextExpr = `${m2.proactive.intervalMinutes}m`
+        const nextSchedule: WatcherInstance['schedule'] = {
+          ...dot.schedule,
+          kind: 'interval',
+          expression: nextExpr,
+          timezone: tz,
+        }
+        const nextTriggers: NonNullable<WatcherInstance['triggers']> = ['schedule']
+        if (m2.proactive.wakeOnAgentIdle) nextTriggers.push('agent_idle')
+        if (m2.proactive.wakeOnFileBurst) nextTriggers.push('file_burst')
+        const nextCooldown = m2.proactive.cooldownMinutes
 
-      const scheduleChanged = !sameSchedule(dot.schedule, nextSchedule)
-      const triggersChanged = !sameStringArray(dot.triggers, nextTriggers)
-      const cooldownChanged = dot.cooldownMinutes !== nextCooldown
+        const scheduleChanged = !sameSchedule(dot.schedule, nextSchedule)
+        const triggersChanged = !sameStringArray(dot.triggers, nextTriggers)
+        const cooldownChanged = dot.cooldownMinutes !== nextCooldown
 
-      if (scheduleChanged || triggersChanged || cooldownChanged) {
-        await this.update(SEEDED_WATCHER_IDS.dotCompanion, {
-          ...(scheduleChanged ? { schedule: nextSchedule } : {}),
-          ...(triggersChanged ? { triggers: nextTriggers } : {}),
-          ...(cooldownChanged ? { cooldownMinutes: nextCooldown } : {}),
-        })
+        if (scheduleChanged || triggersChanged || cooldownChanged) {
+          await this.updateUnlocked(SEEDED_WATCHER_IDS.dotCompanion, {
+            ...(scheduleChanged ? { schedule: nextSchedule } : {}),
+            ...(triggersChanged ? { triggers: nextTriggers } : {}),
+            ...(cooldownChanged ? { cooldownMinutes: nextCooldown } : {}),
+          })
+        }
       }
-    }
+    })
   }
 
   async writeRun(
@@ -415,10 +426,15 @@ export class WatcherStore {
     date: string,
     record: WatcherRunRecord,
   ): Promise<void> {
-    const runsDir = this.store.paths.watcherRunsDir(watcherId)
-    await fs.mkdir(runsDir, { recursive: true })
-    const filePath = this.store.paths.watcherRunFile(watcherId, date, record.runId)
-    await atomicWriteFile(filePath, `${JSON.stringify(record, null, 2)}\n`)
+    return this.enqueueWrite(async () => {
+      if (!this.watchers.has(watcherId)) {
+        return
+      }
+      const runsDir = this.store.paths.watcherRunsDir(watcherId)
+      await fs.mkdir(runsDir, { recursive: true })
+      const filePath = this.store.paths.watcherRunFile(watcherId, date, record.runId)
+      await atomicWriteFile(filePath, `${JSON.stringify(record, null, 2)}\n`)
+    })
   }
 
   async listRuns(watcherId: string, limit = 20): Promise<WatcherRunRecord[]> {
