@@ -204,6 +204,10 @@ export async function runSubagentExecution(opts: {
   trackExternalRef?: (id: string, active: boolean) => void
 }): Promise<ExecutorRunHandle> {
   const { req, provider, engineLabel, startSubagent, activeRuns, trackExternalRef } = opts
+  if (req.signal.aborted) {
+    throw new Error(`${engineLabel} run "${req.runId}" aborted before subagent start`)
+  }
+
   const ac = new AbortController()
   let cancelled = false
   const onAbort = () => {
@@ -228,11 +232,13 @@ export async function runSubagentExecution(opts: {
 
   if (cancelled || req.signal.aborted) {
     req.signal.removeEventListener('abort', onAbort)
+    Promise.resolve(activation.result).catch(() => {})
     await Promise.resolve(activation.dispose()).catch(() => {})
     throw new Error(`${engineLabel} run "${req.runId}" cancelled during subagent start`)
   }
 
   trackExternalRef?.(activation.childId, true)
+  req.onExternalRef?.(activation.childId)
   activeRuns.set(req.runId, {
     cancel: async () => {
       cancelled = true
@@ -330,6 +336,9 @@ export function createCodexExecutor(deps: CodexExecutorDeps): ExecutorAdapter {
       }
 
       const bin = await deps.runner.resolveExecutable(['codex'], deps.getEnginePath())
+      if (req.signal.aborted) {
+        throw new Error(`Run "${req.runId}" aborted before start`)
+      }
       if (bin) {
         return startCliRun(req, bin)
       }
@@ -367,6 +376,10 @@ export function createCodexExecutor(deps: CodexExecutorDeps): ExecutorAdapter {
   }
 
   function startCliRun(req: ExecutorRunRequest, bin: string): ExecutorRunHandle {
+    if (req.signal.aborted) {
+      throw new Error(`Run "${req.runId}" aborted before start`)
+    }
+
     const ac = new AbortController()
     let cancelled = false
     const onAbort = () => {
@@ -409,6 +422,7 @@ export function createCodexExecutor(deps: CodexExecutorDeps): ExecutorAdapter {
               externalRef = parsed.threadId
               handle.externalRef = externalRef
               deps.trackExternalRef(externalRef, true)
+              req.onExternalRef?.(externalRef)
             }
             if (parsed.itemText) {
               agentMessages.push(parsed.itemText)

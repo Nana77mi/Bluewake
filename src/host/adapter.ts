@@ -853,7 +853,9 @@ export class DshRuntimeAdapter {
       this.inFlightExternalRunIds.add(trimmed)
       return
     }
-    const next = (this.externalRunRefCounts.get(trimmed) ?? 1) - 1
+    const cur = this.externalRunRefCounts.get(trimmed)
+    if (cur === undefined) return
+    const next = cur - 1
     if (next <= 0) {
       this.externalRunRefCounts.delete(trimmed)
       this.inFlightExternalRunIds.delete(trimmed)
@@ -1015,6 +1017,10 @@ export class DshRuntimeAdapter {
             }
           },
         })
+        if (this.disposed) {
+          await handle.dispose().catch(() => {})
+          throw new Error('Dafeiyu adapter disposed')
+        }
         this.agentHandles.set(sessionId, handle)
         agent = handle.agent
       }
@@ -1055,6 +1061,10 @@ export class DshRuntimeAdapter {
     }
 
     const parentAgent = await this.ensureLiveStewardAgent(parentSessionId)
+    if (this.disposed) {
+      throw new Error('Dafeiyu adapter disposed')
+    }
+
     this.activeSubagentCounts.set(
       parentSessionId,
       (this.activeSubagentCounts.get(parentSessionId) ?? 0) + 1,
@@ -1064,7 +1074,9 @@ export class DshRuntimeAdapter {
     const releaseParentRef = async (): Promise<void> => {
       if (released) return
       released = true
-      const next = (this.activeSubagentCounts.get(parentSessionId) ?? 1) - 1
+      const cur = this.activeSubagentCounts.get(parentSessionId)
+      if (cur === undefined) return
+      const next = cur - 1
       if (next <= 0) {
         this.activeSubagentCounts.delete(parentSessionId)
         await this.flushDeferredDisposals(parentSessionId)
@@ -1089,6 +1101,13 @@ export class DshRuntimeAdapter {
       throw err
     }
 
+    if (this.disposed) {
+      Promise.resolve(activation.result).catch(() => {})
+      await Promise.resolve(activation.dispose()).catch(() => {})
+      await releaseParentRef()
+      throw new Error('Dafeiyu adapter disposed')
+    }
+
     const wrappedResult = activation.result.then(
       async (value) => {
         await releaseParentRef()
@@ -1104,11 +1123,7 @@ export class DshRuntimeAdapter {
       childId: activation.childId,
       result: wrappedResult,
       dispose: async () => {
-        try {
-          await Promise.resolve(activation.dispose())
-        } finally {
-          await releaseParentRef()
-        }
+        await Promise.resolve(activation.dispose())
       },
     }
   }

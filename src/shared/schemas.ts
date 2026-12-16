@@ -597,6 +597,7 @@ export interface ExecutorRunRequest {
   signal: AbortSignal
   maxSteps?: number
   maxWallMs?: number
+  onExternalRef?: (ref: string) => void
 }
 
 export interface ExecutorRunResult {

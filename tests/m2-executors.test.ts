@@ -1185,5 +1185,637 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
       expect(blockedSysDsh.status).toBe('rejected')
       expect(blockedSysDsh.reason).toBe('budget_tripped')
     })
+
+    it('Fix Round 1 #1: getExcludedExternalRunIds retains mid-run thread_id with zero gap across settleOutcome, settleFailed, handleTimeout, and cancelCardInternal while task_runs.update is suspended', async () => {
+      const testStore = await createTestStore()
+      cleanups.push(testStore.cleanup)
+
+      const adapter = new DshRuntimeAdapter({
+        ctx: new Context(),
+        store: testStore.store,
+        isArchivedStewardSession: () => false,
+        getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+      })
+
+      let runMode: 'succeed' | 'fail' | 'hang' = 'succeed'
+      let nextThreadSeq = 0
+      let emitMidRunGate: ReturnType<typeof createDeferred<void>> | null = null
+
+      const runner = makeFakeRunner({
+        resolveMap: { codex: 'codex' },
+        onRun: async (runOpts) => {
+          if (runOpts.argv[1] === '--version') {
+            return {
+              exitCode: 0,
+              signal: null,
+              stdout: 'codex 1.0.0\n',
+              stderr: '',
+              timedOut: false,
+              aborted: false,
+            }
+          }
+          if (emitMidRunGate) {
+            await emitMidRunGate.promise
+          }
+          nextThreadSeq += 1
+          const tid = `thr_gap_${nextThreadSeq}`
+          runOpts.onStdoutLine?.(JSON.stringify({ type: 'thread.started', thread_id: tid }))
+          if (runMode === 'succeed') {
+            runOpts.onStdoutLine?.(
+              JSON.stringify({
+                type: 'item.completed',
+                item: { type: 'agent_message', text: 'Done ok' },
+              }),
+            )
+            return {
+              exitCode: 0,
+              signal: null,
+              stdout: '',
+              stderr: '',
+              timedOut: false,
+              aborted: false,
+            }
+          }
+          if (runMode === 'fail') {
+            return {
+              exitCode: 1,
+              signal: null,
+              stdout: '',
+              stderr: 'boom',
+              timedOut: false,
+              aborted: false,
+            }
+          }
+          return new Promise<SubprocessRunResult>((resolve) => {
+            runOpts.signal?.addEventListener(
+              'abort',
+              () =>
+                resolve({
+                  exitCode: null,
+                  signal: 'SIGTERM',
+                  stdout: '',
+                  stderr: '',
+                  timedOut: false,
+                  aborted: true,
+                }),
+              { once: true },
+            )
+          })
+        },
+      })
+
+      // Intercept task_runs.update for terminal statuses so we can inspect getExcludedExternalRunIds()
+      // while async persistence is suspended AFTER CodexExecutor.finally has already run.
+      let pendingUpdateGate: ReturnType<typeof createDeferred<void>> | null = null
+      let updateEnteredGate: ReturnType<typeof createDeferred<void>> | null = null
+      const origTable = testStore.store.table.bind(testStore.store)
+      vi.spyOn(testStore.store, 'table').mockImplementation(((name: any) => {
+        const tbl = origTable(name)
+        if (name !== 'task_runs') return tbl
+        const origUpdate = tbl.update.bind(tbl)
+        return {
+          ...tbl,
+          async update(key: string, fn: any) {
+            const preview = fn(tbl.get(key)!)
+            const isTerminal =
+              preview.status === 'succeeded' ||
+              preview.status === 'failed' ||
+              preview.status === 'timed_out' ||
+              preview.status === 'cancelled'
+            if (isTerminal && pendingUpdateGate) {
+              updateEnteredGate?.resolve()
+              await pendingUpdateGate.promise
+            }
+            return origUpdate(key, fn)
+          },
+        }
+      }) as typeof testStore.store.table)
+
+      const registries = createDafeiyuRegistries()
+      registries.executors.register(
+        createCodexExecutor({
+          runner,
+          getEnginePath: () => undefined,
+          hasSubagentProvider: () => false,
+          trackExternalRef: (id, active) => adapter.trackExternalRunId(id, active),
+        }),
+      )
+
+      const manager = new TaskManager({
+        store: testStore.store,
+        registries,
+        sentinel: new Sentinel(),
+        taskMaxWallMs: 80,
+        trackExternalRef: (id, active) => adapter.trackExternalRunId(id, active),
+      })
+
+      // 1. settleOutcome
+      runMode = 'succeed'
+      emitMidRunGate = createDeferred<void>()
+      pendingUpdateGate = createDeferred<void>()
+      updateEnteredGate = createDeferred<void>()
+      const r1 = await manager.dispatchTask({
+        title: 'Gap test succeed',
+        prompt: 'p1',
+        engine: 'codex',
+        cwd: testStore.paths.workspaceDir,
+        permissionTier: 'readonly',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      })
+      emitMidRunGate.resolve()
+      await updateEnteredGate.promise
+      // Task_runs does not have externalRef persisted yet, CodexExecutor finally already ran,
+      // yet TaskManager holds refcount until task_runs.update completes!
+      expect(testStore.store.table('task_runs').get(r1.run!.id)?.externalRef).toBeUndefined()
+      expect(adapter.getExcludedExternalRunIds().has('thr_gap_1')).toBe(true)
+      pendingUpdateGate.resolve()
+      await flushAsync()
+      expect(testStore.store.table('task_runs').get(r1.run!.id)?.externalRef).toBe('thr_gap_1')
+      expect(adapter.inFlightExternalRunIds.has('thr_gap_1')).toBe(false)
+      expect(adapter.getExcludedExternalRunIds().has('thr_gap_1')).toBe(true)
+
+      // 2. settleFailed
+      runMode = 'fail'
+      emitMidRunGate = createDeferred<void>()
+      pendingUpdateGate = createDeferred<void>()
+      updateEnteredGate = createDeferred<void>()
+      const r2 = await manager.dispatchTask({
+        title: 'Gap test fail',
+        prompt: 'p2',
+        engine: 'codex',
+        cwd: testStore.paths.workspaceDir,
+        permissionTier: 'readonly',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      })
+      emitMidRunGate.resolve()
+      await updateEnteredGate.promise
+      expect(testStore.store.table('task_runs').get(r2.run!.id)?.externalRef).toBeUndefined()
+      expect(adapter.getExcludedExternalRunIds().has('thr_gap_2')).toBe(true)
+      pendingUpdateGate.resolve()
+      await flushAsync()
+      expect(testStore.store.table('task_runs').get(r2.run!.id)?.externalRef).toBe('thr_gap_2')
+      expect(adapter.inFlightExternalRunIds.has('thr_gap_2')).toBe(false)
+      expect(adapter.getExcludedExternalRunIds().has('thr_gap_2')).toBe(true)
+
+      // 3. handleTimeout
+      runMode = 'hang'
+      emitMidRunGate = createDeferred<void>()
+      pendingUpdateGate = createDeferred<void>()
+      updateEnteredGate = createDeferred<void>()
+      const r3 = await manager.dispatchTask({
+        title: 'Gap test timeout',
+        prompt: 'p3',
+        engine: 'codex',
+        cwd: testStore.paths.workspaceDir,
+        permissionTier: 'readonly',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      })
+      emitMidRunGate.resolve()
+      await updateEnteredGate.promise
+      expect(testStore.store.table('task_runs').get(r3.run!.id)?.externalRef).toBeUndefined()
+      expect(adapter.getExcludedExternalRunIds().has('thr_gap_3')).toBe(true)
+      pendingUpdateGate.resolve()
+      await flushAsync()
+      expect(testStore.store.table('task_runs').get(r3.run!.id)?.externalRef).toBe('thr_gap_3')
+      expect(adapter.inFlightExternalRunIds.has('thr_gap_3')).toBe(false)
+      expect(adapter.getExcludedExternalRunIds().has('thr_gap_3')).toBe(true)
+
+      // 4. cancelCardInternal
+      runMode = 'hang'
+      emitMidRunGate = createDeferred<void>()
+      pendingUpdateGate = createDeferred<void>()
+      updateEnteredGate = createDeferred<void>()
+      const r4 = await manager.dispatchTask({
+        title: 'Gap test cancel',
+        prompt: 'p4',
+        engine: 'codex',
+        cwd: testStore.paths.workspaceDir,
+        permissionTier: 'readonly',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      })
+      emitMidRunGate.resolve()
+      await flushAsync(2)
+      expect(adapter.getExcludedExternalRunIds().has('thr_gap_4')).toBe(true)
+      const cancelPromise = manager.cancelCard(r4.card.id)
+      await updateEnteredGate.promise
+      expect(testStore.store.table('task_runs').get(r4.run!.id)?.externalRef).toBeUndefined()
+      expect(adapter.getExcludedExternalRunIds().has('thr_gap_4')).toBe(true)
+      pendingUpdateGate.resolve()
+      await cancelPromise
+      expect(testStore.store.table('task_runs').get(r4.run!.id)?.externalRef).toBe('thr_gap_4')
+      expect(adapter.inFlightExternalRunIds.has('thr_gap_4')).toBe(false)
+      expect(adapter.getExcludedExternalRunIds().has('thr_gap_4')).toBe(true)
+      pendingUpdateGate = null
+    })
+
+    it('Fix Round 1 #2: aborting req.signal during startSubagent attaches rejection handling and aborting during resolveExecutable skips launching', async () => {
+      const unhandled: unknown[] = []
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason)
+      }
+      process.on('unhandledRejection', onUnhandled)
+      cleanups.push(async () => {
+        process.off('unhandledRejection', onUnhandled)
+      })
+
+      // A. Abort while startSubagent is awaiting -> attaches .catch to activation.result before dispose
+      const startGate = createDeferred<{
+        childId: string
+        result: Promise<unknown>
+        dispose: () => Promise<void>
+      }>()
+      const childResultGate = createDeferred<unknown>()
+      const disposeSpy = vi.fn(async () => {
+        childResultGate.reject(new Error('disposed child result rejected'))
+      })
+
+      const subExec = createCodexExecutor({
+        runner: makeFakeRunner({ resolveMap: {} }),
+        getEnginePath: () => undefined,
+        hasSubagentProvider: () => true,
+        startSubagent: () => startGate.promise,
+        trackExternalRef: () => {},
+      })
+
+      const acSub = new AbortController()
+      const startPromise = subExec.start(
+        makeExecReq({
+          runId: 'run_abort_mid_sub',
+          origin: 'user',
+          permissionTier: 'workspace-write',
+          accessMode: 'danger-full-access',
+          signal: acSub.signal,
+        }),
+      )
+      await flushAsync(2)
+      acSub.abort(new Error('cancelled while startSubagent pending'))
+      startGate.resolve({
+        childId: 'child_mid_abort',
+        result: childResultGate.promise,
+        dispose: disposeSpy,
+      })
+
+      await expect(startPromise).rejects.toThrow(/cancelled during subagent start/i)
+      await flushAsync(4)
+      expect(disposeSpy).toHaveBeenCalledTimes(1)
+      expect(unhandled).toEqual([])
+
+      // B. Abort while resolveExecutable is awaiting -> never spawns CLI or subagent
+      const resolveGate = createDeferred<string | null>()
+      const runSpy = vi.fn(async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        aborted: false,
+      }))
+      const subagentSpy = vi.fn(async () => ({
+        childId: 'never',
+        result: Promise.resolve('never'),
+        dispose: async () => {},
+      }))
+      const cliAbortExec = createCodexExecutor({
+        runner: {
+          resolveExecutable: () => resolveGate.promise,
+          run: runSpy,
+        } as unknown as SubprocessRunner,
+        getEnginePath: () => undefined,
+        hasSubagentProvider: () => true,
+        startSubagent: subagentSpy,
+        trackExternalRef: () => {},
+      })
+
+      const acCli = new AbortController()
+      const cliStartPromise = cliAbortExec.start(
+        makeExecReq({
+          runId: 'run_abort_resolve',
+          origin: 'user',
+          permissionTier: 'workspace-write',
+          accessMode: 'danger-full-access',
+          signal: acCli.signal,
+        }),
+      )
+      await flushAsync(2)
+      acCli.abort(new Error('aborted during resolveExecutable'))
+      resolveGate.resolve('codex')
+
+      await expect(cliStartPromise).rejects.toThrow(/aborted before start/i)
+      expect(runSpy).not.toHaveBeenCalled()
+      expect(subagentSpy).not.toHaveBeenCalled()
+    })
+
+    it('Fix Round 1 #3: resolving cwd_allowlist (allow_and_add and allow_once) on agy workspace-write chains cleanly to approval without throwing and launches on replay', async () => {
+      const testStore = await createTestStore()
+      cleanups.push(testStore.cleanup)
+      const registries = createDafeiyuRegistries()
+      const sentinel = new Sentinel()
+      const startedReqs: ExecutorRunRequest[] = []
+
+      registries.executors.register({
+        id: 'agy',
+        label: 'AGY',
+        probe: async () => ({ available: true }),
+        start: async (req): Promise<ExecutorRunHandle> => {
+          startedReqs.push(req)
+          return {
+            runId: req.runId,
+            externalRef: `acp_${req.runId}`,
+            result: Promise.resolve({
+              outcome: 'succeeded',
+              text: 'AGY chained launch ok',
+              usage: null,
+              externalRef: `acp_${req.runId}`,
+            }),
+          }
+        },
+        cancel: async () => {},
+      })
+
+      const manager = new TaskManager({
+        store: testStore.store,
+        registries,
+        sentinel,
+      })
+
+      // 1. allow_and_add on cwd_allowlist -> chains to approval -> allow_once launches
+      const outsideCwd1 = path.join(os.tmpdir(), 'dfy-outside-agy-1')
+      const d1 = await manager.dispatchTask({
+        title: 'AGY outside 1',
+        prompt: 'edit outside 1',
+        engine: 'agy',
+        cwd: outsideCwd1,
+        permissionTier: 'workspace-write',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      })
+      expect(d1.status).toBe('awaiting_allowlist')
+      expect(d1.attention?.kind).toBe('cwd_allowlist')
+
+      const chained1 = await manager.resolveAttention(d1.attention!.id, {
+        decision: 'allow_and_add',
+      })
+      expect(chained1.kind).toBe('approval')
+      expect(chained1.status).toBe('open')
+      expect(testStore.store.table('attention_items').get(d1.attention!.id)?.status).toBe('resolved')
+      expect(testStore.store.getSettings().allowlistRoots).toContain(outsideCwd1)
+      expect(startedReqs).toHaveLength(0)
+
+      const approved1 = await manager.resolveAttention(chained1.id, {
+        decision: 'allow_once',
+      })
+      expect(approved1.status).toBe('resolved')
+      await flushAsync()
+      expect(startedReqs).toHaveLength(1)
+      expect(startedReqs[0]!.cwd).toBe(outsideCwd1)
+      expect(manager.getCard(d1.card.id)?.status).toBe('done')
+
+      // 2. allow_once on cwd_allowlist (not persisted in allowlistRoots) -> chains to approval -> allow_once launches without re-prompting cwd
+      const outsideCwd2 = path.join(os.tmpdir(), 'dfy-outside-agy-2')
+      const d2 = await manager.dispatchTask({
+        title: 'AGY outside 2',
+        prompt: 'edit outside 2',
+        engine: 'agy',
+        cwd: outsideCwd2,
+        permissionTier: 'workspace-write',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      })
+      expect(d2.status).toBe('awaiting_allowlist')
+
+      const chained2 = await manager.resolveAttention(d2.attention!.id, {
+        decision: 'allow_once',
+      })
+      expect(chained2.kind).toBe('approval')
+      expect(testStore.store.getSettings().allowlistRoots).not.toContain(outsideCwd2)
+
+      await manager.resolveAttention(chained2.id, { decision: 'allow_once' })
+      await flushAsync()
+      expect(startedReqs).toHaveLength(2)
+      expect(startedReqs[1]!.cwd).toBe(outsideCwd2)
+      expect(manager.getCard(d2.card.id)?.status).toBe('done')
+    })
+
+    it('Fix Round 1 #4: disposeAll() mid-startSubagentActivation disposes returned handle/activation and rejects; dispose()/cancel() does not flush deferred parent dispose until activation.result settles', async () => {
+      const unhandled: unknown[] = []
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason)
+      }
+      process.on('unhandledRejection', onUnhandled)
+      cleanups.push(async () => {
+        process.off('unhandledRejection', onUnhandled)
+      })
+
+      // A. disposeAll() while agents.resume is awaiting
+      {
+        const testStore = await createTestStore()
+        cleanups.push(testStore.cleanup)
+        const ctx = new Context()
+        const resumeGate = createDeferred<DshAgentHandle>()
+        const resumedDisposeSpy = vi.fn(async () => {})
+
+        ctx.provide('agents', {
+          async create() {
+            throw new Error('unexpected')
+          },
+          async resume() {
+            return resumeGate.promise
+          },
+          get() {
+            return undefined
+          },
+        })
+        ctx.provide('subagents', {
+          getProvider: () => ({ name: 'acp' }),
+          async startActivation() {
+            throw new Error('should not startActivation after disposeAll')
+          },
+        })
+
+        const adapter = new DshRuntimeAdapter({
+          ctx,
+          store: testStore.store,
+          isArchivedStewardSession: () => false,
+          getActiveStewardSessionId: () => 'steward_resume_1',
+          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        })
+
+        const actPromise = adapter.startSubagentActivation({
+          provider: 'acp',
+          label: 'dafeiyu:race_resume',
+          cwd: testStore.paths.workspaceDir,
+          prompt: 'hello',
+          signal: new AbortController().signal,
+        })
+        await flushAsync(2)
+        await adapter.disposeAll()
+
+        resumeGate.resolve({
+          agent: {
+            session: { id: 'steward_resume_1' },
+            async inject() {},
+            async followup() {},
+          },
+          dispose: resumedDisposeSpy,
+        })
+
+        await expect(actPromise).rejects.toThrow(/disposed/i)
+        expect(resumedDisposeSpy).toHaveBeenCalledTimes(1)
+        expect(adapter.agentHandles.size).toBe(0)
+      }
+
+      // B. disposeAll() while subagents.startActivation is awaiting
+      {
+        const testStore = await createTestStore()
+        cleanups.push(testStore.cleanup)
+        const ctx = new Context()
+        const liveAgent = {
+          session: { id: 'steward_live_b' },
+          async inject() {},
+          async followup() {},
+        }
+        const startGate = createDeferred<{
+          childId: string
+          result: Promise<unknown>
+          dispose: () => Promise<void>
+        }>()
+        const childResultGate = createDeferred<unknown>()
+        const childDisposeSpy = vi.fn(async () => {
+          childResultGate.reject(new Error('child disposed on adapter shutdown'))
+        })
+
+        ctx.provide('agents', {
+          async create() {
+            return { agent: liveAgent, dispose: async () => {} }
+          },
+          get(sid: string) {
+            return sid === 'steward_live_b' ? liveAgent : undefined
+          },
+        })
+        ctx.provide('subagents', {
+          getProvider: () => ({ name: 'acp' }),
+          startActivation: () => startGate.promise,
+        })
+
+        const adapter = new DshRuntimeAdapter({
+          ctx,
+          store: testStore.store,
+          isArchivedStewardSession: () => false,
+          getActiveStewardSessionId: () => 'steward_live_b',
+          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        })
+
+        const actPromise = adapter.startSubagentActivation({
+          provider: 'acp',
+          label: 'dafeiyu:race_start',
+          cwd: testStore.paths.workspaceDir,
+          prompt: 'hello',
+          signal: new AbortController().signal,
+        })
+        await flushAsync(2)
+        await adapter.disposeAll()
+
+        startGate.resolve({
+          childId: 'child_mid_dispose',
+          result: childResultGate.promise,
+          dispose: childDisposeSpy,
+        })
+
+        await expect(actPromise).rejects.toThrow(/disposed/i)
+        await flushAsync(4)
+        expect(childDisposeSpy).toHaveBeenCalledTimes(1)
+        expect(unhandled).toEqual([])
+      }
+
+      // C. Calling act.dispose() / cancel() does NOT flush deferred parent handle.dispose() until activation.result settles
+      {
+        const testStore = await createTestStore()
+        cleanups.push(testStore.cleanup)
+        const ctx = new Context()
+        const parentDisposeSpy = vi.fn(async () => {})
+        const liveAgents = new Map<string, any>()
+        const childResultGate = createDeferred<unknown>()
+        const childDisposeSpy = vi.fn(async () => {})
+
+        ctx.provide('agents', {
+          async create(opts: any) {
+            const agent = {
+              id: opts.sessionId,
+              session: { id: opts.sessionId },
+              async inject() {},
+              async followup() {},
+            }
+            liveAgents.set(opts.sessionId, agent)
+            return {
+              agent,
+              dispose: parentDisposeSpy,
+            }
+          },
+          get(sid: string) {
+            return liveAgents.get(sid)
+          },
+        })
+        ctx.provide('subagents', {
+          getProvider: () => ({ name: 'acp' }),
+          async startActivation() {
+            return {
+              childId: 'child_cancel_unwind',
+              result: childResultGate.promise,
+              dispose: childDisposeSpy,
+            }
+          },
+        })
+
+        let activeSid: string | undefined
+        const adapter = new DshRuntimeAdapter({
+          ctx,
+          store: testStore.store,
+          isArchivedStewardSession: () => false,
+          getActiveStewardSessionId: () => activeSid,
+          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        })
+        const bridge = adapter.createSegmentHostBridge({
+          onBeforeWake: () => ({
+            hadTurnOrigin: false,
+            wasOpen: false,
+            mutated: true,
+            expectedEpoch: 0,
+          }),
+          onWakeFailed: () => {},
+        })
+
+        const seg1 = await bridge.createStewardSession({
+          cwd: testStore.paths.workspaceDir,
+          title: 'Seg 1',
+          frozenPrompt: 'F1',
+        })
+        activeSid = seg1.sessionId
+
+        const act = await adapter.startSubagentActivation({
+          provider: 'acp',
+          label: 'dafeiyu:cancel_unwind',
+          cwd: testStore.paths.workspaceDir,
+          prompt: 'work',
+          signal: new AbortController().signal,
+        })
+
+        await bridge.archiveSession(seg1.sessionId)
+        expect(parentDisposeSpy).not.toHaveBeenCalled()
+
+        // Calling dispose() starts teardown while activation.result is still unwinding -> parent dispose MUST stay deferred!
+        await act.dispose()
+        expect(childDisposeSpy).toHaveBeenCalledTimes(1)
+        expect(parentDisposeSpy).not.toHaveBeenCalled()
+
+        // Only once activation.result settles does parent handle.dispose() run
+        childResultGate.reject(new Error('cancelled unwind finished'))
+        await expect(act.result).rejects.toThrow(/cancelled unwind finished/)
+        expect(parentDisposeSpy).toHaveBeenCalledTimes(1)
+      }
+    })
   })
 })

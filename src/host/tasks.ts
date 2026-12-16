@@ -118,6 +118,7 @@ interface ActiveRunEntry {
   abortController: AbortController
   handle?: ExecutorRunHandle
   externalRef?: string
+  trackedExternalRefs?: Set<string>
   timer?: ReturnType<typeof globalThis.setTimeout>
   startPersistPromise?: Promise<void>
   settlingPromise?: Promise<void>
@@ -705,6 +706,7 @@ export class TaskManager {
             engine: 'agy',
             permissionTier: req.permissionTier,
             taskCardId: blockedCard.id,
+            ...(opts.bypassCwdAllowlistOnce ? { cwdApprovedOnce: true } : {}),
             dispatchReq: { ...req, taskCardId: blockedCard.id },
           },
           status: 'open',
@@ -918,6 +920,12 @@ export class TaskManager {
         signal: abortController.signal,
         maxSteps: DEFAULTS.taskMaxSteps,
         maxWallMs: this.taskMaxWallMs,
+        onExternalRef: (ref) => {
+          this.retainTrackedExternalRef(entry, ref)
+          if (!entry.externalRef) {
+            entry.externalRef = ref
+          }
+        },
       })
     } catch (err) {
       if (entry.cancelled || entry.timedOut || this.suspended) {
@@ -945,6 +953,10 @@ export class TaskManager {
 
     if (entry.cancelled || entry.timedOut || this.disposed || this.suspended) {
       handle.result.catch(() => {})
+      if (handle.externalRef) {
+        this.retainTrackedExternalRef(entry, handle.externalRef)
+        if (!entry.externalRef) entry.externalRef = handle.externalRef
+      }
       await executor.cancel(run.id).catch(() => {})
       if (this.suspended) {
         this.releaseActiveEntry(entry)
@@ -972,6 +984,7 @@ export class TaskManager {
     entry.handle = handle
     if (handle.externalRef) {
       entry.externalRef = handle.externalRef
+      this.retainTrackedExternalRef(entry, handle.externalRef)
       this.registerWorkerOwnership(entry)
     }
 
@@ -1009,14 +1022,36 @@ export class TaskManager {
     return { card: runningCard, run: runningRun, launched: true }
   }
 
+  private retainTrackedExternalRef(entry: ActiveRunEntry, externalRef: string | undefined): void {
+    const trimmed = externalRef?.trim()
+    if (!trimmed || !this.trackExternalRef) return
+    if (!entry.trackedExternalRefs) {
+      entry.trackedExternalRefs = new Set<string>()
+    }
+    if (entry.trackedExternalRefs.has(trimmed)) return
+    entry.trackedExternalRefs.add(trimmed)
+    this.trackExternalRef(trimmed, true)
+  }
+
+  private releaseTrackedExternalRefs(entry: ActiveRunEntry): void {
+    if (!entry.trackedExternalRefs || !this.trackExternalRef) return
+    for (const ref of entry.trackedExternalRefs) {
+      this.trackExternalRef(ref, false)
+    }
+    entry.trackedExternalRefs.clear()
+  }
+
   private async settleCancelledBeforeHandle(entry: ActiveRunEntry): Promise<void> {
     if (entry.settled || this.suspended || this.disposed) return
     entry.settled = true
     const nowIso = this.nowIso()
+    const externalRef = entry.handle?.externalRef ?? entry.externalRef
+    this.retainTrackedExternalRef(entry, externalRef)
     try {
       await this.store.table('task_runs').update(entry.runId, (cur) => ({
         ...cur,
         status: 'cancelled',
+        ...(externalRef ? { externalRef } : {}),
         endedAt: nowIso,
       }))
     } finally {
@@ -1028,6 +1063,7 @@ export class TaskManager {
   private releaseActiveEntry(entry: ActiveRunEntry): void {
     this.clearRunTimer(entry)
     this.unregisterWorkerOwnership(entry)
+    this.releaseTrackedExternalRefs(entry)
     this.runAccessModes.delete(entry.runId)
     this.runningRuns.delete(entry.runId)
     if (this.activeCardRuns.get(entry.cardId) === entry.runId) {
@@ -1071,11 +1107,7 @@ export class TaskManager {
     const nowMs = this.now()
     const nowIso = this.nowIso(nowMs)
     const externalRef = res.externalRef ?? entry.handle?.externalRef ?? entry.externalRef
-    let trackedExternalRef: string | undefined
-    if (externalRef && this.trackExternalRef) {
-      trackedExternalRef = externalRef
-      this.trackExternalRef(externalRef, true)
-    }
+    this.retainTrackedExternalRef(entry, externalRef)
 
     let settledCard: TaskCard | undefined
     let settledRun: TaskRun | undefined
@@ -1150,9 +1182,6 @@ export class TaskManager {
 
       await this.recordBudgetUsage(entry.origin, res.usage ?? null, true)
     } finally {
-      if (trackedExternalRef) {
-        this.trackExternalRef?.(trackedExternalRef, false)
-      }
       this.releaseActiveEntry(entry)
     }
 
@@ -1189,6 +1218,7 @@ export class TaskManager {
     const nowIso = this.nowIso(nowMs)
     const errorMessage = err instanceof Error ? err.message : String(err)
     const externalRef = entry.handle?.externalRef ?? entry.externalRef
+    this.retainTrackedExternalRef(entry, externalRef)
 
     let failedRun: TaskRun | undefined
     let failedCard: TaskCard | undefined
@@ -1263,6 +1293,7 @@ export class TaskManager {
     const nowIso = this.nowIso(nowMs)
     const errorMessage = `Timed out after ${this.taskMaxWallMs}ms`
     const externalRef = entry.handle?.externalRef ?? entry.externalRef
+    this.retainTrackedExternalRef(entry, externalRef)
 
     let timedOutRun: TaskRun | undefined
     let failedCard: TaskCard | undefined
@@ -1531,6 +1562,7 @@ export class TaskManager {
               await entry.startPersistPromise.catch(() => {})
             }
             const externalRef = entry.handle?.externalRef ?? entry.externalRef
+            this.retainTrackedExternalRef(entry, externalRef)
             let runAfterCancel: TaskRun | undefined
             try {
               runAfterCancel = await this.store.table('task_runs').update(entry.runId, (cur) => ({
@@ -1612,7 +1644,7 @@ export class TaskManager {
     attentionId: string,
     dispatchReq: DispatchTaskRequest,
     opts: { bypassCwdAllowlistOnce: boolean; bypassApprovalOnce: boolean },
-  ): Promise<{ card: TaskCard; run: TaskRun }> {
+  ): Promise<{ card: TaskCard; run?: TaskRun; nextAttention?: AttentionItem }> {
     const targetCard = dispatchReq.taskCardId
       ? this.store.table('task_cards').get(dispatchReq.taskCardId)
       : undefined
@@ -1627,6 +1659,12 @@ export class TaskManager {
     }
 
     const dispatchRes = await this.dispatchTaskInternal(dispatchReq, opts)
+    if (!opts.bypassApprovalOnce && dispatchRes.status === 'awaiting_approval' && dispatchRes.attention) {
+      return {
+        card: dispatchRes.card,
+        nextAttention: dispatchRes.attention,
+      }
+    }
     if ((dispatchRes.status !== 'running' && dispatchRes.status !== 'queued') || !dispatchRes.run) {
       throw new Error(
         dispatchRes.reason ??
@@ -1744,10 +1782,10 @@ export class TaskManager {
           this.emitEvent({
             kind: 'attention.resolved',
             card: dispatchRes.card,
-            run: dispatchRes.run,
+            ...(dispatchRes.run ? { run: dispatchRes.run } : {}),
             attention: updated,
           })
-          return updated
+          return dispatchRes.nextAttention ?? updated
         }
 
         const updated = await this.store.table('attention_items').update(id, (cur) => ({
@@ -1770,7 +1808,7 @@ export class TaskManager {
 
         if (dispatchReq && allowed) {
           const dispatchRes = await this.resumeGatedDispatch(id, dispatchReq, {
-            bypassCwdAllowlistOnce: false,
+            bypassCwdAllowlistOnce: Boolean(item.payload?.cwdApprovedOnce),
             bypassApprovalOnce: true,
           })
           const updated = await this.store.table('attention_items').update(id, (cur) => ({
@@ -1782,7 +1820,7 @@ export class TaskManager {
           this.emitEvent({
             kind: 'attention.resolved',
             card: dispatchRes.card,
-            run: dispatchRes.run,
+            ...(dispatchRes.run ? { run: dispatchRes.run } : {}),
             attention: updated,
           })
           return updated
@@ -2034,6 +2072,7 @@ export class TaskManager {
         entry.settled = true
         this.clearRunTimer(entry)
         this.unregisterWorkerOwnership(entry)
+        this.releaseTrackedExternalRefs(entry)
         entry.abortController.abort(new Error('TaskManager suspended on lease loss'))
         const executor = this.registries.executors.get(entry.engine)
         await executor?.cancel(entry.runId).catch(() => {})
@@ -2096,6 +2135,7 @@ export class TaskManager {
         entry.settled = true
         this.clearRunTimer(entry)
         this.unregisterWorkerOwnership(entry)
+        this.releaseTrackedExternalRefs(entry)
         entry.abortController.abort(new Error('TaskManager disposed'))
         const executor = this.registries.executors.get(entry.engine)
         await executor?.cancel(entry.runId).catch(() => {})
