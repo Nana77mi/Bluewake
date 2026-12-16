@@ -838,6 +838,13 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     miniHost.mount(tasksEntry.component as any, { sessionId: 'sess_dfy_1' })
     await flushAsync()
 
+    const cardTile = miniHost.findAll(
+      (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-task-card'),
+    )[0]!
+    expect(cardTile).toBeDefined()
+    cardTile.props.onClick()
+    await flushAsync()
+
     const dispatchBtn = miniHost.findAll(
       (n) => n.type === 'button' && n.props?.children === 'Dispatch',
     )[0]!
@@ -1662,12 +1669,15 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
       return { tree, hasPassive, hasArchived, hasProgress, opened }
     }
 
-    // Active owned segment -> completely hidden (null), even with positive task counts
-    const active = await renderDock({})
+    // Active owned segment (with conversation turns) -> completely hidden (null), even with positive task counts
+    const base = createBootstrapResponse()
+    const active = await renderDock({
+      activeSegment: { ...base.activeSegment, turnCount: 1 },
+      segments: [{ ...base.activeSegment, turnCount: 1 }],
+    })
     expect(active.tree).toBeNull()
 
     // Archived historical segment -> shows archived banner + Back to active button
-    const base = createBootstrapResponse()
     const seg2 = { ...base.activeSegment, id: 's2', seq: 2, sessionId: 'sess_dfy_2' }
     const archived = await renderDock(
       {

@@ -1,14 +1,24 @@
 import * as React from 'react'
 import { API_PREFIX } from '../shared/constants.js'
 import type {
+  ActivityItem,
   ApiErrorBody,
   AttentionItem,
+  DailyBudget,
+  DailyRecap,
+  ModelRef,
   PermissionTier,
   SettingsState,
+  SinkConnection,
+  SinkEventKind,
+  SourceCursor,
   StewardSegment,
   TaskCard,
   TaskCardStatus,
   TaskRun,
+  TemplateDefinition,
+  WatcherEnvelope,
+  WatcherInstance,
 } from '../shared/schemas.js'
 import type { LeaseStatus } from '../host/lease.js'
 
@@ -35,7 +45,14 @@ export interface OnboardPayload {
   timezone?: string
   allowlistRoots?: string[]
   quietHours?: { start: string; end: string }
+  enabledSources?: Record<string, boolean>
   stewardFallbackEnabled?: boolean
+  enginePaths?: Record<string, string>
+  models?: {
+    primary?: ModelRef
+    handoff?: ModelRef
+    fallbacks?: ModelRef[]
+  }
 }
 
 export interface CreateTaskPayload {
@@ -89,10 +106,180 @@ export interface RunOutputResponse {
   output: string
 }
 
+export interface SourceStatusView {
+  id: string
+  label: string
+  enabled: boolean
+  config: Record<string, unknown>
+  detect: {
+    available: boolean
+    path?: string
+    reason?: string
+    setupHint?: string
+  }
+  cursor: SourceCursor | null
+}
+
+export interface ScanSourcesPayload {
+  sourceIds?: string[]
+  limit?: number
+  since?: string
+}
+
+export interface ScanSourcesResponse {
+  count: number
+  items: ActivityItem[]
+  bySource: Record<
+    string,
+    {
+      collected: number
+      written: number
+      deduplicated: number
+      skippedDisabled?: boolean
+      error?: string
+    }
+  >
+}
+
+export interface EnableProactivePayload {
+  sources?: string[]
+  greet?: boolean
+}
+
+export interface GreetStewardPayload {
+  scan?: boolean
+  force?: boolean
+}
+
+export interface GreetStewardResponse {
+  status: 'sent' | 'skipped_busy' | 'skipped_quiet_hours' | 'no_active_segment'
+}
+
+export interface EnableProactiveResponse {
+  settings: SettingsState
+  watcher: WatcherInstance | null
+  greeting?: GreetStewardResponse
+}
+
+export interface EngineStatusView {
+  id: string
+  label: string
+  available: boolean
+  version?: string
+  reason?: string
+  setupHint?: string
+  path?: string
+}
+
+export type WatcherSummary = WatcherInstance & { prompt: string }
+
+export interface WatcherDetailResponse {
+  watcher: WatcherInstance
+  prompt: string
+  habits: string
+}
+
+export interface CreateWatcherPayload {
+  id?: string
+  name: string
+  templateId?: string
+  description?: string
+  mode?: 'off' | 'observe' | 'auto'
+  schedule?: Partial<WatcherInstance['schedule']>
+  sources?: WatcherInstance['sources']
+  sinkBindings?: Array<{ connectionId: string; events: SinkEventKind[] }>
+  triggers?: Array<'schedule' | 'agent_idle' | 'file_burst'>
+  cooldownMinutes?: number
+  model?: ModelRef
+  budget?: Partial<WatcherInstance['budget']>
+  outputPolicy?: Partial<WatcherInstance['outputPolicy']>
+  prompt?: string
+  habits?: string
+  allowEmptyRun?: boolean
+}
+
+export type PatchWatcherPayload = Partial<Omit<CreateWatcherPayload, 'id' | 'templateId' | 'habits'>>
+
+export interface WatcherMutationResponse {
+  watcher: WatcherInstance
+  pendingUpgradeAttentionId?: string
+}
+
+export interface RunWatcherPayload {
+  force?: boolean
+  date?: string
+  confirmOverwrite?: boolean
+}
+
+export type WatcherRunView = WatcherEnvelope & {
+  trigger?: unknown
+  createdAt?: string
+}
+
+export interface ReadRecapResponse {
+  date: string
+  recap: DailyRecap | null
+  markdown: string
+  canRegenerate: boolean
+}
+
+export interface SaveRecapEditResponse {
+  recap: DailyRecap
+  diffPath: string
+}
+
+export interface RegenerateRecapResponse {
+  envelope: WatcherEnvelope
+  recap: DailyRecap | null
+  markdown: string
+}
+
+export interface ExportRecapResponse {
+  ok: true
+  connectionId: string
+  date: string
+}
+
+export interface SinkDescriptor {
+  id: string
+  label: string
+}
+
+export interface SinkConnectionView extends SinkConnection {
+  credentialConfigured: boolean
+}
+
+export interface CreateSinkConnectionPayload {
+  id?: string
+  sinkId: string
+  label: string
+  config: Record<string, unknown>
+  enabled?: boolean
+  secret?: string
+}
+
+export interface PatchSinkConnectionPayload {
+  label?: string
+  config?: Record<string, unknown>
+  enabled?: boolean
+  secret?: string | null
+}
+
+export interface BudgetStatusResponse {
+  today: DailyBudget
+  caps: {
+    autonomousDailyTokenCap: number
+    watcherDailyTokenCap: number
+    autonomousMissingUsageRunCap: number
+  }
+}
+
 export class DafeiyuApiError extends Error {
   readonly status: number
   readonly code: string
   readonly ownerPid?: number
+  readonly date?: string
+  readonly watcherId?: string
   readonly details?: unknown
 
   constructor(opts: {
@@ -100,6 +287,8 @@ export class DafeiyuApiError extends Error {
     code: string
     message: string
     ownerPid?: number
+    date?: string
+    watcherId?: string
     details?: unknown
   }) {
     super(opts.message)
@@ -107,6 +296,8 @@ export class DafeiyuApiError extends Error {
     this.status = opts.status
     this.code = opts.code
     this.ownerPid = opts.ownerPid
+    this.date = opts.date
+    this.watcherId = opts.watcherId
     this.details = opts.details
   }
 }
@@ -152,10 +343,11 @@ export class DafeiyuApiClient {
   }
 
   private async request<T>(
-    method: 'GET' | 'POST' | 'PATCH',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     routePath: string,
     opts?: { body?: unknown; signal?: AbortSignal },
   ): Promise<T> {
+    const normalizedPath = routePath.startsWith('/') ? routePath : `/${routePath}`
     const headers: Record<string, string> = {}
     const isMutation = method !== 'GET'
     if (isMutation) {
@@ -168,7 +360,7 @@ export class DafeiyuApiClient {
       encodedBody = JSON.stringify(opts.body)
     }
 
-    const res = await this.fetchImpl(`${API_PREFIX}${routePath}`, {
+    const res = await this.fetchImpl(`${API_PREFIX}${normalizedPath}`, {
       method,
       credentials: 'same-origin',
       headers,
@@ -189,17 +381,37 @@ export class DafeiyuApiClient {
     if (!res.ok) {
       const errBody = (parsed && typeof parsed === 'object' ? parsed : {}) as Partial<ApiErrorBody> & {
         code?: string
+        date?: string
+        watcherId?: string
       }
       throw new DafeiyuApiError({
         status: res.status,
         code: errBody.code ?? errBody.error ?? `http_${res.status}`,
         message: errBody.message ?? `Request failed with status ${res.status}`,
         ownerPid: typeof errBody.ownerPid === 'number' ? errBody.ownerPid : undefined,
+        date: typeof errBody.date === 'string' ? errBody.date : undefined,
+        watcherId: typeof errBody.watcherId === 'string' ? errBody.watcherId : undefined,
         details: errBody.details,
       })
     }
 
     return (parsed ?? {}) as T
+  }
+
+  /** Issue an authenticated PUT mutation with `X-Dafeiyu-CSRF: 1`. */
+  put<T = unknown>(routePath: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    return this.request<T>('PUT', routePath, {
+      ...(body !== undefined ? { body } : {}),
+      ...(signal ? { signal } : {}),
+    })
+  }
+
+  /** Issue an authenticated DELETE mutation, omitting `Content-Type` when body is undefined. */
+  delete<T = unknown>(routePath: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    return this.request<T>('DELETE', routePath, {
+      ...(body !== undefined ? { body } : {}),
+      ...(signal ? { signal } : {}),
+    })
   }
 
   getState(signal?: AbortSignal): Promise<BootstrapState> {
@@ -290,8 +502,27 @@ export class DafeiyuApiClient {
     return this.request('POST', `/tasks/${encodeURIComponent(taskId)}/accept`, { signal })
   }
 
-  dismissCandidate(taskId: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
-    return this.request('POST', `/tasks/${encodeURIComponent(taskId)}/dismiss`, { signal })
+  dismissCandidate(
+    taskId: string,
+    reasonOrSignal?: string | { reason?: string } | AbortSignal,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean }> {
+    let resolvedReason: string | undefined
+    let resolvedSignal = signal
+    if (typeof reasonOrSignal === 'string') {
+      resolvedReason = reasonOrSignal.trim() || undefined
+    } else if (reasonOrSignal && typeof (reasonOrSignal as AbortSignal).aborted === 'boolean') {
+      resolvedSignal = reasonOrSignal as AbortSignal
+    } else if (reasonOrSignal && typeof reasonOrSignal === 'object') {
+      const r = (reasonOrSignal as { reason?: unknown }).reason
+      if (typeof r === 'string' && r.trim().length > 0) {
+        resolvedReason = r.trim()
+      }
+    }
+    return this.request('POST', `/tasks/${encodeURIComponent(taskId)}/dismiss`, {
+      ...(resolvedReason !== undefined ? { body: { reason: resolvedReason } } : {}),
+      ...(resolvedSignal ? { signal: resolvedSignal } : {}),
+    })
   }
 
   answerTaskQuestion(
@@ -330,10 +561,180 @@ export class DafeiyuApiClient {
       signal,
     })
   }
+
+  listSources(signal?: AbortSignal): Promise<{ sources: SourceStatusView[] }> {
+    return this.request('GET', '/sources', { signal })
+  }
+
+  scanSources(
+    payload?: ScanSourcesPayload,
+    signal?: AbortSignal,
+  ): Promise<ScanSourcesResponse> {
+    return this.request('POST', '/sources/scan', {
+      ...(payload !== undefined ? { body: payload } : {}),
+      signal,
+    })
+  }
+
+  enableProactive(
+    payload?: EnableProactivePayload,
+    signal?: AbortSignal,
+  ): Promise<EnableProactiveResponse> {
+    return this.request('POST', '/sources/enable-proactive', {
+      ...(payload !== undefined ? { body: payload } : {}),
+      signal,
+    })
+  }
+
+  greetSteward(
+    payload?: GreetStewardPayload,
+    signal?: AbortSignal,
+  ): Promise<GreetStewardResponse> {
+    return this.request('POST', '/steward/greet', {
+      ...(payload !== undefined ? { body: payload } : {}),
+      signal,
+    })
+  }
+
+  listEngines(signal?: AbortSignal): Promise<{ engines: EngineStatusView[] }> {
+    return this.request('GET', '/engines', { signal })
+  }
+
+  listTemplates(signal?: AbortSignal): Promise<{ templates: TemplateDefinition[] }> {
+    return this.request('GET', '/templates', { signal })
+  }
+
+  listWatchers(signal?: AbortSignal): Promise<{ watchers: WatcherSummary[] }> {
+    return this.request('GET', '/watchers', { signal })
+  }
+
+  getWatcher(watcherId: string, signal?: AbortSignal): Promise<WatcherDetailResponse> {
+    return this.request('GET', `/watchers/${encodeURIComponent(watcherId)}`, { signal })
+  }
+
+  createWatcher(
+    payload: CreateWatcherPayload,
+    signal?: AbortSignal,
+  ): Promise<WatcherMutationResponse> {
+    return this.request('POST', '/watchers', { body: payload, signal })
+  }
+
+  updateWatcher(
+    watcherId: string,
+    patch: PatchWatcherPayload,
+    signal?: AbortSignal,
+  ): Promise<WatcherMutationResponse> {
+    return this.request('PATCH', `/watchers/${encodeURIComponent(watcherId)}`, {
+      body: patch,
+      signal,
+    })
+  }
+
+  deleteWatcher(watcherId: string, signal?: AbortSignal): Promise<{ ok: true }> {
+    return this.delete(`/watchers/${encodeURIComponent(watcherId)}`, undefined, signal)
+  }
+
+  runWatcher(
+    watcherId: string,
+    payload?: RunWatcherPayload,
+    signal?: AbortSignal,
+  ): Promise<{ envelope: WatcherEnvelope }> {
+    return this.request('POST', `/watchers/${encodeURIComponent(watcherId)}/run`, {
+      ...(payload !== undefined ? { body: payload } : {}),
+      signal,
+    })
+  }
+
+  listWatcherRuns(
+    watcherId: string,
+    limit?: number,
+    signal?: AbortSignal,
+  ): Promise<{ runs: WatcherRunView[] }> {
+    const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : ''
+    return this.request('GET', `/watchers/${encodeURIComponent(watcherId)}/runs${qs}`, { signal })
+  }
+
+  listRecaps(signal?: AbortSignal): Promise<{ recaps: DailyRecap[] }> {
+    return this.request('GET', '/recaps', { signal })
+  }
+
+  readRecap(date: string, signal?: AbortSignal): Promise<ReadRecapResponse> {
+    return this.request('GET', `/recaps/${encodeURIComponent(date)}`, { signal })
+  }
+
+  saveRecapEdit(
+    date: string,
+    markdown: string,
+    signal?: AbortSignal,
+  ): Promise<SaveRecapEditResponse> {
+    return this.put(`/recaps/${encodeURIComponent(date)}`, { markdown }, signal)
+  }
+
+  regenerateRecap(
+    date: string,
+    payload?: { confirmOverwrite?: boolean },
+    signal?: AbortSignal,
+  ): Promise<RegenerateRecapResponse> {
+    return this.request('POST', `/recaps/${encodeURIComponent(date)}/regenerate`, {
+      ...(payload !== undefined ? { body: payload } : {}),
+      signal,
+    })
+  }
+
+  exportRecap(
+    date: string,
+    connectionOrOpts?: string | { connectionId?: string },
+    signal?: AbortSignal,
+  ): Promise<ExportRecapResponse> {
+    const body =
+      typeof connectionOrOpts === 'string'
+        ? { connectionId: connectionOrOpts }
+        : connectionOrOpts
+    return this.request('POST', `/recaps/${encodeURIComponent(date)}/export`, {
+      ...(body !== undefined ? { body } : {}),
+      signal,
+    })
+  }
+
+  listSinks(signal?: AbortSignal): Promise<{ sinks: SinkDescriptor[] }> {
+    return this.request('GET', '/sinks', { signal })
+  }
+
+  listSinkConnections(signal?: AbortSignal): Promise<{ connections: SinkConnectionView[] }> {
+    return this.request('GET', '/sinks/connections', { signal })
+  }
+
+  createSinkConnection(
+    payload: CreateSinkConnectionPayload,
+    signal?: AbortSignal,
+  ): Promise<{ connection: SinkConnectionView }> {
+    return this.request('POST', '/sinks/connections', { body: payload, signal })
+  }
+
+  updateSinkConnection(
+    connectionId: string,
+    patch: PatchSinkConnectionPayload,
+    signal?: AbortSignal,
+  ): Promise<{ connection: SinkConnectionView }> {
+    return this.request('PATCH', `/sinks/connections/${encodeURIComponent(connectionId)}`, {
+      body: patch,
+      signal,
+    })
+  }
+
+  deleteSinkConnection(connectionId: string, signal?: AbortSignal): Promise<{ ok: true }> {
+    return this.delete(`/sinks/connections/${encodeURIComponent(connectionId)}`, undefined, signal)
+  }
+
+  getBudget(signal?: AbortSignal): Promise<BudgetStatusResponse> {
+    return this.request('GET', '/budget', { signal })
+  }
 }
 
 export const FALLBACK_EN: Record<string, string> = {
   'meta.title': 'Dafeiyu',
+  'meta.description':
+    'Continuous personal steward, cross-engine task cards, and privacy-first always-on watchers for DSH.',
   panel: 'Dafeiyu',
   'sidebar.label': 'Dafeiyu',
   'sidebar.attentionBadge': '{count} items need attention',
@@ -348,7 +749,13 @@ export const FALLBACK_EN: Record<string, string> = {
   'onboarding.quietStartLabel': 'Quiet start',
   'onboarding.quietEndLabel': 'Quiet end',
   'onboarding.timezoneLabel': 'Timezone',
-  'onboarding.step3Title': '3. Ready to begin',
+  'onboarding.sourcesTitle': '3. Optional history sources',
+  'onboarding.sourcesHint':
+    'All sources stay off by default. Checked sources are read-only, stay local, and redact secrets before indexing.',
+  'onboarding.sourceDsh': 'DSH local sessions',
+  'onboarding.sourceAgy': 'AGY local history',
+  'onboarding.sourceCodex': 'Codex local history',
+  'onboarding.step3Title': '4. Ready to begin',
   'onboarding.step3Body':
     'Dafeiyu manages long-running tasks in isolated sessions and rotates context automatically so your main conversation stays sharp.',
   'onboarding.startButton': 'Start continuous steward',
@@ -373,7 +780,15 @@ export const FALLBACK_EN: Record<string, string> = {
   'segmentBar.passiveBanner': 'Passive mode (owner PID {pid})',
   'segmentBar.segmentSelectLabel': 'Steward segment',
   'segmentBar.archivedOptionSuffix': ' (archived)',
+  'segmentBar.proactiveCtaPrompt':
+    'Enable proactive check-ins across your local DSH / AGY / Codex history?',
+  'segmentBar.proactiveCtaButton': 'Enable DSH / AGY / Codex proactive check-ins',
+  'segmentBar.proactiveCtaEnabling': 'Enabling...',
+  'segmentBar.proactiveCtaDismiss': 'Not now',
   'tabs.taskCards': 'Task cards',
+  'tabs.watchers': 'Watchers',
+  'tabs.recaps': 'Recaps',
+  'tabs.recapAndHabits': 'Recap and habits',
   'tasks.title': 'Task cards',
   'tasks.newCard': 'New card',
   'tasks.createSubmit': 'Create card',
@@ -387,12 +802,21 @@ export const FALLBACK_EN: Record<string, string> = {
   'tasks.cardCwdLabel': 'Workspace directory',
   'tasks.cardCwdPlaceholder': 'Optional absolute directory path',
   'tasks.empty': 'No task cards match the current filter.',
+  'tasks.countSummary': '{count} items',
   'tasks.filters.all': 'All',
   'tasks.filters.candidate': 'Candidates',
   'tasks.filters.active': 'Active',
+  'tasks.filters.attention': 'Needs attention',
   'tasks.filters.waitingHuman': 'Needs attention',
   'tasks.filters.waitingWatch': 'Waiting',
   'tasks.filters.completed': 'Completed',
+  'tasks.filters.sourceAll': 'All',
+  'tasks.filters.sourceDsh': 'DSH',
+  'tasks.filters.sourceAgy': 'AGY',
+  'tasks.filters.sourceCodex': 'Codex',
+  'tasks.filters.sourceManual': 'Manual',
+  'tasks.filters.sourceGroup': 'Source',
+  'tasks.filters.priorityGroup': 'Priority',
   'tasks.status.candidate': 'Candidate',
   'tasks.status.todo': 'To do',
   'tasks.status.running': 'Running',
@@ -406,6 +830,11 @@ export const FALLBACK_EN: Record<string, string> = {
   'tasks.priority.low': 'Low',
   'tasks.priority.normal': 'Normal',
   'tasks.priority.high': 'High',
+  'tasks.origin.steward_split': 'Steward split',
+  'tasks.origin.history_extracted': 'History',
+  'tasks.origin.watcher': 'Watcher',
+  'tasks.origin.manual': 'Manual',
+  'tasks.engine.manual': 'Manual',
   'tasks.actions.dispatch': 'Dispatch',
   'tasks.actions.retry': 'Retry',
   'tasks.actions.cancel': 'Cancel',
@@ -413,16 +842,113 @@ export const FALLBACK_EN: Record<string, string> = {
   'tasks.actions.reply': 'Reply',
   'tasks.actions.acceptCandidate': 'Accept',
   'tasks.actions.dismissCandidate': 'Ignore',
+  'tasks.actions.dismissWithReason': 'Ignore & stop suggesting',
   'tasks.actions.viewOutput': 'View output',
   'tasks.actions.openSession': 'Open session',
+  'tasks.actions.scanNow': 'Scan now',
+  'tasks.actions.scanning': 'Scanning...',
+  'tasks.actions.inspectNow': 'Inspect now',
+  'tasks.actions.inspecting': 'Inspecting...',
+  'tasks.actions.enableProactive': 'Enable DSH / AGY / Codex proactive check-ins',
+  'tasks.actions.scheduleFollowUp': 'Set follow-up',
   'tasks.externalSandboxBadge': 'External sandbox',
+  'tasks.externalSandboxNotice':
+    'Runs in an isolated {engine} external sandbox under workspace allowlist and timeout limits.',
   'tasks.outputModalTitle': 'Task run output',
+  'tasks.detailModalTitle': 'Task details',
   'tasks.closeModal': 'Close',
   'tasks.replyPlaceholder': 'Enter your answer...',
   'tasks.outputEmpty': 'No run output recorded yet.',
   'tasks.runsSummary': 'Run {runId} · {engine} · {status}',
   'tasks.pendingQuestionPrefix': 'Question: ',
   'tasks.sendReply': 'Send reply',
+  'tasks.scanSummary': 'Scanned: {written} new, {deduped} deduplicated',
+  'tasks.inspectDone': 'Inspection finished ({status})',
+  'tasks.inspectNoop': 'Inspection finished: nothing new',
+  'tasks.inspectAlreadyRunning': 'Companion watcher is already running.',
+  'tasks.proactiveCtaNote':
+    'No history sources are active yet. Enable read-only scanning for proactive candidate cards.',
+  'tasks.originLabel': 'Origin',
+  'tasks.dismissReasonLabel': 'Ignore reason (optional)',
+  'tasks.dismissReasonPlaceholder': 'Optional note for why this suggestion is not needed',
+  'tasks.dispatchEngineLabel': 'Execution engine',
+  'tasks.dispatchTierLabel': 'Permission tier',
+  'tasks.dispatchTierReadonly': 'Read-only',
+  'tasks.dispatchTierWrite': 'Workspace write',
+  'tasks.dispatchPromptLabel': 'Prompt',
+  'tasks.dispatchPromptPlaceholder': 'Optional override instructions for this run',
+  'tasks.followUpLabel': 'Follow-up time',
+  'tasks.followUpSave': 'Save follow-up',
+  'tasks.latestRunOutput': 'Latest run output',
+  'tasks.noDescription': 'No description provided.',
+  'watchers.title': 'Watchers',
+  'watchers.subtitle': 'Always-on proactive companions and scheduled digests.',
+  'watchers.newWatcher': 'New watcher',
+  'watchers.createTitle': 'Create watcher',
+  'watchers.empty': 'No watchers configured yet.',
+  'watchers.countSummary': '{count} watchers',
+  'watchers.mode.off': 'Off',
+  'watchers.mode.observe': 'Observe',
+  'watchers.mode.auto': 'Auto',
+  'watchers.status.noop': 'Noop',
+  'watchers.status.ok': 'OK',
+  'watchers.status.observed': 'Observed',
+  'watchers.status.error': 'Error',
+  'watchers.status.budget_tripped': 'Budget tripped',
+  'watchers.actions.runNow': 'Run now',
+  'watchers.actions.running': 'Running...',
+  'watchers.actions.save': 'Save watcher',
+  'watchers.actions.delete': 'Delete',
+  'watchers.actions.deleteConfirm': 'Confirm delete',
+  'watchers.actions.create': 'Create watcher',
+  'watchers.fields.name': 'Name',
+  'watchers.fields.template': 'Template',
+  'watchers.fields.description': 'Description',
+  'watchers.fields.mode': 'Mode',
+  'watchers.fields.schedule': 'Schedule',
+  'watchers.fields.triggers': 'Event triggers',
+  'watchers.fields.cooldownMinutes': 'Cooldown (minutes)',
+  'watchers.fields.sources': 'Sources',
+  'watchers.fields.allEnabledSources': 'All enabled sources',
+  'watchers.fields.prompt': 'Prompt',
+  'watchers.fields.habits': 'Habits & rules',
+  'watchers.fields.notifyOn': 'Notify policy',
+  'watchers.fields.createCards': 'Create candidate cards',
+  'watchers.fields.writeRecap': 'Write daily recap',
+  'watchers.fields.sinks': 'Sink bindings',
+  'watchers.fields.lastRun': 'Last run',
+  'watchers.fields.nextRun': 'Next run',
+  'watchers.fields.consecutiveFailures': 'Failures',
+  'watchers.triggers.schedule': 'Schedule',
+  'watchers.triggers.agent_idle': 'Agent idle',
+  'watchers.triggers.file_burst': 'File burst',
+  'watchers.runsTitle': 'Run history',
+  'watchers.runsEmpty': 'No watcher runs recorded yet.',
+  'watchers.upgradePending': 'Auto mode requires approval in the session panel before taking effect.',
+  'watchers.alreadyRunning': 'This watcher is already running.',
+  'watchers.neverRun': 'Never run',
+  'recaps.title': 'Daily recaps',
+  'recaps.subtitle': 'Review, edit, regenerate, and export daily activity summaries.',
+  'recaps.empty': 'No daily recaps available yet.',
+  'recaps.loading': 'Loading recap...',
+  'recaps.emptyMarkdown': 'No recap markdown has been written for this date yet.',
+  'recaps.badgeUserEdited': 'User edited',
+  'recaps.actions.edit': 'Edit',
+  'recaps.actions.preview': 'Preview',
+  'recaps.actions.saveEdit': 'Save edit',
+  'recaps.actions.saving': 'Saving...',
+  'recaps.actions.regenerate': 'Regenerate',
+  'recaps.actions.regenerating': 'Regenerating...',
+  'recaps.actions.confirmOverwrite': 'Overwrite my edits and regenerate',
+  'recaps.actions.export': 'Export markdown',
+  'recaps.actions.exporting': 'Exporting...',
+  'recaps.savedNotice': 'Recap saved (diff recorded at {diffPath}).',
+  'recaps.exportedNotice': 'Exported recap for {date}.',
+  'recaps.conflictUserEdited': 'This recap was edited manually. Confirm overwrite to regenerate.',
+  'recaps.conflictExpired':
+    'Source activity logs for this date have expired and cannot be regenerated.',
+  'recaps.sourcesUsed': 'Sources: {sources}',
+  'recaps.selectDate': 'Select date',
   'panelSection.title': 'Dafeiyu attention',
   'panelSection.activeTasks': 'Active tasks',
   'panelSection.pendingItems': 'Pending decisions',
@@ -432,6 +958,8 @@ export const FALLBACK_EN: Record<string, string> = {
   'panelSection.answerPlaceholder': 'Reply to continue...',
   'panelSection.sendReply': 'Send reply',
   'panelSection.dismiss': 'Dismiss',
+  'panelSection.approveUpgrade': 'Approve auto mode',
+  'panelSection.denyUpgrade': 'Keep observe',
   'settings.title': 'Dafeiyu',
   'settings.subtitle': 'Continuous steward, security boundaries, and lifecycle settings.',
   'settings.allowlistTitle': 'Allowed workspace roots',
@@ -452,6 +980,7 @@ export const FALLBACK_EN: Record<string, string> = {
   'settings.activityDays': 'Activity pool',
   'settings.taskSessionDays': 'Completed task sessions',
   'settings.segmentDays': 'Archived segments',
+  'settings.rejectCooldownDays': 'Habit rejection cooldown (days)',
   'settings.leaseTitle': 'Owner lease and diagnostics',
   'settings.leaseOwner': 'Active owner (PID {pid}, {hostKind})',
   'settings.leasePassive': 'Passive mode — owner is PID {pid}',
@@ -459,12 +988,62 @@ export const FALLBACK_EN: Record<string, string> = {
   'settings.takeOver': 'Take over',
   'settings.save': 'Save settings',
   'settings.saved': 'Settings saved',
-  'settings.m2NoteTitle': 'Coming in M2',
+  'settings.m2NoteTitle': 'Proactive sources and engines',
   'settings.m2NoteBody':
-    'History source connectors (DSH, AGY, Codex, GitHub, folders) and external Codex or AGY engine setup will appear here in M2.',
+    'History source connectors (DSH, AGY, Codex, GitHub, folders), external Codex or AGY engines, sinks, and daily token budgets are configured below.',
   'settings.languageLabel': 'Language',
   'settings.fallbackSwitchLabel': 'Allow fallback to steward model',
   'settings.passiveWarning': 'Settings are read-only while another DSH process holds the lease.',
+  'settings.sourcesTitle': 'History sources',
+  'settings.sourcesHint': 'Sources are read-only and local-first unless configured.',
+  'settings.sourceAvailable': 'Available',
+  'settings.sourceUnavailable': 'Unavailable',
+  'settings.sourceConfigLabel': 'Source config (JSON)',
+  'settings.sourcePathLabel': 'Path / directory',
+  'settings.enginesTitle': 'Execution engines',
+  'settings.engineAvailable': 'Available',
+  'settings.engineUnavailable': 'Unavailable',
+  'settings.enginePathPlaceholder': 'Optional custom executable path',
+  'settings.proactiveTitle': 'Proactive check-ins and triggers',
+  'settings.proactiveEnabled': 'Enable proactive check-ins',
+  'settings.proactiveInterval': 'Inspection interval (minutes)',
+  'settings.proactiveIdleDebounce': 'Agent idle debounce (seconds)',
+  'settings.proactiveBurstThreshold': 'File burst threshold',
+  'settings.proactiveBurstWindow': 'File burst window (seconds)',
+  'settings.proactiveBurstDebounce': 'File burst debounce (seconds)',
+  'settings.proactiveCooldown': 'Proactive cooldown (minutes)',
+  'settings.proactiveGreetOnFirstEnable': 'Greet on first enable',
+  'settings.proactiveWakeOnIdle': 'Wake on agent idle',
+  'settings.proactiveWakeOnBurst': 'Wake on file burst',
+  'settings.proactiveWatchedRoots': 'Watched roots (one per line)',
+  'settings.proactiveIgnorePatterns': 'Ignore patterns (one per line)',
+  'settings.dailyRecapTime': 'Daily recap time (HH:MM)',
+  'settings.redactionTitle': 'Privacy redaction patterns',
+  'settings.redactionPlaceholder': 'One regex pattern per line',
+  'settings.sinksTitle': 'Output sinks and connections',
+  'settings.sinksEmpty': 'No sink connections configured yet.',
+  'settings.sinkNewTitle': 'Add sink connection',
+  'settings.sinkTypeLabel': 'Sink type',
+  'settings.sinkLabelField': 'Label',
+  'settings.sinkWebhookUrl': 'Webhook URL',
+  'settings.sinkExportDir': 'Export directory',
+  'settings.sinkSecretField': 'Signing secret (optional)',
+  'settings.sinkSecretConfigured': 'Secret configured',
+  'settings.sinkSecretClear': 'Clear secret',
+  'settings.sinkAddButton': 'Add connection',
+  'settings.sinkDeleteButton': 'Delete',
+  'settings.sinkCredentialsUnavailable':
+    'System credential vault is unavailable; cannot save secret.',
+  'settings.budgetTitle': 'Daily token budget',
+  'settings.budgetAutonomous': 'Autonomous tasks',
+  'settings.budgetInteractive': 'Steward conversation',
+  'settings.budgetWatcher': 'Watcher: {id}',
+  'settings.budgetMissingRuns': 'Runs without usage telemetry',
+  'settings.budgetTripped': 'Budget cap tripped today — autonomous execution paused.',
+  'settings.autonomousDailyTokenCap': 'Autonomous daily token cap',
+  'settings.watcherDailyTokenCap': 'Watcher daily token cap',
+  'settings.autonomousMissingUsageRunCap': 'Missing-usage run cap',
+  'settings.globalRoutesTitle': 'Global event routing',
   'common.save': 'Save',
   'common.cancel': 'Cancel',
   'common.close': 'Close',
@@ -474,6 +1053,7 @@ export const FALLBACK_EN: Record<string, string> = {
 
 export const FALLBACK_ZH: Record<string, string> = {
   'meta.title': '大肥鱼',
+  'meta.description': 'DSH 原生连续个人总管、跨引擎任务卡片与隐私优先的全天候分身插件。',
   panel: '大肥鱼',
   'sidebar.label': '大肥鱼',
   'sidebar.attentionBadge': '{count} 项待处理',
@@ -488,7 +1068,12 @@ export const FALLBACK_ZH: Record<string, string> = {
   'onboarding.quietStartLabel': '免打扰开始',
   'onboarding.quietEndLabel': '免打扰结束',
   'onboarding.timezoneLabel': '时区',
-  'onboarding.step3Title': '3. 准备就绪',
+  'onboarding.sourcesTitle': '3. 可选的历史上下文来源',
+  'onboarding.sourcesHint': '所有来源默认关闭。勾选后仅以只读方式在本地扫描，并在入池前自动脱敏。',
+  'onboarding.sourceDsh': 'DSH 本地会话',
+  'onboarding.sourceAgy': 'AGY 本地历史',
+  'onboarding.sourceCodex': 'Codex 本地历史',
+  'onboarding.step3Title': '4. 准备就绪',
   'onboarding.step3Body':
     '大肥鱼会在隔离会话中调度长耗时任务，并自动压缩和轮换上下文分段，让主对话始终保持清晰。',
   'onboarding.startButton': '开启连续总管',
@@ -513,7 +1098,14 @@ export const FALLBACK_ZH: Record<string, string> = {
   'segmentBar.passiveBanner': '从属只读模式（主进程 PID {pid}）',
   'segmentBar.segmentSelectLabel': '总管分段',
   'segmentBar.archivedOptionSuffix': '（已归档）',
+  'segmentBar.proactiveCtaPrompt': '要让大肥鱼帮你留意 DSH / AGY / Codex 的近期进展吗？',
+  'segmentBar.proactiveCtaButton': '开启 DSH / AGY / Codex 主动巡检',
+  'segmentBar.proactiveCtaEnabling': '正在开启...',
+  'segmentBar.proactiveCtaDismiss': '暂不',
   'tabs.taskCards': '任务卡片',
+  'tabs.watchers': '全天候分身',
+  'tabs.recaps': '复盘',
+  'tabs.recapAndHabits': '复盘与习惯',
   'tasks.title': '任务卡片',
   'tasks.newCard': '新建卡片',
   'tasks.createSubmit': '创建卡片',
@@ -527,12 +1119,21 @@ export const FALLBACK_ZH: Record<string, string> = {
   'tasks.cardCwdLabel': '工作目录',
   'tasks.cardCwdPlaceholder': '可选的绝对工作目录路径',
   'tasks.empty': '当前筛选条件下暂无任务卡片。',
+  'tasks.countSummary': '共 {count} 条',
   'tasks.filters.all': '全部',
-  'tasks.filters.candidate': '待确认候选',
+  'tasks.filters.candidate': '候选',
   'tasks.filters.active': '进行中',
+  'tasks.filters.attention': '待拍板',
   'tasks.filters.waitingHuman': '待拍板',
   'tasks.filters.waitingWatch': '等待中',
   'tasks.filters.completed': '已完成',
+  'tasks.filters.sourceAll': '全部',
+  'tasks.filters.sourceDsh': 'DSH',
+  'tasks.filters.sourceAgy': 'AGY',
+  'tasks.filters.sourceCodex': 'Codex',
+  'tasks.filters.sourceManual': '手动',
+  'tasks.filters.sourceGroup': '来源',
+  'tasks.filters.priorityGroup': '优先级',
   'tasks.status.candidate': '候选',
   'tasks.status.todo': '待办',
   'tasks.status.running': '执行中',
@@ -546,6 +1147,11 @@ export const FALLBACK_ZH: Record<string, string> = {
   'tasks.priority.low': '低',
   'tasks.priority.normal': '普通',
   'tasks.priority.high': '高',
+  'tasks.origin.steward_split': '总管拆解',
+  'tasks.origin.history_extracted': '历史提取',
+  'tasks.origin.watcher': '分身发现',
+  'tasks.origin.manual': '手动创建',
+  'tasks.engine.manual': '手动',
   'tasks.actions.dispatch': '派发',
   'tasks.actions.retry': '重试',
   'tasks.actions.cancel': '取消',
@@ -553,16 +1159,110 @@ export const FALLBACK_ZH: Record<string, string> = {
   'tasks.actions.reply': '回复',
   'tasks.actions.acceptCandidate': '采纳',
   'tasks.actions.dismissCandidate': '忽略',
+  'tasks.actions.dismissWithReason': '忽略且不再提示',
   'tasks.actions.viewOutput': '查看输出',
   'tasks.actions.openSession': '跳转原会话',
+  'tasks.actions.scanNow': '立即扫描',
+  'tasks.actions.scanning': '扫描中...',
+  'tasks.actions.inspectNow': '立即巡检',
+  'tasks.actions.inspecting': '巡检中...',
+  'tasks.actions.enableProactive': '开启 DSH / AGY / Codex 主动巡检',
+  'tasks.actions.scheduleFollowUp': '设跟进时间',
   'tasks.externalSandboxBadge': '外部沙箱',
+  'tasks.externalSandboxNotice': '将在隔离的 {engine} 外部沙箱中执行，受工作区白名单与超时限制保护。',
   'tasks.outputModalTitle': '任务执行输出',
+  'tasks.detailModalTitle': '任务详情',
   'tasks.closeModal': '关闭',
   'tasks.replyPlaceholder': '输入你的回复...',
   'tasks.outputEmpty': '暂无任务执行输出。',
   'tasks.runsSummary': '运行 {runId} · {engine} · {status}',
   'tasks.pendingQuestionPrefix': '待回复问题：',
   'tasks.sendReply': '发送回复',
+  'tasks.scanSummary': '已扫描：新增 {written} 条，去重 {deduped} 条',
+  'tasks.inspectDone': '巡检完成（{status}）',
+  'tasks.inspectNoop': '巡检完成：暂无新动态',
+  'tasks.inspectAlreadyRunning': '分身正在巡检中，请稍候。',
+  'tasks.proactiveCtaNote': '尚未开启历史来源采集。开启后可自动从本地会话中沉淀候选任务。',
+  'tasks.originLabel': '来源',
+  'tasks.dismissReasonLabel': '忽略原因（可选）',
+  'tasks.dismissReasonPlaceholder': '可选备注，帮助以后减少同类打扰',
+  'tasks.dispatchEngineLabel': '派发引擎',
+  'tasks.dispatchTierLabel': '权限级别',
+  'tasks.dispatchTierReadonly': '只读',
+  'tasks.dispatchTierWrite': '工作区读写',
+  'tasks.dispatchPromptLabel': '执行指令',
+  'tasks.dispatchPromptPlaceholder': '可选：覆盖本次运行的指令',
+  'tasks.followUpLabel': '跟进时间',
+  'tasks.followUpSave': '保存跟进',
+  'tasks.latestRunOutput': '最近一次运行输出',
+  'tasks.noDescription': '暂无详细说明。',
+  'watchers.title': '全天候分身',
+  'watchers.subtitle': '持续关注动态并定时汇总的全天候分身。',
+  'watchers.newWatcher': '新建分身',
+  'watchers.createTitle': '创建分身',
+  'watchers.empty': '暂无分身配置。',
+  'watchers.countSummary': '共 {count} 个分身',
+  'watchers.mode.off': '关闭',
+  'watchers.mode.observe': '仅观察',
+  'watchers.mode.auto': '自动',
+  'watchers.status.noop': '无新动态',
+  'watchers.status.ok': '正常',
+  'watchers.status.observed': '已记录观察',
+  'watchers.status.error': '错误',
+  'watchers.status.budget_tripped': '预算熔断',
+  'watchers.actions.runNow': '立即运行',
+  'watchers.actions.running': '运行中...',
+  'watchers.actions.save': '保存分身',
+  'watchers.actions.delete': '删除',
+  'watchers.actions.deleteConfirm': '确认删除',
+  'watchers.actions.create': '创建分身',
+  'watchers.fields.name': '名称',
+  'watchers.fields.template': '模板',
+  'watchers.fields.description': '描述',
+  'watchers.fields.mode': '运行模式',
+  'watchers.fields.schedule': '调度计划',
+  'watchers.fields.triggers': '事件触发',
+  'watchers.fields.cooldownMinutes': '冷却时间（分钟）',
+  'watchers.fields.sources': '数据源',
+  'watchers.fields.allEnabledSources': '全部已启用来源',
+  'watchers.fields.prompt': '提示词',
+  'watchers.fields.habits': '习惯与偏好',
+  'watchers.fields.notifyOn': '通知策略',
+  'watchers.fields.createCards': '自动创建候选卡片',
+  'watchers.fields.writeRecap': '写入每日复盘',
+  'watchers.fields.sinks': '输出通道绑定',
+  'watchers.fields.lastRun': '上次运行',
+  'watchers.fields.nextRun': '下次运行',
+  'watchers.fields.consecutiveFailures': '连续失败',
+  'watchers.triggers.schedule': '定时',
+  'watchers.triggers.agent_idle': '对话空闲',
+  'watchers.triggers.file_burst': '文件高频改动',
+  'watchers.runsTitle': '运行记录',
+  'watchers.runsEmpty': '暂无分身运行记录。',
+  'watchers.upgradePending': '切换为自动模式需要你在会话侧边栏待处理项中确认批准后生效。',
+  'watchers.alreadyRunning': '该分身正在运行中，请稍候。',
+  'watchers.neverRun': '尚未运行',
+  'recaps.title': '每日复盘',
+  'recaps.subtitle': '查看、编辑、重算与导出每日工作复盘。',
+  'recaps.empty': '暂无每日复盘记录。',
+  'recaps.loading': '正在加载复盘...',
+  'recaps.emptyMarkdown': '该日期暂无复盘正文。',
+  'recaps.badgeUserEdited': '已人工编辑',
+  'recaps.actions.edit': '编辑',
+  'recaps.actions.preview': '预览',
+  'recaps.actions.saveEdit': '保存编辑',
+  'recaps.actions.saving': '保存中...',
+  'recaps.actions.regenerate': '重新生成',
+  'recaps.actions.regenerating': '正在重新生成...',
+  'recaps.actions.confirmOverwrite': '确认覆盖人工编辑并重新生成',
+  'recaps.actions.export': '导出 Markdown',
+  'recaps.actions.exporting': '导出中...',
+  'recaps.savedNotice': '复盘已保存（差异已记录至 {diffPath}）。',
+  'recaps.exportedNotice': '已导出 {date} 的复盘。',
+  'recaps.conflictUserEdited': '该日期复盘包含人工编辑，确认覆盖后才能重新生成。',
+  'recaps.conflictExpired': '该日期的原始活动记录已过期清理，无法重新生成。',
+  'recaps.sourcesUsed': '数据来源：{sources}',
+  'recaps.selectDate': '选择日期',
   'panelSection.title': '大肥鱼待处理',
   'panelSection.activeTasks': '活跃任务',
   'panelSection.pendingItems': '待拍板事项',
@@ -572,6 +1272,8 @@ export const FALLBACK_ZH: Record<string, string> = {
   'panelSection.answerPlaceholder': '输入回复以继续...',
   'panelSection.sendReply': '发送回复',
   'panelSection.dismiss': '忽略',
+  'panelSection.approveUpgrade': '批准自动模式',
+  'panelSection.denyUpgrade': '保持仅观察',
   'settings.title': '大肥鱼',
   'settings.subtitle': '连续总管、安全边界与生命周期配置。',
   'settings.allowlistTitle': '允许的工作区根目录白名单',
@@ -592,6 +1294,7 @@ export const FALLBACK_ZH: Record<string, string> = {
   'settings.activityDays': '活动池',
   'settings.taskSessionDays': '已结束任务会话',
   'settings.segmentDays': '归档分段',
+  'settings.rejectCooldownDays': '习惯建议拒绝冷却（天）',
   'settings.leaseTitle': '主租约与运行诊断',
   'settings.leaseOwner': '当前主进程（PID {pid}，{hostKind}）',
   'settings.leasePassive': '从属模式 —— 当前主进程 PID {pid}',
@@ -599,12 +1302,61 @@ export const FALLBACK_ZH: Record<string, string> = {
   'settings.takeOver': '接管租约',
   'settings.save': '保存设置',
   'settings.saved': '设置已保存',
-  'settings.m2NoteTitle': 'M2 即将推出',
+  'settings.m2NoteTitle': '主动来源与外部引擎',
   'settings.m2NoteBody':
-    '多源历史只读采集（DSH、AGY、Codex、GitHub、本地目录）及外部 Codex / AGY 引擎配置将在 M2 中提供。',
+    '多源历史只读采集（DSH、AGY、Codex、GitHub、本地目录）、外部 Codex / AGY 引擎、输出通道与每日 Token 预算在下方配置。',
   'settings.languageLabel': '界面语言',
   'settings.fallbackSwitchLabel': '允许回退至总管模型',
   'settings.passiveWarning': '另一个 DSH 进程持有主租约期间，设置处于只读状态。',
+  'settings.sourcesTitle': '历史上下文数据源',
+  'settings.sourcesHint': '数据源均以只读模式运行，默认保持本地处理。',
+  'settings.sourceAvailable': '可用',
+  'settings.sourceUnavailable': '不可用',
+  'settings.sourceConfigLabel': '数据源配置（JSON）',
+  'settings.sourcePathLabel': '路径 / 目录',
+  'settings.enginesTitle': '外部执行引擎',
+  'settings.engineAvailable': '已就绪',
+  'settings.engineUnavailable': '未检测到',
+  'settings.enginePathPlaceholder': '可选：自定义可执行文件路径',
+  'settings.proactiveTitle': '主动巡检与事件触发',
+  'settings.proactiveEnabled': '开启主动巡检',
+  'settings.proactiveInterval': '巡检周期（分钟）',
+  'settings.proactiveIdleDebounce': '对话空闲防抖（秒）',
+  'settings.proactiveBurstThreshold': '文件改动突发阈值',
+  'settings.proactiveBurstWindow': '文件突发统计窗口（秒）',
+  'settings.proactiveBurstDebounce': '文件突发防抖（秒）',
+  'settings.proactiveCooldown': '主动唤醒冷却时间（分钟）',
+  'settings.proactiveGreetOnFirstEnable': '首次开启时主动打招呼',
+  'settings.proactiveWakeOnIdle': '对话空闲时允许唤醒',
+  'settings.proactiveWakeOnBurst': '文件高频改动时允许唤醒',
+  'settings.proactiveWatchedRoots': '监听目录（每行一个，留空则沿用白名单）',
+  'settings.proactiveIgnorePatterns': '忽略规则（每行一个）',
+  'settings.dailyRecapTime': '每日复盘时间（HH:MM）',
+  'settings.redactionTitle': '隐私脱敏正则规则',
+  'settings.redactionPlaceholder': '每行一条正则表达式',
+  'settings.sinksTitle': '输出通道与连接',
+  'settings.sinksEmpty': '暂未配置外部输出连接。',
+  'settings.sinkNewTitle': '添加输出连接',
+  'settings.sinkTypeLabel': '通道类型',
+  'settings.sinkLabelField': '名称',
+  'settings.sinkWebhookUrl': 'Webhook 地址',
+  'settings.sinkExportDir': '导出目录',
+  'settings.sinkSecretField': '签名密钥（可选）',
+  'settings.sinkSecretConfigured': '已配置密钥',
+  'settings.sinkSecretClear': '清除密钥',
+  'settings.sinkAddButton': '添加连接',
+  'settings.sinkDeleteButton': '删除',
+  'settings.sinkCredentialsUnavailable': '当前环境缺少安全凭据存储服务，无法保存密钥。',
+  'settings.budgetTitle': '每日 Token 预算看板',
+  'settings.budgetAutonomous': '后台自主任务',
+  'settings.budgetInteractive': '总管主对话',
+  'settings.budgetWatcher': '分身：{id}',
+  'settings.budgetMissingRuns': '缺失用量统计的运行次数',
+  'settings.budgetTripped': '今日预算已触发熔断 —— 后台自主执行已暂停。',
+  'settings.autonomousDailyTokenCap': '自主任务每日 Token 上限',
+  'settings.watcherDailyTokenCap': '单个分身每日 Token 上限',
+  'settings.autonomousMissingUsageRunCap': '缺失用量运行次数上限',
+  'settings.globalRoutesTitle': '全局事件路由',
   'common.save': '保存',
   'common.cancel': '取消',
   'common.close': '关闭',

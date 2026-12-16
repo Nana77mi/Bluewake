@@ -1,6 +1,12 @@
 import * as React from 'react'
-import type { TaskCard, TaskRun } from '../shared/schemas.js'
-import { formatApiError, useDafeiyuStore, type DafeiyuClientStore } from './api.js'
+import type { PermissionTier, TaskCard, TaskRun } from '../shared/schemas.js'
+import {
+  DafeiyuApiError,
+  formatApiError,
+  useDafeiyuStore,
+  type DafeiyuClientStore,
+  type TranslateFn,
+} from './api.js'
 import type { SegmentSlotProps } from './segment-bar.js'
 
 const h = React.createElement
@@ -13,8 +19,15 @@ export type TaskFilterKey =
   | 'waitingWatch'
   | 'completed'
 
+export type TaskGridStatusKey = 'all' | 'candidate' | 'active' | 'attention' | 'completed'
+export type TaskSourceFilterKey = 'all' | 'dsh' | 'agy' | 'codex' | 'manual'
+export type TaskPriorityFilterKey = 'high' | 'normal' | 'low' | null
+
 const ACTIVE_FILTER_STATUSES = new Set(['todo', 'running', 'blocked', 'review'])
+const GRID_ACTIVE_STATUSES = new Set(['todo', 'running', 'waiting_watch'])
+const GRID_ATTENTION_STATUSES = new Set(['waiting_human', 'blocked', 'review'])
 const COMPLETED_FILTER_STATUSES = new Set(['done', 'failed', 'cancelled'])
+const TERMINAL_CARD_STATUSES = new Set(['done', 'failed', 'cancelled'])
 
 export function filterTaskCards(cards: readonly TaskCard[], filter: TaskFilterKey): TaskCard[] {
   switch (filter) {
@@ -33,6 +46,52 @@ export function filterTaskCards(cards: readonly TaskCard[], filter: TaskFilterKe
   }
 }
 
+function matchesGridStatus(card: TaskCard, status: TaskGridStatusKey): boolean {
+  switch (status) {
+    case 'all':
+      return true
+    case 'candidate':
+      return card.status === 'candidate' || card.isCandidate
+    case 'active':
+      return GRID_ACTIVE_STATUSES.has(card.status)
+    case 'attention':
+      return GRID_ATTENTION_STATUSES.has(card.status)
+    case 'completed':
+      return COMPLETED_FILTER_STATUSES.has(card.status)
+  }
+}
+
+function matchesSourceFilter(card: TaskCard, source: TaskSourceFilterKey): boolean {
+  switch (source) {
+    case 'all':
+      return true
+    case 'dsh':
+      return Boolean(card.sourceRef?.startsWith('dsh:')) || card.engine === 'dsh'
+    case 'agy':
+      return Boolean(card.sourceRef?.startsWith('agy:')) || card.engine === 'agy'
+    case 'codex':
+      return Boolean(card.sourceRef?.startsWith('codex:')) || card.engine === 'codex'
+    case 'manual':
+      return card.origin === 'manual' || card.engine === 'manual'
+  }
+}
+
+export function filterGridTaskCards(
+  cards: readonly TaskCard[],
+  filters: {
+    status: TaskGridStatusKey
+    source: TaskSourceFilterKey
+    priority: TaskPriorityFilterKey
+  },
+): TaskCard[] {
+  return cards.filter(
+    (card) =>
+      matchesGridStatus(card, filters.status) &&
+      matchesSourceFilter(card, filters.source) &&
+      (filters.priority === null || card.priority === filters.priority),
+  )
+}
+
 export function resolveDispatchOutcomeError(res: {
   status: string
   reason?: string
@@ -41,37 +100,63 @@ export function resolveDispatchOutcomeError(res: {
   return res.reason?.trim() || 'Task dispatch rejected'
 }
 
-function statusPillClass(status: TaskCard['status']): string {
+function statusTagClass(status: TaskCard['status']): string {
   switch (status) {
     case 'running':
-      return 'dfy-pill dfy-pill-accent'
+      return 'dfy-tag dfy-tag--accent'
     case 'waiting_human':
     case 'blocked':
     case 'review':
-      return 'dfy-pill dfy-pill-warning'
+      return 'dfy-tag dfy-tag--warn'
     case 'failed':
-      return 'dfy-pill dfy-pill-danger'
+      return 'dfy-tag dfy-tag--danger'
     case 'done':
-      return 'dfy-pill dfy-pill-success'
+      return 'dfy-tag dfy-tag--success'
     default:
-      return 'dfy-pill'
+      return 'dfy-tag'
   }
 }
 
-interface OutputModalState {
-  open: boolean
+function priorityTagClass(priority: TaskCard['priority']): string {
+  if (priority === 'high') return 'dfy-tag dfy-tag--danger'
+  return 'dfy-tag'
+}
+
+function formatCardDate(iso: string | undefined): string {
+  if (!iso) return ''
+  if (/^\d{4}-\d{2}-\d{2}/.test(iso)) return iso.slice(0, 10)
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) return iso
+  return parsed.toISOString().slice(0, 10)
+}
+
+function formatEngineLabel(engine: TaskCard['engine'], t: TranslateFn): string {
+  switch (engine) {
+    case 'dsh':
+      return 'DSH'
+    case 'agy':
+      return 'AGY'
+    case 'codex':
+      return 'Codex'
+    case 'manual':
+      return t('tasks.engine.manual')
+  }
+}
+
+interface DetailOutputState {
   loading: boolean
   error: string | null
   run: TaskRun | null
   output: string
+  loadedKey: string | null
 }
 
-const INITIAL_MODAL_STATE: OutputModalState = {
-  open: false,
+const INITIAL_DETAIL_OUTPUT: DetailOutputState = {
   loading: false,
   error: null,
   run: null,
   output: '',
+  loadedKey: null,
 }
 
 export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlotProps> {
@@ -84,7 +169,15 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
     const [loading, setLoading] = React.useState(true)
     const [loadError, setLoadError] = React.useState<string | null>(null)
     const [actionError, setActionError] = React.useState<string | null>(null)
-    const [filter, setFilter] = React.useState<TaskFilterKey>('all')
+    const [scanNotice, setScanNotice] = React.useState<{ written: number; deduped: number } | null>(
+      null,
+    )
+    const [inspectNotice, setInspectNotice] = React.useState<string | null>(null)
+
+    const [statusFilter, setStatusFilter] = React.useState<TaskGridStatusKey>('all')
+    const [sourceFilter, setSourceFilter] = React.useState<TaskSourceFilterKey>('all')
+    const [priorityFilter, setPriorityFilter] = React.useState<TaskPriorityFilterKey>(null)
+
     const [showCreate, setShowCreate] = React.useState(false)
     const [newTitle, setNewTitle] = React.useState('')
     const [newDesc, setNewDesc] = React.useState('')
@@ -94,14 +187,30 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
       () => snap.bootstrap?.settings?.allowlistRoots?.[0] ?? '',
     )
     const [creating, setCreating] = React.useState(false)
+
+    const [scanning, setScanning] = React.useState(false)
+    const [inspecting, setInspecting] = React.useState(false)
+    const [enablingProactive, setEnablingProactive] = React.useState(false)
     const [busyCardId, setBusyCardId] = React.useState<string | null>(null)
+
+    const [selectedCardId, setSelectedCardId] = React.useState<string | null>(null)
+    const [dismissReason, setDismissReason] = React.useState('')
     const [replyDrafts, setReplyDrafts] = React.useState<Record<string, string>>({})
-    const [outputModal, setOutputModal] = React.useState<OutputModalState>(INITIAL_MODAL_STATE)
+    const [dispatchEngine, setDispatchEngine] = React.useState<'dsh' | 'codex' | 'agy'>('dsh')
+    const [dispatchTier, setDispatchTier] = React.useState<PermissionTier>('readonly')
+    const [dispatchCwd, setDispatchCwd] = React.useState('')
+    const [dispatchPrompt, setDispatchPrompt] = React.useState('')
+    const [followUpDraft, setFollowUpDraft] = React.useState('')
+    const [detailOutput, setDetailOutput] = React.useState<DetailOutputState>(INITIAL_DETAIL_OUTPUT)
+
     const [reloadTick, setReloadTick] = React.useState(0)
     const outputAbortRef = React.useRef<AbortController | null>(null)
+    const mountedRef = React.useRef(true)
 
     React.useEffect(() => {
+      mountedRef.current = true
       return () => {
+        mountedRef.current = false
         outputAbortRef.current?.abort()
         outputAbortRef.current = null
       }
@@ -162,18 +271,39 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
       return () => ac.abort()
     }, [isSteward, snap.revision, reloadTick, api])
 
+    const selectedCard = React.useMemo(
+      () => (selectedCardId ? cards.find((c) => c.id === selectedCardId) ?? null : null),
+      [cards, selectedCardId],
+    )
+
     React.useEffect(() => {
-      if (!outputModal.open || typeof window === 'undefined') return undefined
+      if (selectedCardId && !loading && !selectedCard) {
+        setSelectedCardId(null)
+      }
+    }, [selectedCardId, loading, selectedCard])
+
+    React.useEffect(() => {
+      if (!selectedCard && !showCreate) return undefined
+      if (typeof window === 'undefined') return undefined
       const onKeyDown = (evt: KeyboardEvent) => {
         if (evt.key === 'Escape') {
-          setOutputModal(INITIAL_MODAL_STATE)
+          setSelectedCardId(null)
+          setShowCreate(false)
         }
       }
       window.addEventListener('keydown', onKeyDown)
       return () => window.removeEventListener('keydown', onKeyDown)
-    }, [outputModal.open])
+    }, [selectedCard, showCreate])
 
-    const visibleCards = React.useMemo(() => filterTaskCards(cards, filter), [cards, filter])
+    const visibleCards = React.useMemo(
+      () =>
+        filterGridTaskCards(cards, {
+          status: statusFilter,
+          source: sourceFilter,
+          priority: priorityFilter,
+        }),
+      [cards, statusFilter, sourceFilter, priorityFilter],
+    )
 
     if (!isSteward) {
       return null
@@ -181,6 +311,77 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
 
     const isOwner = snap.bootstrap?.lease?.isOwner ?? false
     const hasRunningCard = cards.some((c) => c.status === 'running')
+    const enabledSourceCount = Object.values(snap.bootstrap?.settings?.enabledSources ?? {}).filter(
+      Boolean,
+    ).length
+
+    async function loadDetailRunOutput(card: TaskCard): Promise<void> {
+      const cacheKey = `${card.id}:${card.latestRunId ?? 'none'}`
+      outputAbortRef.current?.abort()
+      const ac = new AbortController()
+      outputAbortRef.current = ac
+      setDetailOutput({
+        loading: true,
+        error: null,
+        run: null,
+        output: '',
+        loadedKey: cacheKey,
+      })
+      try {
+        let runId = card.latestRunId
+        if (!runId) {
+          const runsRes = await api.listTaskRuns(card.id, ac.signal)
+          if (!ac.signal.aborted && runsRes.runs?.length) {
+            setRunsByCardId((prev) => ({ ...prev, [card.id]: runsRes.runs }))
+            runId = runsRes.runs[runsRes.runs.length - 1]?.id
+          }
+        }
+        if (ac.signal.aborted) return
+        if (!runId) {
+          setDetailOutput({
+            loading: false,
+            error: null,
+            run: null,
+            output: '',
+            loadedKey: cacheKey,
+          })
+          return
+        }
+        const out = await api.getRunOutput(runId, ac.signal)
+        if (ac.signal.aborted) return
+        setDetailOutput({
+          loading: false,
+          error: null,
+          run: out.run,
+          output: out.output,
+          loadedKey: cacheKey,
+        })
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || ac.signal.aborted) return
+        setDetailOutput({
+          loading: false,
+          error: formatApiError(err),
+          run: null,
+          output: '',
+          loadedKey: cacheKey,
+        })
+      }
+    }
+
+    function openDetailModal(card: TaskCard): void {
+      setSelectedCardId(card.id)
+      setDismissReason('')
+      setDispatchEngine(card.engine === 'manual' ? 'dsh' : card.engine)
+      setDispatchTier('readonly')
+      setDispatchCwd(card.cwd ?? snap.bootstrap?.settings?.allowlistRoots?.[0] ?? '')
+      setDispatchPrompt('')
+      setFollowUpDraft(card.followUpAt ?? '')
+      if (card.latestRunId || card.origin !== 'manual' || card.status !== 'candidate') {
+        void loadDetailRunOutput(card)
+      } else {
+        setDetailOutput(INITIAL_DETAIL_OUTPUT)
+      }
+    }
 
     async function runCardAction(
       cardId: string,
@@ -191,14 +392,20 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
       try {
         const outcomeError = await fn()
         await store.refresh({ force: true })
-        setReloadTick((n) => n + 1)
-        if (outcomeError) {
-          setActionError(outcomeError)
+        if (mountedRef.current) {
+          setReloadTick((n) => n + 1)
+          if (outcomeError) {
+            setActionError(outcomeError)
+          }
         }
       } catch (err) {
-        setActionError(formatApiError(err))
+        if (mountedRef.current) {
+          setActionError(formatApiError(err))
+        }
       } finally {
-        setBusyCardId(null)
+        if (mountedRef.current) {
+          setBusyCardId(null)
+        }
       }
     }
 
@@ -216,97 +423,271 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
           engine: newEngine,
           ...(newCwd.trim() ? { cwd: newCwd.trim() } : {}),
         })
-        setNewTitle('')
-        setNewDesc('')
-        setShowCreate(false)
+        if (mountedRef.current) {
+          setNewTitle('')
+          setNewDesc('')
+          setShowCreate(false)
+        }
         await store.refresh({ force: true })
-        setReloadTick((n) => n + 1)
+        if (mountedRef.current) {
+          setReloadTick((n) => n + 1)
+        }
       } catch (err) {
-        setActionError(formatApiError(err))
+        if (mountedRef.current) {
+          setActionError(formatApiError(err))
+        }
       } finally {
-        setCreating(false)
+        if (mountedRef.current) {
+          setCreating(false)
+        }
       }
     }
 
-    async function handleViewOutput(card: TaskCard): Promise<void> {
-      outputAbortRef.current?.abort()
-      const ac = new AbortController()
-      outputAbortRef.current = ac
-      setOutputModal({
-        open: true,
-        loading: true,
-        error: null,
-        run: null,
-        output: '',
-      })
+    async function handleScanNow(): Promise<void> {
+      if (!isOwner || scanning) return
+      setScanning(true)
+      setActionError(null)
+      setInspectNotice(null)
       try {
-        let runId = card.latestRunId
-        if (!runId) {
-          const runsRes = await api.listTaskRuns(card.id, ac.signal)
-          const latest = runsRes.runs[runsRes.runs.length - 1]
-          runId = latest?.id
+        const res = await api.scanSources()
+        const entries = Object.values(res.bySource ?? {})
+        const written = entries.reduce((sum, entry) => sum + (entry.written ?? 0), 0)
+        const deduped = entries.reduce((sum, entry) => sum + (entry.deduplicated ?? 0), 0)
+        if (mountedRef.current) {
+          setScanNotice({ written, deduped })
         }
-        if (ac.signal.aborted) return
-        if (!runId) {
-          setOutputModal({
-            open: true,
-            loading: false,
-            error: null,
-            run: null,
-            output: '',
-          })
-          return
+        await store.refresh({ force: true })
+        if (mountedRef.current) {
+          setReloadTick((n) => n + 1)
         }
-        const out = await api.getRunOutput(runId, ac.signal)
-        if (ac.signal.aborted) return
-        setOutputModal({
-          open: true,
-          loading: false,
-          error: null,
-          run: out.run,
-          output: out.output,
-        })
       } catch (err) {
-        if ((err as Error)?.name === 'AbortError' || ac.signal.aborted) return
-        setOutputModal({
-          open: true,
-          loading: false,
-          error: formatApiError(err),
-          run: null,
-          output: '',
-        })
+        if (mountedRef.current) {
+          setActionError(formatApiError(err))
+        }
+      } finally {
+        if (mountedRef.current) {
+          setScanning(false)
+        }
       }
     }
 
-    const filterOptions: Array<{ key: TaskFilterKey; label: string }> = [
+    async function handleInspectNow(): Promise<void> {
+      if (!isOwner || inspecting) return
+      setInspecting(true)
+      setActionError(null)
+      try {
+        const res = await api.runWatcher('dot-companion')
+        if (mountedRef.current) {
+          const msg =
+            res.envelope.status === 'noop'
+              ? t('tasks.inspectNoop')
+              : t('tasks.inspectDone', { status: t(`watchers.status.${res.envelope.status}`) })
+          setInspectNotice(msg)
+        }
+        await store.refresh({ force: true })
+        if (mountedRef.current) {
+          setReloadTick((n) => n + 1)
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          if (err instanceof DafeiyuApiError && err.code === 'watcher_already_running') {
+            setActionError(t('tasks.inspectAlreadyRunning'))
+          } else {
+            setActionError(formatApiError(err))
+          }
+        }
+      } finally {
+        if (mountedRef.current) {
+          setInspecting(false)
+        }
+      }
+    }
+
+    async function handleEnableProactive(): Promise<void> {
+      if (!isOwner || enablingProactive) return
+      setEnablingProactive(true)
+      setActionError(null)
+      try {
+        await api.enableProactive({ sources: ['dsh', 'agy', 'codex'], greet: true })
+        await store.refresh({ force: true })
+        if (mountedRef.current) {
+          setReloadTick((n) => n + 1)
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setActionError(formatApiError(err))
+        }
+      } finally {
+        if (mountedRef.current) {
+          setEnablingProactive(false)
+        }
+      }
+    }
+
+    const primaryFilters: Array<{ key: TaskGridStatusKey; label: string }> = [
       { key: 'all', label: t('tasks.filters.all') },
       { key: 'candidate', label: t('tasks.filters.candidate') },
       { key: 'active', label: t('tasks.filters.active') },
-      { key: 'waitingHuman', label: t('tasks.filters.waitingHuman') },
-      { key: 'waitingWatch', label: t('tasks.filters.waitingWatch') },
+      { key: 'attention', label: t('tasks.filters.attention') },
       { key: 'completed', label: t('tasks.filters.completed') },
     ]
 
+    const sourceFilters: Array<{ key: TaskSourceFilterKey; label: string }> = [
+      { key: 'all', label: t('tasks.filters.sourceAll') },
+      { key: 'dsh', label: t('tasks.filters.sourceDsh') },
+      { key: 'agy', label: labelForSource('agy', t) },
+      { key: 'codex', label: labelForSource('codex', t) },
+      { key: 'manual', label: t('tasks.filters.sourceManual') },
+    ]
+
+    const priorityFilters: Array<{ key: Exclude<TaskPriorityFilterKey, null>; label: string }> = [
+      { key: 'high', label: t('tasks.priority.high') },
+      { key: 'normal', label: t('tasks.priority.normal') },
+      { key: 'low', label: t('tasks.priority.low') },
+    ]
+
+    const selectedCardRuns = selectedCard ? (runsByCardId[selectedCard.id] ?? []) : []
+    const selectedLatestRun = selectedCard
+      ? (selectedCardRuns.find((r) => r.id === selectedCard.latestRunId) ??
+        selectedCardRuns[selectedCardRuns.length - 1] ??
+        detailOutput.run)
+      : null
+    const canOpenDshSession = Boolean(
+      selectedCard &&
+        selectedCard.engine === 'dsh' &&
+        selectedLatestRun &&
+        selectedLatestRun.engine === 'dsh' &&
+        selectedLatestRun.externalRef &&
+        !selectedLatestRun.sessionPruned,
+    )
+
     return h(
       'div',
-      { className: 'dfy-tasks-view' },
+      { className: 'dfy-tasks-view dfy-view-shell' },
+
+      // Row 1: primary status pills + count + right-aligned quiet actions
       h(
         'div',
-        { className: 'dfy-row-between' },
-        h('h2', { className: 'dfy-title' }, t('tasks.title')),
+        { className: 'dfy-pill-row' },
         h(
-          'button',
-          {
-            type: 'button',
-            className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
-            disabled: !isOwner,
-            onClick: () => setShowCreate((prev) => !prev),
-          },
-          showCreate ? t('tasks.cancel') : t('tasks.newCard'),
+          'div',
+          { className: 'dfy-filter-bar', role: 'tablist', 'aria-label': t('tasks.title') },
+          ...primaryFilters.map((opt) =>
+            h(
+              'button',
+              {
+                key: opt.key,
+                type: 'button',
+                role: 'tab',
+                'aria-selected': statusFilter === opt.key,
+                className:
+                  statusFilter === opt.key
+                    ? 'dfy-filter-pill dfy-filter-pill--active'
+                    : 'dfy-filter-pill',
+                onClick: () => setStatusFilter(opt.key),
+              },
+              opt.label,
+            ),
+          ),
+        ),
+        h(
+          'span',
+          { className: 'dfy-tasks-count' },
+          t('tasks.countSummary', { count: visibleCards.length }),
+        ),
+        h(
+          'div',
+          { className: 'dfy-tasks-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+              disabled: !isOwner || scanning || inspecting,
+              onClick: () => void handleScanNow(),
+            },
+            scanning ? t('tasks.actions.scanning') : t('tasks.actions.scanNow'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+              disabled: !isOwner || inspecting,
+              onClick: () => void handleInspectNow(),
+            },
+            inspecting ? t('tasks.actions.inspecting') : t('tasks.actions.inspectNow'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dfy-btn dfy-btn-sm',
+              disabled: !isOwner,
+              onClick: () => setShowCreate(true),
+            },
+            t('tasks.newCard'),
+          ),
         ),
       ),
 
-      loading || creating || hasRunningCard || busyCardId !== null
+      // Row 2: quiet borderless secondary source & priority filters
+      h(
+        'div',
+        { className: 'dfy-subfilter-row' },
+        h(
+          'div',
+          {
+            className: 'dfy-subfilter-group',
+            role: 'group',
+            'aria-label': t('tasks.filters.sourceGroup'),
+          },
+          ...sourceFilters.map((opt) =>
+            h(
+              'button',
+              {
+                key: opt.key,
+                type: 'button',
+                'aria-pressed': sourceFilter === opt.key,
+                className:
+                  sourceFilter === opt.key
+                    ? 'dfy-subfilter dfy-subfilter--active'
+                    : 'dfy-subfilter',
+                onClick: () => setSourceFilter(opt.key),
+              },
+              opt.label,
+            ),
+          ),
+        ),
+        h('span', { className: 'dfy-subfilter-divider', 'aria-hidden': true }),
+        h(
+          'div',
+          {
+            className: 'dfy-subfilter-group',
+            role: 'group',
+            'aria-label': t('tasks.filters.priorityGroup'),
+          },
+          ...priorityFilters.map((opt) =>
+            h(
+              'button',
+              {
+                key: opt.key,
+                type: 'button',
+                'aria-pressed': priorityFilter === opt.key,
+                className:
+                  priorityFilter === opt.key
+                    ? 'dfy-subfilter dfy-subfilter--active'
+                    : 'dfy-subfilter',
+                onClick: () =>
+                  setPriorityFilter((prev) => (prev === opt.key ? null : opt.key)),
+              },
+              opt.label,
+            ),
+          ),
+        ),
+      ),
+
+      loading || creating || scanning || inspecting || enablingProactive || hasRunningCard || busyCardId !== null
         ? h(
             'div',
             { className: 'dfy-progress', role: 'progressbar', 'aria-label': t('common.loading') },
@@ -339,74 +720,627 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
           )
         : null,
 
-      showCreate
+      scanNotice
         ? h(
-            'form',
-            { className: 'dfy-card', onSubmit: handleCreateSubmit },
+            'div',
+            { className: 'dfy-cta-strip', role: 'status' },
             h(
-              'label',
-              { className: 'dfy-field' },
-              h('span', { className: 'dfy-label' }, t('tasks.cardTitleLabel')),
-              h('input', {
-                type: 'text',
-                className: 'dfy-input',
-                required: true,
-                value: newTitle,
-                placeholder: t('tasks.cardTitlePlaceholder'),
-                disabled: creating,
-                onChange: (e: React.ChangeEvent<HTMLInputElement>) => setNewTitle(e.target.value),
-              }),
-            ),
-            h(
-              'label',
-              { className: 'dfy-field' },
-              h('span', { className: 'dfy-label' }, t('tasks.cardDescriptionLabel')),
-              h('textarea', {
-                className: 'dfy-textarea',
-                value: newDesc,
-                placeholder: t('tasks.cardDescriptionPlaceholder'),
-                disabled: creating,
-                onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => setNewDesc(e.target.value),
+              'span',
+              null,
+              t('tasks.scanSummary', {
+                written: scanNotice.written,
+                deduped: scanNotice.deduped,
               }),
             ),
             h(
               'div',
-              { className: 'dfy-grid-2' },
+              { className: 'dfy-row' },
               h(
-                'label',
-                { className: 'dfy-field' },
-                h('span', { className: 'dfy-label' }, t('tasks.cardPriorityLabel')),
-                h(
-                  'select',
-                  {
-                    className: 'dfy-select',
-                    value: newPriority,
-                    disabled: creating,
-                    onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
-                      setNewPriority(e.target.value as 'low' | 'normal' | 'high'),
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-sm',
+                  disabled: !isOwner || inspecting,
+                  onClick: () => void handleInspectNow(),
+                },
+                t('tasks.actions.inspectNow'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+                  onClick: () => setScanNotice(null),
+                },
+                t('common.close'),
+              ),
+            ),
+          )
+        : null,
+
+      inspectNotice
+        ? h(
+            'div',
+            { className: 'dfy-banner', role: 'status' },
+            h('span', null, inspectNotice),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+                onClick: () => setInspectNotice(null),
+              },
+              t('common.close'),
+            ),
+          )
+        : null,
+
+      isOwner && enabledSourceCount === 0
+        ? h(
+            'div',
+            { className: 'dfy-cta-strip', role: 'region' },
+            h('span', { className: 'dfy-muted' }, t('tasks.proactiveCtaNote')),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                disabled: enablingProactive,
+                onClick: () => void handleEnableProactive(),
+              },
+              enablingProactive
+                ? t('segmentBar.proactiveCtaEnabling')
+                : t('tasks.actions.enableProactive'),
+            ),
+          )
+        : null,
+
+      // Grid body
+      visibleCards.length === 0
+        ? h('div', { className: 'dfy-card dfy-muted' }, t('tasks.empty'))
+        : h(
+            'div',
+            { className: 'dfy-task-grid' },
+            ...visibleCards.map((card) => {
+              const subtitle = card.progressNote?.trim() || card.description?.trim() || ''
+              const isExternalSandbox = card.engine === 'codex' || card.engine === 'agy'
+              const dateLabel = formatCardDate(card.updatedAt || card.createdAt)
+              const engineLabel = formatEngineLabel(card.engine, t)
+
+              return h(
+                'article',
+                {
+                  key: card.id,
+                  className: 'dfy-task-card',
+                  role: 'button',
+                  tabIndex: 0,
+                  onClick: () => openDetailModal(card),
+                  onKeyDown: (e: React.KeyboardEvent) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      openDetailModal(card)
+                    }
                   },
-                  h('option', { value: 'low' }, t('tasks.priority.low')),
-                  h('option', { value: 'normal' }, t('tasks.priority.normal')),
-                  h('option', { value: 'high' }, t('tasks.priority.high')),
+                },
+                h('div', { className: 'dfy-task-card-title' }, card.title),
+                subtitle ? h('div', { className: 'dfy-task-card-note' }, subtitle) : null,
+                h(
+                  'div',
+                  { className: 'dfy-task-card-meta' },
+                  dateLabel ? h('span', null, dateLabel) : null,
+                  dateLabel ? h('span', { 'aria-hidden': true }, '·') : null,
+                  h('span', null, engineLabel),
+                  h('span', { 'aria-hidden': true }, '·'),
+                  h('span', { className: statusTagClass(card.status) }, t(`tasks.status.${card.status}`)),
+                  card.priority !== 'normal'
+                    ? h(
+                        'span',
+                        { className: priorityTagClass(card.priority) },
+                        t(`tasks.priority.${card.priority}`),
+                      )
+                    : null,
+                  isExternalSandbox
+                    ? h('span', { className: 'dfy-tag dfy-tag--sandbox' }, t('tasks.externalSandboxBadge'))
+                    : null,
+                ),
+              )
+            }),
+          ),
+
+      // Create task modal
+      showCreate
+        ? h(
+            'div',
+            {
+              className: 'dfy-modal-backdrop',
+              onClick: (e: React.MouseEvent<HTMLDivElement>) => {
+                if (e.target === e.currentTarget && !creating) {
+                  setShowCreate(false)
+                }
+              },
+            },
+            h(
+              'form',
+              {
+                className: 'dfy-modal',
+                role: 'dialog',
+                'aria-modal': 'true',
+                'aria-label': t('tasks.newCard'),
+                onSubmit: handleCreateSubmit,
+              },
+              h(
+                'div',
+                { className: 'dfy-row-between' },
+                h('h3', { className: 'dfy-section-title' }, t('tasks.newCard')),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+                    disabled: creating,
+                    onClick: () => setShowCreate(false),
+                  },
+                  t('tasks.closeModal'),
                 ),
               ),
               h(
                 'label',
                 { className: 'dfy-field' },
-                h('span', { className: 'dfy-label' }, t('tasks.cardEngineLabel')),
+                h('span', { className: 'dfy-label' }, t('tasks.cardTitleLabel')),
+                h('input', {
+                  type: 'text',
+                  className: 'dfy-input',
+                  required: true,
+                  value: newTitle,
+                  placeholder: t('tasks.cardTitlePlaceholder'),
+                  disabled: creating,
+                  onChange: (e: React.ChangeEvent<HTMLInputElement>) => setNewTitle(e.target.value),
+                }),
+              ),
+              h(
+                'label',
+                { className: 'dfy-field' },
+                h('span', { className: 'dfy-label' }, t('tasks.cardDescriptionLabel')),
+                h('textarea', {
+                  className: 'dfy-textarea',
+                  value: newDesc,
+                  placeholder: t('tasks.cardDescriptionPlaceholder'),
+                  disabled: creating,
+                  onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => setNewDesc(e.target.value),
+                }),
+              ),
+              h(
+                'div',
+                { className: 'dfy-form-grid' },
+                h(
+                  'label',
+                  { className: 'dfy-field' },
+                  h('span', { className: 'dfy-label' }, t('tasks.cardPriorityLabel')),
+                  h(
+                    'select',
+                    {
+                      className: 'dfy-select',
+                      value: newPriority,
+                      disabled: creating,
+                      onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                        setNewPriority(e.target.value as 'low' | 'normal' | 'high'),
+                    },
+                    h('option', { value: 'low' }, t('tasks.priority.low')),
+                    h('option', { value: 'normal' }, t('tasks.priority.normal')),
+                    h('option', { value: 'high' }, t('tasks.priority.high')),
+                  ),
+                ),
+                h(
+                  'label',
+                  { className: 'dfy-field' },
+                  h('span', { className: 'dfy-label' }, t('tasks.cardEngineLabel')),
+                  h(
+                    'select',
+                    {
+                      className: 'dfy-select',
+                      value: newEngine,
+                      disabled: creating,
+                      onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                        setNewEngine(e.target.value as 'dsh' | 'codex' | 'agy' | 'manual'),
+                    },
+                    h('option', { value: 'dsh' }, 'dsh'),
+                    h('option', { value: 'codex' }, 'codex'),
+                    h('option', { value: 'agy' }, 'agy'),
+                    h('option', { value: 'manual' }, 'manual'),
+                  ),
+                ),
+                h(
+                  'label',
+                  { className: 'dfy-field' },
+                  h('span', { className: 'dfy-label' }, t('tasks.cardCwdLabel')),
+                  h('input', {
+                    type: 'text',
+                    className: 'dfy-input',
+                    value: newCwd,
+                    placeholder: t('tasks.cardCwdPlaceholder'),
+                    disabled: creating,
+                    onChange: (e: React.ChangeEvent<HTMLInputElement>) => setNewCwd(e.target.value),
+                  }),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'dfy-row' },
+                h(
+                  'button',
+                  {
+                    type: 'submit',
+                    className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                    disabled: creating || !isOwner || newTitle.trim().length === 0,
+                  },
+                  t('tasks.createSubmit'),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dfy-btn dfy-btn-sm',
+                    disabled: creating,
+                    onClick: () => setShowCreate(false),
+                  },
+                  t('tasks.cancel'),
+                ),
+              ),
+            ),
+          )
+        : null,
+
+      // Click-to-open card detail modal
+      selectedCard
+        ? renderDetailModal({
+            card: selectedCard,
+            isOwner,
+            isBusy: busyCardId === selectedCard.id,
+            t,
+            dismissReason,
+            setDismissReason,
+            replyDraft: replyDrafts[selectedCard.id] ?? '',
+            setReplyDraft: (val) =>
+              setReplyDrafts((prev) => ({ ...prev, [selectedCard.id]: val })),
+            dispatchEngine,
+            setDispatchEngine,
+            dispatchTier,
+            setDispatchTier,
+            dispatchCwd,
+            setDispatchCwd,
+            dispatchPrompt,
+            setDispatchPrompt,
+            followUpDraft,
+            setFollowUpDraft,
+            detailOutput,
+            canOpenDshSession,
+            latestRun: selectedLatestRun,
+            onClose: () => setSelectedCardId(null),
+            onAccept: () =>
+              void runCardAction(selectedCard.id, async () => {
+                await api.acceptCandidate(selectedCard.id)
+              }),
+            onDismiss: () =>
+              void runCardAction(selectedCard.id, async () => {
+                await api.dismissCandidate(selectedCard.id, dismissReason)
+                if (mountedRef.current) {
+                  setSelectedCardId(null)
+                  setDismissReason('')
+                }
+              }),
+            onReply: (answer) =>
+              void runCardAction(selectedCard.id, async () => {
+                await api.answerTaskQuestion(selectedCard.id, answer)
+                if (mountedRef.current) {
+                  setReplyDrafts((prev) => ({ ...prev, [selectedCard.id]: '' }))
+                }
+              }),
+            onDispatch: () =>
+              void runCardAction(selectedCard.id, async () => {
+                const res = await api.dispatchTask(selectedCard.id, {
+                  engine: dispatchEngine,
+                  permissionTier: dispatchTier,
+                  ...(dispatchCwd.trim() ? { cwd: dispatchCwd.trim() } : {}),
+                  ...(dispatchPrompt.trim() ? { prompt: dispatchPrompt.trim() } : {}),
+                })
+                const outcomeErr = resolveDispatchOutcomeError(res)
+                if (!outcomeErr) {
+                  void loadDetailRunOutput(selectedCard)
+                }
+                return outcomeErr
+              }),
+            onMarkDone: () =>
+              void runCardAction(selectedCard.id, async () => {
+                await api.patchTask(selectedCard.id, { status: 'done' })
+              }),
+            onCancel: () =>
+              void runCardAction(selectedCard.id, async () => {
+                await api.cancelTask(selectedCard.id)
+              }),
+            onScheduleFollowUp: () =>
+              void runCardAction(selectedCard.id, async () => {
+                if (!followUpDraft.trim()) return
+                await api.patchTask(selectedCard.id, { followUpAt: followUpDraft.trim() })
+              }),
+            onOpenSession: () => {
+              if (selectedLatestRun?.externalRef) {
+                store.openStewardSession(selectedLatestRun.externalRef)
+              }
+            },
+          })
+        : null,
+    )
+  }
+}
+
+function labelForSource(key: 'agy' | 'codex', t: TranslateFn): string {
+  return key === 'agy' ? t('tasks.filters.sourceAgy') : t('tasks.filters.sourceCodex')
+}
+
+interface DetailModalProps {
+  card: TaskCard
+  isOwner: boolean
+  isBusy: boolean
+  t: TranslateFn
+  dismissReason: string
+  setDismissReason: (val: string) => void
+  replyDraft: string
+  setReplyDraft: (val: string) => void
+  dispatchEngine: 'dsh' | 'codex' | 'agy'
+  setDispatchEngine: (val: 'dsh' | 'codex' | 'agy') => void
+  dispatchTier: PermissionTier
+  setDispatchTier: (val: PermissionTier) => void
+  dispatchCwd: string
+  setDispatchCwd: (val: string) => void
+  dispatchPrompt: string
+  setDispatchPrompt: (val: string) => void
+  followUpDraft: string
+  setFollowUpDraft: (val: string) => void
+  detailOutput: DetailOutputState
+  canOpenDshSession: boolean
+  latestRun: TaskRun | null
+  onClose: () => void
+  onAccept: () => void
+  onDismiss: () => void
+  onReply: (answer: string) => void
+  onDispatch: () => void
+  onMarkDone: () => void
+  onCancel: () => void
+  onScheduleFollowUp: () => void
+  onOpenSession: () => void
+}
+
+function renderDetailModal(p: DetailModalProps): React.ReactElement {
+  const { card, t, isOwner, isBusy } = p
+  const isCandidate = card.status === 'candidate'
+  const isExternalSandbox = card.engine === 'codex' || card.engine === 'agy'
+  const canDispatch =
+    card.status === 'todo' ||
+    card.status === 'blocked' ||
+    card.status === 'failed' ||
+    card.status === 'review'
+  const canCancel =
+    card.status === 'todo' ||
+    card.status === 'running' ||
+    card.status === 'waiting_human' ||
+    card.status === 'waiting_watch' ||
+    card.status === 'blocked' ||
+    card.status === 'review'
+  const canMarkDone =
+    card.status === 'todo' ||
+    card.status === 'waiting_human' ||
+    card.status === 'waiting_watch' ||
+    card.status === 'blocked' ||
+    card.status === 'review'
+  const isTerminal = TERMINAL_CARD_STATUSES.has(card.status)
+
+  return h(
+    'div',
+    {
+      className: 'dfy-modal-backdrop',
+      onClick: (e: React.MouseEvent<HTMLDivElement>) => {
+        if (e.target === e.currentTarget) {
+          p.onClose()
+        }
+      },
+    },
+    h(
+      'div',
+      {
+        className: 'dfy-modal',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': card.title || t('tasks.detailModalTitle'),
+      },
+      h(
+        'div',
+        { className: 'dfy-row-between' },
+        h('h3', { className: 'dfy-section-title' }, card.title),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+            onClick: p.onClose,
+          },
+          t('tasks.closeModal'),
+        ),
+      ),
+
+      h(
+        'div',
+        { className: 'dfy-row' },
+        h('span', { className: statusTagClass(card.status) }, t(`tasks.status.${card.status}`)),
+        h('span', { className: priorityTagClass(card.priority) }, t(`tasks.priority.${card.priority}`)),
+        h('span', { className: 'dfy-tag' }, formatEngineLabel(card.engine, t)),
+        isExternalSandbox
+          ? h('span', { className: 'dfy-tag dfy-tag--sandbox' }, t('tasks.externalSandboxBadge'))
+          : null,
+      ),
+
+      isExternalSandbox
+        ? h(
+            'div',
+            { className: 'dfy-banner dfy-banner-passive', role: 'note' },
+            t('tasks.externalSandboxNotice', { engine: formatEngineLabel(card.engine, t) }),
+          )
+        : null,
+
+      h(
+        'div',
+        { className: 'dfy-card' },
+        h('div', null, card.description?.trim() ? card.description : t('tasks.noDescription')),
+        card.progressNote ? h('div', { className: 'dfy-muted' }, card.progressNote) : null,
+      ),
+
+      h(
+        'div',
+        { className: 'dfy-meta-grid' },
+        h(
+          'div',
+          { className: 'dfy-field' },
+          h('span', { className: 'dfy-label' }, t('tasks.originLabel')),
+          h('span', { className: 'dfy-muted' }, t(`tasks.origin.${card.origin}`)),
+        ),
+        card.cwd
+          ? h(
+              'div',
+              { className: 'dfy-field' },
+              h('span', { className: 'dfy-label' }, t('tasks.cardCwdLabel')),
+              h('code', { className: 'dfy-muted' }, card.cwd),
+            )
+          : null,
+        card.followUpAt
+          ? h(
+              'div',
+              { className: 'dfy-field' },
+              h('span', { className: 'dfy-label' }, t('tasks.followUpLabel')),
+              h('span', { className: 'dfy-muted' }, card.followUpAt),
+            )
+          : null,
+      ),
+
+      card.status === 'waiting_human' && card.pendingQuestion?.question
+        ? h(
+            'div',
+            { className: 'dfy-card' },
+            h(
+              'div',
+              null,
+              `${t('tasks.pendingQuestionPrefix')}${card.pendingQuestion.question}`,
+            ),
+            h(
+              'div',
+              { className: 'dfy-row' },
+              h('input', {
+                type: 'text',
+                className: 'dfy-input',
+                style: { flex: 1 },
+                value: p.replyDraft,
+                placeholder: t('tasks.replyPlaceholder'),
+                disabled: !isOwner || isBusy,
+                onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                  p.setReplyDraft(e.target.value),
+              }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                  disabled: !isOwner || isBusy || p.replyDraft.trim().length === 0,
+                  onClick: () => p.onReply(p.replyDraft.trim()),
+                },
+                t('tasks.sendReply'),
+              ),
+            ),
+          )
+        : null,
+
+      isCandidate
+        ? h(
+            'div',
+            { className: 'dfy-card' },
+            h(
+              'label',
+              { className: 'dfy-field' },
+              h('span', { className: 'dfy-label' }, t('tasks.dismissReasonLabel')),
+              h('input', {
+                type: 'text',
+                className: 'dfy-input',
+                value: p.dismissReason,
+                placeholder: t('tasks.dismissReasonPlaceholder'),
+                disabled: !isOwner || isBusy,
+                onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                  p.setDismissReason(e.target.value),
+              }),
+            ),
+            h(
+              'div',
+              { className: 'dfy-row' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                  disabled: !isOwner || isBusy,
+                  onClick: p.onAccept,
+                },
+                t('tasks.actions.acceptCandidate'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-sm',
+                  disabled: !isOwner || isBusy,
+                  onClick: p.onDismiss,
+                },
+                t('tasks.actions.dismissWithReason'),
+              ),
+            ),
+          )
+        : null,
+
+      !isCandidate && canDispatch
+        ? h(
+            'div',
+            { className: 'dfy-card' },
+            h(
+              'div',
+              { className: 'dfy-form-grid' },
+              h(
+                'label',
+                { className: 'dfy-field' },
+                h('span', { className: 'dfy-label' }, t('tasks.dispatchEngineLabel')),
                 h(
                   'select',
                   {
                     className: 'dfy-select',
-                    value: newEngine,
-                    disabled: creating,
+                    value: p.dispatchEngine,
+                    disabled: !isOwner || isBusy,
                     onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
-                      setNewEngine(e.target.value as 'dsh' | 'codex' | 'agy' | 'manual'),
+                      p.setDispatchEngine(e.target.value as 'dsh' | 'codex' | 'agy'),
                   },
                   h('option', { value: 'dsh' }, 'dsh'),
                   h('option', { value: 'codex' }, 'codex'),
                   h('option', { value: 'agy' }, 'agy'),
-                  h('option', { value: 'manual' }, 'manual'),
+                ),
+              ),
+              h(
+                'label',
+                { className: 'dfy-field' },
+                h('span', { className: 'dfy-label' }, t('tasks.dispatchTierLabel')),
+                h(
+                  'select',
+                  {
+                    className: 'dfy-select',
+                    value: p.dispatchTier,
+                    disabled: !isOwner || isBusy,
+                    onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                      p.setDispatchTier(e.target.value as PermissionTier),
+                  },
+                  h('option', { value: 'readonly' }, t('tasks.dispatchTierReadonly')),
+                  h('option', { value: 'workspace-write' }, t('tasks.dispatchTierWrite')),
                 ),
               ),
               h(
@@ -416,12 +1350,26 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
                 h('input', {
                   type: 'text',
                   className: 'dfy-input',
-                  value: newCwd,
+                  value: p.dispatchCwd,
                   placeholder: t('tasks.cardCwdPlaceholder'),
-                  disabled: creating,
-                  onChange: (e: React.ChangeEvent<HTMLInputElement>) => setNewCwd(e.target.value),
+                  disabled: !isOwner || isBusy,
+                  onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                    p.setDispatchCwd(e.target.value),
                 }),
               ),
+            ),
+            h(
+              'label',
+              { className: 'dfy-field' },
+              h('span', { className: 'dfy-label' }, t('tasks.dispatchPromptLabel')),
+              h('textarea', {
+                className: 'dfy-textarea',
+                value: p.dispatchPrompt,
+                placeholder: t('tasks.dispatchPromptPlaceholder'),
+                disabled: !isOwner || isBusy,
+                onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) =>
+                  p.setDispatchPrompt(e.target.value),
+              }),
             ),
             h(
               'div',
@@ -429,332 +1377,129 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
               h(
                 'button',
                 {
-                  type: 'submit',
-                  className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
-                  disabled: creating || !isOwner || newTitle.trim().length === 0,
-                },
-                t('tasks.createSubmit'),
-              ),
-              h(
-                'button',
-                {
                   type: 'button',
-                  className: 'dfy-btn dfy-btn-sm',
-                  disabled: creating,
-                  onClick: () => setShowCreate(false),
+                  className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                  disabled: !isOwner || isBusy,
+                  onClick: p.onDispatch,
                 },
-                t('tasks.cancel'),
+                card.status === 'failed'
+                  ? t('tasks.actions.retry')
+                  : t('tasks.actions.dispatch'),
               ),
             ),
           )
         : null,
 
-      h(
-        'div',
-        { className: 'dfy-filter-bar', role: 'tablist', 'aria-label': t('tasks.title') },
-        ...filterOptions.map((opt) =>
-          h(
-            'button',
-            {
-              key: opt.key,
-              type: 'button',
-              role: 'tab',
-              'aria-selected': filter === opt.key,
-              className: filter === opt.key ? 'dfy-chip dfy-chip-active' : 'dfy-chip',
-              onClick: () => setFilter(opt.key),
-            },
-            opt.label,
-          ),
-        ),
-      ),
-
-      visibleCards.length === 0
-        ? h('div', { className: 'dfy-card dfy-muted' }, t('tasks.empty'))
-        : h(
-            'div',
-            { className: 'dfy-list' },
-            ...visibleCards.map((card) => {
-              const cardRuns = runsByCardId[card.id] ?? []
-              const latestRun =
-                cardRuns.find((r) => r.id === card.latestRunId) ?? cardRuns[cardRuns.length - 1]
-              const canOpenDshSession = Boolean(
-                card.engine === 'dsh' &&
-                  latestRun &&
-                  latestRun.engine === 'dsh' &&
-                  latestRun.externalRef &&
-                  !latestRun.sessionPruned,
-              )
-              const isBusy = busyCardId === card.id
-              const canDispatch =
-                card.status === 'todo' ||
-                card.status === 'blocked' ||
-                card.status === 'failed' ||
-                card.status === 'review'
-              const canCancel =
-                card.status === 'todo' ||
-                card.status === 'running' ||
-                card.status === 'waiting_human' ||
-                card.status === 'waiting_watch' ||
-                card.status === 'blocked' ||
-                card.status === 'review'
-              const canMarkDone =
-                card.status === 'todo' ||
-                card.status === 'waiting_human' ||
-                card.status === 'waiting_watch' ||
-                card.status === 'blocked' ||
-                card.status === 'review'
-              const isExternalSandbox = card.engine === 'codex' || card.engine === 'agy'
-              const draft = replyDrafts[card.id] ?? ''
-
-              return h(
-                'article',
-                { key: card.id, className: 'dfy-task-card' },
-                h(
-                  'div',
-                  { className: 'dfy-row-between' },
-                  h('strong', null, card.title),
-                  h(
-                    'div',
-                    { className: 'dfy-row' },
-                    h('span', { className: statusPillClass(card.status) }, t(`tasks.status.${card.status}`)),
-                    h('span', { className: 'dfy-pill' }, t(`tasks.priority.${card.priority}`)),
-                    h('span', { className: 'dfy-pill' }, card.engine),
-                    isExternalSandbox
-                      ? h('span', { className: 'dfy-pill dfy-pill-warning' }, t('tasks.externalSandboxBadge'))
-                      : null,
-                  ),
-                ),
-
-                card.description
-                  ? h('div', { className: 'dfy-muted' }, card.description)
-                  : null,
-
-                card.cwd
-                  ? h('div', { className: 'dfy-muted' }, h('code', null, card.cwd))
-                  : null,
-
-                card.progressNote
-                  ? h('div', { className: 'dfy-muted' }, card.progressNote)
-                  : null,
-
-                card.status === 'waiting_human' && card.pendingQuestion?.question
-                  ? h(
-                      'div',
-                      { className: 'dfy-card' },
-                      h(
-                        'div',
-                        null,
-                        `${t('tasks.pendingQuestionPrefix')}${card.pendingQuestion.question}`,
-                      ),
-                      h(
-                        'div',
-                        { className: 'dfy-row' },
-                        h('input', {
-                          type: 'text',
-                          className: 'dfy-input',
-                          style: { flex: 1 },
-                          value: draft,
-                          placeholder: t('tasks.replyPlaceholder'),
-                          disabled: !isOwner || isBusy,
-                          onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                            setReplyDrafts((prev) => ({ ...prev, [card.id]: e.target.value })),
-                        }),
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
-                            disabled: !isOwner || isBusy || draft.trim().length === 0,
-                            onClick: () =>
-                              void runCardAction(card.id, async () => {
-                                await api.answerTaskQuestion(card.id, draft.trim())
-                                setReplyDrafts((prev) => ({ ...prev, [card.id]: '' }))
-                              }),
-                          },
-                          t('tasks.sendReply'),
-                        ),
-                      ),
-                    )
-                  : null,
-
-                h(
-                  'div',
-                  { className: 'dfy-row' },
-                  card.status === 'candidate'
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
-                          disabled: !isOwner || isBusy,
-                          onClick: () =>
-                            void runCardAction(card.id, async () => {
-                              await api.acceptCandidate(card.id)
-                            }),
-                        },
-                        t('tasks.actions.acceptCandidate'),
-                      )
-                    : null,
-                  card.status === 'candidate'
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dfy-btn dfy-btn-sm',
-                          disabled: !isOwner || isBusy,
-                          onClick: () =>
-                            void runCardAction(card.id, async () => {
-                              await api.dismissCandidate(card.id)
-                            }),
-                        },
-                        t('tasks.actions.dismissCandidate'),
-                      )
-                    : null,
-                  canDispatch
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
-                          disabled: !isOwner || isBusy,
-                          onClick: () =>
-                            void runCardAction(card.id, async () => {
-                              const res = await api.dispatchTask(card.id)
-                              return resolveDispatchOutcomeError(res)
-                            }),
-                        },
-                        card.status === 'failed'
-                          ? t('tasks.actions.retry')
-                          : t('tasks.actions.dispatch'),
-                      )
-                    : null,
-                  canMarkDone
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dfy-btn dfy-btn-sm',
-                          disabled: !isOwner || isBusy,
-                          onClick: () =>
-                            void runCardAction(card.id, async () => {
-                              await api.patchTask(card.id, { status: 'done' })
-                            }),
-                        },
-                        t('tasks.actions.markDone'),
-                      )
-                    : null,
-                  canCancel
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dfy-btn dfy-btn-danger dfy-btn-sm',
-                          disabled: !isOwner || isBusy,
-                          onClick: () =>
-                            void runCardAction(card.id, async () => {
-                              await api.cancelTask(card.id)
-                            }),
-                        },
-                        t('tasks.actions.cancel'),
-                      )
-                    : null,
-                  card.latestRunId
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dfy-btn dfy-btn-sm',
-                          onClick: () => void handleViewOutput(card),
-                        },
-                        t('tasks.actions.viewOutput'),
-                      )
-                    : null,
-                  canOpenDshSession && latestRun?.externalRef
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dfy-btn dfy-btn-sm',
-                          onClick: () => store.openStewardSession(latestRun.externalRef!),
-                        },
-                        t('tasks.actions.openSession'),
-                      )
-                    : null,
-                ),
-              )
-            }),
-          ),
-
-      outputModal.open
+      !isCandidate && (canMarkDone || canCancel || p.canOpenDshSession)
         ? h(
             'div',
-            {
-              className: 'dfy-modal-backdrop',
-              onClick: (e: React.MouseEvent<HTMLDivElement>) => {
-                if (e.target === e.currentTarget) {
-                  setOutputModal(INITIAL_MODAL_STATE)
-                }
-              },
-            },
-            h(
-              'div',
-              {
-                className: 'dfy-modal',
-                role: 'dialog',
-                'aria-modal': 'true',
-                'aria-label': t('tasks.outputModalTitle'),
-              },
-              h(
-                'div',
-                { className: 'dfy-row-between' },
-                h('h3', { className: 'dfy-section-title' }, t('tasks.outputModalTitle')),
-                h(
+            { className: 'dfy-row' },
+            canMarkDone
+              ? h(
                   'button',
                   {
                     type: 'button',
                     className: 'dfy-btn dfy-btn-sm',
-                    onClick: () => setOutputModal(INITIAL_MODAL_STATE),
+                    disabled: !isOwner || isBusy,
+                    onClick: p.onMarkDone,
                   },
-                  t('tasks.closeModal'),
-                ),
-              ),
-              outputModal.loading
-                ? h(
-                    'div',
-                    { className: 'dfy-progress', role: 'progressbar', 'aria-label': t('common.loading') },
-                    h('div', { className: 'dfy-progress-bar' }),
-                  )
-                : null,
-              outputModal.run
-                ? h(
-                    'div',
-                    { className: 'dfy-muted' },
-                    t('tasks.runsSummary', {
-                      runId: outputModal.run.id,
-                      engine: outputModal.run.engine,
-                      status: outputModal.run.status,
-                    }),
-                  )
-                : null,
-              outputModal.error
-                ? h(
-                    'div',
-                    { className: 'dfy-banner dfy-banner-error', role: 'alert' },
-                    `${t('common.errorPrefix')}${outputModal.error}`,
-                  )
-                : null,
-              !outputModal.loading && !outputModal.error
-                ? h(
-                    'pre',
-                    { className: 'dfy-output-pre' },
-                    outputModal.output && outputModal.output.trim().length > 0
-                      ? outputModal.output
-                      : t('tasks.outputEmpty'),
-                  )
-                : null,
+                  t('tasks.actions.markDone'),
+                )
+              : null,
+            canCancel
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dfy-btn dfy-btn-danger dfy-btn-sm',
+                    disabled: !isOwner || isBusy,
+                    onClick: p.onCancel,
+                  },
+                  t('tasks.actions.cancel'),
+                )
+              : null,
+            p.canOpenDshSession
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dfy-btn dfy-btn-sm',
+                    onClick: p.onOpenSession,
+                  },
+                  t('tasks.actions.openSession'),
+                )
+              : null,
+          )
+        : null,
+
+      !isCandidate && !isTerminal
+        ? h(
+            'div',
+            { className: 'dfy-row' },
+            h('input', {
+              type: 'text',
+              className: 'dfy-input',
+              style: { flex: 1 },
+              value: p.followUpDraft,
+              placeholder: '2026-12-17T09:00:00Z',
+              'aria-label': t('tasks.followUpLabel'),
+              disabled: !isOwner || isBusy,
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                p.setFollowUpDraft(e.target.value),
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dfy-btn dfy-btn-sm',
+                disabled: !isOwner || isBusy || p.followUpDraft.trim().length === 0,
+                onClick: p.onScheduleFollowUp,
+              },
+              t('tasks.actions.scheduleFollowUp'),
             ),
           )
         : null,
-    )
-  }
+
+      // Run output section
+      h(
+        'div',
+        { className: 'dfy-field' },
+        h('span', { className: 'dfy-label' }, t('tasks.latestRunOutput')),
+        p.detailOutput.loading
+          ? h(
+              'div',
+              { className: 'dfy-progress', role: 'progressbar', 'aria-label': t('common.loading') },
+              h('div', { className: 'dfy-progress-bar' }),
+            )
+          : null,
+        p.detailOutput.run
+          ? h(
+              'div',
+              { className: 'dfy-muted' },
+              t('tasks.runsSummary', {
+                runId: p.detailOutput.run.id,
+                engine: p.detailOutput.run.engine,
+                status: p.detailOutput.run.status,
+              }),
+            )
+          : null,
+        p.detailOutput.error
+          ? h(
+              'div',
+              { className: 'dfy-banner dfy-banner-error', role: 'alert' },
+              `${t('common.errorPrefix')}${p.detailOutput.error}`,
+            )
+          : null,
+        !p.detailOutput.loading && !p.detailOutput.error
+          ? h(
+              'pre',
+              { className: 'dfy-output-pre' },
+              p.detailOutput.output && p.detailOutput.output.trim().length > 0
+                ? p.detailOutput.output
+                : t('tasks.outputEmpty'),
+            )
+          : null,
+      ),
+    ),
+  )
 }

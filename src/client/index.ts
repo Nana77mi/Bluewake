@@ -9,7 +9,12 @@ import {
   type DafeiyuClientStore,
   type LocaleLike,
 } from './api.js'
-import { WhaleSidebarIcon, type WhaleIconProps } from './icons.js'
+import {
+  WhaleBrandIcon,
+  WhaleSidebarIcon,
+  type WhaleBrandIconProps,
+  type WhaleIconProps,
+} from './icons.js'
 import { createMainDafeiyuView } from './onboarding.js'
 import { createPanelSection } from './panel-section.js'
 import { createSegmentBar } from './segment-bar.js'
@@ -59,6 +64,7 @@ export interface ClientSlotDeclaration {
   id?: string
   key?: string
   order?: number
+  priority?: number
   label?: string | (() => string)
   locale?: string
 }
@@ -248,6 +254,13 @@ function createSidebarTrailingBadge(store: DafeiyuClientStore): React.FC {
   }
 }
 
+function createHeroHeadline(store: DafeiyuClientStore): React.FC<{ children?: React.ReactNode }> {
+  return function HeroHeadline(_props: { children?: React.ReactNode } = {}): React.ReactElement {
+    useDafeiyuStore(store)
+    return h('span', { className: 'dfy-hero-headline' }, store.t('meta.title'))
+  }
+}
+
 export function apply(ctx: DafeiyuClientContext): void {
   const api = new DafeiyuApiClient()
   const initialSessionId = readActiveSessionFromCtx(ctx) ?? null
@@ -274,10 +287,19 @@ export function apply(ctx: DafeiyuClientContext): void {
   const TasksView = createTasksView(store)
   const PanelSection = createPanelSection(store)
   const SettingsSection = createSettingsSection(store)
+  const HeroHeadline = createHeroHeadline(store)
 
   function SidebarIcon(props: { size?: number } = {}): React.ReactElement {
     return h(WhaleSidebarIcon as React.FC<WhaleIconProps>, {
       size: props.size ?? 18,
+      'aria-hidden': true,
+    })
+  }
+
+  function HeroBrandMark(props: { size?: number } = {}): React.ReactElement {
+    return h(WhaleBrandIcon as React.FC<WhaleBrandIconProps>, {
+      size: props.size ?? 44,
+      className: 'dfy-hero-brand-mark',
       'aria-hidden': true,
     })
   }
@@ -376,6 +398,22 @@ export function apply(ctx: DafeiyuClientContext): void {
             order: 10,
           },
           SegmentBar,
+        ),
+        registerSlot(
+          {
+            name: SLOTS.conversationHeroBrandMark,
+            id: 'dafeiyu-hero-brand-mark',
+            priority: -10,
+          },
+          HeroBrandMark,
+        ),
+        registerSlot(
+          {
+            name: SLOTS.conversationHeroHeadline,
+            id: 'dafeiyu-hero-headline',
+            priority: -10,
+          },
+          HeroHeadline,
         ),
         registerSlot(
           {

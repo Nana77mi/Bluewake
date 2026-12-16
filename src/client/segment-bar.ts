@@ -9,9 +9,8 @@ export interface SegmentSlotProps {
 
 /**
  * Minimal composer-dock notice for Steward sessions. Returns `null` during
- * normal active chatting (historical segments are browsed directly inside the
- * Dafeiyu workspace in DSH's sidebar, and rotation stays automatic), rendering
- * only passive-lease, read-only archived, error, or in-progress rotation notices.
+ * normal active chatting, rendering only passive-lease, read-only archived,
+ * error, in-progress rotation, or a one-click 0-turn proactive setup CTA.
  */
 export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlotProps> {
   return function SegmentBar(props: SegmentSlotProps): React.ReactElement | null {
@@ -19,6 +18,8 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
     const { t, api } = store
 
     const [takingOver, setTakingOver] = React.useState(false)
+    const [enablingProactive, setEnablingProactive] = React.useState(false)
+    const [dismissedInSession, setDismissedInSession] = React.useState(false)
     const [actionError, setActionError] = React.useState<string | null>(null)
     const mountedRef = React.useRef(true)
 
@@ -57,7 +58,18 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
       (activeSegment !== null && displayedSegment.id !== activeSegment.id)
     const isRotatingState = displayedSegment.status === 'rotating'
 
-    if (isOwner && !isArchived && !isRotatingState && !actionError) {
+    const enabledSourceCount = Object.values(snap.bootstrap.settings?.enabledSources ?? {}).filter(
+      Boolean,
+    ).length
+    const showProactiveCta =
+      isOwner &&
+      !isArchived &&
+      !isRotatingState &&
+      (displayedSegment.turnCount ?? 0) === 0 &&
+      enabledSourceCount === 0 &&
+      !dismissedInSession
+
+    if (isOwner && !isArchived && !isRotatingState && !actionError && !showProactiveCta) {
       return null
     }
 
@@ -75,6 +87,24 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
       } finally {
         if (mountedRef.current) {
           setTakingOver(false)
+        }
+      }
+    }
+
+    async function handleEnableProactive(): Promise<void> {
+      if (enablingProactive) return
+      setEnablingProactive(true)
+      setActionError(null)
+      try {
+        await api.enableProactive({ sources: ['dsh', 'agy', 'codex'], greet: true })
+        await store.refresh({ force: true })
+      } catch (err) {
+        if (mountedRef.current) {
+          setActionError(formatApiError(err))
+        }
+      } finally {
+        if (mountedRef.current) {
+          setEnablingProactive(false)
         }
       }
     }
@@ -123,11 +153,61 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
           )
         : null,
 
+      showProactiveCta
+        ? h(
+            'div',
+            {
+              className: 'dfy-segment-bar dfy-cta-strip',
+              role: 'region',
+              'aria-label': t('segmentBar.proactiveCtaButton'),
+            },
+            h('span', { className: 'dfy-cta-text' }, t('segmentBar.proactiveCtaPrompt')),
+            h(
+              'div',
+              { className: 'dfy-segment-right' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                  disabled: enablingProactive,
+                  onClick: () => void handleEnableProactive(),
+                },
+                enablingProactive
+                  ? t('segmentBar.proactiveCtaEnabling')
+                  : t('segmentBar.proactiveCtaButton'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-ghost dfy-btn-sm dfy-btn-quiet',
+                  disabled: enablingProactive,
+                  onClick: () => {
+                    setActionError(null)
+                    setDismissedInSession(true)
+                  },
+                },
+                t('segmentBar.proactiveCtaDismiss'),
+              ),
+            ),
+          )
+        : null,
+
       actionError
         ? h(
             'div',
             { className: 'dfy-banner dfy-banner-error', role: 'alert' },
-            `${t('common.errorPrefix')}${actionError}`,
+            h('span', null, `${t('common.errorPrefix')}${actionError}`),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+                onClick: () => setActionError(null),
+              },
+              t('common.close'),
+            ),
           )
         : null,
 

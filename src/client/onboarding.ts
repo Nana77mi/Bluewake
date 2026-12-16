@@ -37,6 +37,15 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
   const [quietEnd, setQuietEnd] = React.useState(() => settings?.quietHours?.end ?? '08:00')
   const [timezone, setTimezone] = React.useState(() => settings?.timezone ?? defaultTimezone())
   const [language, setLanguage] = React.useState<'zh' | 'en'>(() => settings?.language ?? 'zh')
+  const [selectedSources, setSelectedSources] = React.useState<{
+    dsh: boolean
+    agy: boolean
+    codex: boolean
+  }>({
+    dsh: false,
+    agy: false,
+    codex: false,
+  })
   const [submitting, setSubmitting] = React.useState(false)
   const [takingOver, setTakingOver] = React.useState(false)
   const [actionError, setActionError] = React.useState<string | null>(null)
@@ -92,6 +101,11 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
     setSubmitting(true)
     setActionError(null)
     try {
+      const enabledSources: Record<string, boolean> = {}
+      if (selectedSources.dsh) enabledSources.dsh = true
+      if (selectedSources.agy) enabledSources.agy = true
+      if (selectedSources.codex) enabledSources.codex = true
+
       const res = await api.completeOnboarding({
         allowlistRoots,
         quietHours: {
@@ -100,6 +114,7 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
         },
         timezone: timezone.trim() || defaultTimezone(),
         language,
+        ...(Object.keys(enabledSources).length > 0 ? { enabledSources } : {}),
       })
       store.applyBootstrap(res.state)
       const targetSessionId = res.activeSegment?.sessionId ?? res.state.activeSegment?.sessionId
@@ -290,6 +305,39 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
             },
             h('option', { value: 'zh' }, '中文'),
             h('option', { value: 'en' }, 'English'),
+          ),
+        ),
+      ),
+    ),
+
+    h(
+      'section',
+      { className: 'dfy-card' },
+      h('h2', { className: 'dfy-section-title' }, t('onboarding.sourcesTitle')),
+      h('p', { className: 'dfy-muted' }, t('onboarding.sourcesHint')),
+      h(
+        'div',
+        { className: 'dfy-list' },
+        ...(
+          [
+            { id: 'dsh', labelKey: 'onboarding.sourceDsh' },
+            { id: 'agy', labelKey: 'onboarding.sourceAgy' },
+            { id: 'codex', labelKey: 'onboarding.sourceCodex' },
+          ] as const
+        ).map((src) =>
+          h(
+            'label',
+            { key: src.id, className: 'dfy-checkbox-row' },
+            h('input', {
+              type: 'checkbox',
+              checked: selectedSources[src.id],
+              disabled: submitting,
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+                const checked = e.target.checked
+                setSelectedSources((prev) => ({ ...prev, [src.id]: checked }))
+              },
+            }),
+            h('span', null, t(src.labelKey)),
           ),
         ),
       ),
