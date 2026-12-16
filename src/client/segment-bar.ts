@@ -274,7 +274,7 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
           h(
             'span',
             { className: 'dfy-segment-glyph' },
-            h(SidebarGlyph, { size: 15, 'aria-hidden': true }),
+            h(SidebarGlyph, { size: 16, 'aria-hidden': true }),
           ),
           h(
             'span',

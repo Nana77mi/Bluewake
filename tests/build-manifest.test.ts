@@ -157,7 +157,7 @@ describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Lo
       strokeLinecap: 'round',
       strokeLinejoin: 'round',
     })
-    expect(Number((sidebarDefault.props as Record<string, unknown>).strokeWidth)).toBe(1.75)
+    expect(Number((sidebarDefault.props as Record<string, unknown>).strokeWidth)).toBe(1.4)
 
     const sidebarCustom = mod.WhaleSidebarIcon({ size: 18, className: 'dfy-sidebar-icon' })
     expect(sidebarCustom.props).toMatchObject({
