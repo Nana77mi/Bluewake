@@ -613,6 +613,8 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
 
     // Ordinary session: zero Steward session-scoped registrations
     expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(0)
+    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-watchers')).toHaveLength(0)
+    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-recaps')).toHaveLength(0)
     expect(fake.activeRegistrations('conversation.session.panel.section', 'dafeiyu-panel')).toHaveLength(0)
     expect(fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(0)
 
@@ -621,6 +623,13 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     await flushMicrotasks()
 
     expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(1)
+    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')[0]!.decl.order).toBe(20)
+    const watchersTab = fake.activeRegistrations('conversation.view', 'dafeiyu-watchers')
+    expect(watchersTab).toHaveLength(1)
+    expect(watchersTab[0]!.decl.order).toBe(30)
+    const recapsTab = fake.activeRegistrations('conversation.view', 'dafeiyu-recaps')
+    expect(recapsTab).toHaveLength(1)
+    expect(recapsTab[0]!.decl.order).toBe(40)
     const panelRegs = fake.activeRegistrations('conversation.session.panel.section', 'dafeiyu-panel')
     expect(panelRegs).toHaveLength(1)
     const panelLabel = panelRegs[0]!.decl.label
@@ -644,6 +653,8 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     await flushMicrotasks()
 
     expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(0)
+    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-watchers')).toHaveLength(0)
+    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-recaps')).toHaveLength(0)
     expect(fake.activeRegistrations('conversation.session.panel.section', 'dafeiyu-panel')).toHaveLength(0)
     expect(fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(0)
 
@@ -1612,7 +1623,13 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     uiSessionKey = 'sess_dfy_1'
     for (const fn of uiSessionListeners) fn()
     await flushMicrotasks()
-    expect(registrations.filter((r) => !r.disposed && r.decl.name === 'conversation.view')).toHaveLength(1)
+    expect(registrations.filter((r) => !r.disposed && r.decl.name === 'conversation.view')).toHaveLength(3)
+    expect(
+      registrations
+        .filter((r) => !r.disposed && r.decl.name === 'conversation.view')
+        .map((r) => r.decl.id)
+        .sort(),
+    ).toEqual(['dafeiyu-recaps', 'dafeiyu-tasks', 'dafeiyu-watchers'])
 
     fake.disposeAll()
     expect(registrations.filter((r) => !r.disposed)).toHaveLength(0)

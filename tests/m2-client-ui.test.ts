@@ -259,6 +259,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   miniHost.unmount()
   vi.restoreAllMocks()
   delete (globalThis as any).fetch
@@ -1263,6 +1264,665 @@ describe('M2 Task 9: Client API, 4-Way Locales, Hero Slots, 0-Turn CTA, Onboardi
     resolvePendingRuns[1]!(new Response(JSON.stringify({ runs: [{ id: 'r_stale' }] }), { status: 200 }))
     await flushAsync()
     expect(miniHost.textOf(findModal())).toContain('No run output recorded yet.')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+})
+
+describe('M2 Task 10: WatchersView, RecapsView, and M2 SettingsSection', () => {
+  it('WatchersView renders seeded watchers, handles mode switch with pendingUpgradeAttentionId notice, runs watcher, edits, creates, and displays wouldDo in run history modal', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createWatchersView } = await import('../src/client/watchers-view.js')
+
+    let watchers: any[] = [
+      {
+        id: 'daily-recap',
+        name: 'Daily Recap',
+        templateId: 'daily-recap',
+        templateVersion: 1,
+        description: 'Summarizes collected activity for the day.',
+        mode: 'observe',
+        schedule: { kind: 'cron', expression: '0 22 * * *', timezone: 'UTC' },
+        sources: 'all-enabled',
+        sinkBindings: [],
+        budget: { maxWallMsPerRun: 180_000, maxDailyTokens: 500_000 },
+        outputPolicy: { notifyOn: 'never', createCandidateCards: false, writeDailyRecap: true },
+        consecutiveFailures: 0,
+        lastRunAt: '2026-12-16T22:00:00Z',
+        nextRunAt: '2026-12-17T22:00:00Z',
+        lastStatus: 'ok',
+        triggers: ['schedule'],
+        prompt: 'Generate daily recap',
+      },
+      {
+        id: 'dot-companion',
+        name: 'Dot Companion',
+        templateId: 'dot-companion',
+        templateVersion: 1,
+        description: 'Warm proactive companion.',
+        mode: 'observe',
+        schedule: { kind: 'interval', expression: '120m', timezone: 'UTC', jitterPercent: 10 },
+        sources: 'all-enabled',
+        sinkBindings: [],
+        budget: { maxWallMsPerRun: 180_000, maxDailyTokens: 500_000 },
+        outputPolicy: { notifyOn: 'actionable', createCandidateCards: true, writeDailyRecap: false },
+        consecutiveFailures: 0,
+        lastStatus: 'observed',
+        triggers: ['schedule', 'agent_idle', 'file_burst'],
+        cooldownMinutes: 20,
+        prompt: 'Check unconsumed activity',
+      },
+    ]
+
+    const templates = [
+      {
+        id: 'repo-watcher',
+        version: 1,
+        name: 'Repo Watcher',
+        description: 'Monitors repository changes.',
+        defaultPrompt: 'Monitor repo prompt',
+        defaultSchedule: { kind: 'interval', expression: '60m', timezone: 'UTC', jitterPercent: 10 },
+        defaultOutputPolicy: { notifyOn: 'actionable', createCandidateCards: true, writeDailyRecap: false },
+        defaultSources: 'all-enabled',
+        defaultTriggers: ['schedule', 'file_burst'],
+        defaultCooldownMinutes: 20,
+      },
+      {
+        id: 'blank-watcher',
+        version: 1,
+        name: 'Blank Watcher',
+        description: 'Minimal watcher.',
+        defaultPrompt: 'Blank prompt',
+        defaultSchedule: { kind: 'interval', expression: '60m', timezone: 'UTC', jitterPercent: 10 },
+        defaultOutputPolicy: { notifyOn: 'actionable', createCandidateCards: false, writeDailyRecap: false },
+        defaultSources: 'all-enabled',
+        defaultTriggers: ['schedule'],
+      },
+    ]
+
+    const sinkConnections = [
+      { id: 'snk_md', sinkId: 'markdown-export', label: 'Daily Obsidian', config: { targetDir: '/vault' }, enabled: true, credentialConfigured: false },
+    ]
+
+    const apiCalls: Array<{ url: string; method: string; body?: any }> = []
+    let failNextRun409 = true
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      const method = init.method ?? 'GET'
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      apiCalls.push({ url, method, body })
+
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/watchers') && method === 'GET') {
+        return new Response(JSON.stringify({ watchers }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/watchers') && method === 'POST') {
+        const created = {
+          id: 'custom-repo',
+          name: body.name,
+          templateId: body.templateId ?? 'blank-watcher',
+          templateVersion: 1,
+          description: body.description ?? '',
+          mode: body.mode ?? 'observe',
+          schedule: { kind: 'interval', expression: '60m', timezone: 'UTC', ...body.schedule },
+          sources: 'all-enabled',
+          sinkBindings: body.sinkBindings ?? [],
+          budget: { maxWallMsPerRun: 180_000, maxDailyTokens: 500_000 },
+          outputPolicy: { notifyOn: 'actionable', createCandidateCards: true, ...body.outputPolicy },
+          consecutiveFailures: 0,
+          triggers: body.triggers ?? ['schedule'],
+          prompt: body.prompt ?? '',
+        }
+        watchers = [...watchers, created]
+        return new Response(JSON.stringify({ watcher: created }), { status: 201 })
+      }
+      if (url.endsWith('/__dafeiyu/templates')) {
+        return new Response(JSON.stringify({ templates }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/sinks/connections')) {
+        return new Response(JSON.stringify({ connections: sinkConnections }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/budget')) {
+        return new Response(
+          JSON.stringify({
+            today: {
+              date: '2026-12-16',
+              autonomousTokens: 120_000,
+              interactiveTokens: 5_000,
+              autonomousMissingUsageRuns: 0,
+              watcherTokens: { 'dot-companion': 50_000, 'daily-recap': 20_000 },
+              updatedAt: '2026-12-16T08:00:00Z',
+            },
+            caps: { autonomousDailyTokenCap: 2_000_000, watcherDailyTokenCap: 500_000, autonomousMissingUsageRunCap: 20 },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/watchers/dot-companion') && method === 'GET') {
+        const w = watchers.find((x) => x.id === 'dot-companion')!
+        return new Response(JSON.stringify({ watcher: w, prompt: w.prompt, habits: '- Prefer concise cards' }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/watchers/dot-companion') && method === 'PATCH') {
+        const idx = watchers.findIndex((x) => x.id === 'dot-companion')
+        if (body.mode === 'auto') {
+          return new Response(
+            JSON.stringify({
+              watcher: watchers[idx],
+              pendingUpgradeAttentionId: 'att_upgrade_dot',
+            }),
+            { status: 200 },
+          )
+        }
+        watchers[idx] = {
+          ...watchers[idx],
+          ...body,
+          schedule: { ...watchers[idx].schedule, ...(body.schedule ?? {}) },
+          outputPolicy: { ...watchers[idx].outputPolicy, ...(body.outputPolicy ?? {}) },
+        }
+        return new Response(JSON.stringify({ watcher: watchers[idx] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/watchers/dot-companion/run') && method === 'POST') {
+        if (failNextRun409) {
+          failNextRun409 = false
+          return new Response(
+            JSON.stringify({ error: 'watcher_already_running', code: 'watcher_already_running', message: 'Watcher is already running', watcherId: 'dot-companion' }),
+            { status: 409 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            envelope: { runId: 'run_dot_2', watcherId: 'dot-companion', status: 'observed', summary: 'Observed 2 items' },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/__dafeiyu/watchers/dot-companion/runs') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            runs: [
+              {
+                runId: 'run_hist_1',
+                watcherId: 'dot-companion',
+                status: 'observed',
+                summary: 'Detected unpushed work',
+                trigger: { kind: 'agent_idle', sessionId: 'sess_1' },
+                createdAt: '2026-12-16T07:30:00Z',
+                wouldDo: ['Create candidate card: Push feature branch', 'Notify panel: Review diff'],
+                usage: { inputTokens: 1000, cachedTokens: 200, outputTokens: 300, billableEquivalentTokens: 1120 },
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'en' },
+      initialSessionId: 'sess_dfy_1',
+    })
+    await store.refresh()
+
+    const WatchersView = createWatchersView(store)
+    miniHost.mount(WatchersView as any, { sessionId: 'sess_dfy_1' })
+    await flushAsync()
+
+    const treeText = miniHost.textOf(miniHost.getTree())
+    expect(treeText).toContain('Daily Recap')
+    expect(treeText).toContain('Dot Companion')
+    expect(treeText).toContain('Agent idle')
+    expect(treeText).toContain('File burst')
+    // Per-watcher daily budget progress bars rendered
+    const bars = miniHost.findAll((n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-progress-bar'))
+    expect(bars.length).toBeGreaterThanOrEqual(2)
+
+    // Switch dot-companion mode to Auto -> returns pendingUpgradeAttentionId -> displays inline notice & keeps observe
+    const autoBtns = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Auto')
+    await autoBtns[1]!.props.onClick()
+    await flushAsync()
+    expect(miniHost.textOf(miniHost.getTree())).toContain('Auto mode requires approval')
+    const dotAutoBtnAfter = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Auto')[1]!
+    expect(dotAutoBtnAfter.props['aria-pressed']).toBe(false)
+
+    // Run now -> first gets 409 watcher_already_running gracefully, second succeeds
+    const runBtns = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Run now')
+    await runBtns[1]!.props.onClick()
+    await flushAsync()
+    expect(miniHost.textOf(miniHost.findAll((n) => n.props?.role === 'alert')[0])).toContain('already running')
+
+    await miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Run now')[1]!.props.onClick()
+    await flushAsync()
+    expect(miniHost.textOf(miniHost.getTree())).toContain('Observed 2 items')
+
+    // Open Run history modal -> shows wouldDo list
+    const findModal = () =>
+      miniHost.findAll(
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-modal') && n.props?.role === 'dialog',
+      )[0]
+    const historyBtns = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Run history')
+    await historyBtns[1]!.props.onClick()
+    await flushAsync()
+    const runsModal = findModal()
+    expect(runsModal).toBeDefined()
+    expect(miniHost.textOf(runsModal)).toContain('Detected unpushed work')
+    expect(miniHost.textOf(runsModal)).toContain('Create candidate card: Push feature branch')
+    expect(miniHost.textOf(runsModal)).toContain('Notify panel: Review diff')
+
+    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Close', runsModal)[0]!.props.onClick()
+    await flushAsync()
+
+    // Open Edit modal -> loads PROMPT.md and saves updated prompt + sinkBinding
+    const editBtns = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Edit')
+    await editBtns[1]!.props.onClick()
+    await flushAsync()
+    const editModal = findModal()!
+    expect(miniHost.textOf(editModal)).toContain('Prefer concise cards')
+    const promptTextarea = miniHost.findAll((n) => n.type === 'textarea', editModal)[0]!
+    promptTextarea.props.onChange({ target: { value: 'Updated companion prompt' } })
+    const editModalUpdated = findModal()!
+    const sinkCheckbox = miniHost.findAll((n) => n.type === 'input' && n.props?.type === 'checkbox', editModalUpdated).find((cb) =>
+      String(cb.props['data-sink-connection'] ?? '') === 'snk_md' || cb.props.name?.includes('snk_md'),
+    )
+    if (sinkCheckbox) {
+      sinkCheckbox.props.onChange({ target: { checked: true } })
+    }
+    await findModal()!.props.onSubmit({ preventDefault() {} })
+    await flushAsync()
+    const patchCall = apiCalls.find((c) => c.url.endsWith('/__dafeiyu/watchers/dot-companion') && c.method === 'PATCH' && c.body?.prompt)
+    expect(patchCall?.body.prompt).toBe('Updated companion prompt')
+
+    // Open Create watcher modal -> select Repo Watcher template -> submit POST /watchers
+    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'New watcher')[0]!.props.onClick()
+    await flushAsync()
+    const createModal = findModal()!
+    const tplSelect = miniHost.findAll((n) => n.type === 'select', createModal)[0]!
+    tplSelect.props.onChange({ target: { value: 'repo-watcher' } })
+    const nameInput = miniHost.findAll((n) => n.type === 'input' && n.props?.type === 'text', findModal()!)[0]!
+    nameInput.props.onChange({ target: { value: 'My Repo Watcher' } })
+    await findModal()!.props.onSubmit({ preventDefault() {} })
+    await flushAsync()
+    const createCall = apiCalls.find((c) => c.url.endsWith('/__dafeiyu/watchers') && c.method === 'POST')
+    expect(createCall?.body).toMatchObject({ name: 'My Repo Watcher', templateId: 'repo-watcher' })
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('RecapsView renders date rail, saves edited Markdown via PUT, prompts confirm modal when userEdited === true, disables regenerate when !canRegenerate, and exports', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createRecapsView } = await import('../src/client/recaps-view.js')
+
+    let recaps: any[] = [
+      {
+        date: '2026-12-16',
+        filePath: '/recaps/2026-12-16.md',
+        generatedAt: '2026-12-16T22:00:00Z',
+        sourcesUsed: ['dsh', 'codex'],
+        itemCounts: { dsh: 4, codex: 2 },
+        userEdited: false,
+      },
+      {
+        date: '2026-11-01',
+        filePath: '/recaps/2026-11-01.md',
+        generatedAt: '2026-11-01T22:00:00Z',
+        sourcesUsed: ['dsh'],
+        itemCounts: { dsh: 1 },
+        userEdited: false,
+      },
+    ]
+    const detailsByDate: Record<string, { recap: any; markdown: string; canRegenerate: boolean }> = {
+      '2026-12-16': {
+        recap: recaps[0],
+        markdown: '# 2026-12-16 Recap\n\n- Completed Task 9.',
+        canRegenerate: true,
+      },
+      '2026-11-01': {
+        recap: recaps[1],
+        markdown: '# 2026-11-01 Expired Recap',
+        canRegenerate: false,
+      },
+    }
+
+    const apiCalls: Array<{ url: string; method: string; body?: any }> = []
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      const method = init.method ?? 'GET'
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      apiCalls.push({ url, method, body })
+
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/recaps') && method === 'GET') {
+        return new Response(JSON.stringify({ recaps }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/sinks/connections') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            connections: [
+              { id: 'conn_md', sinkId: 'markdown-export', label: 'Vault Export', config: { targetDir: '/vault/recaps' }, enabled: true, credentialConfigured: false },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/recaps/2026-12-16') && method === 'GET') {
+        return new Response(JSON.stringify({ date: '2026-12-16', ...detailsByDate['2026-12-16'] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/recaps/2026-11-01') && method === 'GET') {
+        return new Response(JSON.stringify({ date: '2026-11-01', ...detailsByDate['2026-11-01'] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/recaps/2026-12-16') && method === 'PUT') {
+        const updatedRecap = { ...recaps[0], userEdited: true, editedAt: '2026-12-16T22:15:00Z' }
+        recaps = [updatedRecap, recaps[1]]
+        detailsByDate['2026-12-16'] = { recap: updatedRecap, markdown: body.markdown, canRegenerate: true }
+        return new Response(JSON.stringify({ recap: updatedRecap, diffPath: 'recaps/diffs/2026-12-16.diff' }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/recaps/2026-12-16/regenerate') && method === 'POST') {
+        if (!body?.confirmOverwrite) {
+          return new Response(JSON.stringify({ error: 'recap_user_edited', code: 'recap_user_edited', message: 'User edited', date: '2026-12-16' }), { status: 409 })
+        }
+        const regenerated = { ...recaps[0], userEdited: false }
+        recaps = [regenerated, recaps[1]]
+        detailsByDate['2026-12-16'] = { recap: regenerated, markdown: '# Regenerated 2026-12-16', canRegenerate: true }
+        return new Response(
+          JSON.stringify({ envelope: { runId: 'r_regen', watcherId: 'daily-recap', status: 'ok', summary: 'Regenerated' }, ...detailsByDate['2026-12-16'] }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/recaps/2026-12-16/export') && method === 'POST') {
+        return new Response(JSON.stringify({ ok: true, connectionId: body.connectionId ?? 'conn_md', date: '2026-12-16' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'en' },
+      initialSessionId: 'sess_dfy_1',
+    })
+    await store.refresh()
+
+    const RecapsView = createRecapsView(store)
+    miniHost.mount(RecapsView as any, { sessionId: 'sess_dfy_1' })
+    await flushAsync()
+
+    expect(miniHost.textOf(miniHost.getTree())).toContain('2026-12-16')
+    expect(miniHost.textOf(miniHost.getTree())).toContain('Completed Task 9.')
+    expect(miniHost.textOf(miniHost.getTree())).toContain('6')
+
+    // Edit & save via PUT
+    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Edit')[0]!.props.onClick()
+    const editor = miniHost.findAll((n) => n.type === 'textarea')[0]!
+    editor.props.onChange({ target: { value: '# 2026-12-16 Recap\n\n- Manually refined.' } })
+    await miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Save edit')[0]!.props.onClick()
+    await flushAsync()
+
+    const putCall = apiCalls.find((c) => c.url.endsWith('/__dafeiyu/recaps/2026-12-16') && c.method === 'PUT')
+    expect(putCall?.body).toEqual({ markdown: '# 2026-12-16 Recap\n\n- Manually refined.' })
+    expect(miniHost.textOf(miniHost.getTree())).toContain('User edited')
+
+    // Click Regenerate when userEdited === true -> opens confirm modal BEFORE calling POST /regenerate
+    const regenBeforeCalls = apiCalls.filter((c) => c.url.endsWith('/regenerate')).length
+    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Regenerate')[0]!.props.onClick()
+    expect(apiCalls.filter((c) => c.url.endsWith('/regenerate')).length).toBe(regenBeforeCalls)
+
+    const findModal = () =>
+      miniHost.findAll(
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-modal') && n.props?.role === 'dialog',
+      )[0]
+    const confirmModal = findModal()
+    expect(confirmModal).toBeDefined()
+    expect(miniHost.textOf(confirmModal)).toContain('.snapshots/')
+
+    const confirmBtn = miniHost.findAll(
+      (n) => n.type === 'button' && miniHost.textOf(n) === 'Overwrite my edits and regenerate',
+      confirmModal,
+    )[0]!
+    await confirmBtn.props.onClick()
+    await flushAsync()
+
+    const regenCall = apiCalls.find((c) => c.url.endsWith('/__dafeiyu/recaps/2026-12-16/regenerate') && c.method === 'POST')
+    expect(regenCall?.body).toEqual({ confirmOverwrite: true })
+    expect(miniHost.textOf(miniHost.getTree())).toContain('# Regenerated 2026-12-16')
+
+    // Export markdown -> calls POST /recaps/2026-12-16/export
+    await miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Export markdown')[0]!.props.onClick()
+    await flushAsync()
+    const exportCall = apiCalls.find((c) => c.url.endsWith('/__dafeiyu/recaps/2026-12-16/export') && c.method === 'POST')
+    expect(exportCall?.body).toEqual({ connectionId: 'conn_md' })
+
+    // Select expired date (2026-11-01, canRegenerate: false) -> Regenerate button is disabled
+    const dateBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n).includes('2026-11-01'))[0]!
+    await dateBtn.props.onClick()
+    await flushAsync()
+    const regenBtnExpired = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Regenerate')[0]!
+    expect(regenBtnExpired.props.disabled).toBe(true)
+    expect(miniHost.textOf(miniHost.getTree())).toContain('expired')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('SettingsSection preserves dirty M2 draft across polling, submits/clears write-only webhook secret without echoing, and saves enginePaths/globalEventRoutes/budget', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createSettingsSection } = await import('../src/client/settings-section.js')
+
+    let serverSettings: any = {
+      ...createBootstrap().settings,
+      enabledSources: { dsh: true },
+      proactive: {
+        enabled: true,
+        intervalMinutes: 120,
+        agentIdleDebounceSec: 45,
+        fileBurstThreshold: 10,
+        fileBurstWindowSec: 300,
+        fileBurstDebounceSec: 45,
+        cooldownMinutes: 20,
+        greetOnFirstEnable: true,
+        wakeOnAgentIdle: true,
+        wakeOnFileBurst: true,
+      },
+      enginePaths: { codex: '/usr/local/bin/codex' },
+      globalEventRoutes: {},
+      dailyRecapTime: '22:00',
+    }
+    let sinkConnections: any[] = []
+    const apiCalls: Array<{ url: string; method: string; body?: any }> = []
+    let statePoll = 0
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      const method = init.method ?? 'GET'
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      apiCalls.push({ url, method, body })
+
+      if (url.endsWith('/__dafeiyu/state')) {
+        statePoll += 1
+        // Second poll simulates external change (e.g. different dailyRecapTime) while user has unsaved edits
+        const settingsPayload =
+          statePoll >= 2 ? { ...serverSettings, dailyRecapTime: '23:30' } : serverSettings
+        return new Response(JSON.stringify(createBootstrap({ settings: settingsPayload })), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/settings') && method === 'PATCH') {
+        serverSettings = { ...serverSettings, ...body }
+        return new Response(JSON.stringify({ settings: serverSettings }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/sources') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            sources: [
+              { id: 'dsh', label: 'DSH', enabled: true, config: {}, detect: { available: true }, cursor: { sourceId: 'dsh', scopeKey: 'global', cursor: {}, updatedAt: '2026-12-16T00:00:00Z', lastItemCount: 5 } },
+              { id: 'agy', label: 'AGY', enabled: false, config: {}, detect: { available: true, path: '/home/.gemini/antigravity/brain' }, cursor: null },
+              { id: 'codex', label: 'Codex', enabled: false, config: {}, detect: { available: false, reason: 'Not found' }, cursor: null },
+              { id: 'github', label: 'GitHub', enabled: false, config: {}, detect: { available: false, setupHint: 'Run gh auth login' }, cursor: null },
+              { id: 'folder', label: 'Local Folder', enabled: false, config: {}, detect: { available: false, reason: 'No folders configured' }, cursor: null },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/engines') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            engines: [
+              { id: 'dsh', label: 'DSH', available: true },
+              { id: 'codex', label: 'Codex CLI', available: true, version: '0.1.0', path: '/usr/local/bin/codex' },
+              { id: 'agy', label: 'Antigravity', available: false, reason: 'Missing binary' },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/sinks/connections') && method === 'GET') {
+        return new Response(JSON.stringify({ connections: sinkConnections }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/sinks/connections') && method === 'POST') {
+        const created = {
+          id: 'snk_hook_1',
+          sinkId: body.sinkId,
+          label: body.label,
+          config: body.config,
+          enabled: body.enabled ?? true,
+          credentialConfigured: Boolean(body.secret),
+        }
+        sinkConnections = [...sinkConnections, created]
+        return new Response(JSON.stringify({ connection: created }), { status: 201 })
+      }
+      if (url.endsWith('/__dafeiyu/sinks/connections/snk_hook_1') && method === 'PATCH') {
+        const idx = sinkConnections.findIndex((c) => c.id === 'snk_hook_1')
+        const prev = sinkConnections[idx]!
+        const nextCred =
+          body.secret === null ? false : typeof body.secret === 'string' && body.secret.length > 0 ? true : prev.credentialConfigured
+        sinkConnections[idx] = {
+          ...prev,
+          ...(body.label !== undefined ? { label: body.label } : {}),
+          ...(body.config !== undefined ? { config: body.config } : {}),
+          ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+          credentialConfigured: nextCred,
+        }
+        return new Response(JSON.stringify({ connection: sinkConnections[idx] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/budget') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            today: {
+              date: '2026-12-16',
+              autonomousTokens: 250_000,
+              interactiveTokens: 12_345,
+              autonomousMissingUsageRuns: 2,
+              watcherTokens: {},
+              updatedAt: '2026-12-16T08:00:00Z',
+            },
+            caps: {
+              autonomousDailyTokenCap: 2_000_000,
+              watcherDailyTokenCap: 500_000,
+              autonomousMissingUsageRunCap: 20,
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'en' },
+    })
+    await store.refresh()
+
+    const SettingsSection = createSettingsSection(store)
+    miniHost.mount(SettingsSection as any)
+    await flushAsync()
+
+    // Displays budget counters and enginePaths
+    const initialText = miniHost.textOf(miniHost.getTree())
+    expect(initialText).toContain('250,000')
+    expect(initialText).toContain('12,345')
+    const codexPathInput = miniHost.findAll((n) => n.type === 'input' && n.props?.value === '/usr/local/bin/codex')[0]!
+    expect(codexPathInput).toBeDefined()
+
+    // Edit dailyRecapTime + codex enginePath -> marks draft dirty
+    const recapTimeInput = miniHost.findAll((n) => n.type === 'input' && n.props?.type === 'time')[0]!
+    recapTimeInput.props.onChange({ target: { value: '21:45' } })
+    miniHost.findAll((n) => n.type === 'input' && n.props?.value === '/usr/local/bin/codex')[0]!.props.onChange({
+      target: { value: '/opt/bin/codex' },
+    })
+
+    // Simulate 15s poll refresh returning dailyRecapTime: '23:30' -> MUST NOT clobber dirty draft '21:45'!
+    await store.refresh({ force: true })
+    await flushAsync()
+    expect(miniHost.findAll((n) => n.type === 'input' && n.props?.type === 'time')[0]!.props.value).toBe('21:45')
+    expect(miniHost.findAll((n) => n.type === 'input' && n.props?.value === '/opt/bin/codex')).toHaveLength(1)
+
+    // Write-only webhook secret flow: create webhook connection with secret
+    const sinkTypeSelect = miniHost.findAll((n) => n.type === 'select' && n.props?.['data-testid'] === 'dfy-sink-type')[0]!
+    sinkTypeSelect.props.onChange({ target: { value: 'webhook' } })
+    const sinkLabelInput = miniHost.findAll((n) => n.type === 'input' && n.props?.['data-testid'] === 'dfy-sink-label')[0]!
+    sinkLabelInput.props.onChange({ target: { value: 'Ops Webhook' } })
+    const sinkUrlInput = miniHost.findAll((n) => n.type === 'input' && n.props?.['data-testid'] === 'dfy-sink-url')[0]!
+    sinkUrlInput.props.onChange({ target: { value: 'https://hooks.example.com/notify' } })
+    const secretInput = miniHost.findAll((n) => n.type === 'input' && n.props?.type === 'password')[0]!
+    secretInput.props.onChange({ target: { value: 'whsec_test_123' } })
+
+    const addConnBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Add connection')[0]!
+    await addConnBtn.props.onClick()
+    await flushAsync()
+
+    const createConnCall = apiCalls.find((c) => c.url.endsWith('/__dafeiyu/sinks/connections') && c.method === 'POST')
+    expect(createConnCall?.body).toMatchObject({
+      sinkId: 'webhook',
+      label: 'Ops Webhook',
+      config: { url: 'https://hooks.example.com/notify' },
+      secret: 'whsec_test_123',
+    })
+
+    // Rendered UI & all inputs MUST NOT echo 'whsec_test_123' after save; shows 'Secret configured'
+    const afterCreateText = miniHost.textOf(miniHost.getTree())
+    expect(afterCreateText).not.toContain('whsec_test_123')
+    expect(afterCreateText).toContain('Secret configured')
+    const leakedInputs = miniHost.findAll((n) => n.type === 'input' && n.props?.value === 'whsec_test_123')
+    expect(leakedInputs).toHaveLength(0)
+
+    // Edit connection without typing secret -> omits secret; then Clear secret sends secret: null
+    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Edit' && n.props?.['data-sink-edit'] === 'snk_hook_1')[0]!.props.onClick()
+    expect(miniHost.findAll((n) => n.type === 'input' && n.props?.type === 'password')[0]!.props.value).toBe('')
+    await miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Save connection')[0]!.props.onClick()
+    await flushAsync()
+    const editWithoutSecret = apiCalls.find((c) => c.url.endsWith('/snk_hook_1') && c.method === 'PATCH')
+    expect(editWithoutSecret?.body).not.toHaveProperty('secret')
+
+    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Edit' && n.props?.['data-sink-edit'] === 'snk_hook_1')[0]!.props.onClick()
+    const clearCb = miniHost.findAll((n) => n.type === 'input' && n.props?.type === 'checkbox' && n.props?.['data-testid'] === 'dfy-sink-clear-secret')[0]!
+    clearCb.props.onChange({ target: { checked: true } })
+    await miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Save connection')[0]!.props.onClick()
+    await flushAsync()
+    const clearCall = apiCalls.filter((c) => c.url.endsWith('/snk_hook_1') && c.method === 'PATCH')[1]
+    expect(clearCall?.body.secret).toBeNull()
+
+    // Check globalEventRoutes checkbox for watcher.output -> snk_hook_1 and submit main form
+    const routeCheckbox = miniHost.findAll(
+      (n) => n.type === 'input' && n.props?.type === 'checkbox' && n.props?.['data-route-key'] === 'watcher.output:snk_hook_1',
+    )[0]!
+    routeCheckbox.props.onChange({ target: { checked: true } })
+
+    const form = miniHost.findAll((n) => n.type === 'form')[0]!
+    await form.props.onSubmit({ preventDefault() {} })
+    await flushAsync()
+
+    const settingsPatch = apiCalls.find((c) => c.url.endsWith('/__dafeiyu/settings') && c.method === 'PATCH')
+    expect(settingsPatch?.body).toMatchObject({
+      dailyRecapTime: '21:45',
+      enginePaths: { codex: '/opt/bin/codex' },
+      globalEventRoutes: { 'watcher.output': ['snk_hook_1'] },
+    })
 
     miniHost.unmount()
     store.dispose()

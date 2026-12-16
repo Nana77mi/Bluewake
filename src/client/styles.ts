@@ -1099,6 +1099,93 @@ const DAFEIYU_CSS = `
   gap: 14px;
 }
 
+/* ---- Watchers / Recaps / M2 Settings helpers ---- */
+
+.dfy-progress--meter {
+  height: 6px;
+}
+
+.dfy-progress-bar--meter {
+  position: static;
+  animation: none;
+  transition: width 160ms ease;
+}
+
+.dfy-progress-bar--warn {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.dfy-progress-bar--danger {
+  background: var(--dsw-alias-state-error-primary);
+}
+
+.dfy-banner-success {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 26%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 8%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.dfy-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--dsw-radius-md, 12px);
+  background: var(--dsw-alias-bg-module-platform);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.dfy-segmented-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: background-color var(--ds-transition-duration-fast, 0.1s) ease,
+    color var(--ds-transition-duration-fast, 0.1s) ease;
+}
+
+.dfy-segmented-btn:hover:not(:disabled):not(.dfy-segmented-btn--active) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.dfy-segmented-btn--active {
+  background: var(--dsw-alias-button-ghost-active-fill);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-button-ghost-active-border);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+.dfy-segmented-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.dfy-route-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dfy-route-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: var(--dsw-alias-card-fill);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l1);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dfy-progress-bar,
   .dfy-dot-running,

@@ -17,10 +17,12 @@ import {
 } from './icons.js'
 import { createMainDafeiyuView } from './onboarding.js'
 import { createPanelSection } from './panel-section.js'
+import { createRecapsView } from './recaps-view.js'
 import { createSegmentBar } from './segment-bar.js'
 import { createSettingsSection } from './settings-section.js'
 import { mountDafeiyuStyles } from './styles.js'
 import { createTasksView } from './tasks-view.js'
+import { createWatchersView } from './watchers-view.js'
 
 const h = React.createElement
 
@@ -285,6 +287,8 @@ export function apply(ctx: DafeiyuClientContext): void {
   const SidebarTrailingBadge = createSidebarTrailingBadge(store)
   const SegmentBar = createSegmentBar(store)
   const TasksView = createTasksView(store)
+  const WatchersView = createWatchersView(store)
+  const RecapsView = createRecapsView(store)
   const PanelSection = createPanelSection(store)
   const SettingsSection = createSettingsSection(store)
   const HeroHeadline = createHeroHeadline(store)
@@ -424,6 +428,26 @@ export function apply(ctx: DafeiyuClientContext): void {
             locale: 'dafeiyu',
           },
           TasksView,
+        ),
+        registerSlot(
+          {
+            name: SLOTS.conversationView,
+            id: 'dafeiyu-watchers',
+            order: 30,
+            label: () => store.t('tabs.watchers'),
+            locale: 'dafeiyu',
+          },
+          WatchersView,
+        ),
+        registerSlot(
+          {
+            name: SLOTS.conversationView,
+            id: 'dafeiyu-recaps',
+            order: 40,
+            label: () => store.t('tabs.recaps'),
+            locale: 'dafeiyu',
+          },
+          RecapsView,
         ),
         registerSlot(
           {
