@@ -814,7 +814,8 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     })
     expect(badBody.status).toBe(400)
 
-    // Onboarding creates first Steward segment with origin: 'side'
+    // Onboarding creates first Steward segment as a normal root session (no `origin: 'side'`)
+    // so it appears inside the dedicated Dafeiyu workspace in DSH's sidebar.
     const onboardRes = await web.dispatch({
       method: 'POST',
       url: '/__dafeiyu/onboard',
@@ -831,7 +832,7 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(onboardRes.status).toBe(200)
     expect(onboardRes.json?.state?.onboarded).toBe(true)
     expect(onboardRes.json?.activeSegment?.seq).toBe(1)
-    expect(agents.createdCalls[0]?.meta?.origin).toBe('side')
+    expect(agents.createdCalls[0]?.meta?.origin).toBeUndefined()
     expect(agents.createdCalls[0]?.meta?.agentPreset).toBe(PRESET_STEWARD)
 
     // Rotate segment + read handoff
@@ -2195,5 +2196,94 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
 
     expect(handoffAborted).toBe(true)
     expect(stopElapsedMs).toBeLessThan(2000)
+  })
+
+  it('registers the Dafeiyu workspace, attaches Steward segments as visible root sessions, and syncs on late workspaceRegistry mount', async () => {
+    const { ctx, dafeiyu, agents, web } = await bootHarness()
+
+    const createdWorkspaces: Array<{ dirPath: string; title?: string }> = []
+    const attachedSessionIds: string[] = []
+    const renamed: Array<{ sessionId: string; title: string }> = []
+    const mountedPresets: string[] = []
+    let failNextAttach = false
+
+    const workspaceRegistry = {
+      create: vi.fn(async (dirPath: string, title?: string) => {
+        createdWorkspaces.push({ dirPath, title })
+        return {
+          path: dirPath,
+          title,
+          attachSession: vi.fn(async (sessionId: string) => {
+            if (failNextAttach) {
+              failNextAttach = false
+              throw new Error('attach boom')
+            }
+            attachedSessionIds.push(sessionId)
+          }),
+          detachSession: vi.fn(async () => {}),
+        }
+      }),
+    }
+    ctx.provide('sessionTitle', {
+      rename: (session: { id: string }, title: string) => renamed.push({ sessionId: session.id, title }),
+    })
+    ctx.provide('agentPresets', {
+      mount: async (_agentCtx: unknown, presetId: string) => {
+        mountedPresets.push(presetId)
+      },
+    })
+
+    // Onboard before workspaceRegistry is provided (tests late mount sync)
+    const onboardRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/onboard',
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+      body: JSON.stringify({
+        displayName: 'Dafeiyu',
+        language: 'zh',
+        allowlistRoots: [dafeiyu.store.paths.workspaceDir],
+      }),
+    })
+    expect(onboardRes.status).toBe(200)
+    const seg1SessionId = onboardRes.json?.activeSegment?.sessionId as string
+    expect(seg1SessionId).toBeTruthy()
+    expect(renamed.some((r) => r.sessionId === seg1SessionId)).toBe(true)
+    expect(agents.createdCalls[0]?.meta?.origin).toBeUndefined()
+    await agents.createdCalls[0]?.setup?.(ctx, agents.handles.get(seg1SessionId)!.agent)
+    expect(mountedPresets).toContain(PRESET_STEWARD)
+
+    // Providing workspaceRegistry later triggers internal/service sync for existing Steward segments
+    ctx.provide('workspaceRegistry', workspaceRegistry)
+    ctx.emit('internal/service' as never, 'workspaceRegistry' as never, workspaceRegistry as never)
+    await vi.waitFor(() => {
+      expect(attachedSessionIds).toContain(seg1SessionId)
+    })
+    expect(createdWorkspaces[0]).toEqual({
+      dirPath: dafeiyu.store.paths.workspaceDir,
+      title: '大肥鱼',
+    })
+
+    // Rotating attaches the new segment immediately without archiving the old one out of workspaceRegistry
+    const rotateRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/segments/rotate',
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+      body: JSON.stringify({ reason: 'manual' }),
+    })
+    expect(rotateRes.status).toBe(200)
+    const seg2SessionId = rotateRes.json?.segment?.sessionId as string
+    expect(attachedSessionIds).toContain(seg2SessionId)
+
+    // Attach failure rolls back and disposes the newly created Steward agent handle
+    failNextAttach = true
+    const failedRotate = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/segments/rotate',
+      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+      body: JSON.stringify({ reason: 'manual' }),
+    })
+    expect(failedRotate.status).toBe(500)
+    expect(agents.disposedIds.length).toBeGreaterThanOrEqual(2)
+    expect(dafeiyu.segments.getActiveSegment()?.sessionId).toBe(seg2SessionId)
   })
 })

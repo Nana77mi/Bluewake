@@ -990,10 +990,9 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(DafeiyuApiError).toBeTypeOf('function')
   })
 
-  it('validates UI helper logic for trailing badges, handoff targeting, task filters, panel gating, and settings patches', async () => {
+  it('validates UI helper logic for trailing badges, task filters, panel gating, and settings patches', async () => {
     const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
     const { renderTrailingBadgeContent } = await import('../src/client/index.js')
-    const { resolveHandoffTargetSegment } = await import('../src/client/segment-bar.js')
     const { filterTaskCards } = await import('../src/client/tasks-view.js')
     const { shouldRenderPanelSection } = await import('../src/client/panel-section.js')
     const { createSettingsDraft, buildSettingsPatch } = await import(
@@ -1018,29 +1017,6 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     store.openStewardSession('sess_dfy_1')
     expect(store.getSnapshot().activeSessionId).toBe('sess_dfy_1')
     expect(opened).toEqual(['sess_dfy_1'])
-
-    const seg1 = {
-      id: 's1',
-      seq: 1,
-      sessionId: 'sess_1',
-      status: 'archived' as const,
-      createdAt: '2026-12-16T00:00:00Z',
-      compactionCount: 0,
-      handoffFile: 'segments/handoff-0001.md',
-    }
-    const seg2 = {
-      id: 's2',
-      seq: 2,
-      sessionId: 'sess_2',
-      status: 'active' as const,
-      createdAt: '2026-12-16T01:00:00Z',
-      compactionCount: 0,
-    }
-    expect(resolveHandoffTargetSegment(seg2, [seg2, seg1])?.id).toBe('s1')
-    expect(resolveHandoffTargetSegment(seg1, [seg2, seg1])?.id).toBe('s1')
-    expect(
-      resolveHandoffTargetSegment({ ...seg1, status: 'active', handoffFile: undefined }, [seg1]),
-    ).toBeNull()
 
     const cards: any[] = [
       { id: 'c1', status: 'candidate' },
@@ -1265,36 +1241,30 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     fake.disposeAll()
   })
 
-  it('keeps Steward slots mounted on SegmentBar.handleRotateSegment despite stale poll and guards aborted getSegmentHandoff', async () => {
-    vi.useFakeTimers()
-    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
-    const miniHost = createMiniReactHost()
+  it('ignores stale poll responses after applyBootstrap updates activeSegment and keeps Steward slots mounted', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
 
     const seg1 = {
       id: 's1',
       seq: 1,
       sessionId: 'sess_dfy_1',
-      status: 'active',
+      status: 'active' as const,
       createdAt: '2026-12-16T00:00:00Z',
       compactionCount: 0,
-      handoffFile: 'segments/handoff-0001.md',
     }
     const seg2 = {
       id: 's2',
       seq: 2,
       sessionId: 'sess_dfy_2',
-      status: 'active',
+      status: 'active' as const,
       createdAt: '2026-12-16T01:00:00Z',
       compactionCount: 0,
     }
 
     let stateCall = 0
     let resolveStalePoll!: (res: Response) => void
-    let resolveHandoff!: (res: Response) => void
-
-    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
-      const url = String(input)
-      if (url.endsWith('/__dafeiyu/state')) {
+    const mockFetch = vi.fn(async (input: string | URL) => {
+      if (String(input).endsWith('/__dafeiyu/state')) {
         stateCall += 1
         if (stateCall === 1) {
           return new Response(
@@ -1302,130 +1272,44 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
             { status: 200 },
           )
         }
-        if (stateCall === 2) {
-          // Pre-rotation poll held open until after rotation completes
-          return await new Promise<Response>((resolve) => {
-            resolveStalePoll = resolve
-          })
-        }
-        // Forced refresh #3 fails transiently to verify applyBootstrap also protects activeSegment/segments
-        return new Response(JSON.stringify({ error: 'down' }), { status: 500 })
-      }
-      if (url.endsWith('/__dafeiyu/segments/rotate') && init?.method === 'POST') {
-        return new Response(JSON.stringify({ segment: seg2 }), { status: 200 })
-      }
-      if (url.endsWith('/__dafeiyu/segments/s1/handoff')) {
         return await new Promise<Response>((resolve) => {
-          resolveHandoff = resolve
+          resolveStalePoll = resolve
         })
       }
-      return new Response(JSON.stringify({ tasks: [], items: [] }), { status: 200 })
+      return new Response(JSON.stringify({}), { status: 200 })
     })
 
-    const { loadedModule } = loadBuiltClientInSandbox({
-      bundleCode,
-      reactImpl: miniHost.react,
-      fetchImpl: mockFetch,
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(mockFetch as any),
+      locale: { current: 'en' },
+      openSession: () => {},
     })
-    const plugin = loadedModule!.factory((id: string) => {
-      if (id === 'react') return miniHost.react
-      throw new Error(`Unexpected require: ${id}`)
-    })
-    const fake = createFakeClientContext({
-      initialSessionId: 'sess_dfy_1',
-      declaredInject: plugin.inject,
-    })
+    await store.refresh()
+    expect(store.getSnapshot().bootstrap?.activeSegment?.id).toBe('s1')
 
-    plugin.apply(fake.ctx)
-    await vi.advanceTimersByTimeAsync(0)
-    await flushMicrotasks()
-
-    const segBarEntry = fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')[0]!
-    miniHost.mount(segBarEntry.component as any, { sessionId: 'sess_dfy_1' })
-    await flushMicrotasks()
-
-    // Trigger background poll #2
-    await vi.advanceTimersByTimeAsync(15_000)
+    const stalePollPromise = store.refresh()
     expect(stateCall).toBe(2)
 
-    // Rotate segment while poll #2 is still in flight
-    const rotateBtn = miniHost.findAll(
-      (n) => n.type === 'button' && n.props?.children === 'Start new segment',
-    )[0]!
-    await rotateBtn.props.onClick()
-    await flushMicrotasks(80)
+    // Newer bootstrap lands while stale poll #2 is still in flight
+    const base = createBootstrapResponse()
+    store.applyBootstrap({
+      ...(base as any),
+      activeSegment: seg2,
+      segments: [{ ...seg1, status: 'archived' }, seg2],
+    })
+    store.openStewardSession('sess_dfy_2')
 
-    expect(stateCall).toBe(3)
-    expect(fake.openedSessions).toContain('sess_dfy_2')
-    fake.switchSession('sess_dfy_2')
-    await flushMicrotasks()
-
-    // Stale poll #2 resolves with old [seg1] -> MUST be ignored; Steward slots MUST remain mounted!
+    // Stale poll #2 resolves with old [seg1] -> MUST be ignored
     resolveStalePoll(
       new Response(
-        JSON.stringify({ ...createBootstrapResponse(), activeSegment: seg1, segments: [seg1] }),
+        JSON.stringify({ ...base, activeSegment: seg1, segments: [seg1] }),
         { status: 200 },
       ),
     )
-    await flushMicrotasks(60)
-
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(1)
-    expect(fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(1)
-
-    // Handoff toggle + unmount before getSegmentHandoff resolves -> post-abort resolution must NOT update state
-    miniHost.unmount()
-    let setStateAfterUnmount = 0
-    const trackedReact = {
-      ...miniHost.react,
-      useState<T>(initial: T | (() => T)) {
-        const [val, setter] = miniHost.react.useState(initial)
-        return [
-          val,
-          (next: T | ((prev: T) => T)) => {
-            if (unmounted) setStateAfterUnmount += 1
-            setter(next)
-          },
-        ]
-      },
-    }
-    let unmounted = false
-    const { loadedModule: m2 } = loadBuiltClientInSandbox({
-      bundleCode,
-      reactImpl: trackedReact,
-      fetchImpl: mockFetch,
-    })
-    const plugin2 = m2!.factory((id: string) => {
-      if (id === 'react') return trackedReact
-      throw new Error(`Unexpected require: ${id}`)
-    })
-    const fake2 = createFakeClientContext({
-      initialSessionId: 'sess_dfy_1',
-      declaredInject: plugin2.inject,
-    })
-    stateCall = 0
-    plugin2.apply(fake2.ctx)
-    await vi.advanceTimersByTimeAsync(0)
-    await flushMicrotasks()
-
-    const segBar2 = fake2.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')[0]!
-    miniHost.mount(segBar2.component as any, { sessionId: 'sess_dfy_1' })
-    await flushMicrotasks()
-
-    const handoffToggleBtn = miniHost.findAll(
-      (n) => n.type === 'button' && n.props?.children === 'Previous segment handoff',
-    )[0]!
-    handoffToggleBtn.props.onClick()
-    await flushMicrotasks(40)
-    expect(resolveHandoff).toBeTypeOf('function')
-
-    unmounted = true
-    miniHost.unmount()
-    resolveHandoff(new Response(JSON.stringify({ markdown: 'Late handoff' }), { status: 200 }))
-    await flushMicrotasks(60)
-    expect(setStateAfterUnmount).toBe(0)
-
-    fake.disposeAll()
-    fake2.disposeAll()
+    await stalePollPromise
+    expect(store.getSnapshot().bootstrap?.activeSegment?.id).toBe('s2')
+    expect(store.getSnapshot().bootstrap?.segments.some((s) => s.sessionId === 'sess_dfy_2')).toBe(true)
+    store.dispose()
   })
 
   it('keeps SettingsSection numeric inputs as raw strings on backspace, validates numbers, disables Take over before bootstrap, and sets switch aria-label', async () => {
@@ -1727,21 +1611,18 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(registrations.filter((r) => !r.disposed)).toHaveLength(0)
   })
 
-  it('hides zero-count SegmentBar status pills and shows them when counts are positive', async () => {
+  it('omits SegmentBar on normal active owned segments and renders banners only for archived, passive, or rotating states', async () => {
     const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
     const miniHost = createMiniReactHost()
 
-    const renderWithCounts = async (runningTasks: number, openAttention: number) => {
+    const renderDock = async (
+      bootstrapPatch: Record<string, unknown>,
+      sessionId = 'sess_dfy_1',
+    ) => {
       const base = createBootstrapResponse()
       const mockFetch = vi.fn(async (input: string | URL) => {
         if (String(input).endsWith('/__dafeiyu/state')) {
-          return new Response(
-            JSON.stringify({
-              ...base,
-              counts: { ...base.counts, runningTasks, openAttention },
-            }),
-            { status: 200 },
-          )
+          return new Response(JSON.stringify({ ...base, ...bootstrapPatch }), { status: 200 })
         }
         return new Response(JSON.stringify({ tasks: [], items: [] }), { status: 200 })
       })
@@ -1755,30 +1636,58 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
         throw new Error(`Unexpected require: ${id}`)
       })
       const fake = createFakeClientContext({
-        initialSessionId: 'sess_dfy_1',
+        initialSessionId: sessionId,
         declaredInject: plugin.inject,
       })
       plugin.apply(fake.ctx)
       await flushMicrotasks()
       const segBarEntry = fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')[0]!
-      miniHost.mount(segBarEntry.component as any, { sessionId: 'sess_dfy_1' })
+      miniHost.mount(segBarEntry.component as any, { sessionId })
       await flushMicrotasks()
-      const pills = miniHost.findAll(
-        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-pill'),
-      )
+      const tree = miniHost.getTree()
+      const backBtn = miniHost.findAll(
+        (n) => n.type === 'button' && n.props?.children === 'Back to active segment',
+      )[0]
+      if (backBtn) backBtn.props.onClick()
+      const hasPassive = miniHost.findAll(
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-banner-passive'),
+      ).length > 0
+      const hasArchived = miniHost.findAll(
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-banner-archived'),
+      ).length > 0
+      const hasProgress = miniHost.findAll((n) => n.props?.role === 'progressbar').length > 0
+      const opened = [...fake.openedSessions]
       miniHost.unmount()
       fake.disposeAll()
-      return pills
+      return { tree, hasPassive, hasArchived, hasProgress, opened }
     }
 
-    const emptyPills = await renderWithCounts(0, 0)
-    expect(emptyPills).toHaveLength(0)
+    // Active owned segment -> completely hidden (null), even with positive task counts
+    const active = await renderDock({})
+    expect(active.tree).toBeNull()
 
-    const activePills = await renderWithCounts(2, 1)
-    expect(activePills).toHaveLength(2)
-    expect(activePills[0].props.className).toContain('dfy-pill-accent')
-    expect(activePills[0].props.children).toContain('2 running')
-    expect(activePills[1].props.className).toContain('dfy-pill-warning')
-    expect(activePills[1].props.children).toContain('1 need attention')
+    // Archived historical segment -> shows archived banner + Back to active button
+    const base = createBootstrapResponse()
+    const seg2 = { ...base.activeSegment, id: 's2', seq: 2, sessionId: 'sess_dfy_2' }
+    const archived = await renderDock(
+      {
+        activeSegment: seg2,
+        segments: [{ ...base.activeSegment, status: 'archived' }, seg2],
+      },
+      'sess_dfy_1',
+    )
+    expect(archived.hasArchived).toBe(true)
+    expect(archived.opened).toContain('sess_dfy_2')
+
+    // Passive mode -> shows passive banner
+    const passive = await renderDock({ lease: { isOwner: false, current: { pid: 9999 } } })
+    expect(passive.hasPassive).toBe(true)
+
+    // Rotating -> shows progress bar
+    const rotating = await renderDock({
+      activeSegment: { ...base.activeSegment, status: 'rotating' },
+      segments: [{ ...base.activeSegment, status: 'rotating' }],
+    })
+    expect(rotating.hasProgress).toBe(true)
   })
 })

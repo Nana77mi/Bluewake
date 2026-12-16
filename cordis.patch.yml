@@ -6,6 +6,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: dafeiyu-steward
+        name: 大肥鱼总管
+        description: 持续在线的个人总管与任务调度助手
         order: 90
         plugins:
           - id: persona
@@ -24,6 +26,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: dafeiyu-worker-readonly
+        name: 大肥鱼（只读执行）
+        description: 执行只读检索与分析任务的子代理
         order: 91
         plugins:
           - id: persona
@@ -53,6 +57,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: dafeiyu-worker-write
+        name: 大肥鱼（写入执行）
+        description: 在白名单工作区内执行修改与命令的子代理
         order: 92
         plugins:
           - id: persona

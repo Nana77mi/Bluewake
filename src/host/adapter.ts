@@ -52,6 +52,27 @@ export interface DshWorkspaceService {
   cwd?: string
 }
 
+export interface DshWorkspaceEntity {
+  readonly id?: string
+  readonly path: string
+  readonly title?: string
+  attachSession(sessionId: string): Promise<void>
+  detachSession?(sessionId: string): Promise<void>
+}
+
+export interface DshWorkspaceRegistryService {
+  create(dirPath: string, title?: string): Promise<DshWorkspaceEntity>
+  resolveByPath?(dirPath: string): Promise<DshWorkspaceEntity | undefined>
+}
+
+export interface DshAgentPresetsService {
+  mount?(agentCtx: Context, presetId: string): Promise<unknown>
+}
+
+export interface DshSessionTitleService {
+  rename?(session: DshSession, title: string): unknown
+}
+
 export interface DshSessionHeader {
   origin?: string
   agentPreset?: string
@@ -605,6 +626,37 @@ export class DshRuntimeAdapter {
     this.ownershipMap.set(sessionId, ownership)
   }
 
+  private resolveStewardWorkspaceTitle(): string {
+    const settings = this.store.getSettings()
+    const custom = settings.displayName.trim()
+    if (settings.language === 'zh' && (!custom || custom === 'Dafeiyu')) {
+      return '大肥鱼'
+    }
+    return custom || 'Dafeiyu'
+  }
+
+  /** Idempotently register `$DSH_HOME/dafeiyu/workspace` in DSH's `workspaceRegistry` when present. */
+  async ensureStewardWorkspace(): Promise<DshWorkspaceEntity | undefined> {
+    const registry = getOptionalService<DshWorkspaceRegistryService>(this.ctx, 'workspaceRegistry')
+    if (!registry?.create) return undefined
+    await this.store.paths.ensureLayout()
+    return registry.create(this.store.paths.workspaceDir, this.resolveStewardWorkspaceTitle())
+  }
+
+  /** Attach every known Steward segment (active & historical) to the Dafeiyu workspace best-effort. */
+  async syncStewardWorkspace(): Promise<void> {
+    const workspace = await this.ensureStewardWorkspace()
+    if (!workspace) return
+    for (const seg of this.store.table('segments').list()) {
+      if (this.disposed) return
+      try {
+        await workspace.attachSession(seg.sessionId)
+      } catch {
+        // Ignore missing/deleted legacy session files; other valid segments still attach.
+      }
+    }
+  }
+
   unregisterOwnership(sessionId: string): void {
     this.ownershipMap.delete(sessionId)
   }
@@ -770,30 +822,58 @@ export class DshRuntimeAdapter {
     onWakeFailed: (sessionId: string, snapshot: TurnStateSnapshot) => void
   }): SegmentHostBridge {
     return {
-      createStewardSession: async ({ cwd, frozenPrompt }) => {
+      createStewardSession: async ({ cwd, title, frozenPrompt }) => {
         const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
         if (!agents) {
           throw new Error('DSH agents service is unavailable')
         }
+        const workspace = await this.ensureStewardWorkspace().catch(() => undefined)
+        const targetCwd = workspace?.path ?? cwd
         const sessionId = createId('steward')
         this.frozenPrompts.set(sessionId, frozenPrompt)
 
-        let handle: DshAgentHandle
+        let handle: DshAgentHandle | undefined
+        let attached = false
         try {
           handle = await agents.create({
             sessionId,
             meta: {
-              cwd,
-              origin: 'side',
+              cwd: targetCwd,
+              // Omit `origin: 'side'` so Steward segments appear as browsable sessions inside
+              // the dedicated Dafeiyu workspace in DSH's sidebar (workers stay `origin: 'side'`).
               agentPreset: PRESET_STEWARD,
             },
             agentOptions: {
               ...this.getModelOptions(),
             },
+            setup: async (agentCtx) => {
+              const presets = getOptionalService<DshAgentPresetsService>(this.ctx, 'agentPresets')
+              if (presets?.mount) {
+                await presets.mount(agentCtx, PRESET_STEWARD)
+              }
+            },
           })
+          if (workspace) {
+            await workspace.attachSession(sessionId)
+            attached = true
+          }
+          if (title) {
+            const sessionTitle = getOptionalService<DshSessionTitleService>(this.ctx, 'sessionTitle')
+            try {
+              sessionTitle?.rename?.(handle.agent.session, title)
+            } catch {
+              // Session title assignment is best-effort.
+            }
+          }
         } catch (err) {
+          if (attached && workspace?.detachSession) {
+            await workspace.detachSession(sessionId).catch(() => {})
+          }
           this.frozenPrompts.delete(sessionId)
           this.cleanupAgent(sessionId)
+          if (handle) {
+            await handle.dispose().catch(() => {})
+          }
           throw err
         }
 
@@ -972,11 +1052,8 @@ export class DshRuntimeAdapter {
         if (handle) {
           await handle.dispose().catch(() => {})
         }
-        const sessionController = getOptionalService<DshSessionControllerService>(
-          this.ctx,
-          'sessionController',
-        )
-        await sessionController?.archive?.(sessionId).catch(() => {})
+        // Leave rotated Steward segments unarchived in DSH's workspaceRegistry so historical
+        // segments remain visible in the Dafeiyu workspace (read-only is enforced by policy).
       },
 
       deliverMessage: async (sessionId, text, opts) => {
@@ -990,11 +1067,16 @@ export class DshRuntimeAdapter {
               sessionId,
               meta: {
                 cwd: this.store.paths.workspaceDir,
-                origin: 'side',
                 agentPreset: PRESET_STEWARD,
               },
               agentOptions: {
                 ...this.getModelOptions(),
+              },
+              setup: async (agentCtx) => {
+                const presets = getOptionalService<DshAgentPresetsService>(this.ctx, 'agentPresets')
+                if (presets?.mount) {
+                  await presets.mount(agentCtx, PRESET_STEWARD)
+                }
               },
             })
             this.agentHandles.set(sessionId, handle)

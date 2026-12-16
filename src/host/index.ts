@@ -291,6 +291,12 @@ export default class DafeiyuService extends Service {
     this.ctx.on('internal/service', (svcName, value) => {
       if (svcName === 'webServer') {
         mountHttp(value as DshWebServerService | undefined)
+      } else if (
+        svcName === 'workspaceRegistry' &&
+        !this.stopped &&
+        this.lease?.status().isOwner
+      ) {
+        void this.adapter.syncStewardWorkspace().catch(() => {})
       }
     })
 
@@ -409,10 +415,12 @@ export default class DafeiyuService extends Service {
       const seg = await this.segments.ensureActiveSegment()
       if (!this.isCurrentAcquireEpoch(epoch)) return
       await this.adapter.ensureStewardFrozenPrompt(seg.sessionId)
+      await this.adapter.syncStewardWorkspace().catch(() => {})
     } else {
       const active = this.segments.getActiveSegment()
       if (active && this.isCurrentAcquireEpoch(epoch)) {
         await this.adapter.ensureStewardFrozenPrompt(active.sessionId)
+        await this.adapter.syncStewardWorkspace().catch(() => {})
       }
     }
   }
