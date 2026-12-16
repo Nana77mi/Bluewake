@@ -584,6 +584,15 @@ export class TaskManager {
           isCandidate: false,
         })
         card = created.card!
+        if (this.disposed || this.suspended) {
+          return {
+            card,
+            status: 'rejected',
+            reason: this.disposed
+              ? 'TaskManager is disposed'
+              : 'TaskManager is suspended in passive mode',
+          }
+        }
       }
 
       const precheck = this.checkDispatchPreconditions(card, req)
@@ -655,6 +664,15 @@ export class TaskManager {
       if (precheck.engine === 'codex' || precheck.engine === 'agy') {
         const executor = this.registries.executors.get(precheck.engine)!
         const probe = await executor.probe()
+        if (this.disposed || this.suspended) {
+          return {
+            card,
+            status: 'rejected',
+            reason: this.disposed
+              ? 'TaskManager is disposed'
+              : 'TaskManager is suspended in passive mode',
+          }
+        }
         if (!probe.available) {
           const summary =
             probe.setupHint ??

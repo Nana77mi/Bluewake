@@ -124,7 +124,7 @@ export class BudgetTracker {
       const current =
         this.store.table('daily_budgets').get(date) ?? createEmptyDailyBudget(date, effectiveNow)
 
-      const added = Math.max(0, opts.tokens)
+      const added = Number.isFinite(opts.tokens) && opts.tokens > 0 ? opts.tokens : 0
       const nextAutonomous = current.autonomousTokens + added
       const nextWatcherTokens = { ...current.watcherTokens }
       if (opts.watcherId) {
@@ -181,9 +181,10 @@ export class BudgetTracker {
       const current =
         this.store.table('daily_budgets').get(date) ?? createEmptyDailyBudget(date, effectiveNow)
 
+      const added = Number.isFinite(tokens) && tokens > 0 ? tokens : 0
       const next: DailyBudget = {
         ...current,
-        interactiveTokens: current.interactiveTokens + Math.max(0, tokens),
+        interactiveTokens: current.interactiveTokens + added,
         updatedAt: new Date(effectiveNow).toISOString(),
       }
 

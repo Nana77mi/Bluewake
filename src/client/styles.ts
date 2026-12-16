@@ -755,7 +755,6 @@ const DAFEIYU_CSS = `
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   column-gap: 28px;
   row-gap: 32px;
-  padding-bottom: 140px;
 }
 
 .dfy-task-card {

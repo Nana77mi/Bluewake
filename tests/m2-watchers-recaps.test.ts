@@ -1191,4 +1191,129 @@ describe('RecapManager & user-edit conflict protection', () => {
       }),
     ).rejects.toSatisfy((err: unknown) => err instanceof RecapConflictError && err.code === 'activity_expired')
   })
+
+  it('inherits globalEventRoutes for watcher.output and recap.written when sinkBindings is [], and overrides when non-empty', async () => {
+    const deliveredByConn: Array<{ connId: string; kind: string }> = []
+    const h = await createTestHarness({
+      sourceItems: [makeActivity()],
+      extraSink: {
+        id: 'webhook',
+        label: 'Webhook',
+        async deliver(event, ctx) {
+          const tag = String((ctx.config as { tag?: string })?.tag ?? 'unknown')
+          deliveredByConn.push({ connId: tag, kind: event.kind })
+        },
+      },
+      structuredLlm: async () => ({
+        text: JSON.stringify({
+          status: 'actionable',
+          headline: 'Global route deliverable',
+          markdown: '# Recap\n- Item',
+        }),
+        usage: makeUsage(40),
+      }),
+    })
+
+    await h.store.table('sink_connections').put('conn_global', {
+      id: 'conn_global',
+      sinkId: 'webhook',
+      label: 'Global Hook',
+      config: { tag: 'global' },
+      enabled: true,
+    })
+    await h.store.table('sink_connections').put('conn_override', {
+      id: 'conn_override',
+      sinkId: 'webhook',
+      label: 'Override Hook',
+      config: { tag: 'override' },
+      enabled: true,
+    })
+    await h.store.updateSettings({
+      globalEventRoutes: {
+        'watcher.output': ['conn_global'],
+        'recap.written': ['conn_global'],
+      },
+    })
+
+    // 1. Observe mode with empty sinkBindings -> describeWouldDo includes global route
+    await h.watcherStore.create({
+      id: 'w-global-observe',
+      templateId: 'blank-watcher',
+      mode: 'observe',
+      outputPolicy: { notifyOn: 'always', writeDailyRecap: false, createCandidateCards: false },
+      sinkBindings: [],
+    })
+    const obsEnv = await h.runner.run('w-global-observe', { trigger: { kind: 'schedule' } })
+    expect(obsEnv.status).toBe('observed')
+    expect(obsEnv.wouldDo?.some((line) => line.includes('Global Hook') && line.includes('watcher.output'))).toBe(true)
+
+    // 2. Auto mode with empty sinkBindings -> inherits globalEventRoutes for both recap.written and watcher.output
+    await h.watcherStore.create({
+      id: 'w-global-auto',
+      templateId: 'blank-watcher',
+      mode: 'auto',
+      outputPolicy: { notifyOn: 'always', writeDailyRecap: true, createCandidateCards: false },
+      sinkBindings: [],
+    })
+    const autoEnv = await h.runner.run('w-global-auto', { trigger: { kind: 'schedule' } })
+    expect(autoEnv.status).toBe('ok')
+    expect(deliveredByConn).toEqual([
+      { connId: 'global', kind: 'recap.written' },
+      { connId: 'global', kind: 'watcher.output' },
+    ])
+
+    // 3. Auto mode with non-empty sinkBindings -> uses its own bindings instead of globalEventRoutes
+    deliveredByConn.length = 0
+    await h.watcherStore.create({
+      id: 'w-override-auto',
+      templateId: 'blank-watcher',
+      mode: 'auto',
+      outputPolicy: { notifyOn: 'always', writeDailyRecap: true, createCandidateCards: false },
+      sinkBindings: [{ connectionId: 'conn_override', events: ['watcher.output'] }],
+    })
+    const overrideEnv = await h.runner.run('w-override-auto', { trigger: { kind: 'schedule' } })
+    expect(overrideEnv.status).toBe('ok')
+    expect(deliveredByConn).toEqual([{ connId: 'override', kind: 'watcher.output' }])
+  })
+
+  it('redacts secrets in WatcherRunner errorMsg before persisting lastError, runs/*.json, and watcher_demoted attention', async () => {
+    const secret = 'sk-proj-watcherSecretToken987654'
+    const h = await createTestHarness({
+      sourceItems: [makeActivity()],
+      structuredLlm: async () => {
+        throw new Error(`401 Unauthorized: invalid key ${secret}`)
+      },
+    })
+
+    await h.watcherStore.create({
+      id: 'w-err-redact',
+      templateId: 'blank-watcher',
+      mode: 'auto',
+      sources: [{ sourceId: 'git' }],
+    })
+
+    const env = await h.runner.run('w-err-redact', { trigger: { kind: 'schedule' } })
+    expect(env.status).toBe('error')
+    expect(env.summary).not.toContain(secret)
+    expect(env.summary).toContain('[REDACTED]')
+
+    const persistedWatcher = JSON.parse(
+      await fs.readFile(h.paths.watcherConfigFile('w-err-redact'), 'utf8'),
+    ) as WatcherInstance
+    expect(persistedWatcher.mode).toBe('observe')
+    expect(persistedWatcher.lastError).not.toContain(secret)
+    expect(persistedWatcher.lastError).toContain('[REDACTED]')
+
+    const runs = await h.watcherStore.listRuns('w-err-redact')
+    expect(runs).toHaveLength(1)
+    expect(runs[0]?.summary).not.toContain(secret)
+    expect(runs[0]?.summary).toContain('[REDACTED]')
+
+    const demotedAtt = h.createdAttentions.find((a) => a.kind === 'watcher_demoted')
+    expect(demotedAtt).toBeDefined()
+    expect(demotedAtt?.summary).not.toContain(secret)
+    expect(demotedAtt?.summary).toContain('[REDACTED]')
+    expect(String(demotedAtt?.payload?.reason ?? '')).not.toContain(secret)
+    expect(String(demotedAtt?.payload?.reason ?? '')).toContain('[REDACTED]')
+  })
 })

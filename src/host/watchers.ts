@@ -1,6 +1,7 @@
 import { DEFAULTS, M2_DEFAULTS } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
 import {
+  resolveM2Settings,
   watcherEnvelopeSchema,
   watcherLlmOutputSchema,
   type ActivityItem,
@@ -16,6 +17,7 @@ import {
 import { ActivityPool, collectSources } from './activity-pool.js'
 import { BudgetTracker, formatDateInTimezone } from './budget.js'
 import { RecapConflictError, RecapManager } from './recaps.js'
+import { compileRedactor } from './redaction.js'
 import type { ExtensionRegistry } from './registry.js'
 import type { TriggerEvent } from './scheduler.js'
 import type { SinkDispatcher } from './sinks/dispatcher.js'
@@ -832,7 +834,11 @@ export class WatcherRunner {
         assertActive()
       }
 
-      const errorMsg = lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'Watcher LLM failed')
+      const rawErrorMsg =
+        lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'Watcher LLM failed')
+      const errorMsg = compileRedactor(
+        resolveM2Settings(settings).redactionPatterns,
+      ).redactText(rawErrorMsg)
       const nextFailures = watcher.consecutiveFailures + 1
       const shouldDemote = watcher.mode === 'auto' && (sawAuthOrQuota || nextFailures >= 3)
 
@@ -900,7 +906,7 @@ export class WatcherRunner {
     let didNotify = false
 
     const dispatchOpts = {
-      bindings: watcher.sinkBindings,
+      bindings: watcher.sinkBindings.length > 0 ? watcher.sinkBindings : undefined,
       notifyOn: watcher.outputPolicy.notifyOn,
       quietHoursOverride: watcher.schedule.quietHours,
       isDotCompanion,

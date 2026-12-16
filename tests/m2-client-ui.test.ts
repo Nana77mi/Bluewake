@@ -1927,4 +1927,119 @@ describe('M2 Task 10: WatchersView, RecapsView, and M2 SettingsSection', () => {
     miniHost.unmount()
     store.dispose()
   })
+
+  it('PanelSection renders approveUpgrade/denyUpgrade for watcher_auto_upgrade and dismiss for watcher_actionable/recap_conflict', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createPanelSection } = await import('../src/client/panel-section.js')
+
+    const resolveCalls: Array<{ id: string; body: any }> = []
+    let openAttention = [
+      {
+        id: 'att_upg_1',
+        kind: 'watcher_auto_upgrade',
+        title: 'Upgrade watcher to auto mode',
+        summary: 'Watcher met criteria for automatic mode',
+        relatedId: 'w_1',
+        payload: { watcherId: 'w_1' },
+        status: 'open',
+        createdAt: '2026-12-16T08:00:00Z',
+      },
+      {
+        id: 'att_act_1',
+        kind: 'watcher_actionable',
+        title: 'PR needs review',
+        summary: 'Found urgent review request',
+        relatedId: 'w_1',
+        status: 'open',
+        createdAt: '2026-12-16T08:01:00Z',
+      },
+      {
+        id: 'att_recap_1',
+        kind: 'recap_conflict',
+        title: 'Daily recap conflict (2026-12-16)',
+        summary: 'Skipped automatic overwrite of user-edited recap',
+        relatedId: '2026-12-16',
+        status: 'open',
+        createdAt: '2026-12-16T08:02:00Z',
+      },
+    ]
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      const method = init.method ?? 'GET'
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      if (url.includes('/__dafeiyu/tasks')) {
+        return new Response(JSON.stringify({ tasks: [] }), { status: 200 })
+      }
+      if (url.includes('/__dafeiyu/attention?') || url.endsWith('/__dafeiyu/attention')) {
+        return new Response(JSON.stringify({ items: openAttention }), { status: 200 })
+      }
+      const resolveMatch = /\/__dafeiyu\/attention\/([^/]+)\/resolve$/.exec(url)
+      if (resolveMatch && method === 'POST') {
+        resolveCalls.push({ id: resolveMatch[1]!, body })
+        openAttention = openAttention.filter((a) => a.id !== resolveMatch[1])
+        return new Response(JSON.stringify({ item: { id: resolveMatch[1], status: 'resolved' } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'en' },
+    })
+    await store.refresh()
+
+    const PanelSection = createPanelSection(store)
+    miniHost.mount(PanelSection as any, { sessionId: 'sess_dfy_1' })
+    await flushAsync()
+
+    const renderedText = miniHost.textOf(miniHost.getTree())
+    expect(renderedText).toContain('Upgrade watcher to auto mode')
+    expect(renderedText).toContain('PR needs review')
+    expect(renderedText).toContain('Found urgent review request')
+    expect(renderedText).toContain('Daily recap conflict (2026-12-16)')
+    expect(renderedText).toContain('Skipped automatic overwrite of user-edited recap')
+
+    const approveBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Approve auto mode')[0]
+    const denyBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Keep observe')[0]
+    expect(approveBtn).toBeDefined()
+    expect(denyBtn).toBeDefined()
+
+    // Dismiss buttons exist for watcher_actionable and recap_conflict (2 items)
+    const dismissBtns = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Dismiss')
+    expect(dismissBtns).toHaveLength(2)
+
+    await approveBtn!.props.onClick()
+    await flushAsync()
+    expect(resolveCalls[0]).toEqual({ id: 'att_upg_1', body: { decision: 'allow_once' } })
+
+    // Re-open upgrade item to verify deny decision dispatches 'deny'
+    openAttention = [
+      {
+        id: 'att_upg_2',
+        kind: 'watcher_auto_upgrade',
+        title: 'Upgrade watcher 2',
+        summary: 'Another upgrade',
+        relatedId: 'w_2',
+        payload: { watcherId: 'w_2' },
+        status: 'open',
+        createdAt: '2026-12-16T08:03:00Z',
+      },
+    ]
+    await store.refresh({ force: true })
+    await flushAsync()
+
+    const denyBtn2 = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Keep observe')[0]!
+    expect(denyBtn2).toBeDefined()
+    await denyBtn2.props.onClick()
+    await flushAsync()
+    expect(resolveCalls[1]).toEqual({ id: 'att_upg_2', body: { decision: 'deny' } })
+
+    miniHost.unmount()
+    store.dispose()
+  })
 })

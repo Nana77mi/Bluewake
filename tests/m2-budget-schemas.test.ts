@@ -5,6 +5,7 @@ import { isPathWithinRoot } from '../src/shared/paths.js'
 import {
   activityItemSchema,
   attentionKindSchema,
+  dailyBudgetSchema,
   pluginMetaSchema,
   resolveM2Settings,
   settingsStateSchema,
@@ -387,6 +388,30 @@ describe('BudgetTracker and timezone date formatting', () => {
     expect(nextDayBudget.date).toBe('2026-12-17')
     expect(nextDayBudget.autonomousTokens).toBe(42)
     expect(tracker.getToday().autonomousTokens).toBe(100)
+  })
+
+  it('normalizes NaN, Infinity, -Infinity, and negative token counts to 0 in recordAutonomous and recordInteractive', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const nowMs = Date.parse('2026-12-16T12:00:00.000Z')
+    await ctx.store.updateSettings({ timezone: 'UTC' })
+
+    const tracker = new BudgetTracker({ store: ctx.store, now: () => nowMs })
+
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -5]) {
+      const autoBudget = await tracker.recordAutonomous({ tokens: bad, watcherId: 'w-bad' })
+      expect(dailyBudgetSchema.parse(autoBudget)).toEqual(autoBudget)
+      expect(autoBudget.autonomousTokens).toBe(0)
+      expect(autoBudget.watcherTokens['w-bad']).toBe(0)
+
+      const interBudget = await tracker.recordInteractive(bad)
+      expect(dailyBudgetSchema.parse(interBudget)).toEqual(interBudget)
+      expect(interBudget.interactiveTokens).toBe(0)
+    }
+
+    const finalBudget = await tracker.recordAutonomous({ tokens: 25, watcherId: 'w-bad' })
+    expect(dailyBudgetSchema.parse(finalBudget).autonomousTokens).toBe(25)
+    expect(finalBudget.watcherTokens['w-bad']).toBe(25)
   })
 })
 

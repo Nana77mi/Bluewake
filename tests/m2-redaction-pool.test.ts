@@ -157,6 +157,51 @@ describe('Secret redaction pipeline & pattern validation', () => {
     expect(validateRedactionPattern('').ok).toBe(false)
     expect(validateRedactionPattern('   ').ok).toBe(false)
   })
+
+  it('redacts Authorization= headers, URL userinfo/query secrets, urlOrPath, and tags without mutating input', () => {
+    const redactor = compileRedactor()
+
+    const headerText = [
+      'Authorization=Bearer secret-eq-tok',
+      'Authorization=Basic dXNlcjpwYXNz',
+    ].join('\n')
+    const redactedHeaders = redactor.redactText(headerText)
+    expect(redactedHeaders).toBe(
+      'Authorization=Bearer [REDACTED]\nAuthorization=Basic [REDACTED]',
+    )
+    expect(redactor.redactText(redactedHeaders)).toBe(redactedHeaders)
+
+    const normalUrl = 'https://github.com/org/repo'
+    expect(redactor.redactText(normalUrl)).toBe(normalUrl)
+
+    const urlWithUserinfoAndQuery =
+      'https://alice:super-secret@github.com/org/repo?api_key=abc&access_token=def'
+    const redactedUrl = redactor.redactText(urlWithUserinfoAndQuery)
+    expect(redactedUrl).toBe(
+      'https://alice:[REDACTED]@github.com/org/repo?api_key=[REDACTED]&access_token=[REDACTED]',
+    )
+    expect(redactor.redactText(redactedUrl)).toBe(redactedUrl)
+
+    const inputTags = ['safe-tag', 'sk-proj-1234567890abcdef', 'Authorization=Bearer tag-secret']
+    const input = makeItem({
+      urlOrPath: 'https://bot:ghp-secret@example.com/hook?api_key=abc',
+      tags: inputTags,
+    })
+
+    const out = redactor.redactItem(input)
+
+    // Original item untouched
+    expect(input.urlOrPath).toContain('ghp-secret')
+    expect(input.tags?.[1]).toBe('sk-proj-1234567890abcdef')
+
+    // Redacted urlOrPath and tags
+    expect(out.urlOrPath).toBe('https://bot:[REDACTED]@example.com/hook?api_key=[REDACTED]')
+    expect(out.tags).toEqual([
+      'safe-tag',
+      '[REDACTED]',
+      'Authorization=Bearer [REDACTED]',
+    ])
+  })
 })
 
 describe('ActivityItem exclusion matcher', () => {

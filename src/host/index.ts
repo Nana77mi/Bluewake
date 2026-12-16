@@ -286,7 +286,7 @@ function buildPostRotationBridgePrompt(oneLine: string, language: 'zh' | 'en'): 
   ].join('\n')
 }
 
-export class PassiveModeError extends Error {
+class PassiveModeError extends Error {
   readonly code = 'passive_mode'
   readonly ownerPid?: number
 

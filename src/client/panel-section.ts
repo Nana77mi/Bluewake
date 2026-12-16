@@ -285,9 +285,37 @@ export function createPanelSection(store: DafeiyuClientStore): React.FC<SegmentS
                     )
                   : null,
 
+                item.kind === 'watcher_auto_upgrade'
+                  ? h(
+                      'div',
+                      { className: 'dfy-row' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                          disabled: !isOwner || isBusy,
+                          onClick: () => void resolveItem(item, 'allow_once'),
+                        },
+                        t('panelSection.approveUpgrade'),
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dfy-btn dfy-btn-danger dfy-btn-sm',
+                          disabled: !isOwner || isBusy,
+                          onClick: () => void resolveItem(item, 'deny'),
+                        },
+                        t('panelSection.denyUpgrade'),
+                      ),
+                    )
+                  : null,
+
                 item.kind !== 'approval' &&
                 item.kind !== 'cwd_allowlist' &&
-                item.kind !== 'question'
+                item.kind !== 'question' &&
+                item.kind !== 'watcher_auto_upgrade'
                   ? h(
                       'div',
                       { className: 'dfy-row' },

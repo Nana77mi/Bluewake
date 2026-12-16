@@ -1988,5 +1988,65 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
         expect(adapter.getExcludedExternalRunIds().has(lateRef)).toBe(false)
       }
     })
+
+    it('returns cleanly without mutating storage or emitting events if suspended while executor.probe() is pending', async () => {
+      const testStore = await createTestStore()
+      cleanups.push(testStore.cleanup)
+
+      const probeEntered = createDeferred<void>()
+      const probeGate = createDeferred<{ available: boolean; reason?: string }>()
+      const startSpy = vi.fn()
+      const registries = createDafeiyuRegistries()
+      registries.executors.register({
+        id: 'codex',
+        label: 'Codex',
+        probe: async () => {
+          probeEntered.resolve()
+          return probeGate.promise
+        },
+        start: startSpy,
+        cancel: async () => {},
+      })
+
+      const emittedEvents: unknown[] = []
+      const manager = new TaskManager({
+        store: testStore.store,
+        registries,
+        sentinel: new Sentinel(),
+        onEvent: (evt) => {
+          emittedEvents.push(evt)
+        },
+      })
+
+      const created = await manager.createCard({
+        title: 'Probe suspend guard',
+        origin: 'manual',
+        isCandidate: false,
+      })
+      const originalCard = created.card!
+
+      const dispatchPromise = manager.dispatchTask({
+        taskCardId: originalCard.id,
+        prompt: 'Analyze repo',
+        engine: 'codex',
+        cwd: testStore.paths.workspaceDir,
+        permissionTier: 'readonly',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      })
+
+      await probeEntered.promise
+      await manager.suspendOnLeaseLoss()
+      // Resolve probe as unavailable (would otherwise write engine_unavailable attention_item & emit event)
+      probeGate.resolve({ available: false, reason: 'Missing binary' })
+
+      const res = await dispatchPromise
+      expect(res.status).toBe('rejected')
+      expect(startSpy).not.toHaveBeenCalled()
+      expect(testStore.store.table('attention_items').list()).toHaveLength(0)
+      expect(testStore.store.table('task_runs').list()).toHaveLength(0)
+      expect(emittedEvents).toHaveLength(0)
+      expect(testStore.store.table('task_cards').get(originalCard.id)).toEqual(originalCard)
+    })
   })
 })

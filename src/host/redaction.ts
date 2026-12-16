@@ -11,8 +11,12 @@ const BUILTIN_RULES: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
     replacement: REDACTED,
   },
   {
-    pattern: /\b(Authorization["']?\s*:\s*["']?(?:Bearer|Basic)\s+)(?!\[REDACTED\])([^\s"',;]+)/gi,
+    pattern: /\b(Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+)(?!\[REDACTED\])([^\s"',;]+)/gi,
     replacement: `$1${REDACTED}`,
+  },
+  {
+    pattern: /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g,
+    replacement: `$1${REDACTED}$3`,
   },
   {
     pattern: /\bsk-[A-Za-z0-9_-]{10,}\b/g,
@@ -36,7 +40,7 @@ const BUILTIN_RULES: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
   },
   {
     pattern:
-      /\b((?:password|passwd|client[_-]?secret|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie|private[_-]?key)["']?\s*[:=]\s*)(?!\[REDACTED\])(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"`}\]]+)/gi,
+      /\b((?:password|passwd|client[_-]?secret|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie|private[_-]?key)["']?\s*[:=]\s*)(?!\[REDACTED\])(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"`}\]&#]+)/gi,
     replacement: `$1${REDACTED}`,
   },
 ]
@@ -293,8 +297,11 @@ export function compileRedactor(customPatterns?: readonly string[]): {
     if (item.rawExcerpt !== undefined) {
       next.rawExcerpt = redactText(item.rawExcerpt)
     }
+    if (typeof item.urlOrPath === 'string') {
+      next.urlOrPath = redactText(item.urlOrPath)
+    }
     if (item.tags !== undefined) {
-      next.tags = [...item.tags]
+      next.tags = item.tags.map((tag) => (typeof tag === 'string' ? redactText(tag) : tag))
     }
     if (item.metadata !== undefined) {
       next.metadata = redactUnknownValue(item.metadata, redactText, seen) as Record<
