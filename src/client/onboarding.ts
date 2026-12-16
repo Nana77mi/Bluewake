@@ -5,10 +5,10 @@ import {
   type BootstrapState,
   type DafeiyuClientStore,
 } from './api.js'
-import { WhaleBrandIcon, type WhaleIconProps } from './icons.js'
+import { WhaleBrandIcon, type WhaleBrandIconProps } from './icons.js'
 
 const h = React.createElement
-const BrandIcon: React.FC<WhaleIconProps> = WhaleBrandIcon
+const BrandIcon: React.FC<WhaleBrandIconProps> = WhaleBrandIcon
 
 export interface OnboardingViewProps {
   store: DafeiyuClientStore
@@ -119,7 +119,7 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
     h(
       'div',
       { className: 'dfy-brand-header' },
-      h('div', { className: 'dfy-brand-mark' }, h(BrandIcon, { size: 36 })),
+      h('div', { className: 'dfy-brand-mark' }, h(BrandIcon, { size: 44 })),
       h(
         'div',
         null,

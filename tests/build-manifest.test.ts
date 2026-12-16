@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import React from 'react'
 import { describe, expect, it } from 'vitest'
 
@@ -40,21 +41,6 @@ function collectReactNodes(node: React.ReactNode, out: React.ReactElement[] = []
   return out
 }
 
-const FORBIDDEN_SVG_PATTERNS = [
-  /<script\b/i,
-  /<style\b/i,
-  /<text\b/i,
-  /<image\b/i,
-  /<foreignObject\b/i,
-  /\bon[a-z]+\s*=/i,
-  /<animate\b/i,
-  /<animateTransform\b/i,
-  /<animateMotion\b/i,
-  /<set\b/i,
-  /url\(\s*['"]?\s*https?:/i,
-  /javascript:/i,
-]
-
 describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Locales', () => {
   it('validates package.json metadata, exports, and referenced static files on disk', async () => {
     const pkgRaw = await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf8')
@@ -85,7 +71,7 @@ describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Lo
       '.': './lib/index.js',
       './policy': './lib/policy.js',
       './client': './lib/client.js',
-      './icon': './icon.svg',
+      './icon': './icon.png',
       './locale/*.json': './locale/*.json',
       './policy/locale/*.json': './locale/policy/*.json',
       './package.json': './package.json',
@@ -115,27 +101,36 @@ describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Lo
     expect(patchRaw).toContain('dsh-dafeiyu/policy')
   })
 
-  it('validates icon.svg geometry constraints, transparent background, and sanitization rules', async () => {
-    const iconPath = path.join(ROOT_DIR, 'icon.svg')
-    const raw = await fs.readFile(iconPath, 'utf8')
-    const byteLength = Buffer.byteLength(raw, 'utf8')
+  it('validates icon.png format, 256x256 RGBA dimensions, transparent corners, and size cap', async () => {
+    const iconPath = path.join(ROOT_DIR, 'icon.png')
+    const buf = await fs.readFile(iconPath)
+    expect(buf.byteLength).toBeGreaterThan(0)
+    expect(buf.byteLength).toBeLessThanOrEqual(256 * 1024)
 
-    expect(byteLength).toBeGreaterThan(0)
-    expect(byteLength).toBeLessThanOrEqual(256 * 1024)
+    // PNG signature + IHDR chunk (256x256, 8-bit RGBA color type 6)
+    expect(buf.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    expect(buf.subarray(12, 16).toString('ascii')).toBe('IHDR')
+    const width = buf.readUInt32BE(16)
+    const height = buf.readUInt32BE(20)
+    const bitDepth = buf[24]
+    const colorType = buf[25]
+    expect(width).toBe(256)
+    expect(height).toBe(256)
+    expect(bitDepth).toBe(8)
+    expect(colorType).toBe(6)
 
-    expect(raw).toContain('xmlns="http://www.w3.org/2000/svg"')
-    expect(raw).toContain('width="36"')
-    expect(raw).toContain('height="36"')
-    expect(raw).toContain('viewBox="0 0 36 36"')
-
-    for (const pattern of FORBIDDEN_SVG_PATTERNS) {
-      expect(raw).not.toMatch(pattern)
+    // Verify top-left corner pixel alpha is transparent (0)
+    const idatChunks: Buffer[] = []
+    let offset = 8
+    while (offset + 8 <= buf.byteLength) {
+      const length = buf.readUInt32BE(offset)
+      const type = buf.subarray(offset + 4, offset + 8).toString('ascii')
+      if (type === 'IDAT') idatChunks.push(buf.subarray(offset + 8, offset + 8 + length))
+      offset += 12 + length
     }
-
-    // Must not render a full-canvas background tile (rect/circle covering 36x36)
-    expect(raw).not.toMatch(/<rect\b[^>]*(width=["']36["']|height=["']36["'])/i)
-    expect(raw).not.toMatch(/<circle\b[^>]*cx=["']18["'][^>]*cy=["']18["'][^>]*r=["']1[78]["']/i)
-    expect(raw).not.toMatch(/\bNaN\b|\bundefined\b/)
+    const inflated = zlib.inflateSync(Buffer.concat(idatChunks))
+    // Byte 0 is scanline 0 filter; at (0,0) all PNG filters leave raw bytes unchanged
+    expect(inflated[4]).toBe(0)
   })
 
   it('validates WhaleSidebarIcon and WhaleBrandIcon React components in src/client/icons.ts', async () => {
@@ -180,38 +175,31 @@ describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Lo
 
     const brandDefault = mod.WhaleBrandIcon()
     expect(React.isValidElement(brandDefault)).toBe(true)
-    expect(brandDefault.type).toBe('svg')
+    expect(brandDefault.type).toBe('img')
     expect(brandDefault.props).toMatchObject({
-      viewBox: '0 0 36 36',
-      width: 36,
-      height: 36,
+      width: 44,
+      height: 44,
+      alt: '',
+      draggable: false,
+      'aria-hidden': true,
     })
+    const brandSrc = String((brandDefault.props as Record<string, unknown>).src ?? '')
+    expect(brandSrc.startsWith('data:image/webp;base64,')).toBe(true)
+    const webpBytes = Buffer.from(brandSrc.slice('data:image/webp;base64,'.length), 'base64')
+    expect(webpBytes.subarray(0, 4).toString('ascii')).toBe('RIFF')
+    expect(webpBytes.subarray(8, 12).toString('ascii')).toBe('WEBP')
+    expect(webpBytes.byteLength).toBeLessThanOrEqual(64 * 1024)
 
-    const brandCustom = mod.WhaleBrandIcon({ size: 24, className: 'dfy-brand-icon' })
+    const brandCustom = mod.WhaleBrandIcon({ size: 24, className: 'dfy-brand-icon', alt: 'Dafeiyu' })
     expect(brandCustom.props).toMatchObject({
       width: 24,
       height: 24,
       className: 'dfy-brand-icon',
+      alt: 'Dafeiyu',
     })
-
-    const brandNodes = collectReactNodes(brandDefault)
-    const serializedBrand = JSON.stringify(brandNodes.map((n) => ({ type: n.type, props: n.props })))
-    for (const hex of ['#5B82C4', '#2C3E66', '#F8FAFC', '#67B7D1', '#F2B8C6']) {
-      expect(serializedBrand.toUpperCase()).toContain(hex)
-    }
-    const iconSvgRaw = await fs.readFile(path.join(ROOT_DIR, 'icon.svg'), 'utf8')
-    const svgPathDs = [...iconSvgRaw.matchAll(/d="([^"]+)"/g)].map((m) => m[1])
-    const brandPathDs = brandNodes
-      .filter((n) => n.type === 'path')
-      .map((n) => (n.props as { d?: string }).d)
-    expect(brandPathDs).toEqual(svgPathDs)
-    for (const el of brandNodes) {
-      expect(['script', 'style', 'text', 'image', 'foreignObject', 'animate', 'set']).not.toContain(
-        String(el.type),
-      )
-      for (const propKey of Object.keys(el.props as Record<string, unknown>)) {
-        expect(propKey).not.toMatch(/^on[A-Z]/)
-      }
+    expect((brandCustom.props as Record<string, unknown>)['aria-hidden']).toBeUndefined()
+    for (const propKey of Object.keys(brandDefault.props as Record<string, unknown>)) {
+      expect(propKey).not.toMatch(/^on[A-Z]/)
     }
   })
 

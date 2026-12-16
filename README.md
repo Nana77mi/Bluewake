@@ -1,5 +1,5 @@
 <p align="left">
-  <img src="./icon.svg" width="36" height="36" alt="Dafeiyu icon" />
+  <img src="./icon.png" width="48" height="48" alt="Dafeiyu icon" />
 </p>
 
 # dsh-dafeiyu (大肥鱼)

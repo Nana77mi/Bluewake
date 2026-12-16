@@ -67,119 +67,34 @@ export function WhaleSidebarIcon(props: WhaleIconProps = {}): React.ReactElement
   )
 }
 
+export interface WhaleBrandIconProps {
+  size?: number
+  width?: number | string
+  height?: number | string
+  className?: string
+  alt?: string
+  style?: React.CSSProperties
+  'aria-hidden'?: boolean | 'true' | 'false'
+}
+
+// Inlined 128x128 transparent WebP matching the package root icon.png artwork.
+const BRAND_ICON_DATA_URI = 'data:image/webp;base64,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'
+
 /**
- * Full-color 36x36 Dafeiyu mascot icon matching the package icon.svg artwork.
+ * Full-color Dafeiyu mascot icon matching the package icon.png artwork.
  */
-export function WhaleBrandIcon(props: WhaleIconProps = {}): React.ReactElement {
-  const { size = 36, className, width, height, ...rest } = props
-  return h(
-    'svg',
-    {
-      ...rest,
-      width: width ?? size,
-      height: height ?? size,
-      viewBox: '0 0 36 36',
-      fill: 'none',
-      ...(className ? { className } : {}),
-    },
-    h('path', {
-      d: 'M 17.4 10.3 C 16.7 7.4, 18.5 5.2, 21.6 5.3 C 19.9 6.7, 19.2 8.4, 19.0 10.3 Z',
-      fill: '#5B82C4',
-      stroke: '#2C3E66',
-      strokeWidth: 1.35,
-      strokeLinejoin: 'round',
-    }),
-    h('path', {
-      d: 'M 9.3 17.0 C 6.2 16.0, 4.3 18.4, 4.5 21.8 C 4.7 23.3, 6.5 23.6, 9.5 22.4 Z',
-      fill: '#5B82C4',
-      stroke: '#2C3E66',
-      strokeWidth: 1.35,
-      strokeLinejoin: 'round',
-    }),
-    h('path', {
-      d: 'M 8.9 18.5 C 7.0 18.1, 5.7 19.4, 5.7 21.4 C 6.6 22.0, 8.0 21.9, 9.1 21.2 Z',
-      fill: '#67B7D1',
-    }),
-    h('path', {
-      d: 'M 26.7 17.0 C 29.8 16.0, 31.7 18.4, 31.5 21.8 C 31.3 23.3, 29.5 23.6, 26.5 22.4 Z',
-      fill: '#5B82C4',
-      stroke: '#2C3E66',
-      strokeWidth: 1.35,
-      strokeLinejoin: 'round',
-    }),
-    h('path', {
-      d: 'M 27.1 18.5 C 29.0 18.1, 30.3 19.4, 30.3 21.4 C 29.4 22.0, 28.0 21.9, 26.9 21.2 Z',
-      fill: '#67B7D1',
-    }),
-    h('path', {
-      d: 'M 18 10.2 C 11.4 10.2, 8.2 14.4, 8.2 21.0 C 8.2 25.2, 9.0 28.2, 10.4 29.4 C 11.5 30.2, 12.6 29.6, 13.0 28.0 L 23.0 28.0 C 23.4 29.6, 24.5 30.2, 25.6 29.4 C 27.0 28.2, 27.8 25.2, 27.8 21.0 C 27.8 14.4, 24.6 10.2, 18 10.2 Z',
-      fill: '#5B82C4',
-      stroke: '#2C3E66',
-      strokeWidth: 1.35,
-      strokeLinejoin: 'round',
-    }),
-    h('path', {
-      d: 'M 10.8 17.9 C 10.5 25.8, 13.2 30.0, 18 30.0 C 22.8 30.0, 25.5 25.8, 25.2 17.9 C 24.8 14.6, 21.8 13.6, 18 13.6 C 14.2 13.6, 11.2 14.6, 10.8 17.9 Z',
-      fill: '#FFF3EE',
-      stroke: '#2C3E66',
-      strokeWidth: 1.3,
-      strokeLinejoin: 'round',
-    }),
-    h('path', {
-      d: 'M 10.3 20.2 C 10.1 14.4, 13.0 11.4, 18 11.4 C 23.0 11.4, 25.9 14.4, 25.7 20.2 C 25.2 18.2, 24.4 17.0, 23.5 16.4 C 22.7 17.8, 21.0 18.1, 19.6 17.0 C 18.9 16.3, 18.3 15.4, 18.0 14.6 C 17.7 15.4, 17.1 16.3, 16.4 17.0 C 15.0 18.1, 13.3 17.8, 12.5 16.4 C 11.6 17.0, 10.8 18.2, 10.3 20.2 Z',
-      fill: '#5B82C4',
-    }),
-    h('path', {
-      d: 'M 10.3 20.2 C 10.8 18.2, 11.6 17.0, 12.5 16.4 C 13.3 17.8, 15.0 18.1, 16.4 17.0 C 17.1 16.3, 17.7 15.4, 18.0 14.6 C 18.3 15.4, 18.9 16.3, 19.6 17.0 C 21.0 18.1, 22.7 17.8, 23.5 16.4 C 24.4 17.0, 25.2 18.2, 25.7 20.2',
-      fill: 'none',
-      stroke: '#2C3E66',
-      strokeWidth: 1.25,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-    }),
-    h('path', {
-      d: 'M 9.5 14.4 Q 9.7 12.4, 11.9 12.0 Q 13.3 10.4, 15.6 10.3 Q 18.0 9.0, 20.4 10.3 Q 22.7 10.4, 24.1 12.0 Q 26.3 12.4, 26.5 14.4 C 24.3 12.9, 21.4 12.2, 18.0 12.2 C 14.6 12.2, 11.7 12.9, 9.5 14.4 Z',
-      fill: '#F8FAFC',
-      stroke: '#2C3E66',
-      strokeWidth: 1.25,
-      strokeLinejoin: 'round',
-    }),
-    h('path', {
-      d: 'M 24.3 12.2 C 23.1 10.8, 22.0 11.6, 22.7 12.8 C 23.2 13.4, 23.9 13.1, 24.3 12.7 Z',
-      fill: '#67B7D1',
-      stroke: '#2C3E66',
-      strokeWidth: 1.05,
-      strokeLinejoin: 'round',
-    }),
-    h('path', {
-      d: 'M 25.3 12.7 C 26.3 12.2, 27.3 13.0, 26.6 14.1 C 25.9 14.7, 25.2 13.9, 25.1 13.2 Z',
-      fill: '#67B7D1',
-      stroke: '#2C3E66',
-      strokeWidth: 1.05,
-      strokeLinejoin: 'round',
-    }),
-    h('circle', {
-      cx: 24.8,
-      cy: 12.6,
-      r: 0.85,
-      fill: '#67B7D1',
-      stroke: '#2C3E66',
-      strokeWidth: 1.05,
-    }),
-    h('ellipse', { cx: 14.2, cy: 22.4, rx: 1.75, ry: 2.1, fill: '#2C3E66' }),
-    h('ellipse', { cx: 14.2, cy: 23.4, rx: 1.05, ry: 0.7, fill: '#67B7D1' }),
-    h('circle', { cx: 13.5, cy: 21.4, r: 0.68, fill: '#FFFFFF' }),
-    h('ellipse', { cx: 21.8, cy: 22.4, rx: 1.75, ry: 2.1, fill: '#2C3E66' }),
-    h('ellipse', { cx: 21.8, cy: 23.4, rx: 1.05, ry: 0.7, fill: '#67B7D1' }),
-    h('circle', { cx: 21.1, cy: 21.4, r: 0.68, fill: '#FFFFFF' }),
-    h('ellipse', { cx: 12.3, cy: 25.2, rx: 1.35, ry: 0.75, fill: '#F2B8C6' }),
-    h('ellipse', { cx: 23.7, cy: 25.2, rx: 1.35, ry: 0.75, fill: '#F2B8C6' }),
-    h('path', {
-      d: 'M 16.8 25.8 Q 18.0 26.9 19.2 25.8',
-      fill: 'none',
-      stroke: '#2C3E66',
-      strokeWidth: 1.05,
-      strokeLinecap: 'round',
-    }),
-  )
+export function WhaleBrandIcon(props: WhaleBrandIconProps = {}): React.ReactElement {
+  const { size = 44, width, height, className, alt = '', style, 'aria-hidden': ariaHidden } = props
+  const resolvedAriaHidden = alt.length > 0 ? ariaHidden : (ariaHidden ?? true)
+  return h('img', {
+    src: BRAND_ICON_DATA_URI,
+    width: width ?? size,
+    height: height ?? size,
+    alt,
+    draggable: false,
+    decoding: 'async',
+    ...(resolvedAriaHidden !== undefined ? { 'aria-hidden': resolvedAriaHidden } : {}),
+    ...(className ? { className } : {}),
+    style: { display: 'block', objectFit: 'contain', ...style },
+  })
 }
