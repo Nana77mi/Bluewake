@@ -26,7 +26,11 @@
     "starting": "Starting...",
     "loading": "Loading Dafeiyu state...",
     "passiveNotice": "Another DSH process (PID {pid}) currently holds the active lease. Actions are read-only until you take over.",
-    "takeOverButton": "Take over lease"
+    "takeOverButton": "Take over lease",
+    "languageLabel": "Language",
+    "openActiveSegment": "Open steward segment",
+    "noActiveSegment": "No active steward segment is available yet.",
+    "retryButton": "Retry"
   },
   "segmentBar": {
     "segmentLabel": "Segment #{seq}",
@@ -38,7 +42,9 @@
     "handoffEmpty": "No handoff summary for this segment yet.",
     "runningTasks": "{count} running",
     "openAttention": "{count} need attention",
-    "passiveBanner": "Passive mode (owner PID {pid})"
+    "passiveBanner": "Passive mode (owner PID {pid})",
+    "segmentSelectLabel": "Steward segment",
+    "archivedOptionSuffix": " (archived)"
   },
   "tabs": {
     "taskCards": "Task cards",
@@ -97,7 +103,12 @@
     "externalSandboxBadge": "External sandbox",
     "outputModalTitle": "Task run output",
     "closeModal": "Close",
-    "replyPlaceholder": "Enter your answer..."
+    "replyPlaceholder": "Enter your answer...",
+    "cardCwdPlaceholder": "Optional absolute directory path",
+    "outputEmpty": "No run output recorded yet.",
+    "runsSummary": "Run {runId} · {engine} · {status}",
+    "pendingQuestionPrefix": "Question: ",
+    "sendReply": "Send reply"
   },
   "panelSection": {
     "title": "Dafeiyu attention",
@@ -138,7 +149,11 @@
     "save": "Save settings",
     "saved": "Settings saved",
     "m2NoteTitle": "Coming in M2",
-    "m2NoteBody": "History source connectors (DSH, AGY, Codex, GitHub, folders) and external Codex or AGY engine setup will appear here in M2."
+    "m2NoteBody": "History source connectors (DSH, AGY, Codex, GitHub, folders) and external Codex or AGY engine setup will appear here in M2.",
+    "languageLabel": "Language",
+    "minTurnsDailyRotate": "Minimum turns for daily rotate",
+    "fallbackSwitchLabel": "Allow fallback to steward model",
+    "passiveWarning": "Settings are read-only while another DSH process holds the lease."
   },
   "common": {
     "save": "Save",

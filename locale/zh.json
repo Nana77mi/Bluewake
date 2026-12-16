@@ -26,7 +26,11 @@
     "starting": "正在启动...",
     "loading": "正在加载大肥鱼状态...",
     "passiveNotice": "另一个 DSH 进程（PID {pid}）当前持有主租约。在接管之前仅可只读查看。",
-    "takeOverButton": "接管主租约"
+    "takeOverButton": "接管主租约",
+    "languageLabel": "界面语言",
+    "openActiveSegment": "打开总管分段",
+    "noActiveSegment": "当前尚无活跃的总管分段。",
+    "retryButton": "重试"
   },
   "segmentBar": {
     "segmentLabel": "分段 #{seq}",
@@ -38,7 +42,9 @@
     "handoffEmpty": "当前分段暂无上段交接摘要。",
     "runningTasks": "{count} 个进行中",
     "openAttention": "{count} 项待拍板",
-    "passiveBanner": "从属只读模式（主进程 PID {pid}）"
+    "passiveBanner": "从属只读模式（主进程 PID {pid}）",
+    "segmentSelectLabel": "总管分段",
+    "archivedOptionSuffix": "（已归档）"
   },
   "tabs": {
     "taskCards": "任务卡片",
@@ -97,7 +103,12 @@
     "externalSandboxBadge": "外部沙箱",
     "outputModalTitle": "任务执行输出",
     "closeModal": "关闭",
-    "replyPlaceholder": "输入你的回复..."
+    "replyPlaceholder": "输入你的回复...",
+    "cardCwdPlaceholder": "可选的绝对工作目录路径",
+    "outputEmpty": "暂无任务执行输出。",
+    "runsSummary": "运行 {runId} · {engine} · {status}",
+    "pendingQuestionPrefix": "待回复问题：",
+    "sendReply": "发送回复"
   },
   "panelSection": {
     "title": "大肥鱼待处理",
@@ -138,7 +149,11 @@
     "save": "保存设置",
     "saved": "设置已保存",
     "m2NoteTitle": "M2 即将推出",
-    "m2NoteBody": "多源历史只读采集（DSH、AGY、Codex、GitHub、本地目录）及外部 Codex / AGY 引擎配置将在 M2 中提供。"
+    "m2NoteBody": "多源历史只读采集（DSH、AGY、Codex、GitHub、本地目录）及外部 Codex / AGY 引擎配置将在 M2 中提供。",
+    "languageLabel": "界面语言",
+    "minTurnsDailyRotate": "每日轮换最少轮次",
+    "fallbackSwitchLabel": "允许回退至总管模型",
+    "passiveWarning": "另一个 DSH 进程持有主租约期间，设置处于只读状态。"
   },
   "common": {
     "save": "保存",

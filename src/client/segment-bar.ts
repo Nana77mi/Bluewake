@@ -1,0 +1,283 @@
+import * as React from 'react'
+import type { StewardSegment } from '../shared/schemas.js'
+import { formatApiError, useDafeiyuStore, type DafeiyuClientStore } from './api.js'
+
+const h = React.createElement
+
+export interface SegmentSlotProps {
+  sessionId?: string
+}
+
+export function resolveHandoffTargetSegment(
+  displayedSegment: StewardSegment | null,
+  sortedSegmentsDesc: readonly StewardSegment[],
+): StewardSegment | null {
+  if (!displayedSegment) return null
+  if (displayedSegment.handoffFile) return displayedSegment
+  return (
+    sortedSegmentsDesc.find((s) => s.seq < displayedSegment.seq && Boolean(s.handoffFile)) ?? null
+  )
+}
+
+export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlotProps> {
+  return function SegmentBar(props: SegmentSlotProps): React.ReactElement | null {
+    const snap = useDafeiyuStore(store)
+    const { t, api } = store
+
+    const [handoffOpen, setHandoffOpen] = React.useState(false)
+    const [handoffText, setHandoffText] = React.useState<string | null>(null)
+    const [handoffLoading, setHandoffLoading] = React.useState(false)
+    const [handoffError, setHandoffError] = React.useState<string | null>(null)
+    const [rotating, setRotating] = React.useState(false)
+    const [takingOver, setTakingOver] = React.useState(false)
+    const [actionError, setActionError] = React.useState<string | null>(null)
+
+    React.useEffect(() => {
+      if (props.sessionId && props.sessionId !== snap.activeSessionId) {
+        store.setActiveSessionId(props.sessionId)
+      }
+    }, [props.sessionId, snap.activeSessionId])
+
+    const targetSessionId = props.sessionId ?? snap.activeSessionId
+    const segments = snap.bootstrap?.segments ?? []
+    const displayedSegment = React.useMemo(
+      () => segments.find((s) => s.sessionId === targetSessionId) ?? null,
+      [segments, targetSessionId],
+    )
+    const sortedSegments = React.useMemo(
+      () => [...segments].sort((a, b) => b.seq - a.seq),
+      [segments],
+    )
+    const handoffTarget = React.useMemo(
+      () => resolveHandoffTargetSegment(displayedSegment, sortedSegments),
+      [displayedSegment, sortedSegments],
+    )
+
+    React.useEffect(() => {
+      setHandoffOpen(false)
+      setHandoffText(null)
+      setHandoffError(null)
+    }, [displayedSegment?.id])
+
+    React.useEffect(() => {
+      if (!handoffOpen) return undefined
+      if (!handoffTarget) {
+        setHandoffLoading(false)
+        setHandoffError(null)
+        setHandoffText('')
+        return undefined
+      }
+      const ac = new AbortController()
+      setHandoffLoading(true)
+      setHandoffError(null)
+      api
+        .getSegmentHandoff(handoffTarget.id, ac.signal)
+        .then((res) => {
+          setHandoffText(res.markdown)
+          setHandoffLoading(false)
+        })
+        .catch((err) => {
+          if ((err as Error)?.name === 'AbortError') return
+          if ((err as { status?: number })?.status === 404) {
+            setHandoffText('')
+          } else {
+            setHandoffError(formatApiError(err))
+          }
+          setHandoffLoading(false)
+        })
+      return () => ac.abort()
+    }, [handoffOpen, handoffTarget?.id, api])
+
+    if (!snap.bootstrap || !displayedSegment) {
+      return null
+    }
+
+    const activeSegment = snap.bootstrap.activeSegment
+    const isOwner = snap.bootstrap.lease?.isOwner ?? false
+    const isArchived =
+      displayedSegment.status === 'archived' ||
+      (activeSegment !== null && displayedSegment.id !== activeSegment.id)
+    const isRotatingState = rotating || displayedSegment.status === 'rotating'
+    const runningTasks = snap.bootstrap.counts?.runningTasks ?? 0
+    const openAttention = snap.bootstrap.counts?.openAttention ?? 0
+
+    async function handleRotateSegment(): Promise<void> {
+      if (!isOwner || isRotatingState) return
+      setRotating(true)
+      setActionError(null)
+      try {
+        const res = await api.rotateSegment('manual')
+        await store.refresh()
+        if (res.segment?.sessionId) {
+          store.openStewardSession(res.segment.sessionId)
+        }
+      } catch (err) {
+        setActionError(formatApiError(err))
+      } finally {
+        setRotating(false)
+      }
+    }
+
+    async function handleTakeOver(): Promise<void> {
+      if (takingOver) return
+      setTakingOver(true)
+      setActionError(null)
+      try {
+        await api.takeoverLease()
+        await store.refresh()
+      } catch (err) {
+        setActionError(formatApiError(err))
+      } finally {
+        setTakingOver(false)
+      }
+    }
+
+    return h(
+      'div',
+      { className: 'dfy-segment-bar', 'data-segment-id': displayedSegment.id },
+      !isOwner
+        ? h(
+            'div',
+            { className: 'dfy-banner dfy-banner-passive', role: 'status' },
+            h(
+              'span',
+              null,
+              t('segmentBar.passiveBanner', { pid: snap.bootstrap.lease?.current?.pid ?? '?' }),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dfy-btn dfy-btn-sm',
+                disabled: takingOver,
+                onClick: () => void handleTakeOver(),
+              },
+              t('settings.takeOver'),
+            ),
+          )
+        : null,
+
+      isArchived
+        ? h(
+            'div',
+            { className: 'dfy-banner dfy-banner-archived', role: 'status' },
+            h('span', null, t('segmentBar.archivedBanner')),
+            activeSegment
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                    onClick: () => store.openStewardSession(activeSegment.sessionId),
+                  },
+                  t('segmentBar.backToActive'),
+                )
+              : null,
+          )
+        : null,
+
+      h(
+        'div',
+        { className: 'dfy-row-between' },
+        h(
+          'div',
+          { className: 'dfy-row' },
+          h(
+            'select',
+            {
+              className: 'dfy-select',
+              style: { width: 'auto', minWidth: '140px' },
+              'aria-label': t('segmentBar.segmentSelectLabel'),
+              value: displayedSegment.sessionId,
+              onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
+                const nextSessionId = e.target.value
+                if (nextSessionId) {
+                  store.openStewardSession(nextSessionId)
+                }
+              },
+            },
+            ...sortedSegments.map((seg) =>
+              h(
+                'option',
+                { key: seg.id, value: seg.sessionId },
+                `${t('segmentBar.segmentLabel', { seq: seg.seq })}${
+                  seg.status === 'archived' ? t('segmentBar.archivedOptionSuffix') : ''
+                }`,
+              ),
+            ),
+          ),
+          h('span', { className: 'dfy-pill' }, t('segmentBar.runningTasks', { count: runningTasks })),
+          h(
+            'span',
+            { className: openAttention > 0 ? 'dfy-pill dfy-pill-warning' : 'dfy-pill' },
+            t('segmentBar.openAttention', { count: openAttention }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dfy-row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dfy-btn dfy-btn-sm',
+              'aria-expanded': handoffOpen,
+              onClick: () => setHandoffOpen((prev) => !prev),
+            },
+            t('segmentBar.handoffToggle'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dfy-btn dfy-btn-sm',
+              disabled: !isOwner || isRotatingState,
+              onClick: () => void handleRotateSegment(),
+            },
+            isRotatingState ? t('segmentBar.rotating') : t('segmentBar.startNewSegment'),
+          ),
+        ),
+      ),
+
+      isRotatingState || handoffLoading
+        ? h(
+            'div',
+            {
+              className: 'dfy-progress',
+              role: 'progressbar',
+              'aria-label': isRotatingState ? t('segmentBar.rotating') : t('common.loading'),
+            },
+            h('div', { className: 'dfy-progress-bar' }),
+          )
+        : null,
+
+      actionError
+        ? h(
+            'div',
+            { className: 'dfy-banner dfy-banner-error', role: 'alert' },
+            `${t('common.errorPrefix')}${actionError}`,
+          )
+        : null,
+
+      handoffOpen
+        ? h(
+            'div',
+            null,
+            handoffError
+              ? h(
+                  'div',
+                  { className: 'dfy-banner dfy-banner-error', role: 'alert' },
+                  `${t('common.errorPrefix')}${handoffError}`,
+                )
+              : h(
+                  'pre',
+                  { className: 'dfy-handoff-pre' },
+                  handoffText && handoffText.trim().length > 0
+                    ? handoffText
+                    : t('segmentBar.handoffEmpty'),
+                ),
+          )
+        : null,
+    )
+  }
+}
