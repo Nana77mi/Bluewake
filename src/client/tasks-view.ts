@@ -276,9 +276,19 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
       [cards, selectedCardId],
     )
 
+    function abortDetailOutput(): void {
+      outputAbortRef.current?.abort()
+      outputAbortRef.current = null
+    }
+
+    function closeDetailModal(): void {
+      abortDetailOutput()
+      setSelectedCardId(null)
+    }
+
     React.useEffect(() => {
       if (selectedCardId && !loading && !selectedCard) {
-        setSelectedCardId(null)
+        closeDetailModal()
       }
     }, [selectedCardId, loading, selectedCard])
 
@@ -287,7 +297,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
       if (typeof window === 'undefined') return undefined
       const onKeyDown = (evt: KeyboardEvent) => {
         if (evt.key === 'Escape') {
-          setSelectedCardId(null)
+          closeDetailModal()
           setShowCreate(false)
         }
       }
@@ -317,7 +327,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
 
     async function loadDetailRunOutput(card: TaskCard): Promise<void> {
       const cacheKey = `${card.id}:${card.latestRunId ?? 'none'}`
-      outputAbortRef.current?.abort()
+      abortDetailOutput()
       const ac = new AbortController()
       outputAbortRef.current = ac
       setDetailOutput({
@@ -331,12 +341,13 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
         let runId = card.latestRunId
         if (!runId) {
           const runsRes = await api.listTaskRuns(card.id, ac.signal)
-          if (!ac.signal.aborted && runsRes.runs?.length) {
+          if (ac.signal.aborted || !mountedRef.current || outputAbortRef.current !== ac) return
+          if (runsRes.runs?.length) {
             setRunsByCardId((prev) => ({ ...prev, [card.id]: runsRes.runs }))
             runId = runsRes.runs[runsRes.runs.length - 1]?.id
           }
         }
-        if (ac.signal.aborted) return
+        if (ac.signal.aborted || !mountedRef.current || outputAbortRef.current !== ac) return
         if (!runId) {
           setDetailOutput({
             loading: false,
@@ -348,7 +359,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
           return
         }
         const out = await api.getRunOutput(runId, ac.signal)
-        if (ac.signal.aborted) return
+        if (ac.signal.aborted || !mountedRef.current || outputAbortRef.current !== ac) return
         setDetailOutput({
           loading: false,
           error: null,
@@ -357,7 +368,14 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
           loadedKey: cacheKey,
         })
       } catch (err) {
-        if ((err as Error)?.name === 'AbortError' || ac.signal.aborted) return
+        if (
+          (err as Error)?.name === 'AbortError' ||
+          ac.signal.aborted ||
+          !mountedRef.current ||
+          outputAbortRef.current !== ac
+        ) {
+          return
+        }
         setDetailOutput({
           loading: false,
           error: formatApiError(err),
@@ -365,10 +383,15 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
           output: '',
           loadedKey: cacheKey,
         })
+      } finally {
+        if (outputAbortRef.current === ac) {
+          outputAbortRef.current = null
+        }
       }
     }
 
     function openDetailModal(card: TaskCard): void {
+      abortDetailOutput()
       setSelectedCardId(card.id)
       setDismissReason('')
       setDispatchEngine(card.engine === 'manual' ? 'dsh' : card.engine)
@@ -561,6 +584,24 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
         !selectedLatestRun.sessionPruned,
     )
 
+    const isModalOpen = Boolean(selectedCard || showCreate)
+    const actionErrorBanner = actionError
+      ? h(
+          'div',
+          { className: 'dfy-banner dfy-banner-error', role: 'alert' },
+          h('span', null, `${t('common.errorPrefix')}${actionError}`),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+              onClick: () => setActionError(null),
+            },
+            t('common.close'),
+          ),
+        )
+      : null
+
     return h(
       'div',
       { className: 'dfy-tasks-view dfy-view-shell' },
@@ -695,22 +736,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
           )
         : null,
 
-      actionError
-        ? h(
-            'div',
-            { className: 'dfy-banner dfy-banner-error', role: 'alert' },
-            h('span', null, `${t('common.errorPrefix')}${actionError}`),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
-                onClick: () => setActionError(null),
-              },
-              t('common.close'),
-            ),
-          )
-        : null,
+      !isModalOpen ? actionErrorBanner : null,
 
       loadError
         ? h(
@@ -883,6 +909,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
                   t('tasks.closeModal'),
                 ),
               ),
+              actionErrorBanner,
               h(
                 'label',
                 { className: 'dfy-field' },
@@ -1013,9 +1040,10 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
             followUpDraft,
             setFollowUpDraft,
             detailOutput,
+            actionErrorBanner,
             canOpenDshSession,
             latestRun: selectedLatestRun,
-            onClose: () => setSelectedCardId(null),
+            onClose: closeDetailModal,
             onAccept: () =>
               void runCardAction(selectedCard.id, async () => {
                 await api.acceptCandidate(selectedCard.id)
@@ -1024,7 +1052,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
               void runCardAction(selectedCard.id, async () => {
                 await api.dismissCandidate(selectedCard.id, dismissReason)
                 if (mountedRef.current) {
-                  setSelectedCardId(null)
+                  closeDetailModal()
                   setDismissReason('')
                 }
               }),
@@ -1044,8 +1072,16 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
                   ...(dispatchPrompt.trim() ? { prompt: dispatchPrompt.trim() } : {}),
                 })
                 const outcomeErr = resolveDispatchOutcomeError(res)
-                if (!outcomeErr) {
-                  void loadDetailRunOutput(selectedCard)
+                if (
+                  !outcomeErr &&
+                  (res.status === 'running' || res.status === 'queued' || Boolean(res.run?.id))
+                ) {
+                  const updatedCard: TaskCard = {
+                    ...selectedCard,
+                    ...(res.card ?? {}),
+                    latestRunId: res.run?.id ?? res.card?.latestRunId ?? selectedCard.latestRunId,
+                  }
+                  void loadDetailRunOutput(updatedCard)
                 }
                 return outcomeErr
               }),
@@ -1097,6 +1133,7 @@ interface DetailModalProps {
   followUpDraft: string
   setFollowUpDraft: (val: string) => void
   detailOutput: DetailOutputState
+  actionErrorBanner: React.ReactElement | null
   canOpenDshSession: boolean
   latestRun: TaskRun | null
   onClose: () => void
@@ -1166,6 +1203,8 @@ function renderDetailModal(p: DetailModalProps): React.ReactElement {
           t('tasks.closeModal'),
         ),
       ),
+
+      p.actionErrorBanner,
 
       h(
         'div',

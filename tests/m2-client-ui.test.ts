@@ -929,4 +929,342 @@ describe('M2 Task 9: Client API, 4-Way Locales, Hero Slots, 0-Turn CTA, Onboardi
       expect(stylesSource).toContain(cls)
     }
   })
+
+  it('[Fix Round 1] passes newly returned run id to loadDetailRunOutput on dispatch and skips output fetch when awaiting_approval', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createTasksView } = await import('../src/client/tasks-view.js')
+
+    let card: any = {
+      id: 'tc_retry',
+      title: 'Retry failing run',
+      description: 'Should load new run output after dispatch',
+      status: 'failed',
+      priority: 'normal',
+      engine: 'dsh',
+      origin: 'manual',
+      isCandidate: false,
+      latestRunId: 'run_old',
+      followUpCount: 0,
+      createdAt: '2026-12-16T00:00:00Z',
+      updatedAt: '2026-12-16T00:00:00Z',
+      tags: [],
+    }
+    let approvalCard: any = {
+      ...card,
+      id: 'tc_approval',
+      title: 'Needs approval dispatch',
+      status: 'todo',
+      latestRunId: undefined,
+    }
+    const outputCalls: string[] = []
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap({ settings: { enabledSources: { dsh: true } } })), {
+          status: 200,
+        })
+      }
+      if (url.endsWith('/__dafeiyu/tasks')) {
+        return new Response(JSON.stringify({ tasks: [card, approvalCard] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/tasks/tc_retry/runs')) {
+        return new Response(JSON.stringify({ runs: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/runs/run_old/output')) {
+        outputCalls.push('run_old')
+        return new Response(
+          JSON.stringify({
+            runId: 'run_old',
+            run: { id: 'run_old', taskCardId: 'tc_retry', engine: 'dsh', prompt: 'p', cwd: '/w', permissionTier: 'readonly', origin: 'user', status: 'failed' },
+            output: 'Old run output',
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/runs/run_new/output')) {
+        outputCalls.push('run_new')
+        return new Response(
+          JSON.stringify({
+            runId: 'run_new',
+            run: { id: 'run_new', taskCardId: 'tc_retry', engine: 'dsh', prompt: 'p', cwd: '/w', permissionTier: 'readonly', origin: 'user', status: 'running' },
+            output: 'New run output',
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/tasks/tc_retry/dispatch') && init.method === 'POST') {
+        card = { ...card, status: 'running', latestRunId: 'run_new' }
+        return new Response(
+          JSON.stringify({
+            card,
+            run: { id: 'run_new', taskCardId: 'tc_retry', engine: 'dsh', prompt: 'p', cwd: '/w', permissionTier: 'readonly', origin: 'user', status: 'running' },
+            status: 'running',
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/tasks/tc_approval/dispatch') && init.method === 'POST') {
+        approvalCard = { ...approvalCard, status: 'waiting_human' }
+        return new Response(
+          JSON.stringify({
+            card: approvalCard,
+            status: 'awaiting_approval',
+            attention: { id: 'att_1', kind: 'approval', title: 'Approve', summary: 'Check', status: 'open', createdAt: '2026-12-16T00:00:00Z' },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'en' },
+      initialSessionId: 'sess_dfy_1',
+    })
+    await store.refresh()
+
+    const TasksView = createTasksView(store)
+    miniHost.mount(TasksView as any, { sessionId: 'sess_dfy_1' })
+    await flushAsync()
+
+    const findModal = () =>
+      miniHost.findAll(
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-modal') && n.props?.role === 'dialog',
+      )[0]
+
+    // Open tc_retry -> loads run_old
+    const tiles = miniHost.findAll((n) => n.type === 'article' && n.props?.className === 'dfy-task-card')
+    tiles[0]!.props.onClick()
+    await flushAsync()
+    expect(outputCalls).toEqual(['run_old'])
+    expect(miniHost.textOf(findModal())).toContain('Old run output')
+
+    // Click Retry -> returns run_new -> MUST fetch run_new output instead of stale run_old!
+    const retryBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Retry', findModal())[0]!
+    await retryBtn.props.onClick()
+    await flushAsync()
+    expect(outputCalls).toEqual(['run_old', 'run_new'])
+    expect(miniHost.textOf(findModal())).toContain('New run output')
+
+    // Close modal, open tc_approval, click Dispatch -> awaiting_approval MUST NOT call getRunOutput
+    const closeBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Close', findModal())[0]!
+    closeBtn.props.onClick()
+    await flushAsync()
+
+    const countBeforeApproval = outputCalls.length
+    const tilesAfter = miniHost.findAll((n) => n.type === 'article' && n.props?.className === 'dfy-task-card')
+    tilesAfter[1]!.props.onClick()
+    await flushAsync()
+    const dispatchBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Dispatch', findModal())[0]!
+    await dispatchBtn.props.onClick()
+    await flushAsync()
+    expect(outputCalls.length).toBe(countBeforeApproval)
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('[Fix Round 1] renders actionError inside open Detail and Create modals without duplicate background alert', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createTasksView } = await import('../src/client/tasks-view.js')
+
+    const cards = [
+      {
+        id: 'tc_err',
+        title: 'Task error test',
+        description: 'Triggers modal error',
+        status: 'todo',
+        priority: 'normal',
+        engine: 'dsh',
+        origin: 'manual',
+        isCandidate: false,
+        followUpCount: 0,
+        createdAt: '2026-12-16T00:00:00Z',
+        updatedAt: '2026-12-16T00:00:00Z',
+        tags: [],
+      },
+    ]
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap({ settings: { enabledSources: { dsh: true } } })), {
+          status: 200,
+        })
+      }
+      if (url.endsWith('/__dafeiyu/tasks') && (init.method ?? 'GET') === 'GET') {
+        return new Response(JSON.stringify({ tasks: cards }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/tasks') && init.method === 'POST') {
+        return new Response(JSON.stringify({ error: 'bad_request', message: 'Create failed inside modal' }), {
+          status: 400,
+        })
+      }
+      if (url.endsWith('/__dafeiyu/tasks/tc_err/dispatch') && init.method === 'POST') {
+        return new Response(
+          JSON.stringify({ card: cards[0], status: 'rejected', reason: 'Detail action failed inside modal' }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ runs: [] }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'en' },
+      initialSessionId: 'sess_dfy_1',
+    })
+    await store.refresh()
+
+    const TasksView = createTasksView(store)
+    miniHost.mount(TasksView as any, { sessionId: 'sess_dfy_1' })
+    await flushAsync()
+
+    const findModal = () =>
+      miniHost.findAll(
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-modal') && n.props?.role === 'dialog',
+      )[0]
+
+    // 1. Detail modal actionError renders INSIDE detail modal with zero duplicate background alert
+    miniHost.findAll((n) => n.type === 'article' && n.props?.className === 'dfy-task-card')[0]!.props.onClick()
+    await flushAsync()
+    const dispatchBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Dispatch', findModal())[0]!
+    await dispatchBtn.props.onClick()
+    await flushAsync()
+
+    const modalAlerts = miniHost.findAll((n) => n.props?.role === 'alert', findModal())
+    const allAlerts = miniHost.findAll((n) => n.props?.role === 'alert')
+    expect(modalAlerts).toHaveLength(1)
+    expect(allAlerts).toHaveLength(1)
+    expect(miniHost.textOf(modalAlerts[0])).toContain('Detail action failed inside modal')
+
+    // Dismiss alert and close detail modal
+    miniHost.findAll((n) => n.type === 'button', modalAlerts[0])[0]!.props.onClick()
+    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Close', findModal())[0]!.props.onClick()
+    await flushAsync()
+
+    // 2. Create modal actionError renders INSIDE create modal with zero duplicate background alert
+    const newCardBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'New card')[0]!
+    newCardBtn.props.onClick()
+    const titleInput = miniHost.findAll((n) => n.type === 'input' && n.props?.required === true, findModal())[0]!
+    titleInput.props.onChange({ target: { value: 'New card title' } })
+    const form = findModal()!
+    await form.props.onSubmit({ preventDefault() {} })
+    await flushAsync()
+
+    const createAlerts = miniHost.findAll((n) => n.props?.role === 'alert', findModal())
+    expect(createAlerts).toHaveLength(1)
+    expect(miniHost.findAll((n) => n.props?.role === 'alert')).toHaveLength(1)
+    expect(miniHost.textOf(createAlerts[0])).toContain('Create failed inside modal')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('[Fix Round 1] aborts in-flight loadDetailRunOutput on modal close and on opening a non-fetching manual candidate card', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createTasksView } = await import('../src/client/tasks-view.js')
+
+    const cards = [
+      {
+        id: 'tc_slow_watcher',
+        title: 'Slow watcher card',
+        description: 'Fetches runs slowly',
+        status: 'todo',
+        priority: 'normal',
+        engine: 'dsh',
+        origin: 'watcher',
+        isCandidate: false,
+        followUpCount: 0,
+        createdAt: '2026-12-16T00:00:00Z',
+        updatedAt: '2026-12-16T00:00:00Z',
+        tags: [],
+      },
+      {
+        id: 'tc_manual_cand',
+        title: 'Manual candidate card',
+        description: 'Does not fetch runs on open',
+        status: 'candidate',
+        priority: 'normal',
+        engine: 'manual',
+        origin: 'manual',
+        isCandidate: true,
+        followUpCount: 0,
+        createdAt: '2026-12-16T00:00:00Z',
+        updatedAt: '2026-12-16T00:00:00Z',
+        tags: [],
+      },
+    ]
+
+    const runSignals: AbortSignal[] = []
+    const resolvePendingRuns: Array<(res: Response) => void> = []
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap({ settings: { enabledSources: { dsh: true } } })), {
+          status: 200,
+        })
+      }
+      if (url.endsWith('/__dafeiyu/tasks')) {
+        return new Response(JSON.stringify({ tasks: cards }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/tasks/tc_slow_watcher/runs')) {
+        if (init.signal) runSignals.push(init.signal)
+        return await new Promise<Response>((resolve) => {
+          resolvePendingRuns.push(resolve)
+        })
+      }
+      return new Response(JSON.stringify({ runs: [] }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'en' },
+      initialSessionId: 'sess_dfy_1',
+    })
+    await store.refresh()
+
+    const TasksView = createTasksView(store)
+    miniHost.mount(TasksView as any, { sessionId: 'sess_dfy_1' })
+    await flushAsync()
+
+    const findTiles = () => miniHost.findAll((n) => n.type === 'article' && n.props?.className === 'dfy-task-card')
+    const findModal = () =>
+      miniHost.findAll(
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-modal') && n.props?.role === 'dialog',
+      )[0]
+
+    // Subcase A: Opening slow watcher card then closing modal aborts in-flight fetch
+    findTiles()[0]!.props.onClick()
+    expect(runSignals).toHaveLength(1)
+    expect(runSignals[0]!.aborted).toBe(false)
+
+    const closeBtn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === 'Close', findModal())[0]!
+    closeBtn.props.onClick()
+    expect(runSignals[0]!.aborted).toBe(true)
+
+    // Late resolution must not throw or leave stale modal open
+    resolvePendingRuns[0]!(new Response(JSON.stringify({ runs: [{ id: 'r_late' }] }), { status: 200 }))
+    await flushAsync()
+    expect(findModal()).toBeUndefined()
+
+    // Subcase B: Opening slow watcher card then directly opening manual candidate card aborts first fetch
+    findTiles()[0]!.props.onClick()
+    expect(runSignals).toHaveLength(2)
+    expect(runSignals[1]!.aborted).toBe(false)
+
+    findTiles()[1]!.props.onClick()
+    expect(runSignals[1]!.aborted).toBe(true)
+    expect(miniHost.textOf(findModal())).toContain('Manual candidate card')
+
+    // Late resolution of aborted slow fetch must not inject output or trigger getRunOutput
+    resolvePendingRuns[1]!(new Response(JSON.stringify({ runs: [{ id: 'r_stale' }] }), { status: 200 }))
+    await flushAsync()
+    expect(miniHost.textOf(findModal())).toContain('No run output recorded yet.')
+
+    miniHost.unmount()
+    store.dispose()
+  })
 })
