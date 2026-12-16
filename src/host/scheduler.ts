@@ -621,7 +621,8 @@ export class WatcherScheduler {
 
   private timer: NodeJS.Timeout | undefined
   private stopped = false
-  private ticking = false
+  private generation = 0
+  private activeTickGen: number | null = null
   private wasInQuietHours: boolean | null = null
   private lastPruneDate: string | null = null
 
@@ -634,17 +635,25 @@ export class WatcherScheduler {
 
   /** Start the background scheduler interval (unref'd so it never blocks process shutdown). */
   start(): void {
-    this.stopped = false
-    if (this.timer) return
-    this.timer = setInterval(() => {
-      void this.tick()
-    }, this.tickMs)
-    this.timer.unref?.()
+    if (this.timer && !this.stopped) return
+    if (this.stopped) {
+      this.stopped = false
+      this.generation += 1
+      this.activeTickGen = null
+    }
+    if (!this.timer) {
+      this.timer = setInterval(() => {
+        void this.tick()
+      }, this.tickMs)
+      this.timer.unref?.()
+    }
   }
 
   /** Stop the scheduler interval and prevent any further ticks or follow-up runs. */
   stop(): void {
     this.stopped = true
+    this.generation += 1
+    this.activeTickGen = null
     if (this.timer) {
       clearInterval(this.timer)
       this.timer = undefined
@@ -665,10 +674,22 @@ export class WatcherScheduler {
     return updated
   }
 
+  private launchRunWatcher(id: string): void {
+    try {
+      void Promise.resolve(this.opts.runWatcher(id, { kind: 'schedule' })).catch(() => {
+        // Isolate individual watcher failures from the rest of the scheduler loop
+      })
+    } catch {
+      // Isolate synchronous throws from runWatcher
+    }
+  }
+
   /** Run one non-overlapping scheduler pass across quiet-hours exit, daily activity pruning, and due watchers. */
   async tick(): Promise<void> {
-    if (this.stopped || this.ticking) return
-    this.ticking = true
+    const gen = this.generation
+    const isStale = (): boolean => this.stopped || gen !== this.generation
+    if (isStale() || this.activeTickGen === gen) return
+    this.activeTickGen = gen
     try {
       const nowMs = this.now()
       const settings = this.opts.getSettings()
@@ -682,6 +703,7 @@ export class WatcherScheduler {
         } catch {
           // Keep scheduler resilient if deferred flush fails
         }
+        if (isStale()) return
       } else {
         this.wasInQuietHours = inQuiet
       }
@@ -694,11 +716,12 @@ export class WatcherScheduler {
         } catch {
           // Keep scheduler resilient if daily prune fails
         }
+        if (isStale()) return
       }
 
       const watchers = this.opts.listWatchers()
       for (const rawWatcher of watchers) {
-        if (this.stopped) break
+        if (isStale()) break
         if (rawWatcher.mode === 'off') continue
 
         const triggers = rawWatcher.triggers ?? ['schedule']
@@ -709,6 +732,7 @@ export class WatcherScheduler {
         }
 
         const watcher = await this.ensureNextRunAt(rawWatcher)
+        if (isStale()) break
         if (!watcher.nextRunAt) continue
 
         const dueMs = Date.parse(watcher.nextRunAt)
@@ -721,6 +745,7 @@ export class WatcherScheduler {
             nextRunAt: nextFuture ?? undefined,
             pendingCoalesced: true,
           })
+          if (isStale()) break
           continue
         }
 
@@ -729,20 +754,20 @@ export class WatcherScheduler {
           nextRunAt: nextFuture ?? undefined,
           pendingCoalesced: false,
         })
+        if (isStale()) break
 
-        try {
-          await this.opts.runWatcher(watcher.id, { kind: 'schedule' })
-        } catch {
-          // Isolate individual watcher failures from the rest of the loop
-        }
+        this.launchRunWatcher(watcher.id)
       }
     } finally {
-      this.ticking = false
+      if (this.activeTickGen === gen) {
+        this.activeTickGen = null
+      }
     }
   }
 
   /** Clear `pendingCoalesced` when a run finishes and enqueue at most 1 follow-up scheduled run. */
   async notifyRunFinished(id: string): Promise<void> {
+    const gen = this.generation
     if (this.stopped) return
     const watcher = this.opts.listWatchers().find((item) => item.id === id)
     if (!watcher || !watcher.pendingCoalesced || watcher.mode === 'off' || this.opts.isRunning(id)) {
@@ -756,7 +781,7 @@ export class WatcherScheduler {
     }
 
     await this.opts.saveWatcher({ ...watcher, pendingCoalesced: false })
-    if (this.stopped) return
-    await this.opts.runWatcher(id, { kind: 'schedule' })
+    if (this.stopped || gen !== this.generation) return
+    this.launchRunWatcher(id)
   }
 }

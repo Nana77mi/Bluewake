@@ -957,4 +957,323 @@ describe('EventTriggerMonitor', () => {
     monitor.stop()
     expect(watchers[1]!.closed).toBe(true)
   })
+
+  it('re-validates coalesced pendingEvent on cooldown expiry and does not advance lastEmittedAt when discarded (Finding 1)', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const tmp = await makeTempDir()
+    let settings = makeSettings({
+      enabledSources: { dsh: true, codex: false, agy: false },
+      proactive: {
+        enabled: true,
+        wakeOnAgentIdle: true,
+        wakeOnFileBurst: false,
+        agentIdleDebounceSec: 45,
+        cooldownMinutes: 20,
+      },
+    })
+    const excluded = new Set<string>()
+    const triggers: TriggerEvent[] = []
+
+    const monitor = new EventTriggerMonitor({
+      dafeiyuRoot: path.join(tmp, 'dafeiyu'),
+      getSettings: () => settings,
+      getExcludedExternalIds: () => excluded,
+      getOwnedDshSessionIds: () => new Set(),
+      onTrigger: (evt) => triggers.push(evt),
+      now: () => Date.now(),
+    })
+
+    await monitor.start()
+
+    // First event fires immediately and starts 20m cooldown
+    monitor.handleDshSessionEvent('s-1', 'turn/end')
+    await vi.advanceTimersByTimeAsync(45_000)
+    expect(triggers).toHaveLength(1)
+
+    // Second event enters cooldown as pendingEvent
+    monitor.handleDshSessionEvent('s-2', 'turn/end')
+    await vi.advanceTimersByTimeAsync(45_000)
+    expect(triggers).toHaveLength(1)
+
+    // Disable dsh source before cooldown expires -> pendingEvent must be discarded
+    settings = makeSettings({
+      enabledSources: { dsh: false, codex: false, agy: false },
+      proactive: {
+        enabled: true,
+        wakeOnAgentIdle: true,
+        wakeOnFileBurst: false,
+        agentIdleDebounceSec: 45,
+        cooldownMinutes: 20,
+      },
+    })
+    await vi.advanceTimersByTimeAsync(20 * 60_000)
+    expect(triggers).toHaveLength(1)
+
+    // Re-enable dsh right after: because lastEmittedAt was NOT advanced by the discarded pendingEvent,
+    // a new event fires immediately without waiting another 20m cooldown!
+    settings = makeSettings({
+      enabledSources: { dsh: true, codex: false, agy: false },
+      proactive: {
+        enabled: true,
+        wakeOnAgentIdle: true,
+        wakeOnFileBurst: false,
+        agentIdleDebounceSec: 45,
+        cooldownMinutes: 20,
+      },
+    })
+    monitor.handleDshSessionEvent('s-3', 'turn/end')
+    await vi.advanceTimersByTimeAsync(45_000)
+    expect(triggers).toHaveLength(2)
+    expect(triggers[1]).toEqual({ kind: 'agent_idle', sourceId: 'dsh', refId: 's-3' })
+
+    // Also test notifyWatcherCooldownCleared() with excluded refId -> discarded cleanly
+    monitor.handleDshSessionEvent('s-4', 'turn/end')
+    await vi.advanceTimersByTimeAsync(45_000)
+    excluded.add('s-4')
+    monitor.notifyWatcherCooldownCleared()
+    expect(triggers).toHaveLength(2)
+
+    monitor.stop()
+  })
+
+  it('launches WatcherScheduler runWatcher non-blockingly and aborts stale ticks on stop()/start() (Finding 2)', async () => {
+    let nowMs = Date.parse('2026-06-01T10:00:00.000Z')
+    const store = new Map<string, WatcherInstance>([
+      [
+        'w1',
+        makeWatcher({
+          id: 'w1',
+          schedule: { kind: 'interval', expression: '1h', timezone: 'UTC', jitterPercent: 0 },
+          nextRunAt: '2026-06-01T09:50:00.000Z',
+        }),
+      ],
+    ])
+
+    const resolvers = new Map<string, () => void>()
+    const runningIds = new Set<string>()
+    const runStartedIds: string[] = []
+    let releaseSave!: () => void
+    let gateSave = false
+
+    const scheduler = new WatcherScheduler({
+      listWatchers: () => [...store.values()],
+      saveWatcher: async (w) => {
+        if (gateSave) {
+          await new Promise<void>((r) => {
+            releaseSave = r
+          })
+        }
+        store.set(w.id, w)
+      },
+      runWatcher: async (id) => {
+        runningIds.add(id)
+        runStartedIds.push(id)
+        await new Promise<void>((r) => {
+          resolvers.set(id, r)
+        })
+        runningIds.delete(id)
+      },
+      isRunning: (id) => runningIds.has(id),
+      flushDeferred: async () => {},
+      pruneActivity: async () => {},
+      getSettings: () => makeSettings(),
+      now: () => nowMs,
+      rng: () => 0.5,
+    })
+
+    // 1) tick() returns immediately without awaiting the full runWatcher promise
+    await scheduler.tick()
+    expect(runStartedIds).toEqual(['w1'])
+    expect(runningIds.has('w1')).toBe(true)
+
+    // Subsequent tick while w1 is still running observes isRunning() === true and sets pendingCoalesced
+    nowMs = Date.parse('2026-06-01T11:05:00.000Z')
+    await scheduler.tick()
+    expect(store.get('w1')?.pendingCoalesced).toBe(true)
+    resolvers.get('w1')?.()
+    await flushIo(2)
+
+    // 2) stop() -> start() while tick() is paused at saveWatcher aborts stale tick & allows new generation tick
+    gateSave = true
+    nowMs = Date.parse('2026-06-01T13:00:00.000Z')
+    store.set('w1', {
+      ...store.get('w1')!,
+      nextRunAt: '2026-06-01T12:55:00.000Z',
+      pendingCoalesced: false,
+    })
+
+    const staleTick = scheduler.tick()
+    await flushIo(2)
+    scheduler.stop()
+    scheduler.start()
+
+    // While staleTick is STILL paused, add w2 and verify fresh generation tick is NOT blocked
+    store.set(
+      'w2',
+      makeWatcher({
+        id: 'w2',
+        schedule: { kind: 'interval', expression: '1h', timezone: 'UTC', jitterPercent: 0 },
+        nextRunAt: '2026-06-01T12:55:00.000Z',
+      }),
+    )
+    gateSave = false
+    await scheduler.tick()
+    expect(runStartedIds).toEqual(['w1', 'w1', 'w2'])
+    resolvers.get('w1')?.()
+    resolvers.get('w2')?.()
+    await flushIo(2)
+
+    // Unblock staleTick -> sees stale generation and aborts WITHOUT calling runWatcher again
+    releaseSave()
+    await staleTick
+    expect(runStartedIds).toEqual(['w1', 'w1', 'w2'])
+    scheduler.stop()
+  })
+
+  it('excludes non-existent dafeiyuRoot under a symlinked/junctioned ancestor (Finding 3) and ignores dangling symlinks (Finding 4)', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const tmp = await makeTempDir()
+    const realBase = path.join(tmp, 'real-base')
+    const linkBase = path.join(tmp, 'link-base')
+    await fs.mkdir(realBase, { recursive: true })
+
+    let linkCreated = false
+    try {
+      await fs.symlink(realBase, linkBase, process.platform === 'win32' ? 'junction' : 'dir')
+      linkCreated = true
+    } catch {
+      linkCreated = false
+    }
+
+    const effectiveWatchRoot = linkCreated ? realBase : tmp
+    // dafeiyuRoot does NOT exist yet at start() time and sits under the symlinked/junctioned path
+    const dafeiyuRoot = path.join(linkCreated ? linkBase : tmp, 'dafeiyu')
+
+    const watchers: Array<{ cb: fsSync.WatchListener<string>; closed: boolean }> = []
+    const watchFactory = vi.fn((_dir: fsSync.PathLike, _opts: unknown, cb: fsSync.WatchListener<string>) => {
+      const entry = { cb, closed: false }
+      watchers.push(entry)
+      return {
+        on: vi.fn().mockReturnThis(),
+        close: vi.fn(() => {
+          entry.closed = true
+        }),
+      } as unknown as fsSync.FSWatcher
+    }) as unknown as typeof fsSync.watch
+
+    const settings = makeSettings({
+      enabledSources: { dsh: false, codex: false, agy: false },
+      allowlistRoots: [effectiveWatchRoot],
+      proactive: {
+        enabled: true,
+        wakeOnAgentIdle: false,
+        wakeOnFileBurst: true,
+        fileBurstThreshold: 10,
+        fileBurstWindowSec: 300,
+        fileBurstDebounceSec: 45,
+        cooldownMinutes: 0,
+      },
+    })
+
+    const triggers: TriggerEvent[] = []
+    const monitor = new EventTriggerMonitor({
+      dafeiyuRoot,
+      getSettings: () => settings,
+      getExcludedExternalIds: () => new Set(),
+      getOwnedDshSessionIds: () => new Set(),
+      onTrigger: (evt) => triggers.push(evt),
+      now: () => Date.now(),
+      platform: 'win32',
+      watchFactory,
+    })
+
+    await monitor.start()
+    expect(watchers).toHaveLength(1)
+
+    // Create dafeiyuRoot AFTER start() and emit 10 events inside it -> must still be ignored
+    await fs.mkdir(dafeiyuRoot, { recursive: true })
+    for (let i = 1; i <= 10; i += 1) {
+      const name = `dafeiyu/post-${i}.jsonl`
+      await fs.writeFile(path.join(effectiveWatchRoot, name), 'x', 'utf8')
+      watchers[0]!.cb('change', name)
+    }
+
+    // Also create 10 dangling symlinks inside effectiveWatchRoot -> must NOT count toward file_burst
+    for (let i = 1; i <= 10; i += 1) {
+      const linkPath = path.join(effectiveWatchRoot, `dangling-${i}.txt`)
+      try {
+        await fs.symlink(path.join(tmp, 'nonexistent-outside', `target-${i}.txt`), linkPath, 'file')
+        watchers[0]!.cb('rename', `dangling-${i}.txt`)
+      } catch {
+        // Skip symlink creation if platform policy restricts file symlinks
+      }
+    }
+
+    await flushIo(30)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(triggers).toHaveLength(0)
+
+    monitor.stop()
+  })
+
+  it('single-flights concurrent pollExternalTranscripts() and discards stale results across stop()/start() (Finding 5)', async () => {
+    const tmp = await makeTempDir()
+    const codexRoot = path.join(tmp, 'codex')
+    const codexSessions = path.join(codexRoot, 'sessions')
+    await fs.mkdir(codexSessions, { recursive: true })
+
+    const settings = makeSettings({
+      enabledSources: { dsh: false, codex: true, agy: false },
+      sourceConfigs: { codex: { rootDir: codexRoot } },
+      proactive: {
+        enabled: true,
+        wakeOnAgentIdle: true,
+        wakeOnFileBurst: false,
+        agentIdleDebounceSec: 45,
+        cooldownMinutes: 0,
+      },
+    })
+
+    const triggers: TriggerEvent[] = []
+    const monitor = new EventTriggerMonitor({
+      dafeiyuRoot: path.join(tmp, 'dafeiyu'),
+      getSettings: () => settings,
+      getExcludedExternalIds: () => new Set(),
+      getOwnedDshSessionIds: () => new Set(),
+      onTrigger: (evt) => triggers.push(evt),
+      statPollMs: 60_000,
+    })
+
+    await monitor.start()
+
+    // Create a new rollout file after baseline
+    const rollout = path.join(codexSessions, 'rollout-1.jsonl')
+    await fs.writeFile(
+      rollout,
+      `${JSON.stringify({ type: 'session_meta', payload: { id: 'codex-sf-1' } })}\n`,
+      'utf8',
+    )
+
+    // Two overlapping pollExternalTranscripts() calls share the single-flight promise
+    const readdirSpy = vi.spyOn(fs, 'readdir')
+    const p1 = monitor.pollExternalTranscripts()
+    const p2 = monitor.pollExternalTranscripts()
+    expect(p1).toBe(p2)
+    await Promise.all([p1, p2])
+    expect(readdirSpy).toHaveBeenCalledTimes(1)
+    readdirSpy.mockRestore()
+
+    // Stop and restart mid-poll -> stale poll must not leak triggers or corrupt fresh baseline
+    const pStale = monitor.pollExternalTranscripts()
+    monitor.stop()
+    await monitor.start()
+    await pStale
+    expect(triggers).toHaveLength(0)
+
+    monitor.stop()
+  })
 })

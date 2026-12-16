@@ -139,17 +139,33 @@ function isIgnoredRelativePath(relPosix: string, matchers: readonly GlobMatcher[
 }
 
 async function resolveDafeiyuRootReal(dafeiyuRoot: string): Promise<string> {
-  const resolved = path.resolve(dafeiyuRoot)
-  try {
-    return await fs.realpath(resolved)
-  } catch {
-    return resolved
+  let cursor = path.resolve(dafeiyuRoot)
+  const missingSegments: string[] = []
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const realBase = await fs.realpath(cursor)
+      return missingSegments.length === 0
+        ? realBase
+        : path.join(realBase, ...missingSegments.reverse())
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return path.resolve(dafeiyuRoot)
+      }
+      const parent = path.dirname(cursor)
+      if (parent === cursor) {
+        return path.resolve(dafeiyuRoot)
+      }
+      missingSegments.push(path.basename(cursor))
+      cursor = parent
+    }
   }
+  return path.resolve(dafeiyuRoot)
 }
 
 async function isAncestorWithinRoot(
   dirPath: string,
   rootReal: string,
+  dafeiyuRootReal: string,
   platform: NodeJS.Platform,
 ): Promise<boolean> {
   let cursor = path.resolve(dirPath)
@@ -159,7 +175,10 @@ async function isAncestorWithinRoot(
     }
     try {
       const real = await fs.realpath(cursor)
-      return isPathWithinRoot(real, rootReal, platform)
+      return (
+        isPathWithinRoot(real, rootReal, platform) &&
+        !isPathWithinRoot(real, dafeiyuRootReal, platform)
+      )
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
         return false
@@ -396,6 +415,8 @@ export class EventTriggerMonitor {
   private agyBaselineDone = false
   private readonly codexFiles = new Map<string, CodexTrackedFile>()
   private readonly agyFiles = new Map<string, AgyTrackedFile>()
+  private inFlightExternalPoll: { gen: number; promise: Promise<void> } | undefined
+  private inFlightLinuxPoll: { gen: number; promise: Promise<void> } | undefined
   private dafeiyuRootReal: string
 
   constructor(opts: EventTriggerMonitorOptions) {
@@ -442,7 +463,7 @@ export class EventTriggerMonitor {
     }
     const pending = this.pendingEvent
     this.pendingEvent = undefined
-    if (pending && this.started && resolveM2Settings(this.opts.getSettings()).proactive.enabled) {
+    if (pending && this.started && this.isEventStillPermitted(pending)) {
       this.lastEmittedAt = this.now()
       this.opts.onTrigger(pending)
     }
@@ -486,10 +507,25 @@ export class EventTriggerMonitor {
     }
   }
 
-  /** Poll external Codex and AGY transcript files via stat/incremental tailing. */
-  async pollExternalTranscripts(): Promise<void> {
-    if (!this.started) return
+  /** Poll external Codex and AGY transcript files via stat/incremental tailing (single-flight per generation). */
+  pollExternalTranscripts(): Promise<void> {
+    if (!this.started) return Promise.resolve()
     const gen = this.generation
+    if (this.inFlightExternalPoll?.gen === gen) {
+      return this.inFlightExternalPoll.promise
+    }
+
+    const run = this.runExternalTranscriptPoll(gen).finally(() => {
+      if (this.inFlightExternalPoll?.gen === gen && this.inFlightExternalPoll.promise === run) {
+        this.inFlightExternalPoll = undefined
+      }
+    })
+    this.inFlightExternalPoll = { gen, promise: run }
+    return run
+  }
+
+  private async runExternalTranscriptPoll(gen: number): Promise<void> {
+    if (!this.started || gen !== this.generation) return
     const settings = this.opts.getSettings()
     const m2 = resolveM2Settings(settings)
 
@@ -500,6 +536,11 @@ export class EventTriggerMonitor {
       this.agyBaselineDone = false
       this.codexFiles.clear()
       this.agyFiles.clear()
+      if (!m2.proactive.enabled) {
+        this.pendingEvent = undefined
+      } else if (this.pendingEvent?.kind === 'agent_idle') {
+        this.pendingEvent = undefined
+      }
       return
     }
 
@@ -509,6 +550,9 @@ export class EventTriggerMonitor {
       this.clearPrefixIdleTimers('codex:')
       this.codexBaselineDone = false
       this.codexFiles.clear()
+      if (this.pendingEvent?.kind === 'agent_idle' && this.pendingEvent.sourceId === 'codex') {
+        this.pendingEvent = undefined
+      }
     } else {
       await this.pollCodex(gen, settings, m2.proactive.agentIdleDebounceSec, excludedIds)
       if (!this.started || gen !== this.generation) return
@@ -518,6 +562,9 @@ export class EventTriggerMonitor {
       this.clearPrefixIdleTimers('agy:')
       this.agyBaselineDone = false
       this.agyFiles.clear()
+      if (this.pendingEvent?.kind === 'agent_idle' && this.pendingEvent.sourceId === 'agy') {
+        this.pendingEvent = undefined
+      }
     } else {
       await this.pollAgy(gen, settings, m2.proactive.agentIdleDebounceSec, excludedIds)
     }
@@ -567,6 +614,8 @@ export class EventTriggerMonitor {
     this.agyBaselineDone = false
     this.codexFiles.clear()
     this.agyFiles.clear()
+    this.inFlightExternalPoll = undefined
+    this.inFlightLinuxPoll = undefined
   }
 
   private async setupActiveMonitors(gen: number): Promise<void> {
@@ -690,16 +739,9 @@ export class EventTriggerMonitor {
     const matchers = compileIgnoreMatchers(m2.proactive.ignorePatterns)
     if (isIgnoredRelativePath(relPosix, matchers)) return
 
+    let lstat: fsSync.Stats
     try {
-      const lstat = await fs.lstat(fullPath)
-      const realTarget = await fs.realpath(fullPath)
-      if (!isPathWithinRoot(realTarget, rootReal, this.platform)) return
-      if (isPathWithinRoot(realTarget, this.dafeiyuRootReal, this.platform)) return
-      if (lstat.isDirectory()) return
-      if (lstat.isSymbolicLink()) {
-        const realStat = await fs.stat(realTarget)
-        if (realStat.isDirectory()) return
-      }
+      lstat = await fs.lstat(fullPath)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
         return
@@ -707,9 +749,33 @@ export class EventTriggerMonitor {
       const parentOk = await isAncestorWithinRoot(
         path.dirname(fullPath),
         rootReal,
+        this.dafeiyuRootReal,
         this.platform,
       )
       if (!parentOk) return
+      if (!this.started || gen !== this.generation) return
+      this.recordFileBurstEvent(rootReal, relPosix, gen)
+      return
+    }
+
+    if (lstat.isDirectory()) return
+
+    let realTarget: string
+    try {
+      realTarget = await fs.realpath(fullPath)
+    } catch {
+      return
+    }
+
+    if (!isPathWithinRoot(realTarget, rootReal, this.platform)) return
+    if (isPathWithinRoot(realTarget, this.dafeiyuRootReal, this.platform)) return
+    if (lstat.isSymbolicLink()) {
+      try {
+        const realStat = await fs.stat(realTarget)
+        if (realStat.isDirectory()) return
+      } catch {
+        return
+      }
     }
 
     if (!this.started || gen !== this.generation) return
@@ -790,7 +856,21 @@ export class EventTriggerMonitor {
     return snapshot
   }
 
-  private async pollLinuxRoots(gen: number, isBaseline: boolean): Promise<void> {
+  private pollLinuxRoots(gen: number, isBaseline: boolean): Promise<void> {
+    if (!this.started || gen !== this.generation) return Promise.resolve()
+    if (this.inFlightLinuxPoll?.gen === gen) {
+      return this.inFlightLinuxPoll.promise
+    }
+    const run = this.runLinuxRootsPoll(gen, isBaseline).finally(() => {
+      if (this.inFlightLinuxPoll?.gen === gen && this.inFlightLinuxPoll.promise === run) {
+        this.inFlightLinuxPoll = undefined
+      }
+    })
+    this.inFlightLinuxPoll = { gen, promise: run }
+    return run
+  }
+
+  private async runLinuxRootsPoll(gen: number, isBaseline: boolean): Promise<void> {
     if (!this.started || gen !== this.generation) return
     const m2 = resolveM2Settings(this.opts.getSettings())
     if (!m2.proactive.enabled || !m2.proactive.wakeOnFileBurst) return
@@ -921,18 +1001,21 @@ export class EventTriggerMonitor {
         continue
       }
 
-      const tracked: CodexTrackedFile = prev ?? {
-        size: 0,
-        mtimeMs: c.mtimeMs,
-        offset: 0,
-        inspectedHeader: false,
-        isSubagent: false,
-      }
+      const tracked: CodexTrackedFile = prev
+        ? { ...prev }
+        : {
+            size: 0,
+            mtimeMs: c.mtimeMs,
+            offset: 0,
+            inspectedHeader: false,
+            isSubagent: false,
+          }
 
       let hasTaskComplete = false
       try {
         if (!tracked.inspectedHeader && tracked.offset > 0) {
           const headerInc = await readAllJsonlIncremental(c.filePath, 0)
+          if (!this.started || gen !== this.generation) return
           const meta = parseCodexLines(headerInc.lines.slice(0, 20))
           if (meta.sessionId) tracked.sessionId = meta.sessionId
           if (meta.isSubagent) tracked.isSubagent = true
@@ -940,6 +1023,7 @@ export class EventTriggerMonitor {
         }
 
         const inc = await readAllJsonlIncremental(c.filePath, tracked.offset)
+        if (!this.started || gen !== this.generation) return
         const parsed = parseCodexLines(inc.lines)
         if (parsed.sessionId) tracked.sessionId = parsed.sessionId
         if (parsed.isSubagent) tracked.isSubagent = true
@@ -951,11 +1035,10 @@ export class EventTriggerMonitor {
         throw err
       }
 
+      if (!this.started || gen !== this.generation) return
       tracked.size = c.size
       tracked.mtimeMs = c.mtimeMs
       this.codexFiles.set(c.filePath, tracked)
-
-      if (!this.started || gen !== this.generation) return
       const timerKey = `codex:${c.filePath}`
       const refId = tracked.sessionId ?? c.relKey
       if (
@@ -1032,17 +1115,20 @@ export class EventTriggerMonitor {
         continue
       }
 
-      const tracked: AgyTrackedFile = prev ?? {
-        size: 0,
-        mtimeMs: c.mtimeMs,
-        offset: 0,
-        inspectedHeader: false,
-        isUserConversation: false,
-      }
+      const tracked: AgyTrackedFile = prev
+        ? { ...prev }
+        : {
+            size: 0,
+            mtimeMs: c.mtimeMs,
+            offset: 0,
+            inspectedHeader: false,
+            isUserConversation: false,
+          }
 
       try {
         const readFrom = tracked.inspectedHeader ? tracked.offset : 0
         const inc = await readAllJsonlIncremental(c.filePath, readFrom)
+        if (!this.started || gen !== this.generation) return
         if (!tracked.isUserConversation && hasAgyExplicitUserInput(inc.lines)) {
           tracked.isUserConversation = true
         }
@@ -1053,11 +1139,10 @@ export class EventTriggerMonitor {
         throw err
       }
 
+      if (!this.started || gen !== this.generation) return
       tracked.size = c.size
       tracked.mtimeMs = c.mtimeMs
       this.agyFiles.set(c.filePath, tracked)
-
-      if (!this.started || gen !== this.generation) return
       const timerKey = `agy:${c.filePath}`
       if (!tracked.isUserConversation || excludedIds.has(c.convId)) {
         this.clearIdleTimer(timerKey)
@@ -1108,6 +1193,28 @@ export class EventTriggerMonitor {
     this.idleTimers.set(key, timer)
   }
 
+  private isEventStillPermitted(evt: TriggerEvent): boolean {
+    const settings = this.opts.getSettings()
+    const m2 = resolveM2Settings(settings)
+    if (!m2.proactive.enabled) return false
+
+    if (evt.kind === 'agent_idle') {
+      if (!m2.proactive.wakeOnAgentIdle) return false
+      if (settings.enabledSources[evt.sourceId] !== true) return false
+      if (this.opts.getExcludedExternalIds().has(evt.refId)) return false
+      if (evt.sourceId === 'dsh' && this.opts.getOwnedDshSessionIds().has(evt.refId)) {
+        return false
+      }
+      return true
+    }
+
+    if (evt.kind === 'file_burst') {
+      return m2.proactive.wakeOnFileBurst
+    }
+
+    return true
+  }
+
   private dispatchTrigger(evt: TriggerEvent): void {
     if (!this.started) return
     const m2 = resolveM2Settings(this.opts.getSettings())
@@ -1139,10 +1246,9 @@ export class EventTriggerMonitor {
       this.cooldownTimer = setTimeout(() => {
         this.cooldownTimer = undefined
         if (!this.started || gen !== this.generation) return
-        if (!resolveM2Settings(this.opts.getSettings()).proactive.enabled) return
         const pending = this.pendingEvent
         this.pendingEvent = undefined
-        if (pending) {
+        if (pending && this.isEventStillPermitted(pending)) {
           this.lastEmittedAt = this.now()
           this.opts.onTrigger(pending)
         }
