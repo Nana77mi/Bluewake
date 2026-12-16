@@ -1358,6 +1358,43 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
       vi.resetModules()
     }
 
+    // Regression: when @deepseek-ai/dsh-storage-domain cannot be resolved (e.g. symlinked `link:`
+    // installs), fallback DomainSpec must still wrap every table as `{ valueSchema }` so DSH
+    // storageDomain.open() can call `tableSpec.valueSchema.parse(raw)` on persisted records.
+    const capturedSpecs: any[] = []
+    const fallbackAdapter = await import('../src/host/adapter.js')
+    const fakeDomain = {
+      table: vi.fn(),
+      close: vi.fn(async () => {}),
+    }
+    await fallbackAdapter.openDafeiyuStorageDomain({
+      open: async (spec: any) => {
+        capturedSpecs.push(spec)
+        return fakeDomain
+      },
+    } as any)
+    expect(capturedSpecs).toHaveLength(1)
+    expect(capturedSpecs[0]).toMatchObject({
+      name: 'dafeiyu_v1',
+      version: 1,
+      invalidRecords: 'backup-and-skip',
+    })
+    for (const tableName of ['meta', 'segments', 'task_cards', 'attention_items']) {
+      expect(typeof capturedSpecs[0].tables[tableName]?.valueSchema?.parse).toBe('function')
+    }
+    expect(() =>
+      capturedSpecs[0].tables.segments.valueSchema.parse({
+        id: 'seg_1',
+        seq: 1,
+        sessionId: 'steward_1',
+        status: 'active',
+        createdAt: '2026-12-16T00:00:00.000Z',
+        compactionCount: 0,
+        turnCount: 0,
+      }),
+    ).not.toThrow()
+    expect(() => capturedSpecs[0].tables.meta.valueSchema.parse({})).toThrow()
+
     // Important #7: summarizeForHandoff conversation history + non-duplication + incomplete stream fallback
     const streamCalls: any[] = []
     let streamMode: 'normal' | 'incomplete' = 'normal'

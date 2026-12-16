@@ -244,7 +244,13 @@ interface DshStorageDomainModule {
 
 const DSH_STORAGE_DOMAIN_PKG = '@deepseek-ai/dsh-storage-domain'
 
-/** Open `dafeiyu_v1` via `@deepseek-ai/dsh-storage-domain` when present, adapting `KvTable.entries()` to `.list()`. */
+/**
+ * Open `dafeiyu_v1` via `@deepseek-ai/dsh-storage-domain`, adapting `KvTable.entries()` to `.list()`.
+ * When the host package cannot resolve from a symlinked/non-hoisted plugin root (e.g. `link:`
+ * installs), fall back to the exact `DomainSpec` shape returned by `domainTable(schema)`
+ * (`{ valueSchema }`) and `defineDomain(spec)` in `@deepseek-ai/dsh-storage-domain` 0.3.x so
+ * read-boundary `tableSpec.valueSchema.parse(raw)` succeeds on persisted records.
+ */
 export async function openDafeiyuStorageDomain(
   storageDomain: DshStorageDomainService,
 ): Promise<StorageDomainHandle> {
@@ -254,22 +260,27 @@ export async function openDafeiyuStorageDomain(
       /* @vite-ignore */ DSH_STORAGE_DOMAIN_PKG
     )) as Partial<DshStorageDomainModule>
   } catch {
-    // Host-provided `@deepseek-ai/dsh-storage-domain` is externalized outside live DSH runtime.
+    // Host-provided `@deepseek-ai/dsh-storage-domain` is externalized outside the plugin's node_modules.
   }
 
-  let specToOpen: unknown = dafeiyuDomainSpec
-  if (mod && typeof mod.domainTable === 'function' && typeof mod.defineDomain === 'function') {
-    const tables: Record<string, unknown> = {}
-    for (const [tableName, schema] of Object.entries(dafeiyuDomainSchemas)) {
-      tables[tableName] = mod.domainTable(schema)
-    }
-    specToOpen = mod.defineDomain({
-      name: dafeiyuDomainSpec.name,
-      version: dafeiyuDomainSpec.version,
-      invalidRecords: 'backup-and-skip',
-      tables,
-    })
+  const wrapTable =
+    mod && typeof mod.domainTable === 'function'
+      ? (schema: unknown) => mod.domainTable!(schema)
+      : (schema: unknown) => ({ valueSchema: schema })
+
+  const tables: Record<string, unknown> = {}
+  for (const [tableName, schema] of Object.entries(dafeiyuDomainSchemas)) {
+    tables[tableName] = wrapTable(schema)
   }
+
+  const rawSpec = {
+    name: dafeiyuDomainSpec.name,
+    version: dafeiyuDomainSpec.version,
+    invalidRecords: 'backup-and-skip' as const,
+    tables,
+  }
+  const specToOpen: unknown =
+    mod && typeof mod.defineDomain === 'function' ? mod.defineDomain(rawSpec) : rawSpec
 
   const domain = await storageDomain.open(specToOpen)
 
