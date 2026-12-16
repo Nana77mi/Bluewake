@@ -626,30 +626,30 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
       miniHost.findAll(
         (n) => n.type === 'input' && n.props?.type === 'text' && (n.props?.value === 'UTC' || n.props?.value === 'Asia/Shanghai' || n.props?.value === 'Europe/London'),
       )[0]!
-    expect(findThresholdInput().props.value).toBe(0.65)
+    expect(findThresholdInput().props.value).toBe('0.65')
 
     // User edits compactThresholdRatio to 0.85 -> marks draft dirty
     findThresholdInput().props.onChange({ target: { value: '0.85' } })
-    expect(findThresholdInput().props.value).toBe(0.85)
+    expect(findThresholdInput().props.value).toBe('0.85')
 
     // Advance 15s poll interval -> fresh server JSON arrives, must NOT clobber unsaved 0.85 edit!
     await vi.advanceTimersByTimeAsync(15_000)
     await flushMicrotasks()
     expect(pollCount).toBeGreaterThanOrEqual(2)
-    expect(findThresholdInput().props.value).toBe(0.85)
+    expect(findThresholdInput().props.value).toBe('0.85')
     expect(findTimezoneInput().props.value).toBe('UTC')
 
     // Save settings -> clears dirty and persists 0.85
     const formNode = miniHost.findAll((n) => n.type === 'form')[0]!
     await formNode.props.onSubmit({ preventDefault() {} })
     await flushMicrotasks()
-    expect(findThresholdInput().props.value).toBe(0.85)
+    expect(findThresholdInput().props.value).toBe('0.85')
 
     // Subsequent 15s poll after save CAN sync external updates since dirty was reset
     await vi.advanceTimersByTimeAsync(15_000)
     await flushMicrotasks()
     expect(findTimezoneInput().props.value).toBe('Europe/London')
-    expect(findThresholdInput().props.value).toBe(0.85)
+    expect(findThresholdInput().props.value).toBe('0.85')
 
     miniHost.unmount()
     fake.disposeAll()
@@ -960,8 +960,8 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(shouldRenderPanelSection([], [{ id: 'a1' } as any])).toBe(true)
 
     const draft = createSettingsDraft()
-    draft.compactThresholdRatio = 0.7
-    draft.activityDays = 45
+    draft.compactThresholdRatio = '0.7'
+    draft.activityDays = '45'
     const patch = buildSettingsPatch(draft)
     expect(patch.compactThresholdRatio).toBe(0.7)
     expect(patch.retentionDays).toEqual({
@@ -970,5 +970,553 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
       segments: 90,
       rejectCooldown: 14,
     })
+  })
+
+  it('prevents AbortError from sticking loading:true and isolates sibling refresh callers on unmount', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+
+    // Subcase A: Caller A aborts while bootstrap === null -> does not abort shared fetch for sibling Caller B
+    {
+      let fetchSignalAborted = false
+      let resolveState!: (res: Response) => void
+      const getStateCalls: Array<{ signal?: AbortSignal | null }> = []
+      const fetchStub = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+        getStateCalls.push({ signal: init?.signal })
+        return await new Promise<Response>((resolve, reject) => {
+          resolveState = resolve
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              fetchSignalAborted = true
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+            },
+            { once: true },
+          )
+        })
+      })
+
+      const store = createDafeiyuClientStore({
+        api: new DafeiyuApiClient(fetchStub as any),
+        locale: { current: 'en' },
+      })
+
+      const acA = new AbortController()
+      const acB = new AbortController()
+      const pA = store.refresh(acA.signal)
+      const pB = store.refresh(acB.signal)
+      expect(getStateCalls).toHaveLength(1)
+      expect(store.getSnapshot().loading).toBe(true)
+
+      acA.abort()
+      await expect(pA).resolves.toBeNull()
+      expect(fetchSignalAborted).toBe(false)
+
+      const bootstrap = createBootstrapResponse()
+      resolveState(new Response(JSON.stringify(bootstrap), { status: 200 }))
+      await expect(pB).resolves.toMatchObject({ onboarded: true })
+      expect(store.getSnapshot().loading).toBe(false)
+      expect(store.getSnapshot().bootstrap).toMatchObject({ onboarded: true })
+    }
+
+    // Subcase B: Underlying AbortError (or store.dispose()) resets loading: false so remounts do not stick
+    {
+      const abortErr = Object.assign(new Error('Aborted'), { name: 'AbortError' })
+      const apiMock = {
+        getState: vi.fn(async () => {
+          throw abortErr
+        }),
+      }
+      const store = createDafeiyuClientStore({
+        api: apiMock as any,
+        locale: { current: 'en' },
+      })
+
+      const ac = new AbortController()
+      const res = await store.refresh(ac.signal)
+      expect(res).toBeNull()
+      expect(store.getSnapshot().loading).toBe(false)
+    }
+
+    // Subcase C: store.dispose() while refresh is pending aborts shared controller and resets loading: false
+    {
+      let disposedSignalAborted = false
+      const store = createDafeiyuClientStore({
+        api: new DafeiyuApiClient(
+          vi.fn(async (_url: string | URL, init?: RequestInit) => {
+            init?.signal?.addEventListener('abort', () => {
+              disposedSignalAborted = true
+            })
+            return await new Promise<Response>(() => {})
+          }) as any,
+        ),
+        locale: { current: 'en' },
+      })
+
+      const ac = new AbortController()
+      void store.refresh(ac.signal)
+      expect(store.getSnapshot().loading).toBe(true)
+      ;(store as any).dispose()
+      expect(disposedSignalAborted).toBe(true)
+      expect(store.getSnapshot().loading).toBe(false)
+    }
+  })
+
+  it('ignores stale pre-mutation polls during SettingsSection.handleSave and keeps saved settings even if force refresh fails', async () => {
+    vi.useFakeTimers()
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    const miniHost = createMiniReactHost()
+
+    let stateCall = 0
+    let resolveStalePoll!: (res: Response) => void
+    let failThirdStatePoll = false
+    let serverSettings = createBootstrapResponse().settings
+
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        stateCall += 1
+        if (stateCall === 1) {
+          return new Response(JSON.stringify(createBootstrapResponse(serverSettings)), { status: 200 })
+        }
+        if (stateCall === 2) {
+          // Stale pre-PATCH 15s poll held open until AFTER PATCH + force refresh finish
+          return await new Promise<Response>((resolve) => {
+            resolveStalePoll = resolve
+          })
+        }
+        if (failThirdStatePoll) {
+          return new Response(JSON.stringify({ error: 'transient_error', message: 'Temporary error' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify(createBootstrapResponse(serverSettings)), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/settings') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body))
+        serverSettings = { ...serverSettings, ...body }
+        return new Response(JSON.stringify({ settings: serverSettings }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ tasks: [], items: [] }), { status: 200 })
+    })
+
+    const { loadedModule } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost.react,
+      fetchImpl: mockFetch,
+    })
+    const plugin = loadedModule!.factory((id: string) => {
+      if (id === 'react') return miniHost.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake = createFakeClientContext({
+      initialSessionId: 'sess_ordinary',
+      declaredInject: plugin.inject,
+    })
+
+    plugin.apply(fake.ctx)
+    await vi.advanceTimersByTimeAsync(0)
+    await flushMicrotasks()
+
+    const settingsEntry = fake.activeRegistrations('settings.section', 'dafeiyu-settings')[0]!
+    miniHost.mount(settingsEntry.component as any)
+    await flushMicrotasks()
+
+    const findThresholdInput = () =>
+      miniHost.findAll((n) => n.type === 'input' && n.props?.step === '0.05')[0]!
+
+    // Kick off slow 15s background poll (#2) BEFORE saving
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(stateCall).toBe(2)
+
+    findThresholdInput().props.onChange({ target: { value: '0.82' } })
+    expect(findThresholdInput().props.value).toBe('0.82')
+
+    // Save while poll #2 is still in flight; force: true must issue poll #3 instead of reusing #2
+    failThirdStatePoll = true
+    const formNode = miniHost.findAll((n) => n.type === 'form')[0]!
+    await formNode.props.onSubmit({ preventDefault() {} })
+    await flushMicrotasks()
+    expect(stateCall).toBe(3)
+    expect(findThresholdInput().props.value).toBe('0.82')
+
+    // Now stale pre-PATCH poll #2 resolves with old 0.65 / STALE_TZ -> MUST be ignored!
+    resolveStalePoll(
+      new Response(
+        JSON.stringify(
+          createBootstrapResponse({
+            ...createBootstrapResponse().settings,
+            compactThresholdRatio: 0.65,
+            timezone: 'STALE_TZ',
+          }),
+        ),
+        { status: 200 },
+      ),
+    )
+    await flushMicrotasks()
+    expect(findThresholdInput().props.value).toBe('0.82')
+    const staleTzInputs = miniHost.findAll((n) => n.type === 'input' && n.props?.value === 'STALE_TZ')
+    expect(staleTzInputs).toHaveLength(0)
+
+    miniHost.unmount()
+    fake.disposeAll()
+  })
+
+  it('keeps Steward slots mounted on SegmentBar.handleRotateSegment despite stale poll and guards aborted getSegmentHandoff', async () => {
+    vi.useFakeTimers()
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    const miniHost = createMiniReactHost()
+
+    const seg1 = {
+      id: 's1',
+      seq: 1,
+      sessionId: 'sess_dfy_1',
+      status: 'active',
+      createdAt: '2026-12-16T00:00:00Z',
+      compactionCount: 0,
+      handoffFile: 'segments/handoff-0001.md',
+    }
+    const seg2 = {
+      id: 's2',
+      seq: 2,
+      sessionId: 'sess_dfy_2',
+      status: 'active',
+      createdAt: '2026-12-16T01:00:00Z',
+      compactionCount: 0,
+    }
+
+    let stateCall = 0
+    let resolveStalePoll!: (res: Response) => void
+    let resolveHandoff!: (res: Response) => void
+
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        stateCall += 1
+        if (stateCall === 1) {
+          return new Response(
+            JSON.stringify({ ...createBootstrapResponse(), activeSegment: seg1, segments: [seg1] }),
+            { status: 200 },
+          )
+        }
+        if (stateCall === 2) {
+          // Pre-rotation poll held open until after rotation completes
+          return await new Promise<Response>((resolve) => {
+            resolveStalePoll = resolve
+          })
+        }
+        // Forced refresh #3 fails transiently to verify applyBootstrap also protects activeSegment/segments
+        return new Response(JSON.stringify({ error: 'down' }), { status: 500 })
+      }
+      if (url.endsWith('/__dafeiyu/segments/rotate') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ segment: seg2 }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/segments/s1/handoff')) {
+        return await new Promise<Response>((resolve) => {
+          resolveHandoff = resolve
+        })
+      }
+      return new Response(JSON.stringify({ tasks: [], items: [] }), { status: 200 })
+    })
+
+    const { loadedModule } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost.react,
+      fetchImpl: mockFetch,
+    })
+    const plugin = loadedModule!.factory((id: string) => {
+      if (id === 'react') return miniHost.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake = createFakeClientContext({
+      initialSessionId: 'sess_dfy_1',
+      declaredInject: plugin.inject,
+    })
+
+    plugin.apply(fake.ctx)
+    await vi.advanceTimersByTimeAsync(0)
+    await flushMicrotasks()
+
+    const segBarEntry = fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')[0]!
+    miniHost.mount(segBarEntry.component as any, { sessionId: 'sess_dfy_1' })
+    await flushMicrotasks()
+
+    // Trigger background poll #2
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(stateCall).toBe(2)
+
+    // Rotate segment while poll #2 is still in flight
+    const rotateBtn = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.children === 'Start new segment',
+    )[0]!
+    await rotateBtn.props.onClick()
+    await flushMicrotasks(80)
+
+    expect(stateCall).toBe(3)
+    expect(fake.openedSessions).toContain('sess_dfy_2')
+    fake.switchSession('sess_dfy_2')
+    await flushMicrotasks()
+
+    // Stale poll #2 resolves with old [seg1] -> MUST be ignored; Steward slots MUST remain mounted!
+    resolveStalePoll(
+      new Response(
+        JSON.stringify({ ...createBootstrapResponse(), activeSegment: seg1, segments: [seg1] }),
+        { status: 200 },
+      ),
+    )
+    await flushMicrotasks(60)
+
+    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(1)
+    expect(fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(1)
+
+    // Handoff toggle + unmount before getSegmentHandoff resolves -> post-abort resolution must NOT update state
+    miniHost.unmount()
+    let setStateAfterUnmount = 0
+    const trackedReact = {
+      ...miniHost.react,
+      useState<T>(initial: T | (() => T)) {
+        const [val, setter] = miniHost.react.useState(initial)
+        return [
+          val,
+          (next: T | ((prev: T) => T)) => {
+            if (unmounted) setStateAfterUnmount += 1
+            setter(next)
+          },
+        ]
+      },
+    }
+    let unmounted = false
+    const { loadedModule: m2 } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: trackedReact,
+      fetchImpl: mockFetch,
+    })
+    const plugin2 = m2!.factory((id: string) => {
+      if (id === 'react') return trackedReact
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake2 = createFakeClientContext({
+      initialSessionId: 'sess_dfy_1',
+      declaredInject: plugin2.inject,
+    })
+    stateCall = 0
+    plugin2.apply(fake2.ctx)
+    await vi.advanceTimersByTimeAsync(0)
+    await flushMicrotasks()
+
+    const segBar2 = fake2.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')[0]!
+    miniHost.mount(segBar2.component as any, { sessionId: 'sess_dfy_1' })
+    await flushMicrotasks()
+
+    const handoffToggleBtn = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.children === 'Previous segment handoff',
+    )[0]!
+    handoffToggleBtn.props.onClick()
+    await flushMicrotasks(40)
+    expect(resolveHandoff).toBeTypeOf('function')
+
+    unmounted = true
+    miniHost.unmount()
+    resolveHandoff(new Response(JSON.stringify({ markdown: 'Late handoff' }), { status: 200 }))
+    await flushMicrotasks(60)
+    expect(setStateAfterUnmount).toBe(0)
+
+    fake.disposeAll()
+    fake2.disposeAll()
+  })
+
+  it('keeps SettingsSection numeric inputs as raw strings on backspace, validates numbers, disables Take over before bootstrap, and sets switch aria-label', async () => {
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    const miniHost = createMiniReactHost()
+
+    const mockFetch = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        // Hold unresolved initially to inspect pre-bootstrap state
+        return await new Promise<Response>(() => {})
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const { loadedModule } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost.react,
+      fetchImpl: mockFetch,
+    })
+    const plugin = loadedModule!.factory((id: string) => {
+      if (id === 'react') return miniHost.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake = createFakeClientContext({
+      initialSessionId: 'sess_ordinary',
+      declaredInject: plugin.inject,
+    })
+    plugin.apply(fake.ctx)
+    await flushMicrotasks()
+
+    const settingsEntry = fake.activeRegistrations('settings.section', 'dafeiyu-settings')[0]!
+    miniHost.mount(settingsEntry.component as any)
+    await flushMicrotasks()
+
+    // Before bootstrap loads, Take over button must be disabled (!lease)
+    const takeOverBefore = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.children === 'Take over',
+    )[0]!
+    expect(takeOverBefore.props.disabled).toBe(true)
+
+    // Fallback switch must carry aria-label
+    const switchBtn = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.role === 'switch',
+    )[0]!
+    expect(typeof switchBtn.props['aria-label']).toBe('string')
+    expect(switchBtn.props['aria-label'].length).toBeGreaterThan(0)
+
+    miniHost.unmount()
+    fake.disposeAll()
+
+    // Now mount with loaded owner bootstrap to test numeric input backspacing & validation
+    const miniHost2 = createMiniReactHost()
+    let patchCalled = 0
+    const mockFetch2 = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrapResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/settings') && init?.method === 'PATCH') {
+        patchCalled += 1
+        return new Response(JSON.stringify({ settings: createBootstrapResponse().settings }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+    const { loadedModule: m2 } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost2.react,
+      fetchImpl: mockFetch2,
+    })
+    const plugin2 = m2!.factory((id: string) => {
+      if (id === 'react') return miniHost2.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake2 = createFakeClientContext({
+      initialSessionId: 'sess_ordinary',
+      declaredInject: plugin2.inject,
+    })
+    plugin2.apply(fake2.ctx)
+    await flushAsync()
+
+    const settingsEntry2 = fake2.activeRegistrations('settings.section', 'dafeiyu-settings')[0]!
+    miniHost2.mount(settingsEntry2.component as any)
+    await flushMicrotasks()
+
+    const findThresholdInput = () =>
+      miniHost2.findAll((n) => n.type === 'input' && n.props?.step === '0.05')[0]!
+
+    // Backspacing to '' stays '' instead of snapping to 0
+    findThresholdInput().props.onChange({ target: { value: '' } })
+    expect(findThresholdInput().props.value).toBe('')
+
+    // Submitting '' shows inline alert and does NOT send PATCH with NaN/null/0
+    const formNode = miniHost2.findAll((n) => n.type === 'form')[0]!
+    await formNode.props.onSubmit({ preventDefault() {} })
+    await flushMicrotasks()
+    expect(patchCalled).toBe(0)
+    const alerts = miniHost2.findAll((n) => n.props?.role === 'alert')
+    expect(alerts).toHaveLength(1)
+
+    miniHost2.unmount()
+    fake2.disposeAll()
+
+    // Direct buildSettingsPatch validation tests
+    const { createSettingsDraft, buildSettingsPatch } = await import(
+      '../src/client/settings-section.js'
+    )
+    for (const invalidVal of ['', '   ', 'abc', '0.05', '0.99', 'Infinity']) {
+      const d = createSettingsDraft()
+      d.compactThresholdRatio = invalidVal as any
+      expect(() => buildSettingsPatch(d)).toThrow()
+    }
+    for (const invalidInt of ['', '0', '-1', '2.5', 'NaN']) {
+      const d = createSettingsDraft()
+      d.maxCompactionsPerSegment = invalidInt as any
+      expect(() => buildSettingsPatch(d)).toThrow()
+    }
+  })
+
+  it('OnboardingView syncs delayed initial allowlistRoots without overwriting user edits', async () => {
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    const baseBootstrap = createBootstrapResponse()
+    const bootstrapWithoutRoots = {
+      ...baseBootstrap,
+      onboarded: false,
+      settings: { ...baseBootstrap.settings, allowlistRoots: undefined as any },
+    }
+    const bootstrapWithRoots = {
+      ...baseBootstrap,
+      onboarded: false,
+      settings: { ...baseBootstrap.settings, allowlistRoots: ['/dsh/dafeiyu/workspace'] },
+    }
+
+    const mockFetch = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(bootstrapWithoutRoots), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const setupOnboardingHost = async () => {
+      const host = createMiniReactHost()
+      const { loadedModule } = loadBuiltClientInSandbox({
+        bundleCode,
+        reactImpl: host.react,
+        fetchImpl: mockFetch,
+      })
+      const plugin = loadedModule!.factory((id: string) => {
+        if (id === 'react') return host.react
+        throw new Error(`Unexpected require: ${id}`)
+      })
+      const fake = createFakeClientContext({
+        initialSessionId: 'sess_ordinary',
+        declaredInject: plugin.inject,
+      })
+      plugin.apply(fake.ctx)
+      await flushAsync()
+      const mainEntry = fake.activeRegistrations('main').find((r) => r.decl.key === 'dafeiyu')!
+      host.mount(mainEntry.component as any)
+      await flushMicrotasks()
+      const el = host.getTree()
+      const OnboardingViewFn = el.type as (p: any) => any
+      const store = el.props.store
+      host.unmount()
+      return { host, fake, OnboardingViewFn, store }
+    }
+
+    // Case 1: settings arrives after initial mount with allowlistRoots -> syncs once
+    const c1 = await setupOnboardingHost()
+    c1.host.mount(c1.OnboardingViewFn, { store: c1.store, bootstrap: bootstrapWithoutRoots })
+    expect(c1.host.findAll((n) => n.type === 'code')).toHaveLength(0)
+
+    c1.host.mount(c1.OnboardingViewFn, { store: c1.store, bootstrap: bootstrapWithRoots })
+    expect(c1.host.findAll((n) => n.type === 'code').map((n) => n.props.children)).toEqual([
+      '/dsh/dafeiyu/workspace',
+    ])
+    c1.host.unmount()
+    c1.fake.disposeAll()
+
+    // Case 2: user adds a root before delayed settings.allowlistRoots arrives -> user edit preserved
+    const c2 = await setupOnboardingHost()
+    c2.host.mount(c2.OnboardingViewFn, { store: c2.store, bootstrap: bootstrapWithoutRoots })
+    const input = c2.host.findAll(
+      (n) => n.type === 'input' && n.props?.placeholder === 'Enter an absolute workspace path',
+    )[0]!
+    input.props.onChange({ target: { value: '/user/edited/root' } })
+    const addBtn = c2.host.findAll((n) => n.type === 'button' && n.props?.children === 'Add folder')[0]!
+    addBtn.props.onClick()
+    c2.host.mount(c2.OnboardingViewFn, { store: c2.store, bootstrap: bootstrapWithRoots })
+    expect(c2.host.findAll((n) => n.type === 'code').map((n) => n.props.children)).toEqual([
+      '/user/edited/root',
+    ])
+    c2.host.unmount()
+    c2.fake.disposeAll()
   })
 })

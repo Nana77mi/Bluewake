@@ -664,6 +664,7 @@ export default class DafeiyuService extends Service {
 
     this.stopMaintenanceTimer()
     this.sentinel.cancelAllPending()
+    this.adapter?.abortInFlightHandoffs('Dafeiyu service stopped')
 
     const inFlightOps: Promise<void>[] = [this.leaseTransitionChain]
     if (this.ownerReconcilePromise) inFlightOps.push(this.ownerReconcilePromise)

@@ -89,7 +89,7 @@ export function createPanelSection(store: DafeiyuClientStore): React.FC<SegmentS
         if (decision === 'answer') {
           setAnswers((prev) => ({ ...prev, [item.id]: '' }))
         }
-        await store.refresh()
+        await store.refresh({ force: true })
         setReloadTick((n) => n + 1)
       } catch (err) {
         setError(formatApiError(err))
@@ -103,7 +103,7 @@ export function createPanelSection(store: DafeiyuClientStore): React.FC<SegmentS
       setError(null)
       try {
         await api.cancelTask(cardId)
-        await store.refresh()
+        await store.refresh({ force: true })
         setReloadTick((n) => n + 1)
       } catch (err) {
         setError(formatApiError(err))

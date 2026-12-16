@@ -190,7 +190,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
       setActionError(null)
       try {
         const outcomeError = await fn()
-        await store.refresh()
+        await store.refresh({ force: true })
         setReloadTick((n) => n + 1)
         if (outcomeError) {
           setActionError(outcomeError)
@@ -219,7 +219,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
         setNewTitle('')
         setNewDesc('')
         setShowCreate(false)
-        await store.refresh()
+        await store.refresh({ force: true })
         setReloadTick((n) => n + 1)
       } catch (err) {
         setActionError(formatApiError(err))

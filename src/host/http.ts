@@ -259,8 +259,8 @@ async function readJsonBody(req: IncomingMessage, allowEmpty = false): Promise<u
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
       total += buf.length
       if (total > MAX_BODY_BYTES) {
-        ;(req as { destroy?: () => void }).destroy?.()
         fail(new HttpError(413, 'payload_too_large', 'Request body exceeds 1 MiB limit'))
+        ;(req as { destroy?: () => void }).destroy?.()
         return
       }
       chunks.push(buf)

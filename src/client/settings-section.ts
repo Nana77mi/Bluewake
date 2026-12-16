@@ -8,17 +8,17 @@ const h = React.createElement
 export interface SettingsDraft {
   language: 'zh' | 'en'
   allowlistRoots: string[]
-  compactThresholdRatio: number
-  rotateAfterCompactRatio: number
-  maxCompactionsPerSegment: number
-  minTurnsForDailyRotate: number
+  compactThresholdRatio: string
+  rotateAfterCompactRatio: string
+  maxCompactionsPerSegment: string
+  minTurnsForDailyRotate: string
   quietStart: string
   quietEnd: string
   timezone: string
-  activityDays: number
-  taskSessionDays: number
-  segmentDays: number
-  rejectCooldownDays: number
+  activityDays: string
+  taskSessionDays: string
+  segmentDays: string
+  rejectCooldownDays: string
   stewardFallbackEnabled: boolean
 }
 
@@ -26,41 +26,88 @@ export function createSettingsDraft(settings?: SettingsState): SettingsDraft {
   return {
     language: settings?.language ?? 'zh',
     allowlistRoots: [...(settings?.allowlistRoots ?? [])],
-    compactThresholdRatio: settings?.compactThresholdRatio ?? DEFAULTS.compactThresholdRatio,
-    rotateAfterCompactRatio: settings?.rotateAfterCompactRatio ?? DEFAULTS.rotateAfterCompactRatio,
-    maxCompactionsPerSegment:
+    compactThresholdRatio: String(
+      settings?.compactThresholdRatio ?? DEFAULTS.compactThresholdRatio,
+    ),
+    rotateAfterCompactRatio: String(
+      settings?.rotateAfterCompactRatio ?? DEFAULTS.rotateAfterCompactRatio,
+    ),
+    maxCompactionsPerSegment: String(
       settings?.maxCompactionsPerSegment ?? DEFAULTS.maxCompactionsPerSegment,
-    minTurnsForDailyRotate: settings?.minTurnsForDailyRotate ?? DEFAULTS.minTurnsForDailyRotate,
+    ),
+    minTurnsForDailyRotate: String(
+      settings?.minTurnsForDailyRotate ?? DEFAULTS.minTurnsForDailyRotate,
+    ),
     quietStart: settings?.quietHours?.start ?? DEFAULTS.quietHours.start,
     quietEnd: settings?.quietHours?.end ?? DEFAULTS.quietHours.end,
     timezone: settings?.timezone ?? 'UTC',
-    activityDays: settings?.retentionDays?.activity ?? DEFAULTS.retentionDays.activity,
-    taskSessionDays: settings?.retentionDays?.taskSessions ?? DEFAULTS.retentionDays.taskSessions,
-    segmentDays: settings?.retentionDays?.segments ?? DEFAULTS.retentionDays.segments,
-    rejectCooldownDays:
+    activityDays: String(settings?.retentionDays?.activity ?? DEFAULTS.retentionDays.activity),
+    taskSessionDays: String(
+      settings?.retentionDays?.taskSessions ?? DEFAULTS.retentionDays.taskSessions,
+    ),
+    segmentDays: String(settings?.retentionDays?.segments ?? DEFAULTS.retentionDays.segments),
+    rejectCooldownDays: String(
       settings?.retentionDays?.rejectCooldown ?? DEFAULTS.retentionDays.rejectCooldown,
+    ),
     stewardFallbackEnabled: settings?.stewardFallbackEnabled ?? true,
   }
+}
+
+function parseNumericField(raw: string | number, label: string): number {
+  const text = typeof raw === 'number' ? String(raw) : raw.trim()
+  if (text.length === 0) {
+    throw new Error(`${label} cannot be empty`)
+  }
+  const num = Number(text)
+  if (!Number.isFinite(num)) {
+    throw new Error(`${label} must be a valid number`)
+  }
+  return num
+}
+
+function parseRatioField(raw: string | number, label: string): number {
+  const num = parseNumericField(raw, label)
+  if (num < 0.1 || num > 0.95) {
+    throw new Error(`${label} must be between 0.1 and 0.95`)
+  }
+  return num
+}
+
+function parsePositiveIntField(raw: string | number, label: string): number {
+  const num = parseNumericField(raw, label)
+  if (!Number.isInteger(num) || num < 1) {
+    throw new Error(`${label} must be an integer >= 1`)
+  }
+  return num
 }
 
 export function buildSettingsPatch(draft: SettingsDraft): Partial<SettingsState> {
   return {
     language: draft.language,
     allowlistRoots: [...draft.allowlistRoots],
-    compactThresholdRatio: Math.min(0.95, Math.max(0.1, Number(draft.compactThresholdRatio))),
-    rotateAfterCompactRatio: Math.min(0.95, Math.max(0.1, Number(draft.rotateAfterCompactRatio))),
-    maxCompactionsPerSegment: Math.max(1, Math.round(Number(draft.maxCompactionsPerSegment))),
-    minTurnsForDailyRotate: Math.max(1, Math.round(Number(draft.minTurnsForDailyRotate))),
+    compactThresholdRatio: parseRatioField(draft.compactThresholdRatio, 'Auto-compact threshold'),
+    rotateAfterCompactRatio: parseRatioField(
+      draft.rotateAfterCompactRatio,
+      'Post-compact rotate threshold',
+    ),
+    maxCompactionsPerSegment: parsePositiveIntField(
+      draft.maxCompactionsPerSegment,
+      'Max compactions per segment',
+    ),
+    minTurnsForDailyRotate: parsePositiveIntField(
+      draft.minTurnsForDailyRotate,
+      'Minimum turns for daily rotate',
+    ),
     quietHours: {
       start: draft.quietStart.trim() || DEFAULTS.quietHours.start,
       end: draft.quietEnd.trim() || DEFAULTS.quietHours.end,
     },
     timezone: draft.timezone.trim() || 'UTC',
     retentionDays: {
-      activity: Math.max(1, Math.round(Number(draft.activityDays))),
-      taskSessions: Math.max(1, Math.round(Number(draft.taskSessionDays))),
-      segments: Math.max(1, Math.round(Number(draft.segmentDays))),
-      rejectCooldown: Math.max(1, Math.round(Number(draft.rejectCooldownDays))),
+      activity: parsePositiveIntField(draft.activityDays, 'Activity pool retention days'),
+      taskSessions: parsePositiveIntField(draft.taskSessionDays, 'Task sessions retention days'),
+      segments: parsePositiveIntField(draft.segmentDays, 'Archived segments retention days'),
+      rejectCooldown: parsePositiveIntField(draft.rejectCooldownDays, 'Reject cooldown days'),
     },
     stewardFallbackEnabled: draft.stewardFallbackEnabled,
   }
@@ -96,6 +143,14 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
     const lastSyncedSerializedRef = React.useRef<string | null>(
       serializeSettingsSnapshot(snap.bootstrap?.settings),
     )
+    const mountedRef = React.useRef(true)
+
+    React.useEffect(() => {
+      mountedRef.current = true
+      return () => {
+        mountedRef.current = false
+      }
+    }, [])
 
     React.useEffect(() => {
       if (!snap.bootstrap && !snap.loading) {
@@ -155,33 +210,53 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
       setError(null)
       setSavedNotice(false)
       try {
-        const res = await api.patchSettings(buildSettingsPatch(draft))
+        const patch = buildSettingsPatch(draft)
+        const res = await api.patchSettings(patch)
         if (res?.settings) {
-          lastSyncedSerializedRef.current = serializeSettingsSnapshot(res.settings)
-          setDraft(createSettingsDraft(res.settings))
+          if (mountedRef.current) {
+            lastSyncedSerializedRef.current = serializeSettingsSnapshot(res.settings)
+            setDraft(createSettingsDraft(res.settings))
+          }
+          const latestSnap = store.getSnapshot()
+          if (latestSnap.bootstrap) {
+            store.applyBootstrap({
+              ...latestSnap.bootstrap,
+              settings: res.settings,
+            })
+          }
         }
-        setDirty(false)
-        await store.refresh()
-        setSavedNotice(true)
+        await store.refresh({ force: true })
+        if (mountedRef.current) {
+          setDirty(false)
+          setSavedNotice(true)
+        }
       } catch (err) {
-        setError(formatApiError(err))
+        if (mountedRef.current) {
+          setError(formatApiError(err))
+        }
       } finally {
-        setSaving(false)
+        if (mountedRef.current) {
+          setSaving(false)
+        }
       }
     }
 
     async function handleTakeOver(): Promise<void> {
-      if (isOwner || takingOver) return
+      if (!lease || isOwner || takingOver) return
       setTakingOver(true)
       setError(null)
       setSavedNotice(false)
       try {
         await api.takeoverLease()
-        await store.refresh()
+        await store.refresh({ force: true })
       } catch (err) {
-        setError(formatApiError(err))
+        if (mountedRef.current) {
+          setError(formatApiError(err))
+        }
       } finally {
-        setTakingOver(false)
+        if (mountedRef.current) {
+          setTakingOver(false)
+        }
       }
     }
 
@@ -247,7 +322,7 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
             {
               type: 'button',
               className: 'dfy-btn dfy-btn-sm',
-              disabled: isOwner || takingOver,
+              disabled: !lease || isOwner || takingOver,
               onClick: () => void handleTakeOver(),
             },
             t('settings.takeOver'),
@@ -333,7 +408,7 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               value: draft.compactThresholdRatio,
               disabled: !isOwner || saving,
               onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                updateDraft((p) => ({ ...p, compactThresholdRatio: Number(e.target.value) })),
+                updateDraft((p) => ({ ...p, compactThresholdRatio: e.target.value })),
             }),
           ),
           h(
@@ -349,7 +424,7 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               value: draft.rotateAfterCompactRatio,
               disabled: !isOwner || saving,
               onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                updateDraft((p) => ({ ...p, rotateAfterCompactRatio: Number(e.target.value) })),
+                updateDraft((p) => ({ ...p, rotateAfterCompactRatio: e.target.value })),
             }),
           ),
           h(
@@ -363,7 +438,7 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               value: draft.maxCompactionsPerSegment,
               disabled: !isOwner || saving,
               onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                updateDraft((p) => ({ ...p, maxCompactionsPerSegment: Number(e.target.value) })),
+                updateDraft((p) => ({ ...p, maxCompactionsPerSegment: e.target.value })),
             }),
           ),
           h(
@@ -377,7 +452,7 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               value: draft.minTurnsForDailyRotate,
               disabled: !isOwner || saving,
               onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                updateDraft((p) => ({ ...p, minTurnsForDailyRotate: Number(e.target.value) })),
+                updateDraft((p) => ({ ...p, minTurnsForDailyRotate: e.target.value })),
             }),
           ),
         ),
@@ -390,6 +465,7 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
             {
               type: 'button',
               role: 'switch',
+              'aria-label': t('settings.fallbackSwitchLabel'),
               'aria-checked': draft.stewardFallbackEnabled,
               className: 'dfy-switch',
               disabled: !isOwner || saving,
@@ -485,7 +561,7 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               value: draft.activityDays,
               disabled: !isOwner || saving,
               onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                updateDraft((p) => ({ ...p, activityDays: Number(e.target.value) })),
+                updateDraft((p) => ({ ...p, activityDays: e.target.value })),
             }),
           ),
           h(
@@ -499,7 +575,7 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               value: draft.taskSessionDays,
               disabled: !isOwner || saving,
               onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                updateDraft((p) => ({ ...p, taskSessionDays: Number(e.target.value) })),
+                updateDraft((p) => ({ ...p, taskSessionDays: e.target.value })),
             }),
           ),
           h(
@@ -513,7 +589,7 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               value: draft.segmentDays,
               disabled: !isOwner || saving,
               onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                updateDraft((p) => ({ ...p, segmentDays: Number(e.target.value) })),
+                updateDraft((p) => ({ ...p, segmentDays: e.target.value })),
             }),
           ),
         ),

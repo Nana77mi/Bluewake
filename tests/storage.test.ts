@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULTS } from '../src/shared/constants.js'
 import type { SourceAdapter } from '../src/shared/schemas.js'
 import { createDafeiyuRegistries } from '../src/host/registry.js'
@@ -249,5 +249,106 @@ describe('storage domain, filesystem helpers, and registries', () => {
 
     dispose2()
     expect(registries.sources.list()).toEqual([])
+  })
+
+  it('seeds allowlistRoots with workspaceDir by default while preserving explicitly saved empty allowlistRoots', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+
+    const initialMeta = ctx.store.getMeta()
+    expect(initialMeta.settings.allowlistRoots).toEqual([ctx.paths.workspaceDir])
+    expect(ctx.store.getSettings().allowlistRoots).toEqual([ctx.paths.workspaceDir])
+
+    await ctx.store.updateSettings({ allowlistRoots: [] })
+    expect(ctx.store.getMeta().settings.allowlistRoots).toEqual([])
+    expect(ctx.store.getSettings().allowlistRoots).toEqual([])
+  })
+
+  it('serializes concurrent meta writes across async put() delays and recovers chain after a rejected write', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+
+    const origTable = ctx.domain.table.bind(ctx.domain)
+    let delayNextPut = true
+    let failNextPut = false
+    let markFirstPutStarted!: () => void
+    const firstPutStarted = new Promise<void>((resolve) => {
+      markFirstPutStarted = resolve
+    })
+    let releasePut!: () => void
+    const gate = new Promise<void>((res) => {
+      releasePut = res
+    })
+
+    const tableSpy = vi.spyOn(ctx.domain, 'table').mockImplementation(((name: any) => {
+      const handle = origTable(name)
+      if (name !== 'meta') return handle
+      const origPut = handle.put.bind(handle)
+      return {
+        ...handle,
+        put: async (key: string, val: any) => {
+          if (failNextPut) {
+            failNextPut = false
+            throw new Error('Simulated meta write failure')
+          }
+          if (delayNextPut) {
+            delayNextPut = false
+            markFirstPutStarted()
+            await gate
+          }
+          return origPut(key, val)
+        },
+      }
+    }) as typeof ctx.domain.table)
+
+    try {
+      const updateSettingsPromise = ctx.store.updateSettings({
+        onboarded: true,
+        displayName: 'ConcurrentWhale',
+      })
+      await firstPutStarted
+
+      const metaPatchPromise = (ctx.store as any).updateMeta((cur: any) => ({
+        ...cur,
+        activeSegmentId: 'seg_concurrent_1',
+      }))
+
+      releasePut()
+      const [settingsAfter, metaAfter] = await Promise.all([updateSettingsPromise, metaPatchPromise])
+
+      expect(settingsAfter.onboarded).toBe(true)
+      expect(settingsAfter.displayName).toBe('ConcurrentWhale')
+      expect(metaAfter.activeSegmentId).toBe('seg_concurrent_1')
+      expect(ctx.store.getMeta()).toMatchObject({
+        onboarded: true,
+        activeSegmentId: 'seg_concurrent_1',
+        settings: expect.objectContaining({
+          onboarded: true,
+          displayName: 'ConcurrentWhale',
+        }),
+      })
+
+      // Rejected meta write rejects caller without poisoning subsequent writes or leaking unhandledRejection
+      const unhandled: unknown[] = []
+      const onUnhandled = (err: unknown) => unhandled.push(err)
+      process.on('unhandledRejection', onUnhandled)
+      try {
+        failNextPut = true
+        await expect(
+          (ctx.store as any).updateMeta((cur: any) => ({ ...cur, activeSegmentId: 'seg_should_fail' })),
+        ).rejects.toThrow('Simulated meta write failure')
+        expect(ctx.store.getMeta().activeSegmentId).toBe('seg_concurrent_1')
+
+        const recovered = await ctx.store.updateSettings({ language: 'en' })
+        expect(recovered.language).toBe('en')
+        expect(ctx.store.getMeta().activeSegmentId).toBe('seg_concurrent_1')
+        await new Promise((r) => setTimeout(r, 0))
+        expect(unhandled).toHaveLength(0)
+      } finally {
+        process.off('unhandledRejection', onUnhandled)
+      }
+    } finally {
+      tableSpy.mockRestore()
+    }
   })
 })

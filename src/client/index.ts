@@ -449,6 +449,7 @@ export function apply(ctx: DafeiyuClientContext): void {
     return () => {
       disposed = true
       initAbort.abort()
+      store.dispose()
       globalThis.clearInterval(pollTimer)
       clearSessionPanelActivity()
       disposeDynamicSlots()

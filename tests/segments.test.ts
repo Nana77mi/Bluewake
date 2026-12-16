@@ -1262,4 +1262,141 @@ describe('prompts & SegmentManager', () => {
     // Should not throw or mutate after dispose
     manager.rollbackTurnStart(seg3.sessionId, seg3Snap)
   })
+
+  it('preserves concurrent updateSettings writes across SegmentManager rotation and creation/rollback', async () => {
+    // Part A: Concurrent updateSettings + rotateSegment across async meta.put() delay
+    {
+      const ctx = await createTestStore()
+      cleanups.push(ctx.cleanup)
+      const fake = createFakeBridge()
+      const manager = new SegmentManager({ store: ctx.store, bridge: fake.bridge })
+
+      const seg1 = await manager.ensureActiveSegment()
+      const customRoot = path.join(ctx.dshHome, 'custom-project')
+
+      const origTable = ctx.domain.table.bind(ctx.domain)
+      let delayNextMetaPut = true
+      const metaPutStarted = createDeferred<void>()
+      const metaPutGate = createDeferred<void>()
+
+      const tableSpy = vi.spyOn(ctx.domain, 'table').mockImplementation(((name: any) => {
+        const handle = origTable(name)
+        if (name !== 'meta') return handle
+        const origPut = handle.put.bind(handle)
+        return {
+          ...handle,
+          put: async (key: string, val: any) => {
+            if (delayNextMetaPut) {
+              delayNextMetaPut = false
+              metaPutStarted.resolve()
+              await metaPutGate.promise
+            }
+            return origPut(key, val)
+          },
+        }
+      }) as typeof ctx.domain.table)
+
+      try {
+        const rotatePromise = manager.rotateSegment('manual')
+        await metaPutStarted.promise
+
+        // Concurrent settings update arrives while SegmentManager is in-flight updating meta
+        const settingsPromise = ctx.store.updateSettings({
+          onboarded: true,
+          allowlistRoots: [ctx.paths.workspaceDir, customRoot],
+        })
+
+        metaPutGate.resolve()
+        const [seg2, updatedSettings] = await Promise.all([rotatePromise, settingsPromise])
+        expect(seg2.id).not.toBe(seg1.id)
+        expect(updatedSettings.onboarded).toBe(true)
+        expect(updatedSettings.allowlistRoots).toEqual([ctx.paths.workspaceDir, customRoot])
+        expect(ctx.store.getMeta().activeSegmentId).toBe(seg2.id)
+        expect(ctx.store.getMeta().onboarded).toBe(true)
+        expect(ctx.store.getMeta().settings.allowlistRoots).toEqual([ctx.paths.workspaceDir, customRoot])
+      } finally {
+        tableSpy.mockRestore()
+      }
+    }
+
+    // Part B: Failed segments.put in createInitialOrRecoveredSegment does NOT persist a synthetic default meta record
+    {
+      const ctx = await createTestStore()
+      cleanups.push(ctx.cleanup)
+      const fake = createFakeBridge()
+      const manager = new SegmentManager({ store: ctx.store, bridge: fake.bridge })
+
+      const origTable = ctx.domain.table.bind(ctx.domain)
+      const tableSpy = vi.spyOn(ctx.domain, 'table').mockImplementation(((name: any) => {
+        const handle = origTable(name)
+        if (name === 'segments') {
+          return {
+            ...handle,
+            put: async () => {
+              throw new Error('Simulated segment put failure')
+            },
+          }
+        }
+        return handle
+      }) as typeof ctx.domain.table)
+
+      try {
+        await expect(manager.ensureActiveSegment()).rejects.toThrow('Simulated segment put failure')
+        expect(origTable('meta').get('plugin')).toBeUndefined()
+      } finally {
+        tableSpy.mockRestore()
+      }
+    }
+
+    // Part C: Dispose after meta update during createInitialOrRecoveredSegment rolls back activeSegmentId while preserving concurrent updateSettings
+    {
+      const ctx = await createTestStore()
+      cleanups.push(ctx.cleanup)
+      const fake = createFakeBridge()
+      const manager = new SegmentManager({ store: ctx.store, bridge: fake.bridge })
+
+      const origTable = ctx.domain.table.bind(ctx.domain)
+      let delayNextMetaPut = true
+      const metaPutStarted = createDeferred<void>()
+      const metaPutGate = createDeferred<void>()
+
+      const tableSpy = vi.spyOn(ctx.domain, 'table').mockImplementation(((name: any) => {
+        const handle = origTable(name)
+        if (name !== 'meta') return handle
+        const origPut = handle.put.bind(handle)
+        return {
+          ...handle,
+          put: async (key: string, val: any) => {
+            if (delayNextMetaPut) {
+              delayNextMetaPut = false
+              metaPutStarted.resolve()
+              await metaPutGate.promise
+            }
+            return origPut(key, val)
+          },
+        }
+      }) as typeof ctx.domain.table)
+
+      try {
+        const ensurePromise = manager.ensureActiveSegment()
+        await metaPutStarted.promise
+
+        // Dispose while initial meta.put() is in flight, AND queue concurrent updateSettings
+        manager.dispose()
+        const concurrentSettingsPromise = ctx.store.updateSettings({
+          onboarded: true,
+          displayName: 'PreservedDuringRollback',
+        })
+        metaPutGate.resolve()
+
+        await expect(ensurePromise).rejects.toThrow('SegmentManager is disposed')
+        await concurrentSettingsPromise
+        expect(ctx.store.getMeta().activeSegmentId).toBeUndefined()
+        expect(ctx.store.getMeta().onboarded).toBe(true)
+        expect(ctx.store.getMeta().settings.displayName).toBe('PreservedDuringRollback')
+      } finally {
+        tableSpy.mockRestore()
+      }
+    }
+  })
 })

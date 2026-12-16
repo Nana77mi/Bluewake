@@ -419,9 +419,12 @@ export class SegmentManager {
 
     const existingActive = this.getActiveSegment()
     if (existingActive) {
-      const meta = this.store.getMeta()
-      if (meta.activeSegmentId !== existingActive.id) {
-        await this.store.saveMeta({ ...meta, activeSegmentId: existingActive.id })
+      if (this.store.getMeta().activeSegmentId !== existingActive.id) {
+        await this.store.updateMeta((cur) =>
+          cur.activeSegmentId === existingActive.id
+            ? cur
+            : { ...cur, activeSegmentId: existingActive.id },
+        )
       }
       this.registerActiveOwnership(existingActive.sessionId)
       return existingActive
@@ -500,17 +503,30 @@ export class SegmentManager {
       turnCount: 0,
     }
 
-    const prevMeta = this.store.getMeta()
+    let prevActiveSegmentId: string | undefined
+    let metaUpdated = false
     try {
       await this.store.table('segments').put(seg.id, seg)
-      await this.store.saveMeta({
-        ...prevMeta,
-        activeSegmentId: seg.id,
+      await this.store.updateMeta((cur) => {
+        prevActiveSegmentId = cur.activeSegmentId
+        return {
+          ...cur,
+          activeSegmentId: seg.id,
+        }
       })
+      metaUpdated = true
       this.assertNotDisposed()
     } catch (err) {
       await this.store.table('segments').delete(seg.id).catch(() => {})
-      await this.store.saveMeta(prevMeta).catch(() => {})
+      if (metaUpdated) {
+        await this.store
+          .updateMeta((cur) =>
+            cur.activeSegmentId === seg.id
+              ? { ...cur, activeSegmentId: prevActiveSegmentId }
+              : cur,
+          )
+          .catch(() => {})
+      }
       try {
         this.bridge.detachSessionListeners(created.sessionId)
       } catch {
@@ -775,6 +791,8 @@ export class SegmentManager {
     let writtenHandoffPath: string | undefined
     let createdSessionId: string | undefined
     let createdSegmentId: string | undefined
+    let prevLastDailyRolloverDate: string | undefined
+    let metaSwapped = false
     let committedNewSeg: StewardSegment
 
     try {
@@ -856,14 +874,17 @@ export class SegmentManager {
           summaryOneLine: handoffOneLine,
         }))
 
-        const meta = this.store.getMeta()
-        await this.store.saveMeta({
-          ...meta,
-          activeSegmentId: newSeg.id,
-          ...(reason === 'daily_rollover'
-            ? { lastDailyRolloverDate: formatIanaDate(nowMs, settings.timezone) }
-            : {}),
+        await this.store.updateMeta((cur) => {
+          prevLastDailyRolloverDate = cur.lastDailyRolloverDate
+          return {
+            ...cur,
+            activeSegmentId: newSeg.id,
+            ...(reason === 'daily_rollover'
+              ? { lastDailyRolloverDate: formatIanaDate(nowMs, cur.settings.timezone) }
+              : {}),
+          }
         })
+        metaSwapped = true
         committedNewSeg = newSeg
       } catch (err) {
         // Step 6: Rollback on Steps 1-4 failure — old segment returns to 'active' and receives buffered inputs.
@@ -891,10 +912,20 @@ export class SegmentManager {
           }))
           .catch(() => oldSeg)
 
-        const meta = this.store.getMeta()
-        if (meta.activeSegmentId !== oldSeg.id) {
-          await this.store.saveMeta({ ...meta, activeSegmentId: oldSeg.id }).catch(() => {})
-        }
+        await this.store
+          .updateMeta((cur) => {
+            if (!metaSwapped && cur.activeSegmentId === oldSeg.id) {
+              return cur
+            }
+            return {
+              ...cur,
+              activeSegmentId: oldSeg.id,
+              ...(metaSwapped && reason === 'daily_rollover'
+                ? { lastDailyRolloverDate: prevLastDailyRolloverDate }
+                : {}),
+            }
+          })
+          .catch(() => {})
 
         this.registerActiveOwnership(oldSeg.sessionId)
         await this.drainBufferAndClearRotation(oldSeg.sessionId, clearRotationRef)
@@ -1147,10 +1178,14 @@ export class SegmentManager {
     }
 
     if (chosenActive && meta.activeSegmentId !== chosenActive.id) {
-      await this.store.saveMeta({
-        ...meta,
-        activeSegmentId: chosenActive.id,
-      })
+      await this.store.updateMeta((cur) =>
+        cur.activeSegmentId === chosenActive.id
+          ? cur
+          : {
+              ...cur,
+              activeSegmentId: chosenActive.id,
+            },
+      )
     }
 
     this.syncOwnershipRegistry()

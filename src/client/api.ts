@@ -684,15 +684,64 @@ export interface DafeiyuStoreSnapshot {
   revision: number
 }
 
+export interface RefreshOptions {
+  signal?: AbortSignal
+  force?: boolean
+}
+
 export interface DafeiyuClientStore {
   readonly api: DafeiyuApiClient
   readonly t: TranslateFn
   getSnapshot(): DafeiyuStoreSnapshot
   subscribe(listener: () => void): () => void
-  refresh(signal?: AbortSignal): Promise<BootstrapState | null>
+  refresh(signalOrOptions?: AbortSignal | RefreshOptions): Promise<BootstrapState | null>
   applyBootstrap(next: BootstrapState): void
   setActiveSessionId(sessionId: string | null): void
   openStewardSession(sessionId: string): void
+  dispose(): void
+}
+
+function parseRefreshArg(
+  signalOrOptions?: AbortSignal | RefreshOptions,
+): { signal?: AbortSignal; force: boolean } {
+  if (!signalOrOptions) return { force: false }
+  if (typeof (signalOrOptions as AbortSignal).aborted === 'boolean') {
+    return { signal: signalOrOptions as AbortSignal, force: false }
+  }
+  const opts = signalOrOptions as RefreshOptions
+  return { signal: opts.signal, force: Boolean(opts.force) }
+}
+
+function awaitWithCallerSignal(
+  promise: Promise<BootstrapState | null>,
+  signal?: AbortSignal,
+): Promise<BootstrapState | null> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve(null)
+  return new Promise<BootstrapState | null>((resolve) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener?.('abort', onAbort)
+      resolve(null)
+    }
+    signal.addEventListener?.('abort', onAbort, { once: true })
+    promise.then(
+      (val) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener?.('abort', onAbort)
+        resolve(val)
+      },
+      () => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener?.('abort', onAbort)
+        resolve(null)
+      },
+    )
+  })
 }
 
 export function createDafeiyuClientStore(opts: {
@@ -710,7 +759,10 @@ export function createDafeiyuClientStore(opts: {
   }
 
   const listeners = new Set<() => void>()
-  let inFlightRefresh: Promise<BootstrapState | null> | null = null
+  let disposed = false
+  let refreshGeneration = 0
+  let inFlightRefresh: { gen: number; promise: Promise<BootstrapState | null> } | null = null
+  const activeFetchControllers = new Set<AbortController>()
 
   const t = createTranslator(opts.locale, () => snapshot.bootstrap?.settings?.language)
 
@@ -745,16 +797,29 @@ export function createDafeiyuClientStore(opts: {
         listeners.delete(listener)
       }
     },
-    async refresh(signal?: AbortSignal) {
-      if (inFlightRefresh) {
-        return inFlightRefresh
+    async refresh(signalOrOptions?: AbortSignal | RefreshOptions) {
+      const { signal, force } = parseRefreshArg(signalOrOptions)
+      if (disposed || signal?.aborted) {
+        return null
       }
+      if (!force && inFlightRefresh) {
+        return awaitWithCallerSignal(inFlightRefresh.promise, signal)
+      }
+
+      const gen = ++refreshGeneration
       if (!snapshot.bootstrap) {
         update({ loading: true, error: null })
       }
-      const pending = (async () => {
+
+      const storeAc = new AbortController()
+      activeFetchControllers.add(storeAc)
+
+      const pending = (async (): Promise<BootstrapState | null> => {
         try {
-          const data = await opts.api.getState(signal)
+          const data = await opts.api.getState(storeAc.signal)
+          if (disposed || gen !== refreshGeneration) {
+            return null
+          }
           update({
             bootstrap: data,
             loading: false,
@@ -762,6 +827,9 @@ export function createDafeiyuClientStore(opts: {
           })
           return data
         } catch (err) {
+          if (disposed || gen !== refreshGeneration) {
+            return null
+          }
           if ((err as Error)?.name === 'AbortError') {
             return null
           }
@@ -770,16 +838,24 @@ export function createDafeiyuClientStore(opts: {
             error: formatApiError(err),
           })
           return null
+        } finally {
+          activeFetchControllers.delete(storeAc)
+          if (inFlightRefresh?.gen === gen) {
+            inFlightRefresh = null
+          }
+          if (gen === refreshGeneration && snapshot.loading) {
+            update({ loading: false })
+          }
         }
-      })().finally(() => {
-        if (inFlightRefresh === pending) {
-          inFlightRefresh = null
-        }
-      })
-      inFlightRefresh = pending
-      return pending
+      })()
+
+      inFlightRefresh = { gen, promise: pending }
+      return awaitWithCallerSignal(pending, signal)
     },
     applyBootstrap(next) {
+      if (disposed) return
+      refreshGeneration += 1
+      inFlightRefresh = null
       update({
         bootstrap: next,
         loading: false,
@@ -795,6 +871,19 @@ export function createDafeiyuClientStore(opts: {
         update({ activeSessionId: sessionId })
       }
       opts.openSession?.(sessionId)
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      refreshGeneration += 1
+      inFlightRefresh = null
+      for (const ac of Array.from(activeFetchControllers)) {
+        ac.abort()
+      }
+      activeFetchControllers.clear()
+      if (snapshot.loading) {
+        update({ loading: false })
+      }
     },
   }
 }

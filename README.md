@@ -67,7 +67,7 @@ All plugin filesystem state lives under the fixed, non-relocatable directory `$D
 
 - `$DSH_HOME/dafeiyu/owner.lease` — single-owner process lease lockfile
 - `$DSH_HOME/dafeiyu/memory/` — `USER.md`, `MEMORY.md`, `HABITS.md`, and `snapshots/`
-- `$DSH_HOME/dafeiyu/segments/` — per-segment `HANDOFF.md` and rotation artifacts
+- `$DSH_HOME/dafeiyu/segments/` — per-segment handoff files (`handoff-XXXX.md`, shown as `HANDOFF.md` in UI) and rotation artifacts
 - `$DSH_HOME/dafeiyu/runs/` — worker run logs/outputs
 - `$DSH_HOME/dafeiyu/activity/`, `recaps/`, `watchers/`, `workspace/` — structured plugin directories
 

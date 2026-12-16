@@ -272,6 +272,8 @@ function syncOnboarded(meta: PluginMeta): PluginMeta {
 
 /** Persistent Host store combining `dafeiyu_v1` tables and `$DSH_HOME/dafeiyu/` file helpers. */
 export class DafeiyuStore {
+  private metaWriteChain: Promise<void> = Promise.resolve()
+
   constructor(
     readonly domain: StorageDomainHandle,
     readonly paths: DafeiyuPaths,
@@ -287,15 +289,39 @@ export class DafeiyuStore {
       return {
         schemaVersion: DOMAIN_VERSION,
         onboarded: false,
-        settings: createDefaultSettings({ onboarded: false }),
+        settings: createDefaultSettings({
+          onboarded: false,
+          allowlistRoots: [this.paths.workspaceDir],
+        }),
       }
     }
     return syncOnboarded(stored)
   }
 
+  async updateMeta(
+    updater: (current: PluginMeta) => PluginMeta | Promise<PluginMeta>,
+  ): Promise<PluginMeta> {
+    const run = async (): Promise<PluginMeta> => {
+      const current = this.getMeta()
+      const nextRaw = await updater(current)
+      if (nextRaw === current) {
+        return current
+      }
+      const normalized = pluginMetaSchema.parse(syncOnboarded(nextRaw))
+      await this.domain.table('meta').put(META_KEY, normalized)
+      return normalized
+    }
+
+    const op = this.metaWriteChain.then(run, run)
+    this.metaWriteChain = op.then(
+      () => undefined,
+      () => undefined,
+    )
+    return op
+  }
+
   async saveMeta(meta: PluginMeta): Promise<void> {
-    const normalized = pluginMetaSchema.parse(syncOnboarded(meta))
-    await this.domain.table('meta').put(META_KEY, normalized)
+    await this.updateMeta(() => ({ ...meta }))
   }
 
   getSettings(): SettingsState {
@@ -303,19 +329,20 @@ export class DafeiyuStore {
   }
 
   async updateSettings(patch: Partial<SettingsState>): Promise<SettingsState> {
-    const current = this.getMeta()
-    const nextOnboarded = patch.onboarded !== undefined ? patch.onboarded : current.onboarded
-    const mergedSettings = settingsStateSchema.parse({
-      ...current.settings,
-      ...patch,
-      onboarded: nextOnboarded,
+    const updated = await this.updateMeta((current) => {
+      const nextOnboarded = patch.onboarded !== undefined ? patch.onboarded : current.onboarded
+      const mergedSettings = settingsStateSchema.parse({
+        ...current.settings,
+        ...patch,
+        onboarded: nextOnboarded,
+      })
+      return {
+        ...current,
+        onboarded: nextOnboarded,
+        settings: mergedSettings,
+      }
     })
-    await this.saveMeta({
-      ...current,
-      onboarded: nextOnboarded,
-      settings: mergedSettings,
-    })
-    return mergedSettings
+    return updated.settings
   }
 
   async readMemorySnapshot(): Promise<{ user: string; memory: string; habits: string; hash: string }> {

@@ -834,6 +834,9 @@ export class DshRuntimeAdapter {
       },
 
       summarizeForHandoff: async (sessionId) => {
+        if (this.disposed) {
+          throw new Error('Dafeiyu adapter disposed')
+        }
         const llm = getOptionalService<DshLlmService>(this.ctx, 'llm')
         const settings = this.store.getSettings()
         const agent = this.getAgent(sessionId)
@@ -880,6 +883,9 @@ export class DshRuntimeAdapter {
             },
             ac.signal,
           )
+          if (ac.signal.aborted) {
+            throw new Error('Handoff summarization aborted')
+          }
 
           let markdown = ''
           let sawFinish = false
@@ -892,6 +898,9 @@ export class DshRuntimeAdapter {
             messages,
             signal: ac.signal,
           })) {
+            if (ac.signal.aborted) {
+              throw new Error('Handoff summarization aborted')
+            }
             if (chunk.type === 'error') {
               throw new Error(`Handoff LLM stream error: ${String(chunk.error ?? 'unknown')}`)
             }
@@ -1190,14 +1199,18 @@ export class DshRuntimeAdapter {
     )
   }
 
+  abortInFlightHandoffs(reason = 'Dafeiyu adapter disposed'): void {
+    for (const ac of Array.from(this.handoffAbortControllers)) {
+      ac.abort(new Error(reason))
+    }
+    this.handoffAbortControllers.clear()
+  }
+
   async disposeAll(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
 
-    for (const ac of Array.from(this.handoffAbortControllers)) {
-      ac.abort(new Error('Dafeiyu adapter disposed'))
-    }
-    this.handoffAbortControllers.clear()
+    this.abortInFlightHandoffs('Dafeiyu adapter disposed')
 
     for (const sessionId of Array.from(this.agentDisposers.keys())) {
       this.cleanupAgent(sessionId)

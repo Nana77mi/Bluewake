@@ -30,7 +30,7 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
   const ownerPid = bootstrap.lease?.current?.pid
 
   const [allowlistRoots, setAllowlistRoots] = React.useState<string[]>(
-    () => settings?.allowlistRoots ?? [],
+    () => [...(settings?.allowlistRoots ?? [])],
   )
   const [rootInput, setRootInput] = React.useState('')
   const [quietStart, setQuietStart] = React.useState(() => settings?.quietHours?.start ?? '23:00')
@@ -41,11 +41,17 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
   const [takingOver, setTakingOver] = React.useState(false)
   const [actionError, setActionError] = React.useState<string | null>(null)
   const initializedRef = React.useRef(Boolean(settings))
+  const rootsInitializedRef = React.useRef(settings?.allowlistRoots !== undefined)
+  const rootsDirtyRef = React.useRef(false)
+  const step2DirtyRef = React.useRef(false)
 
   React.useEffect(() => {
-    if (!initializedRef.current && settings) {
+    if (!rootsInitializedRef.current && !rootsDirtyRef.current && settings?.allowlistRoots !== undefined) {
+      rootsInitializedRef.current = true
+      setAllowlistRoots([...settings.allowlistRoots])
+    }
+    if (!initializedRef.current && !step2DirtyRef.current && settings) {
       initializedRef.current = true
-      setAllowlistRoots(settings.allowlistRoots ?? [])
       setQuietStart(settings.quietHours?.start ?? '23:00')
       setQuietEnd(settings.quietHours?.end ?? '08:00')
       setTimezone(settings.timezone || defaultTimezone())
@@ -56,11 +62,13 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
   function handleAddRoot(): void {
     const trimmed = rootInput.trim()
     if (!trimmed) return
+    rootsDirtyRef.current = true
     setAllowlistRoots((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]))
     setRootInput('')
   }
 
   function handleRemoveRoot(target: string): void {
+    rootsDirtyRef.current = true
     setAllowlistRoots((prev) => prev.filter((item) => item !== target))
   }
 
@@ -70,7 +78,7 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
     setActionError(null)
     try {
       await api.takeoverLease()
-      await store.refresh()
+      await store.refresh({ force: true })
     } catch (err) {
       setActionError(formatApiError(err))
     } finally {
@@ -229,7 +237,10 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
             className: 'dfy-input',
             value: quietStart,
             disabled: submitting,
-            onChange: (e: React.ChangeEvent<HTMLInputElement>) => setQuietStart(e.target.value),
+            onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+              step2DirtyRef.current = true
+              setQuietStart(e.target.value)
+            },
           }),
         ),
         h(
@@ -241,7 +252,10 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
             className: 'dfy-input',
             value: quietEnd,
             disabled: submitting,
-            onChange: (e: React.ChangeEvent<HTMLInputElement>) => setQuietEnd(e.target.value),
+            onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+              step2DirtyRef.current = true
+              setQuietEnd(e.target.value)
+            },
           }),
         ),
         h(
@@ -253,7 +267,10 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
             className: 'dfy-input',
             value: timezone,
             disabled: submitting,
-            onChange: (e: React.ChangeEvent<HTMLInputElement>) => setTimezone(e.target.value),
+            onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+              step2DirtyRef.current = true
+              setTimezone(e.target.value)
+            },
           }),
         ),
         h(
@@ -266,8 +283,10 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
               className: 'dfy-select',
               value: language,
               disabled: submitting,
-              onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
-                setLanguage(e.target.value === 'en' ? 'en' : 'zh'),
+              onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
+                step2DirtyRef.current = true
+                setLanguage(e.target.value === 'en' ? 'en' : 'zh')
+              },
             },
             h('option', { value: 'zh' }, '中文'),
             h('option', { value: 'en' }, 'English'),
@@ -358,7 +377,7 @@ export function createMainDafeiyuView(store: DafeiyuClientStore): React.FC {
             {
               type: 'button',
               className: 'dfy-btn dfy-btn-sm',
-              onClick: () => void store.refresh(),
+              onClick: () => void store.refresh({ force: true }),
             },
             t('onboarding.retryButton'),
           ),
@@ -378,7 +397,7 @@ export function createMainDafeiyuView(store: DafeiyuClientStore): React.FC {
       setActionError(null)
       try {
         await store.api.takeoverLease()
-        await store.refresh()
+        await store.refresh({ force: true })
       } catch (err) {
         setActionError(formatApiError(err))
       } finally {
@@ -456,7 +475,7 @@ export function createMainDafeiyuView(store: DafeiyuClientStore): React.FC {
               {
                 type: 'button',
                 className: 'dfy-btn',
-                onClick: () => void store.refresh(),
+                onClick: () => void store.refresh({ force: true }),
               },
               t('onboarding.retryButton'),
             ),

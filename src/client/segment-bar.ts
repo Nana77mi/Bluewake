@@ -31,6 +31,14 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
     const [rotating, setRotating] = React.useState(false)
     const [takingOver, setTakingOver] = React.useState(false)
     const [actionError, setActionError] = React.useState<string | null>(null)
+    const mountedRef = React.useRef(true)
+
+    React.useEffect(() => {
+      mountedRef.current = true
+      return () => {
+        mountedRef.current = false
+      }
+    }, [])
 
     React.useEffect(() => {
       if (props.sessionId && props.sessionId !== snap.activeSessionId) {
@@ -73,11 +81,12 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
       api
         .getSegmentHandoff(handoffTarget.id, ac.signal)
         .then((res) => {
+          if (ac.signal.aborted) return
           setHandoffText(res.markdown)
           setHandoffLoading(false)
         })
         .catch((err) => {
-          if ((err as Error)?.name === 'AbortError') return
+          if (ac.signal.aborted || (err as Error)?.name === 'AbortError') return
           if ((err as { status?: number })?.status === 404) {
             setHandoffText('')
           } else {
@@ -107,14 +116,42 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
       setActionError(null)
       try {
         const res = await api.rotateSegment('manual')
-        await store.refresh()
+        const latestSnap = store.getSnapshot()
+        if (res.segment && latestSnap.bootstrap) {
+          const prevSegments = latestSnap.bootstrap.segments ?? []
+          const hasSeg = prevSegments.some((s) => s.id === res.segment.id)
+          const nextSegments = hasSeg
+            ? prevSegments.map((s) =>
+                s.id === res.segment.id
+                  ? res.segment
+                  : s.status === 'active'
+                    ? { ...s, status: 'archived' as const }
+                    : s,
+              )
+            : [
+                ...prevSegments.map((s) =>
+                  s.status === 'active' ? { ...s, status: 'archived' as const } : s,
+                ),
+                res.segment,
+              ]
+          store.applyBootstrap({
+            ...latestSnap.bootstrap,
+            activeSegment: res.segment,
+            segments: nextSegments,
+          })
+        }
+        await store.refresh({ force: true })
         if (res.segment?.sessionId) {
           store.openStewardSession(res.segment.sessionId)
         }
       } catch (err) {
-        setActionError(formatApiError(err))
+        if (mountedRef.current) {
+          setActionError(formatApiError(err))
+        }
       } finally {
-        setRotating(false)
+        if (mountedRef.current) {
+          setRotating(false)
+        }
       }
     }
 
@@ -124,11 +161,15 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
       setActionError(null)
       try {
         await api.takeoverLease()
-        await store.refresh()
+        await store.refresh({ force: true })
       } catch (err) {
-        setActionError(formatApiError(err))
+        if (mountedRef.current) {
+          setActionError(formatApiError(err))
+        }
       } finally {
-        setTakingOver(false)
+        if (mountedRef.current) {
+          setTakingOver(false)
+        }
       }
     }
 

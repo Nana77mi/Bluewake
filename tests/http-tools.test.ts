@@ -45,6 +45,7 @@ function createMockWebServer() {
     headers?: Record<string, string | string[]>
     body?: string
     abortMidStream?: boolean
+    emitCloseOnDestroy?: boolean
   }): Promise<{
     status: number
     headers: Record<string, string>
@@ -69,6 +70,9 @@ function createMockWebServer() {
     ;(req as any).readableEnded = false
     ;(req as any).destroy = () => {
       destroyed = true
+      if (opts.emitCloseOnDestroy) {
+        req.emit('close')
+      }
     }
     ;(req as any).headers = Object.fromEntries(
       Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
@@ -2083,5 +2087,76 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     await workerFiber.dispose()
     await serviceFiber.dispose()
     expect((dafeiyu as any).domain).toBeNull()
+  })
+
+  it('returns 413 even when req.destroy() synchronously emits close, and stop() immediately aborts in-flight summarizeForHandoff', async () => {
+    let handoffStartedResolve!: () => void
+    const handoffStarted = new Promise<void>((r) => {
+      handoffStartedResolve = r
+    })
+    let handoffAborted = false
+    const llm = {
+      async prepareCall(cfg: any, signal?: AbortSignal) {
+        handoffStartedResolve()
+        return await new Promise((_resolve, reject) => {
+          if (signal?.aborted) {
+            handoffAborted = true
+            reject(new Error('Aborted immediately'))
+            return
+          }
+          signal?.addEventListener(
+            'abort',
+            () => {
+              handoffAborted = true
+              reject(new Error('Aborted by stop()'))
+            },
+            { once: true },
+          )
+        })
+      },
+    }
+
+    const { web, dafeiyu, serviceFiber } = await bootHarness({ llm })
+
+    // 1. Oversized body (> 1 MiB) with synchronous 'close' emission inside req.destroy() must still return 413
+    const oversized = JSON.stringify({ title: 'x'.repeat(1024 * 1024 + 64) })
+    const res413 = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+      },
+      body: oversized,
+      emitCloseOnDestroy: true,
+    })
+    expect(res413.status).toBe(413)
+    expect(res413.json?.error).toBe('payload_too_large')
+    expect(res413.destroyed).toBe(true)
+
+    // 2. stop() aborts in-flight summarizeForHandoff immediately instead of waiting 30s for timeout
+    await dafeiyu.store.updateSettings({
+      onboarded: true,
+      timezone: 'UTC',
+      minTurnsForDailyRotate: 1,
+      models: { primary: { provider: 'deepseek', model: 'deepseek-chat' }, fallbacks: [] },
+    })
+    const seg1 = await dafeiyu.segments.ensureActiveSegment()
+    await dafeiyu.store.table('segments').update(seg1.id, (cur) => ({
+      ...cur,
+      createdAt: '2020-01-01T00:00:00.000Z',
+      turnCount: 5,
+    }))
+
+    const tickPromise = (dafeiyu as any).runMaintenanceTick()
+    await handoffStarted
+
+    const startedStopMs = Date.now()
+    await serviceFiber.dispose()
+    const stopElapsedMs = Date.now() - startedStopMs
+    await tickPromise
+
+    expect(handoffAborted).toBe(true)
+    expect(stopElapsedMs).toBeLessThan(2000)
   })
 })
