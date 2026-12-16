@@ -1866,4 +1866,222 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     await serviceFiber.dispose()
     expect((dafeiyu as any).domain).toBeNull()
   })
+
+  it('[Fix Round 4 / Important #1] skips superseded R2 and re-suspends before D2 under 4-step oscillation, and aborts post-reconcile steps of superseded R1', async () => {
+    const { ctx, temp, agents, dafeiyu, emitDsh, serviceFiber } = await bootHarness()
+    const workerFiber = ctx.plugin(policyPlugin, { role: 'worker-readonly' })
+    await workerFiber
+    await dafeiyu.store.updateSettings({ allowlistRoots: [dafeiyu.store.paths.workspaceDir] })
+
+    const writeForeignLease = async (instanceId: string) => {
+      await fs.writeFile(
+        path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+        JSON.stringify({
+          instanceId,
+          pid: process.pid,
+          hostKind: 'dsh',
+          acquiredAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+        }),
+        'utf8',
+      )
+    }
+
+    const writeDeadLease = async (instanceId: string) => {
+      await fs.writeFile(
+        path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+        JSON.stringify({
+          instanceId,
+          pid: 999_999_999,
+          hostKind: 'dsh',
+          acquiredAt: Date.now() - 1000,
+          expiresAt: Date.now() + 60_000,
+        }),
+        'utf8',
+      )
+    }
+
+    // --- Part A: 4-step rapid oscillation (demote #1 -> acquire #2 -> demote #2 -> acquire #3) while demote #1's disposeAllWorkers() is paused ---
+    const cardA = (await dafeiyu.createTask({ title: 'Four-step osc A', origin: 'manual', isCandidate: false })).card!
+    const runA = await dafeiyu.dispatchTask({
+      taskCardId: cardA.id,
+      prompt: 'Run 4-step A',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(runA.status).toBe('running')
+    const oldSidA = runA.run!.externalRef!
+
+    const adapter = (dafeiyu as any).adapter
+    const origDisposeAllWorkers = adapter.disposeAllWorkers.bind(adapter)
+    let markDisposeStarted!: () => void
+    const disposeStarted = new Promise<void>((r) => {
+      markDisposeStarted = r
+    })
+    let releaseDispose!: () => void
+    const disposeGate = new Promise<void>((r) => {
+      releaseDispose = r
+    })
+    let pauseFirstDispose = true
+    adapter.disposeAllWorkers = async () => {
+      if (pauseFirstDispose) {
+        pauseFirstDispose = false
+        markDisposeStarted()
+        await disposeGate
+      }
+      return origDisposeAllWorkers()
+    }
+
+    const reconcileSpy = vi.spyOn(dafeiyu.tasks, 'reconcileOnOwnerStart')
+    const createdBeforeOsc = agents.createdCalls.length
+    const reconcileBeforeOsc = reconcileSpy.mock.calls.length
+
+    // Step 1: demote #1 -> blocks inside disposeAllWorkers()
+    await writeForeignLease('foreign_4step_1')
+    await dafeiyu.lease.tick()
+    expect(dafeiyu.lease.status().isOwner).toBe(false)
+    expect((dafeiyu as any).maintenanceTimer).toBeNull()
+    await disposeStarted
+
+    // Step 2: acquire #2 -> queues R2 behind D1
+    await writeDeadLease('dead_4step_2')
+    expect(await dafeiyu.lease.forceTakeoverIfDead()).toBe(true)
+
+    // Step 3: demote #2 -> tasks.suspended is already true at enqueue time, queues D2 behind R2
+    await writeForeignLease('foreign_4step_2')
+    await dafeiyu.lease.tick()
+    expect(dafeiyu.lease.status().isOwner).toBe(false)
+
+    // Step 4: acquire #3 -> flips isOwner back to true BEFORE D1 finishes, queues R3 behind D2
+    await writeDeadLease('dead_4step_3')
+    expect(await dafeiyu.lease.forceTakeoverIfDead()).toBe(true)
+    expect(dafeiyu.lease.status().isOwner).toBe(true)
+
+    // Unblock demote #1 -> R2 must be skipped, D2 must not destroy R3's newly recovered worker, and R3 must recover cleanly
+    releaseDispose()
+    await (dafeiyu as any).leaseTransitionChain
+    await new Promise((r) => setTimeout(r, 150))
+    adapter.disposeAllWorkers = origDisposeAllWorkers
+
+    expect(reconcileSpy.mock.calls.length - reconcileBeforeOsc).toBe(1)
+    expect(agents.disposedIds).toContain(oldSidA)
+    expect(agents.service.get(oldSidA)).toBeUndefined()
+
+    const newWorkersA = agents.createdCalls.slice(createdBeforeOsc)
+    expect(newWorkersA).toHaveLength(1)
+    const freshSidA = newWorkersA[0]!.sessionId
+    expect(freshSidA).not.toBe(oldSidA)
+    expect(agents.service.get(freshSidA)).toBeDefined()
+    expect(agents.disposedIds).not.toContain(freshSidA)
+
+    expect(dafeiyu.tasks.listAttention('open').filter((a) => a.kind === 'task_failed')).toHaveLength(0)
+    expect(dafeiyu.tasks.getCard(cardA.id)?.status).toBe('running')
+    expect(dafeiyu.lease.status().isOwner).toBe(true)
+    expect((dafeiyu as any).tasks.suspended).toBe(false)
+    expect((dafeiyu as any).maintenanceTimer).not.toBeNull()
+
+    emitDsh('session/event', { id: freshSidA }, { type: 'turn/end', reason: { kind: 'stop' }, text: 'Done 4-step A' })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(dafeiyu.tasks.getCard(cardA.id)?.status).toBe('done')
+
+    // --- Part B: acquire #1 paused inside reconcileOnOwnerStart -> demote #1 -> acquire #2 must NOT run post-reconcile steps of R1 ---
+    await dafeiyu.completeOnboarding({})
+    const cardB = (await dafeiyu.createTask({ title: 'Post-reconcile guard B', origin: 'manual', isCandidate: false })).card!
+    const runB = await dafeiyu.dispatchTask({
+      taskCardId: cardB.id,
+      prompt: 'Run B',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    expect(runB.status).toBe('running')
+
+    // Demote once cleanly so cardB/runB wait in 'running' state for owner reconciliation
+    await writeForeignLease('foreign_part_b_1')
+    await dafeiyu.lease.tick()
+    await (dafeiyu as any).leaseTransitionChain
+
+    const recoverSpy = vi.spyOn(dafeiyu.segments, 'recoverOnOwnerStart')
+    const ensureSegmentSpy = vi.spyOn(dafeiyu.segments, 'ensureActiveSegment')
+    const promptSpy = vi.spyOn(adapter, 'ensureStewardFrozenPrompt')
+
+    let markReconcilePaused!: () => void
+    const reconcilePaused = new Promise<void>((r) => {
+      markReconcilePaused = r
+    })
+    let releaseReconcileUpdate!: () => void
+    const reconcileUpdateGate = new Promise<void>((r) => {
+      releaseReconcileUpdate = r
+    })
+    let pauseNextUpdate = true
+    const origTable = dafeiyu.store.table.bind(dafeiyu.store)
+    const tableSpy = vi.spyOn(dafeiyu.store, 'table').mockImplementation(((name: any) => {
+      const handle = origTable(name)
+      if (name === 'task_runs' && pauseNextUpdate) {
+        const origUpdate = handle.update.bind(handle)
+        return {
+          ...handle,
+          update: async (key: string, updater: any) => {
+            if (pauseNextUpdate) {
+              pauseNextUpdate = false
+              markReconcilePaused()
+              await reconcileUpdateGate
+            }
+            return origUpdate(key, updater)
+          },
+        }
+      }
+      return handle
+    }) as any)
+
+    const createdBeforePartB = agents.createdCalls.length
+
+    // Trigger acquire #1 and wait until R1 pauses mid-reconcile
+    await writeDeadLease('dead_part_b_1')
+    expect(await dafeiyu.lease.forceTakeoverIfDead()).toBe(true)
+    await reconcilePaused
+
+    // While R1 is paused: demote #1 -> immediately acquire #2
+    await writeForeignLease('foreign_part_b_2')
+    await dafeiyu.lease.tick()
+    expect(dafeiyu.lease.status().isOwner).toBe(false)
+
+    await writeDeadLease('dead_part_b_2')
+    expect(await dafeiyu.lease.forceTakeoverIfDead()).toBe(true)
+    expect(dafeiyu.lease.status().isOwner).toBe(true)
+
+    // Unblock R1 -> R1 must exit before recoverOnOwnerStart / ensureActiveSegment / ensureStewardFrozenPrompt; only R2 runs them once
+    releaseReconcileUpdate()
+    await (dafeiyu as any).leaseTransitionChain
+    await new Promise((r) => setTimeout(r, 150))
+    tableSpy.mockRestore()
+
+    expect(recoverSpy).toHaveBeenCalledTimes(1)
+    expect(ensureSegmentSpy).toHaveBeenCalledTimes(1)
+    expect(promptSpy).toHaveBeenCalledTimes(1)
+
+    const newWorkersB = agents.createdCalls.slice(createdBeforePartB)
+    expect(newWorkersB).toHaveLength(1)
+    const freshSidB = newWorkersB[0]!.sessionId
+    expect(agents.service.get(freshSidB)).toBeDefined()
+    expect(agents.disposedIds).not.toContain(freshSidB)
+
+    emitDsh('session/event', { id: freshSidB }, { type: 'turn/end', reason: { kind: 'stop' }, text: 'Done B' })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(dafeiyu.tasks.getCard(cardB.id)?.status).toBe('done')
+    expect((dafeiyu as any).maintenanceTimer).not.toBeNull()
+
+    reconcileSpy.mockRestore()
+    recoverSpy.mockRestore()
+    ensureSegmentSpy.mockRestore()
+    promptSpy.mockRestore()
+    await workerFiber.dispose()
+    await serviceFiber.dispose()
+    expect((dafeiyu as any).domain).toBeNull()
+  })
 })

@@ -128,7 +128,9 @@ export default class DafeiyuService extends Service {
   private maintenanceTimer: ReturnType<typeof globalThis.setInterval> | null = null
   private maintenanceInFlight: Promise<void> | null = null
   private ownerReconcilePromise: Promise<void> | null = null
+  private ownerReconcileEpoch: number | null = null
   private leaseTransitionChain: Promise<void> = Promise.resolve()
+  private leaseTransitionEpoch = 0
   private stopped = false
 
   constructor(ctx: Context) {
@@ -333,16 +335,25 @@ export default class DafeiyuService extends Service {
     return next
   }
 
+  private isCurrentAcquireEpoch(epoch: number): boolean {
+    return !this.stopped && epoch === this.leaseTransitionEpoch && this.lease.status().isOwner
+  }
+
   private handleLeaseDemoted(): void {
+    this.leaseTransitionEpoch += 1
     this.stopMaintenanceTimer()
     this.sentinel.cancelAllPending()
     this.ownerReconcilePromise = null
+    this.ownerReconcileEpoch = null
     // Flip TaskManager into suspended state synchronously before any await so in-flight
     // reconciliation halts immediately, then serialize worker disposal on leaseTransitionChain
-    // so rapid re-acquisition never races against old-worker teardown.
+    // while re-asserting suspension inside the turn so stale demotes never destroy newer workers.
     const suspendPromise = this.tasks.suspendOnLeaseLoss()
     void this.enqueueLeaseTransition(async () => {
       await suspendPromise.catch(() => {})
+      this.stopMaintenanceTimer()
+      this.sentinel.cancelAllPending()
+      await this.tasks.suspendOnLeaseLoss().catch(() => {})
       await this.adapter.disposeAllWorkers().catch(() => {})
     }).catch(() => {})
   }
@@ -369,36 +380,38 @@ export default class DafeiyuService extends Service {
 
   async onLeaseAcquired(): Promise<void> {
     if (this.stopped || !this.lease.status().isOwner) return
-    if (this.ownerReconcilePromise) {
+    if (this.ownerReconcilePromise && this.ownerReconcileEpoch === this.leaseTransitionEpoch) {
       return this.ownerReconcilePromise
     }
+    const epoch = ++this.leaseTransitionEpoch
+    this.ownerReconcileEpoch = epoch
     const reconcile = this.enqueueLeaseTransition(async () => {
-      if (this.stopped || !this.lease.status().isOwner) return
+      if (!this.isCurrentAcquireEpoch(epoch)) return
       this.startMaintenanceTimer()
-      await this.runOwnerAcquire()
+      await this.runOwnerAcquire(epoch)
     }).finally(() => {
       if (this.ownerReconcilePromise === reconcile) {
         this.ownerReconcilePromise = null
+        this.ownerReconcileEpoch = null
       }
     })
     this.ownerReconcilePromise = reconcile
     return reconcile
   }
 
-  private async runOwnerAcquire(): Promise<void> {
-    if (this.stopped || !this.lease.status().isOwner) return
+  private async runOwnerAcquire(epoch: number): Promise<void> {
+    if (!this.isCurrentAcquireEpoch(epoch)) return
     await this.tasks.reconcileOnOwnerStart()
-    if (this.stopped || !this.lease.status().isOwner) return
+    if (!this.isCurrentAcquireEpoch(epoch)) return
     await this.segments.recoverOnOwnerStart()
-    if (this.stopped || !this.lease.status().isOwner) return
+    if (!this.isCurrentAcquireEpoch(epoch)) return
     if (this.store.getMeta().onboarded) {
       const seg = await this.segments.ensureActiveSegment()
-      if (!this.stopped && this.lease.status().isOwner) {
-        await this.adapter.ensureStewardFrozenPrompt(seg.sessionId)
-      }
+      if (!this.isCurrentAcquireEpoch(epoch)) return
+      await this.adapter.ensureStewardFrozenPrompt(seg.sessionId)
     } else {
       const active = this.segments.getActiveSegment()
-      if (active && !this.stopped && this.lease.status().isOwner) {
+      if (active && this.isCurrentAcquireEpoch(epoch)) {
         await this.adapter.ensureStewardFrozenPrompt(active.sessionId)
       }
     }
@@ -647,6 +660,7 @@ export default class DafeiyuService extends Service {
   async stop(): Promise<void> {
     if (this.stopped) return
     this.stopped = true
+    this.leaseTransitionEpoch += 1
 
     this.stopMaintenanceTimer()
     this.sentinel.cancelAllPending()
