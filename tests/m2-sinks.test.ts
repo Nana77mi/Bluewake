@@ -461,11 +461,68 @@ describe('markdown-export sink', () => {
 })
 
 describe('webhook sink', () => {
-  it('rejects non-http(s) URLs and unsafe headers', () => {
+  it('rejects non-http(s) URLs, URL userinfo, and unsafe headers/credentials without echoing secrets', async () => {
     expect(() => validateWebhookUrl('file:///etc/passwd')).toThrow()
     expect(() => validateWebhookUrl('javascript:alert(1)')).toThrow()
     expect(() => validateWebhookUrl('data:text/plain,hello')).toThrow()
     expect(validateWebhookUrl('https://example.com/hook').href).toBe('https://example.com/hook')
+
+    const urlPassword = 'top-secret-url-password-123'
+    try {
+      validateWebhookUrl(`https://alice:${urlPassword}@hooks.example.com/hook`)
+      expect.fail('Expected validateWebhookUrl to reject URL userinfo')
+    } catch (err) {
+      expect((err as Error).message).not.toContain(urlPassword)
+      expect((err as Error).message).not.toContain('alice')
+    }
+
+    try {
+      validateWebhookUrl(`https://alice:${urlPassword}@[invalid`)
+      expect.fail('Expected validateWebhookUrl to reject malformed URL with userinfo')
+    } catch (err) {
+      expect((err as Error).message).not.toContain(urlPassword)
+    }
+
+    const fetchSpy = vi.fn<typeof globalThis.fetch>(async () => new Response('OK', { status: 200 }))
+    const webhook = createWebhookSink({ fetchImpl: fetchSpy, retryDelaysMs: [1, 1] })
+    const event = makeEvent()
+
+    try {
+      await webhook.deliver(event, {
+        config: { url: `https://alice:${urlPassword}@hooks.example.com/hook` },
+      })
+      expect.fail('Expected webhook.deliver to reject URL userinfo')
+    } catch (err) {
+      expect((err as Error).message).not.toContain(urlPassword)
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(0)
+
+    await expect(
+      webhook.deliver(event, {
+        config: { url: 'https://hooks.example.test/ok', headerName: 'X-Bad\r\nHeader' },
+      }),
+    ).rejects.toThrow(/headerName/i)
+
+    await expect(
+      webhook.deliver(event, {
+        config: { url: 'https://hooks.example.test/ok', headerName: '' },
+      }),
+    ).rejects.toThrow(/headerName/i)
+
+    for (const badCred of ['tok-secret\r\nX-Injected: 1', 'tok-secret\0null']) {
+      try {
+        await webhook.deliver(event, {
+          config: { url: 'https://hooks.example.test/ok' },
+          credential: badCred,
+        })
+        expect.fail('Expected webhook.deliver to reject unsafe credential')
+      } catch (err) {
+        const msg = (err as Error).message
+        expect(msg).not.toContain('tok-secret')
+        expect(msg).not.toContain('X-Injected')
+      }
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(0)
   })
 
   it('injects credential into Authorization or custom headerName, retries on 503/network error, and scrubs secrets', async () => {
@@ -500,6 +557,19 @@ describe('webhook sink', () => {
     expect(requests[0]?.headers['X-Api-Key']).toBe(secret)
     expect(requests[0]?.headers['Content-Type']).toBe('application/json')
     expect(JSON.parse(requests[0]!.body)).toMatchObject({ id: event.id, kind: event.kind })
+
+    // Default Authorization header when headerName is omitted
+    const defaultRequests: Array<{ headers: Record<string, string> }> = []
+    const defaultFetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      defaultRequests.push({ headers: (init?.headers ?? {}) as Record<string, string> })
+      return new Response('OK', { status: 200 })
+    })
+    const defaultHeaderWebhook = createWebhookSink({ fetchImpl: defaultFetch, retryDelaysMs: [1, 1] })
+    await defaultHeaderWebhook.deliver(event, {
+      config: { url: 'https://hooks.example.test/default-auth' },
+      credential: secret,
+    })
+    expect(defaultRequests[0]?.headers.Authorization).toBe(secret)
 
     // 400 must NOT retry
     let badCalls = 0
@@ -695,5 +765,67 @@ describe('SinkDispatcher', () => {
         'utf8',
       ),
     ).toBe('# Quiet-hours alert\n\nUrgent PR\n')
+  })
+
+  it('isolates panel.deliver and credentials.resolve failures so sibling sinks still deliver', async () => {
+    const { store, dshHome, homeDir } = await createTestStore()
+    const exportDir = await makeTempDir('dafeiyu-disp-isolate-')
+
+    const badRefConn: SinkConnection = {
+      id: 'conn-bad-cred',
+      sinkId: 'markdown-export',
+      label: 'Bad Cred',
+      config: { targetDir: exportDir },
+      credentialRef: 'bad-invalid-ref',
+      enabled: true,
+    }
+    const goodConn: SinkConnection = {
+      id: 'conn-good',
+      sinkId: 'markdown-export',
+      label: 'Good Export',
+      config: { targetDir: exportDir },
+      enabled: true,
+    }
+    await store.table('sink_connections').put(badRefConn.id, badRefConn)
+    await store.table('sink_connections').put(goodConn.id, goodConn)
+
+    const registry = createExtensionRegistry<SinkAdapter>('sink')
+    registry.register({
+      id: 'panel',
+      label: 'Broken Panel',
+      async deliver() {
+        throw new Error('panel boom')
+      },
+    })
+    registry.register(createMarkdownExportSink({ dshHome, homeDir }))
+
+    const dispatcher = new SinkDispatcher({
+      store,
+      registry,
+      credentials: new CredentialHelper(() => undefined),
+    })
+
+    const recapEvent = makeEvent({
+      kind: 'recap.written',
+      recapDate: '2026-12-16',
+      title: 'Isolated Recap',
+      markdown: '# Isolated OK\n',
+      watcherId: undefined,
+      metadata: undefined,
+    })
+
+    const res = await dispatcher.dispatch(recapEvent, {
+      bindings: [
+        { connectionId: 'conn-bad-cred', events: ['recap.written'] },
+        { connectionId: 'conn-good', events: ['recap.written'] },
+      ],
+    })
+
+    expect(res.delivered).toEqual(['conn-good'])
+    expect(res.errors).toEqual([
+      { connectionId: 'panel', error: 'panel boom' },
+      { connectionId: 'conn-bad-cred', error: expect.stringMatching(/Invalid POSIX CredentialRef/i) },
+    ])
+    expect(await fs.readFile(path.join(exportDir, '2026-12-16.md'), 'utf8')).toBe('# Isolated OK\n')
   })
 })

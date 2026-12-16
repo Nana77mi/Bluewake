@@ -15,7 +15,7 @@ export function scrubSecret(text: string, secret?: string): string {
   return text.split(secret).join('[REDACTED]')
 }
 
-/** Validate a webhook URL, permitting only `http:` and `https:` schemes. */
+/** Validate a webhook URL, permitting only `http:` and `https:` schemes without embedded userinfo. */
 export function validateWebhookUrl(rawUrl: string): URL {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     throw new Error('Webhook URL must be a non-empty string')
@@ -23,11 +23,14 @@ export function validateWebhookUrl(rawUrl: string): URL {
   let parsed: URL
   try {
     parsed = new URL(rawUrl.trim())
-  } catch (err) {
-    throw new Error(`Invalid webhook URL: ${(err as Error).message}`)
+  } catch {
+    throw new Error('Invalid webhook URL')
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported webhook URL protocol "${parsed.protocol}"; only http and https are allowed`)
+    throw new Error('Unsupported webhook URL protocol; only http and https are allowed')
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Webhook URL must not contain embedded credentials')
   }
   return parsed
 }
