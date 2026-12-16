@@ -1,8 +1,28 @@
 import * as React from 'react'
 import type { StewardSegment } from '../shared/schemas.js'
 import { formatApiError, useDafeiyuStore, type DafeiyuClientStore } from './api.js'
+import { WhaleSidebarIcon, type WhaleIconProps } from './icons.js'
 
 const h = React.createElement
+const SidebarGlyph = WhaleSidebarIcon as React.FC<WhaleIconProps>
+
+function ChevronDownIcon(): React.ReactElement {
+  return h(
+    'svg',
+    {
+      width: 12,
+      height: 12,
+      viewBox: '0 0 12 12',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.5,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+    h('path', { d: 'M 3 4.5 L 6 7.5 L 9 4.5' }),
+  )
+}
 
 export interface SegmentSlotProps {
   sessionId?: string
@@ -175,7 +195,7 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
 
     return h(
       'div',
-      { className: 'dfy-segment-bar', 'data-segment-id': displayedSegment.id },
+      { className: 'dfy-segment-dock', 'data-segment-id': displayedSegment.id },
       !isOwner
         ? h(
             'div',
@@ -217,61 +237,111 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
           )
         : null,
 
+      actionError
+        ? h(
+            'div',
+            { className: 'dfy-banner dfy-banner-error', role: 'alert' },
+            `${t('common.errorPrefix')}${actionError}`,
+          )
+        : null,
+
+      handoffOpen
+        ? h(
+            'div',
+            { className: 'dfy-handoff-panel' },
+            handoffError
+              ? h(
+                  'div',
+                  { className: 'dfy-banner dfy-banner-error', role: 'alert' },
+                  `${t('common.errorPrefix')}${handoffError}`,
+                )
+              : h(
+                  'pre',
+                  { className: 'dfy-handoff-pre' },
+                  handoffText && handoffText.trim().length > 0
+                    ? handoffText
+                    : t('segmentBar.handoffEmpty'),
+                ),
+          )
+        : null,
+
       h(
         'div',
-        { className: 'dfy-row-between' },
+        { className: 'dfy-segment-bar' },
         h(
           'div',
-          { className: 'dfy-row' },
-          h(
-            'select',
-            {
-              className: 'dfy-select',
-              style: { width: 'auto', minWidth: '140px' },
-              'aria-label': t('segmentBar.segmentSelectLabel'),
-              value: displayedSegment.sessionId,
-              onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
-                const nextSessionId = e.target.value
-                if (nextSessionId) {
-                  store.openStewardSession(nextSessionId)
-                }
-              },
-            },
-            ...sortedSegments.map((seg) =>
-              h(
-                'option',
-                { key: seg.id, value: seg.sessionId },
-                `${t('segmentBar.segmentLabel', { seq: seg.seq })}${
-                  seg.status === 'archived' ? t('segmentBar.archivedOptionSuffix') : ''
-                }`,
-              ),
-            ),
-          ),
-          h('span', { className: 'dfy-pill' }, t('segmentBar.runningTasks', { count: runningTasks })),
+          { className: 'dfy-segment-left' },
           h(
             'span',
-            { className: openAttention > 0 ? 'dfy-pill dfy-pill-warning' : 'dfy-pill' },
-            t('segmentBar.openAttention', { count: openAttention }),
+            { className: 'dfy-segment-glyph' },
+            h(SidebarGlyph, { size: 15, 'aria-hidden': true }),
           ),
+          h(
+            'span',
+            { className: 'dfy-select-inline-wrap' },
+            h(
+              'select',
+              {
+                className: 'dfy-select-inline',
+                'aria-label': t('segmentBar.segmentSelectLabel'),
+                value: displayedSegment.sessionId,
+                onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
+                  const nextSessionId = e.target.value
+                  if (nextSessionId) {
+                    store.openStewardSession(nextSessionId)
+                  }
+                },
+              },
+              ...sortedSegments.map((seg) =>
+                h(
+                  'option',
+                  { key: seg.id, value: seg.sessionId },
+                  `${t('segmentBar.segmentLabel', { seq: seg.seq })}${
+                    seg.status === 'archived' ? t('segmentBar.archivedOptionSuffix') : ''
+                  }`,
+                ),
+              ),
+            ),
+            h('span', { className: 'dfy-select-inline-chevron' }, h(ChevronDownIcon)),
+          ),
+          runningTasks > 0
+            ? h(
+                'span',
+                { className: 'dfy-pill dfy-pill-accent' },
+                h('span', { className: 'dfy-dot dfy-dot-running', 'aria-hidden': true }),
+                t('segmentBar.runningTasks', { count: runningTasks }),
+              )
+            : null,
+          openAttention > 0
+            ? h(
+                'span',
+                { className: 'dfy-pill dfy-pill-warning' },
+                h('span', { className: 'dfy-dot', 'aria-hidden': true }),
+                t('segmentBar.openAttention', { count: openAttention }),
+              )
+            : null,
         ),
         h(
           'div',
-          { className: 'dfy-row' },
+          { className: 'dfy-segment-right' },
           h(
             'button',
             {
               type: 'button',
-              className: 'dfy-btn dfy-btn-sm',
+              className: handoffTarget
+                ? 'dfy-btn dfy-btn-ghost dfy-btn-sm'
+                : 'dfy-btn dfy-btn-ghost dfy-btn-quiet dfy-btn-sm',
               'aria-expanded': handoffOpen,
               onClick: () => setHandoffOpen((prev) => !prev),
             },
             t('segmentBar.handoffToggle'),
           ),
+          h('span', { className: 'dfy-divider-v', 'aria-hidden': true }),
           h(
             'button',
             {
               type: 'button',
-              className: 'dfy-btn dfy-btn-sm',
+              className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
               disabled: !isOwner || isRotatingState,
               onClick: () => void handleRotateSegment(),
             },
@@ -289,34 +359,6 @@ export function createSegmentBar(store: DafeiyuClientStore): React.FC<SegmentSlo
               'aria-label': isRotatingState ? t('segmentBar.rotating') : t('common.loading'),
             },
             h('div', { className: 'dfy-progress-bar' }),
-          )
-        : null,
-
-      actionError
-        ? h(
-            'div',
-            { className: 'dfy-banner dfy-banner-error', role: 'alert' },
-            `${t('common.errorPrefix')}${actionError}`,
-          )
-        : null,
-
-      handoffOpen
-        ? h(
-            'div',
-            null,
-            handoffError
-              ? h(
-                  'div',
-                  { className: 'dfy-banner dfy-banner-error', role: 'alert' },
-                  `${t('common.errorPrefix')}${handoffError}`,
-                )
-              : h(
-                  'pre',
-                  { className: 'dfy-handoff-pre' },
-                  handoffText && handoffText.trim().length > 0
-                    ? handoffText
-                    : t('segmentBar.handoffEmpty'),
-                ),
           )
         : null,
     )

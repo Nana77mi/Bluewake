@@ -119,7 +119,7 @@ export function OnboardingView({ store, bootstrap }: OnboardingViewProps): React
     h(
       'div',
       { className: 'dfy-brand-header' },
-      h(BrandIcon, { size: 36 }),
+      h('div', { className: 'dfy-brand-mark' }, h(BrandIcon, { size: 36 })),
       h(
         'div',
         null,

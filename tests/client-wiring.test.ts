@@ -875,6 +875,9 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(stylesSource).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
     expect(stylesSource).not.toMatch(/\brgba?\s*\(/i)
     expect(stylesSource).not.toMatch(/\bhsla?\s*\(/i)
+    expect(stylesSource).not.toMatch(
+      /\b(ButtonFace|ButtonText|CanvasText|Canvas|Highlight|HighlightText|GrayText|Field|FieldText)\b/,
+    )
 
     const { mountDafeiyuStyles } = await import('../src/client/styles.js')
     const noopDispose = mountDafeiyuStyles()
@@ -917,9 +920,17 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(appended[0].id).toBe('dafeiyu-styles')
     expect(appended[0].textContent).toContain('.dfy-')
 
-    d1()
+    // Hot-sync: stale existing <style id="dafeiyu-styles"> is refreshed in place
+    appended[0].textContent = '/* stale css */'
+    const d3 = mountDafeiyuStyles()
     expect(appended).toHaveLength(1)
+    expect(appended[0].textContent).toContain('.dfy-')
+    expect(appended[0].textContent).not.toBe('/* stale css */')
+
+    d1()
     d2()
+    expect(appended).toHaveLength(1)
+    d3()
     expect(appended).toHaveLength(0)
     expect(removed).toHaveLength(1)
   })
@@ -1714,5 +1725,60 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
 
     fake.disposeAll()
     expect(registrations.filter((r) => !r.disposed)).toHaveLength(0)
+  })
+
+  it('hides zero-count SegmentBar status pills and shows them when counts are positive', async () => {
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    const miniHost = createMiniReactHost()
+
+    const renderWithCounts = async (runningTasks: number, openAttention: number) => {
+      const base = createBootstrapResponse()
+      const mockFetch = vi.fn(async (input: string | URL) => {
+        if (String(input).endsWith('/__dafeiyu/state')) {
+          return new Response(
+            JSON.stringify({
+              ...base,
+              counts: { ...base.counts, runningTasks, openAttention },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({ tasks: [], items: [] }), { status: 200 })
+      })
+      const { loadedModule } = loadBuiltClientInSandbox({
+        bundleCode,
+        reactImpl: miniHost.react,
+        fetchImpl: mockFetch,
+      })
+      const plugin = loadedModule!.factory((id: string) => {
+        if (id === 'react') return miniHost.react
+        throw new Error(`Unexpected require: ${id}`)
+      })
+      const fake = createFakeClientContext({
+        initialSessionId: 'sess_dfy_1',
+        declaredInject: plugin.inject,
+      })
+      plugin.apply(fake.ctx)
+      await flushMicrotasks()
+      const segBarEntry = fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')[0]!
+      miniHost.mount(segBarEntry.component as any, { sessionId: 'sess_dfy_1' })
+      await flushMicrotasks()
+      const pills = miniHost.findAll(
+        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-pill'),
+      )
+      miniHost.unmount()
+      fake.disposeAll()
+      return pills
+    }
+
+    const emptyPills = await renderWithCounts(0, 0)
+    expect(emptyPills).toHaveLength(0)
+
+    const activePills = await renderWithCounts(2, 1)
+    expect(activePills).toHaveLength(2)
+    expect(activePills[0].props.className).toContain('dfy-pill-accent')
+    expect(activePills[0].props.children).toContain('2 running')
+    expect(activePills[1].props.className).toContain('dfy-pill-warning')
+    expect(activePills[1].props.children).toContain('1 need attention')
   })
 })

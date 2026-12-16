@@ -115,7 +115,6 @@ export function createPanelSection(store: DafeiyuClientStore): React.FC<SegmentS
     return h(
       'section',
       { className: 'dfy-panel-section', 'aria-label': t('panelSection.title') },
-      h('h3', { className: 'dfy-section-title' }, t('panelSection.title')),
 
       hasRunning || busyId !== null
         ? h(
