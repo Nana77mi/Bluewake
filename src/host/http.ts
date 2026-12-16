@@ -522,6 +522,17 @@ function handleCaughtError(res: ServerResponse, err: unknown): void {
     return
   }
 
+  if (err instanceof Error && (err as { code?: unknown }).code === 'passive_mode') {
+    const ownerPid = (err as { ownerPid?: unknown }).ownerPid
+    sendJson(res, 409, {
+      error: 'passive_mode',
+      code: 'passive_mode',
+      message: err.message,
+      ...(typeof ownerPid === 'number' ? { ownerPid } : {}),
+    })
+    return
+  }
+
   if (err instanceof WatcherAlreadyRunningError) {
     sendJson(res, 409, {
       error: err.code,

@@ -54,6 +54,7 @@ import { Sentinel, type SentinelEnv, type SessionOwnership } from './sentinel.js
 import {
   SinkDispatcher,
   createBuiltinSinks,
+  scrubSecret,
   validateExportTargetDir,
   validateWebhookUrl,
   type CreateAttentionInput,
@@ -283,6 +284,17 @@ function buildPostRotationBridgePrompt(oneLine: string, language: 'zh' | 'en'): 
     '[Segment Handoff Bridge] A fresh Steward segment is now active. Write 1-2 brief, natural sentences bridging from the previous segment summary and ask how to proceed:',
     `Previous segment summary: ${oneLine}`,
   ].join('\n')
+}
+
+export class PassiveModeError extends Error {
+  readonly code = 'passive_mode'
+  readonly ownerPid?: number
+
+  constructor(ownerPid?: number, message = 'Host is in passive mode') {
+    super(message)
+    this.name = 'PassiveModeError'
+    this.ownerPid = ownerPid
+  }
 }
 
 export default class DafeiyuService extends Service {
@@ -895,6 +907,12 @@ export default class DafeiyuService extends Service {
     return !this.stopped && epoch === this.leaseTransitionEpoch && this.lease.status().isOwner
   }
 
+  private assertCurrentAcquireEpoch(epoch: number): void {
+    if (!this.isCurrentAcquireEpoch(epoch)) {
+      throw new PassiveModeError(this.lease?.status().current?.pid)
+    }
+  }
+
   private handleLeaseDemoted(): void {
     this.leaseTransitionEpoch += 1
     this.stopMaintenanceTimer()
@@ -971,11 +989,13 @@ export default class DafeiyuService extends Service {
       const seg = await this.segments.ensureActiveSegment()
       if (!this.isCurrentAcquireEpoch(epoch)) return
       await this.adapter.ensureStewardFrozenPrompt(seg.sessionId)
+      if (!this.isCurrentAcquireEpoch(epoch)) return
       await this.adapter.syncStewardWorkspace().catch(() => {})
     } else {
       const active = this.segments.getActiveSegment()
       if (active && this.isCurrentAcquireEpoch(epoch)) {
         await this.adapter.ensureStewardFrozenPrompt(active.sessionId)
+        if (!this.isCurrentAcquireEpoch(epoch)) return
         await this.adapter.syncStewardWorkspace().catch(() => {})
       }
     }
@@ -997,7 +1017,8 @@ export default class DafeiyuService extends Service {
   }
 
   private async handleTaskManagerEvent(evt: TaskManagerEvent): Promise<void> {
-    if (this.stopped) return
+    if (this.stopped || !this.lease?.status().isOwner) return
+    const epoch = this.leaseTransitionEpoch
     if (
       evt.kind !== 'task.completed' &&
       evt.kind !== 'task.failed' &&
@@ -1012,6 +1033,7 @@ export default class DafeiyuService extends Service {
 
     if (evt.kind === 'followup.due') {
       if (this.segments.isQuietHours()) {
+        if (!this.isCurrentAcquireEpoch(epoch)) return
         const notice: DeferredNotification = {
           id: createId('dfn'),
           kind: evt.kind,
@@ -1024,11 +1046,13 @@ export default class DafeiyuService extends Service {
         await this.store.table('deferred_notifications').put(notice.id, notice).catch(() => {})
         return
       }
+      if (!this.isCurrentAcquireEpoch(epoch)) return
       await this.wakeStewardIfMounted(text, { wake: true })
       return
     }
 
     if (evt.kind === 'task.completed') {
+      if (!this.isCurrentAcquireEpoch(epoch)) return
       await this.sinkDispatcher
         .dispatch(
           {
@@ -1046,6 +1070,7 @@ export default class DafeiyuService extends Service {
     }
 
     if (evt.kind === 'task.failed') {
+      if (!this.isCurrentAcquireEpoch(epoch)) return
       await this.sinkDispatcher
         .dispatch({
           id: createId('evt'),
@@ -1060,6 +1085,7 @@ export default class DafeiyuService extends Service {
     }
 
     if (evt.kind === 'attention.opened') {
+      if (!this.isCurrentAcquireEpoch(epoch)) return
       await this.sinkDispatcher
         .dispatch(
           {
@@ -1241,6 +1267,9 @@ export default class DafeiyuService extends Service {
     watcher: WatcherInstance | null
     greeting?: GreetStewardResult
   }> {
+    const epoch = this.leaseTransitionEpoch
+    this.assertCurrentAcquireEpoch(epoch)
+
     const targetSources =
       opts?.sources !== undefined
         ? Array.from(new Set(opts.sources))
@@ -1263,6 +1292,7 @@ export default class DafeiyuService extends Service {
     }
 
     await this.watcherStore.seedDefaults(currentSettings.timezone)
+    this.assertCurrentAcquireEpoch(epoch)
 
     const nextSettings = await this.store.updateSettings({
       enabledSources: nextEnabledSources,
@@ -1271,14 +1301,21 @@ export default class DafeiyuService extends Service {
         enabled: true,
       },
     })
+    this.assertCurrentAcquireEpoch(epoch)
 
     let dotWatcher = this.watcherStore.get(SEEDED_WATCHER_IDS.dotCompanion)
     if (dotWatcher) {
       dotWatcher = await this.watcherStore.update(dotWatcher.id, { mode: 'auto' })
+      this.assertCurrentAcquireEpoch(epoch)
     }
     await this.watcherStore.syncFromSettings(nextSettings)
+    this.assertCurrentAcquireEpoch(epoch)
     dotWatcher = this.watcherStore.get(SEEDED_WATCHER_IDS.dotCompanion)
     await this.triggers.reconfigure()
+    if (!this.isCurrentAcquireEpoch(epoch)) {
+      this.triggers.stop()
+      throw new PassiveModeError(this.lease?.status().current?.pid)
+    }
 
     const m2 = resolveM2Settings(nextSettings)
     const activeSeg = this.segments.getActiveSegment()
@@ -1302,8 +1339,9 @@ export default class DafeiyuService extends Service {
   }
 
   async greetSteward(opts?: { scan?: boolean; force?: boolean }): Promise<GreetStewardResult> {
-    if (this.stopped || !this.lease?.status().isOwner) {
-      return { status: 'skipped_busy' }
+    const epoch = this.leaseTransitionEpoch
+    if (!this.isCurrentAcquireEpoch(epoch)) {
+      return { status: 'no_active_segment' }
     }
     if (this.segments.isBusy()) {
       return { status: 'skipped_busy' }
@@ -1351,14 +1389,38 @@ export default class DafeiyuService extends Service {
         scopeKey: 'global',
         writeToPool: true,
       }).catch(() => {})
+      if (!this.isCurrentAcquireEpoch(epoch)) {
+        return { status: 'no_active_segment' }
+      }
+      if (this.segments.isBusy()) {
+        return { status: 'skipped_busy' }
+      }
+      if (this.segments.getActiveSegment()?.id !== activeSegment.id) {
+        return { status: 'no_active_segment' }
+      }
     }
 
     const today = formatDateInTimezone(nowMs, settings.timezone)
     const yesterday = subtractCalendarDays(today, 1)
-    const recentItems = [
-      ...(await this.pool.readDate(yesterday)),
-      ...(await this.pool.readDate(today)),
-    ]
+    const [yesterdayItems, todayItems] = await Promise.all([
+      this.pool.readDate(yesterday),
+      this.pool.readDate(today),
+    ])
+    if (!this.isCurrentAcquireEpoch(epoch)) {
+      return { status: 'no_active_segment' }
+    }
+    if (this.segments.isBusy()) {
+      return { status: 'skipped_busy' }
+    }
+    if (this.segments.getActiveSegment()?.id !== activeSegment.id) {
+      return { status: 'no_active_segment' }
+    }
+    const latestAgent = this.adapter.getAgent(activeSegment.sessionId)
+    if (latestAgent?.status && latestAgent.status !== 'idle' && latestAgent.status !== 'ready') {
+      return { status: 'skipped_busy' }
+    }
+
+    const recentItems = [...yesterdayItems, ...todayItems]
       .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
       .slice(0, 10)
 
@@ -1376,6 +1438,10 @@ export default class DafeiyuService extends Service {
         return { status: 'skipped_busy' }
       }
       throw err
+    }
+
+    if (!this.isCurrentAcquireEpoch(epoch) || this.segments.getActiveSegment()?.id !== activeSegment.id) {
+      return { status: 'no_active_segment' }
     }
 
     this.lastGreetAt = Date.now()
@@ -1589,7 +1655,7 @@ export default class DafeiyuService extends Service {
       throw new Error(
         connectionId
           ? `SinkConnection "${connectionId}" not found`
-          : 'No enabled markdown-export sink connection found',
+          : 'Enabled markdown-export sink connection not found',
       )
     }
     if (conn.sinkId !== 'markdown-export') {
@@ -1600,7 +1666,7 @@ export default class DafeiyuService extends Service {
 
     const adapter = this.sinks.get('markdown-export')
     if (!adapter) {
-      throw new Error('markdown-export sink adapter is not registered')
+      throw new Error('markdown-export sink adapter not found')
     }
 
     await adapter.deliver(
@@ -1637,6 +1703,25 @@ export default class DafeiyuService extends Service {
         return { ...conn, credentialConfigured }
       }),
     )
+  }
+
+  private async setCredentialSafely(ref: string, secret: string): Promise<void> {
+    try {
+      await this.credentials.set(ref, secret)
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err)
+      const scrubbedMsg = scrubSecret(rawMsg, secret)
+      if (err instanceof Error) {
+        const scrubbedErr = new Error(scrubbedMsg)
+        scrubbedErr.name = err.name
+        const rec = err as unknown as Record<string, unknown>
+        const outRec = scrubbedErr as unknown as Record<string, unknown>
+        if (rec.code !== undefined) outRec.code = rec.code
+        if (rec.status !== undefined) outRec.status = rec.status
+        throw scrubbedErr
+      }
+      throw new Error(scrubbedMsg)
+    }
   }
 
   async createSinkConnection(input: {
@@ -1679,7 +1764,7 @@ export default class DafeiyuService extends Service {
         throw new Error('Webhook credential contains invalid header characters')
       }
       const ref = toSinkCredentialRef(id)
-      await this.credentials.set(ref, input.secret)
+      await this.setCredentialSafely(ref, input.secret)
       credentialRef = ref
     }
 
@@ -1731,15 +1816,26 @@ export default class DafeiyuService extends Service {
           )
         : existing.config
 
+    const isUpdatingSecret = typeof patch.secret === 'string' && patch.secret.length > 0
+    const isClearingSecret = patch.secret === null || patch.secret === ''
+
+    if (isUpdatingSecret && existing.sinkId === 'webhook' && /[\r\n\0]/.test(patch.secret!)) {
+      throw new Error('Webhook credential contains invalid header characters')
+    }
+
+    const prevSecret =
+      (isUpdatingSecret || isClearingSecret) && existing.credentialRef
+        ? await this.credentials.resolve(existing.credentialRef).catch(() => undefined)
+        : undefined
+
     let nextCredentialRef = existing.credentialRef
-    if (typeof patch.secret === 'string' && patch.secret.length > 0) {
-      if (existing.sinkId === 'webhook' && /[\r\n\0]/.test(patch.secret)) {
-        throw new Error('Webhook credential contains invalid header characters')
-      }
+    let wroteNewSecretRef: string | undefined
+    if (isUpdatingSecret) {
       const ref = existing.credentialRef ?? toSinkCredentialRef(id)
-      await this.credentials.set(ref, patch.secret)
+      await this.setCredentialSafely(ref, patch.secret!)
       nextCredentialRef = ref
-    } else if (patch.secret === null || patch.secret === '') {
+      wroteNewSecretRef = ref
+    } else if (isClearingSecret) {
       if (existing.credentialRef) {
         await this.credentials.unset(existing.credentialRef).catch(() => {})
       }
@@ -1755,7 +1851,19 @@ export default class DafeiyuService extends Service {
       ...(nextCredentialRef ? { credentialRef: nextCredentialRef } : {}),
     }
 
-    await this.store.table('sink_connections').put(id, updated)
+    try {
+      await this.store.table('sink_connections').put(id, updated)
+    } catch (err) {
+      if (isUpdatingSecret || isClearingSecret) {
+        if (prevSecret !== undefined && existing.credentialRef) {
+          await this.credentials.set(existing.credentialRef, prevSecret).catch(() => {})
+        } else if (wroteNewSecretRef) {
+          await this.credentials.unset(wroteNewSecretRef).catch(() => {})
+        }
+      }
+      throw err
+    }
+
     const credentialConfigured = nextCredentialRef
       ? await this.credentials.isConfigured(nextCredentialRef).catch(() => false)
       : false

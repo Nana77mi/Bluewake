@@ -1445,4 +1445,236 @@ describe('Task 8: M2 Host Wiring, Dot Greeting, 5 Steward Tools & HTTP API', () 
       globalThis.fetch = origFetch
     }
   })
+
+  it('[Fix Round 1] enforces lease/epoch guards in greetSteward, enableProactive, and handleTaskManagerEvent, maps exportRecap missing connection to 404, and rolls back + scrubs secrets on sink connection failures', async () => {
+    // 1. Mid-greetSteward demotion skips enqueueInput and leaves lastGreetAt untouched;
+    //    handleTaskManagerEvent while passive skips deferred_notifications and sinkDispatcher.dispatch;
+    //    mid-enableProactive demotion stops before triggers.reconfigure & greetSteward and returns 409 passive_mode.
+    const h1 = await bootHarness()
+    await h1.dafeiyu.completeOnboarding({
+      quietHours: { start: '00:00', end: '00:00' },
+    })
+    await h1.dafeiyu.updateSettings({ enabledSources: { dsh: true } })
+
+    const followupsBefore = h1.agents.followups.length
+    let markGreetScanStarted!: () => void
+    const greetScanStarted = new Promise<void>((r) => {
+      markGreetScanStarted = r
+    })
+    let releaseGreetScan!: () => void
+    const greetScanGate = new Promise<void>((r) => {
+      releaseGreetScan = r
+    })
+    h1.ctx.provide('sessionQuery', {
+      async filterSessions() {
+        markGreetScanStarted()
+        await greetScanGate
+        return []
+      },
+      async readSession() {
+        return { session: { id: 's' }, events: [] }
+      },
+    })
+
+    const greetPromise = h1.dafeiyu.greetSteward({ scan: true, force: true })
+    await greetScanStarted
+
+    // Demote while greetSteward is awaiting collectSources
+    await fs.writeFile(
+      path.join(h1.temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'foreign_greet_demote',
+        pid: process.pid,
+        hostKind: 'dsh',
+        acquiredAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    await h1.dafeiyu.lease.tick()
+    expect(h1.dafeiyu.lease.status().isOwner).toBe(false)
+
+    releaseGreetScan()
+    const greetRes = await greetPromise
+    expect(greetRes.status).toBe('no_active_segment')
+    expect(h1.agents.followups).toHaveLength(followupsBefore)
+    expect((h1.dafeiyu as any).lastGreetAt).toBeUndefined()
+
+    // handleTaskManagerEvent while passive writes ZERO deferred_notifications and skips sinkDispatcher.dispatch
+    const dispatchSpy = vi.spyOn(h1.dafeiyu.sinkDispatcher, 'dispatch')
+    const deferredBefore = h1.dafeiyu.store.table('deferred_notifications').list().length
+    await (h1.dafeiyu as any).handleTaskManagerEvent({
+      kind: 'followup.due',
+      card: {
+        id: 'tc_passive_evt',
+        title: 'Passive follow-up',
+        description: '',
+        status: 'waiting_watch',
+        priority: 'normal',
+        engine: 'dsh',
+        origin: 'manual',
+        isCandidate: false,
+        followUpCount: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        tags: [],
+      },
+    })
+    expect(h1.dafeiyu.store.table('deferred_notifications').list()).toHaveLength(deferredBefore)
+    expect(dispatchSpy).not.toHaveBeenCalled()
+    dispatchSpy.mockRestore()
+
+    // Re-acquire lease and test mid-enableProactive demotion during store.updateSettings
+    await fs.writeFile(
+      path.join(h1.temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'dead_reclaim_enable',
+        pid: 999_999_999,
+        hostKind: 'dsh',
+        acquiredAt: Date.now() - 1000,
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    await h1.dafeiyu.lease.forceTakeoverIfDead()
+    await (h1.dafeiyu as any).leaseTransitionChain
+    expect(h1.dafeiyu.lease.status().isOwner).toBe(true)
+
+    const reconfigureSpy = vi.spyOn(h1.dafeiyu.triggers, 'reconfigure')
+    const greetSpy = vi.spyOn(h1.dafeiyu, 'greetSteward')
+    const origUpdateSettings = h1.dafeiyu.store.updateSettings.bind(h1.dafeiyu.store)
+    vi.spyOn(h1.dafeiyu.store, 'updateSettings').mockImplementationOnce(async (patch) => {
+      const updated = await origUpdateSettings(patch)
+      await fs.writeFile(
+        path.join(h1.temp.dshHome, 'dafeiyu', 'owner.lease'),
+        JSON.stringify({
+          instanceId: 'foreign_enable_demote',
+          pid: process.pid,
+          hostKind: 'dsh',
+          acquiredAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+        }),
+        'utf8',
+      )
+      await h1.dafeiyu.lease.tick()
+      return updated
+    })
+
+    const enableDemoteRes = await h1.web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/sources/enable-proactive',
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({ sources: ['dsh'] }),
+    })
+    expect(enableDemoteRes.status).toBe(409)
+    expect(enableDemoteRes.json.error).toBe('passive_mode')
+    expect(reconfigureSpy).not.toHaveBeenCalled()
+    expect(greetSpy).not.toHaveBeenCalled()
+
+    // 2. POST /__dafeiyu/recaps/:date/export with no enabled markdown-export connection -> 404 (not 500)
+    const h2 = await bootHarness()
+    const today = new Date().toISOString().slice(0, 10)
+    await h2.dafeiyu.saveRecapEdit(today, '# Recap\n\n- Something.\n')
+    const missingExportConnRes = await h2.web.dispatch({
+      method: 'POST',
+      url: `/__dafeiyu/recaps/${today}/export`,
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({}),
+    })
+    expect(missingExportConnRes.status).toBe(404)
+    expect(missingExportConnRes.json.error).toBe('not_found')
+
+    // 3a. PATCH /__dafeiyu/sinks/connections/:id rolls back credential when store.put throws
+    const connWithSecret = await h2.dafeiyu.createSinkConnection({
+      id: 'rb_hook_existing',
+      sinkId: 'webhook',
+      label: 'Existing Secret Hook',
+      config: { url: 'https://example.com/rb1' },
+      secret: 'old-secret-123',
+    })
+    const connNoSecret = await h2.dafeiyu.createSinkConnection({
+      id: 'rb_hook_new',
+      sinkId: 'webhook',
+      label: 'No Secret Hook',
+      config: { url: 'https://example.com/rb2' },
+    })
+
+    const origTable = h2.dafeiyu.store.table.bind(h2.dafeiyu.store)
+    const putFailureSpy = vi.spyOn(h2.dafeiyu.store, 'table').mockImplementation(((name: any) => {
+      const tbl = origTable(name)
+      if (name === 'sink_connections') {
+        return {
+          ...tbl,
+          put: async () => {
+            throw new Error('storage write failed')
+          },
+        }
+      }
+      return tbl
+    }) as any)
+
+    // Rollback updated secret to previous value
+    const patchFailUpdateRes = await h2.web.dispatch({
+      method: 'PATCH',
+      url: `/__dafeiyu/sinks/connections/${connWithSecret.id}`,
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({ secret: 'new-secret-999' }),
+    })
+    expect(patchFailUpdateRes.status).toBe(500)
+    expect(h2.creds.store.get(toSinkCredentialRef(connWithSecret.id))).toBe('old-secret-123')
+
+    // Rollback cleared secret back to previous value
+    const patchFailClearRes = await h2.web.dispatch({
+      method: 'PATCH',
+      url: `/__dafeiyu/sinks/connections/${connWithSecret.id}`,
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({ secret: null }),
+    })
+    expect(patchFailClearRes.status).toBe(500)
+    expect(h2.creds.store.get(toSinkCredentialRef(connWithSecret.id))).toBe('old-secret-123')
+
+    // Rollback newly added secret by unsetting it
+    const patchFailNewRes = await h2.web.dispatch({
+      method: 'PATCH',
+      url: `/__dafeiyu/sinks/connections/${connNoSecret.id}`,
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({ secret: 'fresh-secret-777' }),
+    })
+    expect(patchFailNewRes.status).toBe(500)
+    expect(h2.creds.store.has(toSinkCredentialRef(connNoSecret.id))).toBe(false)
+
+    putFailureSpy.mockRestore()
+
+    // 3b. POST and PATCH scrub secret from credentials.set error messages (returning 400 without echoing secret)
+    const leakSecretA = 'secret-leak-alpha-123'
+    const leakSecretB = 'secret-leak-beta-456'
+    vi.spyOn(h2.creds.service, 'set').mockImplementation(async (_ref, value) => {
+      throw new Error(`invalid token: ${value}`)
+    })
+
+    const postScrubRes = await h2.web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/sinks/connections',
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({
+        sinkId: 'webhook',
+        label: 'Scrub POST',
+        config: { url: 'https://example.com/scrub1' },
+        secret: leakSecretA,
+      }),
+    })
+    expect(postScrubRes.status).toBe(400)
+    expect(postScrubRes.text).toContain('[REDACTED]')
+    expect(postScrubRes.text).not.toContain(leakSecretA)
+
+    const patchScrubRes = await h2.web.dispatch({
+      method: 'PATCH',
+      url: `/__dafeiyu/sinks/connections/${connWithSecret.id}`,
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({ secret: leakSecretB }),
+    })
+    expect(patchScrubRes.status).toBe(400)
+    expect(patchScrubRes.text).toContain('[REDACTED]')
+    expect(patchScrubRes.text).not.toContain(leakSecretB)
+  })
 })
