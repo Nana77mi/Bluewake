@@ -57,6 +57,7 @@ export interface SegmentManagerOptions {
   ownershipRegistry?: SegmentOwnershipRegistry
   now?: () => number
   defaultAccessMode?: SessionAccessMode
+  onPostRotationBridge?: (seg: StewardSegment, oneLine: string) => void | Promise<void>
 }
 
 interface BufferedInput {
@@ -175,9 +176,11 @@ export class SegmentManager {
   private readonly ownershipRegistry?: SegmentOwnershipRegistry
   private readonly now: () => number
   private readonly defaultAccessMode: SessionAccessMode
+  private readonly onPostRotationBridge?: SegmentManagerOptions['onPostRotationBridge']
 
   private readonly turnOrigins = new Map<string, TurnOrigin>()
   private readonly turnEpochs = new Map<string, number>()
+  private readonly lastClosedTurnOrigins = new Map<string, { origin: TurnOrigin; epoch: number }>()
   private readonly sessionAccessModes = new Map<string, SessionAccessMode>()
   private readonly openTurns = new Set<string>()
   private readonly inputBuffer: BufferedInput[] = []
@@ -199,6 +202,7 @@ export class SegmentManager {
     this.ownershipRegistry = options.ownershipRegistry
     this.now = options.now ?? (() => Date.now())
     this.defaultAccessMode = options.defaultAccessMode ?? 'workspace-write'
+    this.onPostRotationBridge = options.onPostRotationBridge
   }
 
   private assertNotDisposed(): void {
@@ -257,6 +261,7 @@ export class SegmentManager {
   private cleanupSessionState(seg: StewardSegment): void {
     this.bumpTurnEpoch(seg.sessionId)
     this.turnOrigins.delete(seg.sessionId)
+    this.lastClosedTurnOrigins.delete(seg.sessionId)
     this.sessionAccessModes.delete(seg.sessionId)
     this.openTurns.delete(seg.sessionId)
     this.conclusionsBySegment.delete(seg.id)
@@ -340,9 +345,32 @@ export class SegmentManager {
     return this.store.table('segments').list().some((s) => s.sessionId === sessionId)
   }
 
+  /** Return whether a segment rotation is in progress or the Steward session currently has an open turn. */
+  isBusy(sessionId?: string): boolean {
+    if (this.isRotationActive()) return true
+    const targetSessionId = sessionId ?? this.getActiveSegment()?.sessionId
+    if (!targetSessionId) return false
+    return this.openTurns.has(targetSessionId) || this.evaluatingTurnEndSessionId === targetSessionId
+  }
+
   /** Return the current `turnOrigin` for `sessionId` (defaults to `'user'`). */
   getTurnOrigin(sessionId: string): TurnOrigin {
     return this.turnOrigins.get(sessionId) ?? 'user'
+  }
+
+  /**
+   * Resolve the `turnOrigin` for a `turn/end` event regardless of whether `onTurnEnd`
+   * already closed and reset `turnOrigins` synchronously in the same event tick.
+   */
+  getTurnOriginForTurnEnd(sessionId: string): TurnOrigin {
+    if (this.openTurns.has(sessionId)) {
+      return this.getTurnOrigin(sessionId)
+    }
+    const closed = this.lastClosedTurnOrigins.get(sessionId)
+    if (closed) {
+      return closed.origin
+    }
+    return this.getTurnOrigin(sessionId)
   }
 
   /** Snapshot current turn-tracking state for `sessionId` so failed wakeups can roll back safely. */
@@ -361,6 +389,7 @@ export class SegmentManager {
     const preHadTurnOrigin = this.turnOrigins.has(sessionId)
     const preTurnOrigin = this.turnOrigins.get(sessionId)
     const preWasOpen = this.openTurns.has(sessionId)
+    this.lastClosedTurnOrigins.delete(sessionId)
     this.turnOrigins.set(sessionId, origin)
     this.openTurns.add(sessionId)
     const expectedEpoch = this.bumpTurnEpoch(sessionId)
@@ -551,8 +580,16 @@ export class SegmentManager {
   ): Promise<{ action: 'none' | 'compacted' | 'rotated'; segment: StewardSegment }> {
     this.assertNotDisposed()
 
+    const closedTurnOrigin = this.turnOrigins.get(sessionId) ?? 'user'
     // Always reset turnOrigin to 'user' immediately as the turn closes.
-    this.bumpTurnEpoch(sessionId)
+    const closedEpoch = this.bumpTurnEpoch(sessionId)
+    this.lastClosedTurnOrigins.set(sessionId, { origin: closedTurnOrigin, epoch: closedEpoch })
+    queueMicrotask(() => {
+      const cur = this.lastClosedTurnOrigins.get(sessionId)
+      if (cur && cur.epoch === closedEpoch) {
+        this.lastClosedTurnOrigins.delete(sessionId)
+      }
+    })
     this.openTurns.delete(sessionId)
     this.turnOrigins.set(sessionId, 'user')
 
@@ -793,6 +830,8 @@ export class SegmentManager {
     let createdSegmentId: string | undefined
     let prevLastDailyRolloverDate: string | undefined
     let metaSwapped = false
+    let handoffMarkdown = ''
+    let handoffOneLine = ''
     let committedNewSeg: StewardSegment
 
     try {
@@ -817,8 +856,8 @@ export class SegmentManager {
           recentConclusions: conclusions,
         })
 
-        let handoffMarkdown = deterministic.markdown
-        let handoffOneLine = deterministic.oneLine
+        handoffMarkdown = deterministic.markdown
+        handoffOneLine = deterministic.oneLine
         try {
           const llmSummary = await this.bridge.summarizeForHandoff(oldSeg.sessionId)
           if (llmSummary && llmSummary.markdown && llmSummary.markdown.trim().length > 0) {
@@ -953,6 +992,16 @@ export class SegmentManager {
         // Post-commit notification errors must not roll back or drop buffered inputs.
       }
       await this.drainBufferAndClearRotation(committedNewSeg.sessionId, clearRotationRef)
+      if (!this.disposed && handoffMarkdown && handoffOneLine && this.onPostRotationBridge) {
+        const bridgeCb = this.onPostRotationBridge
+        void Promise.resolve()
+          .then(() => {
+            if (!this.disposed) {
+              return bridgeCb(committedNewSeg, handoffOneLine)
+            }
+          })
+          .catch(() => {})
+      }
       return committedNewSeg
     } finally {
       this.flushingBuffer = false
@@ -1198,6 +1247,7 @@ export class SegmentManager {
     this.inputBuffer.length = 0
     this.openTurns.clear()
     this.turnOrigins.clear()
+    this.lastClosedTurnOrigins.clear()
     this.turnEpochs.clear()
     this.nextTurnEpoch += 1
     this.sessionAccessModes.clear()

@@ -2,10 +2,19 @@ import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import {
   taskCardStatusSchema,
+  type DailyBudget,
+  type DailyRecap,
+  type SettingsState,
+  type SinkConnection,
+  type SourceCursor,
   type TaskCard,
   type TaskRun,
+  type TemplateDefinition,
   type TurnOrigin,
+  type WatcherEnvelope,
+  type WatcherInstance,
 } from '../shared/schemas.js'
+import type { CollectSourcesResult } from './activity-pool.js'
 import {
   getOptionalService,
   type DshAgent,
@@ -13,6 +22,7 @@ import {
   type DshToolRunContext,
   type DshToolsService,
 } from './adapter.js'
+import { formatDateInTimezone } from './budget.js'
 import type { OwnerLease } from './lease.js'
 import type { SegmentManager } from './segments.js'
 import type { SessionOwnership } from './sentinel.js'
@@ -24,6 +34,7 @@ import type {
   TaskManager,
   UpdateCardPatch,
 } from './tasks.js'
+import type { CreateWatcherInput, WatcherRunRecord, WatcherStore } from './watcher-store.js'
 
 export interface MemorySearchHit {
   file: string
@@ -31,11 +42,52 @@ export interface MemorySearchHit {
   snippet: string
 }
 
+export interface SourceStatusInfo {
+  id: string
+  label: string
+  enabled: boolean
+  config: Record<string, unknown>
+  detect: {
+    available: boolean
+    path?: string
+    reason?: string
+    setupHint?: string
+  }
+  cursor: SourceCursor | null
+}
+
+export interface EngineStatusInfo {
+  id: string
+  label: string
+  available: boolean
+  version?: string
+  reason?: string
+  setupHint?: string
+  path?: string
+}
+
+export interface GreetStewardResult {
+  status: 'sent' | 'skipped_busy' | 'skipped_quiet_hours' | 'no_active_segment'
+}
+
+export interface SinkConnectionView extends SinkConnection {
+  credentialConfigured: boolean
+}
+
+export interface UpdateWatcherPatch
+  extends Omit<Partial<WatcherInstance>, 'schedule' | 'budget' | 'outputPolicy'> {
+  schedule?: Partial<WatcherInstance['schedule']>
+  budget?: Partial<WatcherInstance['budget']>
+  outputPolicy?: Partial<WatcherInstance['outputPolicy']>
+  prompt?: string
+}
+
 export interface DafeiyuServiceApi {
   readonly store: DafeiyuStore
   readonly lease: OwnerLease
   readonly tasks: TaskManager
   readonly segments: SegmentManager
+  readonly watcherStore: WatcherStore
   resolveOwnership(sessionId: string, agent?: DshAgent): SessionOwnership | undefined
   createTask(input: CreateCardInput): Promise<{ card: TaskCard | null; deduplicated: boolean }>
   updateTask(id: string, patch: UpdateCardPatch): Promise<TaskCard>
@@ -44,6 +96,85 @@ export interface DafeiyuServiceApi {
   scheduleFollowUp(taskCardId: string, followUpAtIso: string): Promise<TaskCard>
   readRunOutput(runId: string, maxChars?: number): Promise<{ run: TaskRun; output: string }>
   searchMemory(query: string, limit?: number): Promise<MemorySearchHit[]>
+  updateSettings(patch: Partial<SettingsState>): Promise<SettingsState>
+  listSources(): Promise<SourceStatusInfo[]>
+  scanSources(opts?: {
+    sourceIds?: string[]
+    limit?: number
+    since?: string
+  }): Promise<CollectSourcesResult & { count: number }>
+  enableProactive(opts?: {
+    sources?: string[]
+    greet?: boolean
+  }): Promise<{
+    settings: SettingsState
+    watcher: WatcherInstance | null
+    greeting?: GreetStewardResult
+  }>
+  greetSteward(opts?: { scan?: boolean; force?: boolean }): Promise<GreetStewardResult>
+  listEngines(): Promise<EngineStatusInfo[]>
+  listTemplates(): TemplateDefinition[]
+  listWatchers(): WatcherInstance[]
+  getWatcher(id: string): Promise<{ watcher: WatcherInstance; prompt: string; habits: string } | undefined>
+  createWatcher(
+    input: CreateWatcherInput,
+  ): Promise<{ watcher: WatcherInstance; pendingUpgradeAttentionId?: string }>
+  updateWatcher(
+    id: string,
+    patch: UpdateWatcherPatch,
+  ): Promise<{ watcher: WatcherInstance; pendingUpgradeAttentionId?: string }>
+  setWatcherMode(
+    id: string,
+    mode: WatcherInstance['mode'],
+    opts: { origin: TurnOrigin; accessMode?: string },
+  ): Promise<{ watcher: WatcherInstance; pendingUpgradeAttentionId?: string }>
+  deleteWatcher(id: string): Promise<{ ok: true }>
+  runWatcher(
+    id: string,
+    opts?: { force?: boolean; date?: string; confirmOverwrite?: boolean },
+  ): Promise<{ envelope: WatcherEnvelope }>
+  listWatcherRuns(id: string, limit?: number): Promise<WatcherRunRecord[]>
+  listRecaps(): DailyRecap[]
+  readRecap(
+    date: string,
+  ): Promise<{ recap: DailyRecap | null; markdown: string; canRegenerate: boolean }>
+  saveRecapEdit(date: string, markdown: string): Promise<{ recap: DailyRecap; diffPath: string }>
+  regenerateRecap(
+    date: string,
+    opts?: { confirmOverwrite?: boolean },
+  ): Promise<{ envelope: WatcherEnvelope; recap: DailyRecap | null; markdown: string }>
+  exportRecap(
+    date: string,
+    connectionId?: string,
+  ): Promise<{ ok: true; connectionId: string; date: string }>
+  listSinks(): Array<{ id: string; label: string }>
+  listSinkConnections(): Promise<SinkConnectionView[]>
+  createSinkConnection(input: {
+    id?: string
+    sinkId: string
+    label: string
+    config: Record<string, unknown>
+    enabled?: boolean
+    secret?: string
+  }): Promise<SinkConnectionView>
+  updateSinkConnection(
+    id: string,
+    patch: {
+      label?: string
+      config?: Record<string, unknown>
+      enabled?: boolean
+      secret?: string | null
+    },
+  ): Promise<SinkConnectionView>
+  deleteSinkConnection(id: string): Promise<{ ok: true }>
+  getBudget(): {
+    today: DailyBudget
+    caps: {
+      autonomousDailyTokenCap: number
+      watcherDailyTokenCap: number
+      autonomousMissingUsageRunCap: number
+    }
+  }
 }
 
 const listTasksArgsSchema = z.object({
@@ -107,6 +238,29 @@ const searchMemoryArgsSchema = z.object({
   limit: z.number().int().min(1).max(10).optional(),
 })
 
+const listWatchersArgsSchema = z.object({}).strict()
+
+const runWatcherArgsSchema = z.object({
+  watcherId: z.string().trim().min(1),
+  force: z.boolean().optional(),
+  date: z.string().trim().min(1).optional(),
+})
+
+const setWatcherModeArgsSchema = z.object({
+  watcherId: z.string().trim().min(1),
+  mode: z.enum(['off', 'observe', 'auto']),
+})
+
+const scanHistoryArgsSchema = z.object({
+  sourceIds: z.array(z.string().trim().min(1)).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+  since: z.string().trim().min(1).optional(),
+})
+
+const readRecapArgsSchema = z.object({
+  date: z.string().trim().min(1).optional(),
+})
+
 function resolveCallerSessionId(exec: DshToolRunContext | undefined, ctx: Context): string | undefined {
   if (exec?.agent?.session?.id) return exec.agent.session.id
   if (exec?.session?.id) return exec.session.id
@@ -154,7 +308,7 @@ function makeToolOutput(): DshToolDefinition['output'] {
 }
 
 /**
- * Register the 8 Steward-only tools onto `ctx.tools`.
+ * Register the 13 Steward-only tools onto `ctx.tools`.
  * Mounted strictly by `dsh-dafeiyu/policy` when `role === 'steward'`; never exposes authority-granting tools.
  */
 export function registerStewardTools(ctx: Context, service: DafeiyuServiceApi): () => void {
@@ -414,6 +568,131 @@ export function registerStewardTools(ctx: Context, service: DafeiyuServiceApi): 
         const args = searchMemoryArgsSchema.parse(rawArgs)
         const hits = await service.searchMemory(args.query, args.limit ?? 10)
         return { query: args.query, hits }
+      },
+    },
+    {
+      name: 'dafeiyu_list_watchers',
+      description:
+        'List configured Dafeiyu watchers with their mode, schedule, triggers, and run status.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveStewardCaller(service, exec, ctx)
+        listWatchersArgsSchema.parse(rawArgs ?? {})
+        const watchers = service.listWatchers().map((w) => ({
+          id: w.id,
+          name: w.name,
+          mode: w.mode,
+          schedule: w.schedule,
+          triggers: w.triggers ?? ['schedule'],
+          ...(w.lastStatus ? { lastStatus: w.lastStatus } : {}),
+          ...(w.lastRunAt ? { lastRunAt: w.lastRunAt } : {}),
+          ...(w.nextRunAt ? { nextRunAt: w.nextRunAt } : {}),
+        }))
+        return { watchers }
+      },
+    },
+    {
+      name: 'dafeiyu_run_watcher',
+      description: 'Manually trigger a single Dafeiyu watcher run (user turns only).',
+      parameters: {
+        type: 'object',
+        properties: {
+          watcherId: { type: 'string' },
+          force: { type: 'boolean' },
+          date: { type: 'string' },
+        },
+        required: ['watcherId'],
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        const callerSessionId = assertActiveStewardCaller(service, exec, ctx)
+        const ownership = service.resolveOwnership(callerSessionId, exec?.agent)
+        const origin: TurnOrigin =
+          ownership?.turnOrigin ?? service.segments.getTurnOrigin(callerSessionId)
+        if (origin === 'system') {
+          throw new Error('System-initiated turns cannot trigger watcher runs')
+        }
+        const args = runWatcherArgsSchema.parse(rawArgs)
+        return service.runWatcher(args.watcherId, {
+          force: args.force,
+          date: args.date,
+        })
+      },
+    },
+    {
+      name: 'dafeiyu_set_watcher_mode',
+      description:
+        'Change a watcher mode between off, observe, and auto (auto requires user turn and full-access approval).',
+      parameters: {
+        type: 'object',
+        properties: {
+          watcherId: { type: 'string' },
+          mode: { type: 'string', enum: ['off', 'observe', 'auto'] },
+        },
+        required: ['watcherId', 'mode'],
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        const callerSessionId = assertActiveStewardCaller(service, exec, ctx)
+        const args = setWatcherModeArgsSchema.parse(rawArgs)
+        const ownership = service.resolveOwnership(callerSessionId, exec?.agent)
+        const origin: TurnOrigin =
+          ownership?.turnOrigin ?? service.segments.getTurnOrigin(callerSessionId)
+        if (origin === 'system' && args.mode === 'auto') {
+          throw new Error('System-initiated turns cannot set a watcher to auto mode')
+        }
+        return service.setWatcherMode(args.watcherId, args.mode, {
+          origin,
+          accessMode: ownership?.accessMode,
+        })
+      },
+    },
+    {
+      name: 'dafeiyu_scan_history',
+      description:
+        'Run a zero-token incremental scan across enabled activity sources and store redacted items in the activity pool.',
+      parameters: {
+        type: 'object',
+        properties: {
+          sourceIds: { type: 'array', items: { type: 'string' } },
+          limit: { type: 'number' },
+          since: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveStewardCaller(service, exec, ctx)
+        const args = scanHistoryArgsSchema.parse(rawArgs ?? {})
+        return service.scanSources(args)
+      },
+    },
+    {
+      name: 'dafeiyu_read_recap',
+      description:
+        'Read the daily recap markdown and metadata for a calendar date (defaults to today in configured timezone).',
+      parameters: {
+        type: 'object',
+        properties: {
+          date: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveStewardCaller(service, exec, ctx)
+        const args = readRecapArgsSchema.parse(rawArgs ?? {})
+        const targetDate =
+          args.date ?? formatDateInTimezone(Date.now(), service.store.getSettings().timezone)
+        const res = await service.readRecap(targetDate)
+        return { date: targetDate, ...res }
       },
     },
   ]

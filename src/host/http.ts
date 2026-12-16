@@ -4,6 +4,7 @@ import { API_PREFIX } from '../shared/constants.js'
 import {
   modelRefSchema,
   settingsStateSchema,
+  sinkEventKindSchema,
   taskCardStatusSchema,
   type SettingsState,
   type StewardSegment,
@@ -13,7 +14,9 @@ import {
 } from '../shared/schemas.js'
 import type { DshWebRoute, DshWebServerService } from './adapter.js'
 import type { LeaseStatus } from './lease.js'
+import { RecapConflictError } from './recaps.js'
 import type { DafeiyuServiceApi } from './tools.js'
+import { WatcherAlreadyRunningError } from './watchers.js'
 
 export interface DafeiyuBootstrapState {
   onboarded: boolean
@@ -127,6 +130,170 @@ const resolveAttentionBodySchema = z
   .strict()
 
 const patchSettingsBodySchema = settingsStateSchema.partial().strict()
+
+const dismissBodySchema = z
+  .object({
+    reason: z.string().optional(),
+  })
+  .strict()
+
+const scanSourcesBodySchema = z
+  .object({
+    sourceIds: z.array(z.string().trim().min(1)).optional(),
+    limit: z.number().int().positive().max(200).optional(),
+    since: z.string().trim().min(1).optional(),
+  })
+  .strict()
+
+const enableProactiveBodySchema = z
+  .object({
+    sources: z.array(z.string().trim().min(1)).optional(),
+    greet: z.boolean().optional(),
+  })
+  .strict()
+
+const greetBodySchema = z
+  .object({
+    scan: z.boolean().optional(),
+    force: z.boolean().optional(),
+  })
+  .strict()
+
+const watcherSchedulePartialSchema = z
+  .object({
+    kind: z.enum(['cron', 'rrule', 'interval']).optional(),
+    expression: z.string().trim().min(1).optional(),
+    timezone: z.string().trim().min(1).optional(),
+    jitterPercent: z.number().min(0).max(100).optional(),
+    quietHours: z
+      .object({
+        start: z.string().trim().min(1),
+        end: z.string().trim().min(1),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+
+const watcherSourcesSchema = z.union([
+  z.literal('all-enabled'),
+  z.array(
+    z
+      .object({
+        sourceId: z.string().trim().min(1),
+        config: z.record(z.string(), z.unknown()).optional(),
+        exclude: z.array(z.string()).optional(),
+      })
+      .strict(),
+  ),
+])
+
+const watcherSinkBindingSchema = z
+  .object({
+    connectionId: z.string().trim().min(1),
+    events: z.array(sinkEventKindSchema),
+  })
+  .strict()
+
+const watcherBudgetPartialSchema = z
+  .object({
+    maxWallMsPerRun: z.number().positive().optional(),
+    maxDailyTokens: z.number().nonnegative().optional(),
+  })
+  .strict()
+
+const watcherOutputPolicyPartialSchema = z
+  .object({
+    notifyOn: z.enum(['never', 'actionable', 'always']).optional(),
+    createCandidateCards: z.boolean().optional(),
+    writeDailyRecap: z.boolean().optional(),
+  })
+  .strict()
+
+const createWatcherBodySchema = z
+  .object({
+    id: z.string().trim().min(1).optional(),
+    name: z.string().trim().min(1),
+    templateId: z.string().trim().min(1).optional(),
+    description: z.string().optional(),
+    mode: z.enum(['off', 'observe', 'auto']).optional(),
+    schedule: watcherSchedulePartialSchema.optional(),
+    sources: watcherSourcesSchema.optional(),
+    sinkBindings: z.array(watcherSinkBindingSchema).optional(),
+    triggers: z.array(z.enum(['schedule', 'agent_idle', 'file_burst'])).optional(),
+    cooldownMinutes: z.number().int().nonnegative().optional(),
+    model: modelRefSchema.optional(),
+    budget: watcherBudgetPartialSchema.optional(),
+    outputPolicy: watcherOutputPolicyPartialSchema.optional(),
+    prompt: z.string().optional(),
+    habits: z.string().optional(),
+    allowEmptyRun: z.boolean().optional(),
+  })
+  .strict()
+
+const patchWatcherBodySchema = z
+  .object({
+    name: z.string().trim().min(1).optional(),
+    description: z.string().optional(),
+    mode: z.enum(['off', 'observe', 'auto']).optional(),
+    schedule: watcherSchedulePartialSchema.optional(),
+    sources: watcherSourcesSchema.optional(),
+    sinkBindings: z.array(watcherSinkBindingSchema).optional(),
+    triggers: z.array(z.enum(['schedule', 'agent_idle', 'file_burst'])).optional(),
+    cooldownMinutes: z.number().int().nonnegative().optional(),
+    model: modelRefSchema.optional(),
+    budget: watcherBudgetPartialSchema.optional(),
+    outputPolicy: watcherOutputPolicyPartialSchema.optional(),
+    prompt: z.string().optional(),
+    allowEmptyRun: z.boolean().optional(),
+  })
+  .strict()
+
+const runWatcherBodySchema = z
+  .object({
+    force: z.boolean().optional(),
+    date: z.string().trim().min(1).optional(),
+    confirmOverwrite: z.boolean().optional(),
+  })
+  .strict()
+
+const putRecapBodySchema = z
+  .object({
+    markdown: z.string(),
+  })
+  .strict()
+
+const regenerateRecapBodySchema = z
+  .object({
+    confirmOverwrite: z.boolean().optional(),
+  })
+  .strict()
+
+const exportRecapBodySchema = z
+  .object({
+    connectionId: z.string().trim().min(1).optional(),
+  })
+  .strict()
+
+const createSinkConnectionBodySchema = z
+  .object({
+    id: z.string().trim().min(1).optional(),
+    sinkId: z.string().trim().min(1),
+    label: z.string().trim().min(1),
+    config: z.record(z.string(), z.unknown()),
+    enabled: z.boolean().optional(),
+    secret: z.string().optional(),
+  })
+  .strict()
+
+const patchSinkConnectionBodySchema = z
+  .object({
+    label: z.string().trim().min(1).optional(),
+    config: z.record(z.string(), z.unknown()).optional(),
+    enabled: z.boolean().optional(),
+    secret: z.string().nullable().optional(),
+  })
+  .strict()
 
 class HttpError extends Error {
   constructor(
@@ -355,13 +522,47 @@ function handleCaughtError(res: ServerResponse, err: unknown): void {
     return
   }
 
+  if (err instanceof WatcherAlreadyRunningError) {
+    sendJson(res, 409, {
+      error: err.code,
+      code: err.code,
+      message: err.message,
+      watcherId: err.watcherId,
+    })
+    return
+  }
+
+  if (err instanceof RecapConflictError) {
+    sendJson(res, 409, {
+      error: err.code,
+      code: err.code,
+      message: err.message,
+      date: err.date,
+    })
+    return
+  }
+
+  if (err instanceof z.ZodError) {
+    sendJson(res, 400, {
+      error: 'validation_error',
+      code: 'validation_error',
+      message: 'Invalid request payload',
+      details: err.issues,
+    })
+    return
+  }
+
   const message = err instanceof Error ? err.message : 'Request failed'
+  if (/credentials service is unavailable/i.test(message)) {
+    sendJson(res, 503, { error: 'credentials_unavailable', code: 'credentials_unavailable', message })
+    return
+  }
   if (/not found/i.test(message)) {
     sendJson(res, 404, { error: 'not_found', message })
     return
   }
   if (
-    /illegal|invalid|required|expected|cannot|must not|already|expired|missing|escapes/i.test(
+    /illegal|invalid|required|requires|expected|cannot|must\b|already|expired|missing|escapes|unsupported|unknown|empty/i.test(
       message,
     )
   ) {
@@ -455,7 +656,7 @@ export function registerDafeiyuHttpRoutes(
         assertOwnerLease(service)
         const raw = await readJsonBody(req)
         const patch = parseWithSchema(patchSettingsBodySchema, raw)
-        const settings = await service.store.updateSettings(patch)
+        const settings = await service.updateSettings(patch)
         sendJson(res, 200, { settings })
       }),
     },
@@ -650,7 +851,9 @@ export function registerDafeiyuHttpRoutes(
         }
 
         if (action === 'dismiss') {
-          await service.tasks.dismissCandidate(taskId)
+          const raw = await readJsonBody(req, true)
+          const body = parseWithSchema(dismissBodySchema, raw)
+          await service.tasks.dismissCandidate(taskId, body.reason)
           sendJson(res, 200, { ok: true })
           return
         }
@@ -716,6 +919,336 @@ export function registerDafeiyuHttpRoutes(
         }
 
         throw new HttpError(404, 'not_found', 'Unknown attention endpoint')
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/sources`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        const sources = await service.listSources()
+        sendJson(res, 200, { sources })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/sources/scan`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        const raw = await readJsonBody(req, true)
+        const body = parseWithSchema(scanSourcesBodySchema, raw)
+        const result = await service.scanSources(body)
+        sendJson(res, 200, result)
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/sources/enable-proactive`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        const raw = await readJsonBody(req, true)
+        const body = parseWithSchema(enableProactiveBodySchema, raw)
+        const out = await service.enableProactive(body)
+        sendJson(res, 200, out)
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/engines`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        const engines = await service.listEngines()
+        sendJson(res, 200, { engines })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/templates`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        const templates = service.listTemplates()
+        sendJson(res, 200, { templates })
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/watchers`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        const sub = url.pathname.slice(`${API_PREFIX}/watchers`.length)
+
+        if (sub === '' || sub === '/') {
+          if (req.method === 'GET') {
+            const rawWatchers = service.listWatchers()
+            const watchers = await Promise.all(
+              rawWatchers.map(async (w) => ({
+                ...w,
+                prompt: await service.watcherStore.readPrompt(w.id),
+              })),
+            )
+            sendJson(res, 200, { watchers })
+            return
+          }
+
+          if (req.method === 'POST') {
+            assertCsrf(req)
+            assertOwnerLease(service)
+            const raw = await readJsonBody(req)
+            const body = parseWithSchema(createWatcherBodySchema, raw)
+            const result = await service.createWatcher(body)
+            sendJson(res, 201, result)
+            return
+          }
+
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+
+        const match = sub.match(/^\/([^/]+)(?:\/(run|runs))?$/)
+        if (!match) {
+          throw new HttpError(404, 'not_found', 'Unknown watchers endpoint')
+        }
+        const watcherId = decodeSafeParam(match[1]!, 'watcherId')
+        const action = match[2]
+
+        if (!action) {
+          if (req.method === 'GET') {
+            const found = await service.getWatcher(watcherId)
+            if (!found) {
+              throw new HttpError(404, 'not_found', `Watcher "${watcherId}" not found`)
+            }
+            sendJson(res, 200, found)
+            return
+          }
+
+          if (req.method === 'PATCH') {
+            assertCsrf(req)
+            assertOwnerLease(service)
+            const raw = await readJsonBody(req)
+            const patch = parseWithSchema(patchWatcherBodySchema, raw)
+            const result = await service.updateWatcher(watcherId, patch)
+            sendJson(res, 200, result)
+            return
+          }
+
+          if (req.method === 'DELETE') {
+            assertCsrf(req)
+            assertOwnerLease(service)
+            const result = await service.deleteWatcher(watcherId)
+            sendJson(res, 200, result)
+            return
+          }
+
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+
+        if (action === 'run') {
+          if (req.method !== 'POST') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          assertCsrf(req)
+          assertOwnerLease(service)
+          const raw = await readJsonBody(req, true)
+          const body = parseWithSchema(runWatcherBodySchema, raw)
+          const result = await service.runWatcher(watcherId, body)
+          sendJson(res, 200, result)
+          return
+        }
+
+        if (action === 'runs') {
+          if (req.method !== 'GET') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          const rawLimit = url.searchParams.get('limit')
+          let limit = 20
+          if (rawLimit !== null) {
+            const parsed = Number(rawLimit)
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+              throw new HttpError(400, 'invalid_parameter', 'Invalid limit query parameter')
+            }
+            limit = parsed
+          }
+          const runs = await service.listWatcherRuns(watcherId, limit)
+          sendJson(res, 200, { runs })
+          return
+        }
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/recaps`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        const sub = url.pathname.slice(`${API_PREFIX}/recaps`.length)
+
+        if (sub === '' || sub === '/') {
+          if (req.method !== 'GET') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          const recaps = service.listRecaps()
+          sendJson(res, 200, { recaps })
+          return
+        }
+
+        const match = sub.match(/^\/([^/]+)(?:\/(regenerate|export))?$/)
+        if (!match) {
+          throw new HttpError(404, 'not_found', 'Unknown recaps endpoint')
+        }
+        const date = decodeSafeParam(match[1]!, 'date')
+        const action = match[2]
+
+        if (!action) {
+          if (req.method === 'GET') {
+            const resData = await service.readRecap(date)
+            sendJson(res, 200, { date, ...resData })
+            return
+          }
+
+          if (req.method === 'PUT') {
+            assertCsrf(req)
+            assertOwnerLease(service)
+            const raw = await readJsonBody(req)
+            const body = parseWithSchema(putRecapBodySchema, raw)
+            const result = await service.saveRecapEdit(date, body.markdown)
+            sendJson(res, 200, result)
+            return
+          }
+
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+
+        if (action === 'regenerate') {
+          const raw = await readJsonBody(req, true)
+          const body = parseWithSchema(regenerateRecapBodySchema, raw)
+          const result = await service.regenerateRecap(date, body)
+          sendJson(res, 200, result)
+          return
+        }
+
+        if (action === 'export') {
+          const raw = await readJsonBody(req, true)
+          const body = parseWithSchema(exportRecapBodySchema, raw)
+          const result = await service.exportRecap(date, body.connectionId)
+          sendJson(res, 200, result)
+          return
+        }
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/sinks`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        const sinks = service.listSinks()
+        sendJson(res, 200, { sinks })
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/sinks/connections`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        const sub = url.pathname.slice(`${API_PREFIX}/sinks/connections`.length)
+
+        if (sub === '' || sub === '/') {
+          if (req.method === 'GET') {
+            const connections = await service.listSinkConnections()
+            sendJson(res, 200, { connections })
+            return
+          }
+
+          if (req.method === 'POST') {
+            assertCsrf(req)
+            assertOwnerLease(service)
+            const raw = await readJsonBody(req)
+            const body = parseWithSchema(createSinkConnectionBodySchema, raw)
+            const connection = await service.createSinkConnection(body)
+            sendJson(res, 201, { connection })
+            return
+          }
+
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+
+        const match = sub.match(/^\/([^/]+)$/)
+        if (!match) {
+          throw new HttpError(404, 'not_found', 'Unknown sink connections endpoint')
+        }
+        const connId = decodeSafeParam(match[1]!, 'connectionId')
+
+        if (req.method === 'PATCH') {
+          assertCsrf(req)
+          assertOwnerLease(service)
+          const raw = await readJsonBody(req)
+          const patch = parseWithSchema(patchSinkConnectionBodySchema, raw)
+          const connection = await service.updateSinkConnection(connId, patch)
+          sendJson(res, 200, { connection })
+          return
+        }
+
+        if (req.method === 'DELETE') {
+          assertCsrf(req)
+          assertOwnerLease(service)
+          const result = await service.deleteSinkConnection(connId)
+          sendJson(res, 200, result)
+          return
+        }
+
+        throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/budget`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        sendJson(res, 200, service.getBudget())
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/steward/greet`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        const raw = await readJsonBody(req, true)
+        const body = parseWithSchema(greetBodySchema, raw)
+        const result = await service.greetSteward(body)
+        sendJson(res, 200, result)
       }),
     },
   ]

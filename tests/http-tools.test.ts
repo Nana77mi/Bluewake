@@ -513,7 +513,7 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(tools.registered.size).toBe(0)
     await roFiber.dispose()
 
-    // Steward policy registers the exact 8 allowed Steward tools
+    // Steward policy registers the exact 13 allowed Steward tools (8 M1 + 5 M2)
     const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
     await stewardFiber
     const toolNames = Array.from(tools.registered.keys()).sort()
@@ -522,9 +522,14 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
       'dafeiyu_create_task',
       'dafeiyu_dispatch_task',
       'dafeiyu_list_tasks',
+      'dafeiyu_list_watchers',
+      'dafeiyu_read_recap',
       'dafeiyu_read_task_result',
+      'dafeiyu_run_watcher',
+      'dafeiyu_scan_history',
       'dafeiyu_schedule_followup',
       'dafeiyu_search_memory',
+      'dafeiyu_set_watcher_mode',
       'dafeiyu_update_task',
     ])
 
@@ -1011,7 +1016,7 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
       createTool.execute({ title: 'From archived' }, { agent: { session: { id: seg1.sessionId } } }),
     ).rejects.toThrow(/active Steward segment/i)
 
-    // Quiet-hours deferral records DeferredNotification and calls inject (no Steward wakeup)
+    // Quiet-hours deferral records DeferredNotification(wakeSteward: true) and does NOT call immediate inject or followup
     await dafeiyu.store.updateSettings({ quietHours: { start: '00:00', end: '23:59' } })
     const seg2Id = dafeiyu.segments.getActiveSegment()!.sessionId
     const stewardFollowupsBefore = agents.followups.filter((f) => f.sessionId === seg2Id).length
@@ -1030,8 +1035,10 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     emitDsh('session/event', { id: quietRun.externalRef }, { type: 'turn/end', error: 'Boom' })
     await new Promise((r) => setTimeout(r, 25))
     expect(agents.followups.filter((f) => f.sessionId === seg2Id).length).toBe(stewardFollowupsBefore)
-    expect(agents.injects.filter((f) => f.sessionId === seg2Id).length).toBeGreaterThan(injectsBefore)
-    expect(dafeiyu.store.table('deferred_notifications').list().length).toBeGreaterThan(0)
+    expect(agents.injects.filter((f) => f.sessionId === seg2Id).length).toBe(injectsBefore)
+    const deferredRows = dafeiyu.store.table('deferred_notifications').list()
+    expect(deferredRows.length).toBeGreaterThan(0)
+    expect(deferredRows.some((d) => d.wakeSteward === true)).toBe(true)
 
     // agent/disposed cleans up tracked per-agent disposer immediately
     let customDisposed = false
