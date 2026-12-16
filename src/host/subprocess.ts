@@ -71,8 +71,10 @@ function validateArgv(argv: readonly string[], platform: NodeJS.Platform): void 
   }
   if (platform === 'win32' && WIN32_CMD_SHIM_RE.test(argv[0])) {
     for (const arg of argv) {
-      if (arg.includes('\n') || arg.includes('\r')) {
-        throw new Error('Windows .cmd/.bat arguments cannot contain newline or carriage return characters')
+      if (arg.includes('\n') || arg.includes('\r') || arg.includes('"')) {
+        throw new Error(
+          'Windows .cmd/.bat arguments cannot contain newline, carriage return, or double-quote characters',
+        )
       }
     }
   }
@@ -80,12 +82,12 @@ function validateArgv(argv: readonly string[], platform: NodeJS.Platform): void 
 
 function quoteCmdToken(arg: string): string {
   if (arg.length === 0) return '""'
-  if (!/[\s\t"&|<>()^%!]/.test(arg)) return arg
+  if (!/[\s\t"&|<>()^%!,;=]/.test(arg)) return arg
   return arg
     .split('%')
     .map((segment) => {
       if (segment.length === 0) return ''
-      const escaped = segment.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')
+      const escaped = segment.replace(/(\\+)$/, '$1$1')
       return `"${escaped}"`
     })
     .join('^%')
@@ -391,13 +393,20 @@ export class SubprocessRunner {
     }
 
     let killTimer: ReturnType<typeof setTimeout> | undefined
+    let exited = false
+    let termSent = false
     const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(
       (resolve, reject) => {
+        child.once('exit', () => {
+          exited = true
+        })
         child.once('error', (err) => {
+          exited = true
           if (killTimer) clearTimeout(killTimer)
           reject(err)
         })
         child.once('close', (exitCode, signal) => {
+          exited = true
           if (killTimer) clearTimeout(killTimer)
           resolve({ exitCode, signal })
         })
@@ -410,19 +419,20 @@ export class SubprocessRunner {
       stderr: child.stderr,
       done,
       terminate() {
-        try {
-          if (!child.killed) {
+        if (exited) return
+        if (!termSent) {
+          termSent = true
+          try {
             child.kill('SIGTERM')
+          } catch {
+            return
           }
-        } catch {
-          return
         }
         if (!killTimer) {
           killTimer = setTimeout(() => {
+            if (exited) return
             try {
-              if (!child.killed) {
-                child.kill('SIGKILL')
-              }
+              child.kill('SIGKILL')
             } catch {
               // Ignore if already exited
             }

@@ -125,12 +125,16 @@ export function createAgySource(deps: {
         }
       }
 
+      const maxItems = Math.max(0, limit)
+      if (maxItems === 0) {
+        return { items: [], nextCursor }
+      }
+
       candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
-      const selected = candidates.slice(0, Math.max(0, limit))
       const items: ActivityItem[] = []
 
-      for (const candidate of selected) {
-        if (signal?.aborted) break
+      for (const candidate of candidates) {
+        if (signal?.aborted || items.length >= maxItems) break
 
         const { convId, transcriptPath, mtimeMs, size } = candidate
         const prev = nextCursor[convId]
@@ -140,7 +144,15 @@ export function createAgySource(deps: {
           continue
         }
 
-        const inc = await readAllJsonlIncremental(transcriptPath, prevOffset)
+        let inc: Awaited<ReturnType<typeof readAllJsonlIncremental>>
+        try {
+          inc = await readAllJsonlIncremental(transcriptPath, prevOffset)
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+            continue
+          }
+          throw err
+        }
         let isUserConversation = inc.truncated ? false : Boolean(prev?.isUserConversation)
         let title = inc.truncated ? undefined : prev?.title
 

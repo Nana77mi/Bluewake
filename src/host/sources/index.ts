@@ -93,41 +93,92 @@ export async function readJsonlIncremental(
   }
 }
 
-/** Read all complete JSONL lines from `offset` to EOF in bounded chunks. */
+const MAX_SINGLE_LINE_BYTES = 32 * 1024 * 1024
+
+/** Read all complete JSONL lines from `offset` to EOF in bounded chunks, handling lines larger than `chunkBytes`. */
 export async function readAllJsonlIncremental(
   filePath: string,
   offset: number,
   chunkBytes: number = 2 * 1024 * 1024,
 ): Promise<IncrementalJsonlResult> {
-  const allLines: string[] = []
-  let currentOffset = offset
-  let truncated = false
-  let lastSize = 0
-  let lastMtimeMs = 0
+  const handle = await fs.open(filePath, 'r')
+  try {
+    const stat = await handle.stat()
+    const safeOffset = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0
+    const truncated = stat.size < safeOffset
+    let committedOffset = truncated ? 0 : safeOffset
 
-  for (let i = 0; i < 32; i += 1) {
-    const res = await readJsonlIncremental(filePath, currentOffset, chunkBytes)
-    if (i === 0) {
-      truncated = res.truncated
+    if (stat.size <= committedOffset || chunkBytes <= 0) {
+      return {
+        lines: [],
+        nextOffset: committedOffset,
+        truncated,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+      }
     }
-    lastSize = res.size
-    lastMtimeMs = res.mtimeMs
-    if (res.lines.length > 0) {
-      allLines.push(...res.lines)
-    }
-    if (res.nextOffset === currentOffset || res.nextOffset >= res.size) {
-      currentOffset = res.nextOffset
-      break
-    }
-    currentOffset = res.nextOffset
-  }
 
-  return {
-    lines: allLines,
-    nextOffset: currentOffset,
-    truncated,
-    size: lastSize,
-    mtimeMs: lastMtimeMs,
+    const allLines: string[] = []
+    let readPos = committedOffset
+    let pendingChunks: Buffer[] = []
+    let pendingBytes = 0
+
+    while (readPos < stat.size) {
+      const bytesToRead = Math.min(stat.size - readPos, chunkBytes)
+      const buf = Buffer.allocUnsafe(bytesToRead)
+      let totalRead = 0
+      while (totalRead < bytesToRead) {
+        const { bytesRead } = await handle.read(
+          buf,
+          totalRead,
+          bytesToRead - totalRead,
+          readPos + totalRead,
+        )
+        if (bytesRead === 0) break
+        totalRead += bytesRead
+      }
+      if (totalRead === 0) break
+
+      const chunk = buf.subarray(0, totalRead)
+      const lastNewlineIdx = chunk.lastIndexOf(0x0a)
+      if (lastNewlineIdx === -1) {
+        pendingChunks.push(chunk)
+        pendingBytes += chunk.length
+        readPos += chunk.length
+        if (pendingBytes >= MAX_SINGLE_LINE_BYTES) {
+          break
+        }
+        continue
+      }
+
+      const completeBuf =
+        pendingChunks.length > 0
+          ? Buffer.concat([...pendingChunks, chunk.subarray(0, lastNewlineIdx)])
+          : chunk.subarray(0, lastNewlineIdx)
+      pendingChunks = []
+      pendingBytes = 0
+
+      const decoded = completeBuf.toString('utf8')
+      for (const rawLine of decoded.split('\n')) {
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+        if (line.length > 0) {
+          allLines.push(line)
+        }
+      }
+
+      committedOffset = readPos + lastNewlineIdx + 1
+      readPos = committedOffset
+    }
+
+    return {
+      lines: allLines,
+      nextOffset: committedOffset,
+      truncated,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    }
+  } finally {
+    await handle.close()
   }
 }
 

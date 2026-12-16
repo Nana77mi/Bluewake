@@ -186,14 +186,18 @@ export function createCodexSource(deps: {
         collectRolloutFiles(sessionsDir, signal),
       ])
 
+      const maxItems = Math.max(0, limit)
+      if (maxItems === 0) {
+        return { items: [], nextCursor }
+      }
+
       rolloutFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
-      const selected = rolloutFiles.slice(0, Math.max(0, limit))
       const excludedIds = deps.getExcludedIds()
       const sinceMs = parseSinceMs(since)
       const items: ActivityItem[] = []
 
-      for (const file of selected) {
-        if (signal?.aborted) break
+      for (const file of rolloutFiles) {
+        if (signal?.aborted || items.length >= maxItems) break
 
         const prev = nextCursor[file.relKey]
         const prevOffset = prev?.offset ?? 0
@@ -201,7 +205,15 @@ export function createCodexSource(deps: {
           continue
         }
 
-        const inc = await readAllJsonlIncremental(file.filePath, prevOffset)
+        let inc: Awaited<ReturnType<typeof readAllJsonlIncremental>>
+        try {
+          inc = await readAllJsonlIncremental(file.filePath, prevOffset)
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+            continue
+          }
+          throw err
+        }
         let sessionId = inc.truncated ? undefined : prev?.sessionId
         let cwd = inc.truncated ? undefined : prev?.cwd
         let isSubagent = inc.truncated ? false : Boolean(prev?.isSubagent)

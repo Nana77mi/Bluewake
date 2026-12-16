@@ -2,7 +2,7 @@ import { PassThrough } from 'node:stream'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { M2_DEFAULTS } from '../src/shared/constants.js'
 import { normalizeFsPath } from '../src/shared/paths.js'
 import {
@@ -17,6 +17,7 @@ import {
   createDshSource,
   createFolderSource,
   createGithubSource,
+  readAllJsonlIncremental,
   readJsonlIncremental,
 } from '../src/host/sources/index.js'
 
@@ -122,6 +123,9 @@ describe('SubprocessRunner', () => {
       await expect(
         runner.run({ argv: ['C:\\tools\\tool.cmd', 'ok\0evil'], cwd: os.tmpdir() }),
       ).rejects.toThrow()
+      await expect(
+        runner.run({ argv: ['C:\\tools\\tool.cmd', 'a" & calc.exe & "'], cwd: os.tmpdir() }),
+      ).rejects.toThrow()
     }
 
     expect(spawnCalled).toBe(false)
@@ -203,18 +207,29 @@ describe('SubprocessRunner', () => {
   })
 
   if (process.platform === 'win32') {
-    it('executes Windows .cmd shim safely via cmd.exe /d /s /c with spaces in args', async () => {
+    it('executes Windows .cmd shim safely via cmd.exe /d /s /c with metacharacters and separators', async () => {
       const dir = await makeTempDir('dafeiyu-cmd-')
-      const shim = path.join(dir, 'echo-arg.cmd')
-      await fs.writeFile(shim, '@echo off\r\necho %~1\r\n', 'utf8')
+      const shim = path.join(dir, 'echo-args.cmd')
+      await fs.writeFile(
+        shim,
+        `@echo off\r\n"${process.execPath}" -e "console.log(JSON.stringify(process.argv.slice(1)))" %*\r\n`,
+        'utf8',
+      )
 
       const runner = new SubprocessRunner()
       const res = await runner.run({
-        argv: [shim, 'hello world'],
+        argv: [shim, 'hello world', 'a&b', 'c|d', 'e,f;g=h', '100%PATH%done', '%COMSPEC%'],
         cwd: dir,
       })
       expect(res.exitCode).toBe(0)
-      expect(res.stdout.trim()).toBe('hello world')
+      expect(JSON.parse(res.stdout.trim())).toEqual([
+        'hello world',
+        'a&b',
+        'c|d',
+        'e,f;g=h',
+        '100%PATH%done',
+        '%COMSPEC%',
+      ])
     })
   }
 })
@@ -699,5 +714,253 @@ describe('createBuiltinSources', () => {
       getAllowlistRoots: () => [],
     })
     expect(sources.map((s) => s.id)).toEqual(['dsh', 'agy', 'codex', 'github', 'folder'])
+  })
+})
+
+describe('Task 3 Fix Round 1 regressions', () => {
+  it('Important 1: escalates to SIGKILL when child ignores SIGTERM on timeout', async () => {
+    const runner = new SubprocessRunner()
+    const res = await runner.run({
+      argv: [
+        process.execPath,
+        '-e',
+        'process.on("SIGTERM", () => {}); setTimeout(() => {}, 10000);',
+      ],
+      cwd: os.tmpdir(),
+      timeoutMs: 60,
+    })
+    expect(res.timedOut).toBe(true)
+    expect(res.aborted).toBe(false)
+  }, 6000)
+
+  it('Important 2: github skips API calls on limit<=0 and does not advance cursor past dropped items', async () => {
+    const repoDir = await makeTempDir('dafeiyu-gh-limit-')
+    await fs.mkdir(path.join(repoDir, '.git'), { recursive: true })
+    const binDir = await makeTempDir('dafeiyu-gh-limit-bin-')
+    const ghFake = path.join(binDir, process.platform === 'win32' ? 'gh.exe' : 'gh')
+    const gitFake = path.join(binDir, process.platform === 'win32' ? 'git.exe' : 'git')
+    await fs.writeFile(ghFake, '', { mode: 0o755 })
+    await fs.writeFile(gitFake, '', { mode: 0o755 })
+
+    const calls: string[][] = []
+    const mockService: DshSubprocessService = {
+      spawn(opts) {
+        calls.push([...opts.argv])
+        const stdout = new PassThrough()
+        const stderr = new PassThrough()
+        const bin = path.basename(opts.argv[0]!).toLowerCase()
+        const args = opts.argv.slice(1)
+        let outText = ''
+
+        if (bin.startsWith('gh')) {
+          if (args[0] === 'api' && args[1] === 'user') {
+            outText = JSON.stringify({ login: 'octocat' })
+          } else if (args[0] === 'api' && args[1]?.startsWith('users/')) {
+            outText = JSON.stringify([
+              {
+                id: 'evt-1',
+                type: 'PushEvent',
+                actor: { login: 'octocat' },
+                repo: { name: 'org/repo' },
+                created_at: '2026-12-16T10:00:00.000Z',
+              },
+              {
+                id: 'evt-3',
+                type: 'PushEvent',
+                actor: { login: 'octocat' },
+                repo: { name: 'org/repo' },
+                created_at: '2026-12-16T12:00:00.000Z',
+              },
+            ])
+          } else if (args[0] === 'api' && args[1]?.startsWith('search/issues')) {
+            outText = JSON.stringify({
+              items: [
+                {
+                  id: 202,
+                  number: 2,
+                  title: 'Middle issue',
+                  state: 'open',
+                  html_url: 'https://github.com/org/repo/issues/2',
+                  repository_url: 'https://api.github.com/repos/org/repo',
+                  updated_at: '2026-12-16T11:00:00.000Z',
+                },
+              ],
+            })
+          }
+        } else if (bin.startsWith('git')) {
+          outText = 'def5678 local unpushed commit\n'
+        }
+
+        const done = Promise.resolve({ exitCode: 0, signal: null as NodeJS.Signals | null })
+        queueMicrotask(() => {
+          if (outText) stdout.write(outText)
+          stdout.end()
+          stderr.end()
+        })
+        return { stdout, stderr, done, terminate() {} }
+      },
+    }
+
+    const runner = new SubprocessRunner({
+      getService: () => mockService,
+      env: { PATH: binDir, PATHEXT: '.EXE' },
+    })
+    const github = createGithubSource({
+      runner,
+      getAllowlistRoots: () => [repoDir],
+    })
+
+    const rZero = await github.collect({
+      cursor: { lastTimestamp: '2026-12-16T09:00:00.000Z', unpushedByRoot: {} },
+      limit: 0,
+      config: { includeLocalUnpushed: true },
+    })
+    expect(rZero.items).toHaveLength(0)
+    expect(calls).toHaveLength(0)
+
+    // Cap to 2 -> oldest two (10:00 event, 11:00 issue) returned; 12:00 event + unpushed deferred
+    const r1 = await github.collect({
+      cursor: rZero.nextCursor,
+      limit: 2,
+      config: { includeLocalUnpushed: true },
+    })
+    expect(r1.items.map((i) => i.sourceRef)).toEqual([
+      'github:event:evt-1',
+      'github:issue:org/repo#2',
+    ])
+    expect((r1.nextCursor as { lastTimestamp?: string }).lastTimestamp).toBe(
+      '2026-12-16T11:00:00.000Z',
+    )
+    expect((r1.nextCursor as { unpushedByRoot?: Record<string, string> }).unpushedByRoot).toEqual(
+      {},
+    )
+
+    // Next poll collects the deferred 12:00 event and unpushed commit
+    const r2 = await github.collect({
+      cursor: r1.nextCursor,
+      limit: 10,
+      config: { includeLocalUnpushed: true },
+    })
+    expect(r2.items.map((i) => i.sourceRef)).toEqual([
+      'github:event:evt-3',
+      `github:unpushed:${repoDir}`,
+    ])
+  })
+
+  it('Important 3: agy and codex filter unchanged, subagent, and excluded files before applying limit', async () => {
+    const agyRoot = await makeTempDir('dafeiyu-agy-limit-')
+    const mkAgy = async (name: string, lines: object[], mtimeOffsetSec: number) => {
+      const dir = path.join(agyRoot, name, '.system_generated', 'logs')
+      await fs.mkdir(dir, { recursive: true })
+      const p = path.join(dir, 'transcript.jsonl')
+      await fs.writeFile(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8')
+      const t = new Date(Date.now() + mtimeOffsetSec * 1000)
+      await fs.utimes(p, t, t)
+    }
+
+    await mkAgy('conv-unchanged', [{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Old done' }], 40)
+    await mkAgy('conv-sub', [{ type: 'SYSTEM_MESSAGE', content: 'Subagent' }], 30)
+    await mkAgy('conv-exc', [{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Excluded' }], 20)
+    await mkAgy('conv-target', [{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Active older user chat' }], 10)
+
+    const agy = createAgySource({
+      getExcludedIds: () => new Set(['conv-exc']),
+      defaultRootDir: agyRoot,
+    })
+
+    // First collect conv-unchanged when only it existed (simulated by pre-populating cursor)
+    const initial = await agy.collect({ cursor: undefined, limit: 1 })
+    expect(initial.items.map((i) => i.sourceRef)).toEqual(['agy:conv-unchanged'])
+
+    // Now limit=1 should skip conv-unchanged (unchanged), conv-sub (subagent), conv-exc (excluded), and emit conv-target!
+    const nextAgy = await agy.collect({ cursor: initial.nextCursor, limit: 1 })
+    expect(nextAgy.items.map((i) => i.sourceRef)).toEqual(['agy:conv-target'])
+
+    // Codex equivalent
+    const codexRoot = await makeTempDir('dafeiyu-codex-limit-')
+    const sessDir = path.join(codexRoot, 'sessions', '2026', '12', '16')
+    await fs.mkdir(sessDir, { recursive: true })
+    const mkCodex = async (file: string, lines: object[], mtimeOffsetSec: number) => {
+      const p = path.join(sessDir, file)
+      await fs.writeFile(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8')
+      const t = new Date(Date.now() + mtimeOffsetSec * 1000)
+      await fs.utimes(p, t, t)
+    }
+
+    await mkCodex('1-unchanged.jsonl', [
+      { type: 'session_meta', payload: { id: 's-unchanged', cwd: '/r' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: 'Done' } },
+    ], 40)
+    await mkCodex('2-sub.jsonl', [
+      { type: 'session_meta', payload: { id: 's-sub', parent_thread_id: 's-parent', cwd: '/r' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: 'Sub' } },
+    ], 30)
+    await mkCodex('3-exc.jsonl', [
+      { type: 'session_meta', payload: { id: 's-exc', cwd: '/r' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: 'Exc' } },
+    ], 20)
+    await mkCodex('4-target.jsonl', [
+      { type: 'session_meta', payload: { id: 's-target', cwd: '/r' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: 'Target older chat' } },
+    ], 10)
+
+    const codex = createCodexSource({
+      getExcludedIds: () => new Set(['s-exc']),
+      defaultRootDir: codexRoot,
+    })
+
+    const c1 = await codex.collect({ cursor: undefined, limit: 1 })
+    expect(c1.items.map((i) => i.sourceRef)).toEqual(['codex:s-unchanged'])
+
+    const c2 = await codex.collect({ cursor: c1.nextCursor, limit: 1 })
+    expect(c2.items.map((i) => i.sourceRef)).toEqual(['codex:s-target'])
+  })
+
+  it('Important 4: readAllJsonlIncremental handles single lines > chunkBytes without skipping unterminated tails, and agy/codex tolerate ENOENT', async () => {
+    const dir = await makeTempDir('dafeiyu-bigline-')
+    const filePath = path.join(dir, 'big.jsonl')
+    const bigLine = JSON.stringify({ payload: 'X'.repeat(220) })
+    const partialTail = '{"incomplete":"' + 'Y'.repeat(100)
+
+    // Unterminated > chunkBytes only -> must NOT advance offset
+    await fs.writeFile(filePath, partialTail, 'utf8')
+    const onlyPartial = await readAllJsonlIncremental(filePath, 0, 64)
+    expect(onlyPartial.lines).toEqual([])
+    expect(onlyPartial.nextOffset).toBe(0)
+
+    // Complete > chunkBytes line followed by partial > chunkBytes tail
+    await fs.writeFile(filePath, `${bigLine}\n${partialTail}`, 'utf8')
+    const res = await readAllJsonlIncremental(filePath, 0, 64)
+    expect(res.lines).toEqual([bigLine])
+    expect(res.nextOffset).toBe(Buffer.byteLength(`${bigLine}\n`, 'utf8'))
+
+    // ENOENT resilience when file vanishes between stat and open
+    const agyRoot = await makeTempDir('dafeiyu-agy-enoent-')
+    const goneDir = path.join(agyRoot, 'conv-gone', '.system_generated', 'logs')
+    const okDir = path.join(agyRoot, 'conv-ok', '.system_generated', 'logs')
+    await fs.mkdir(goneDir, { recursive: true })
+    await fs.mkdir(okDir, { recursive: true })
+    const goneFile = path.join(goneDir, 'transcript.jsonl')
+    const okFile = path.join(okDir, 'transcript.jsonl')
+    await fs.writeFile(goneFile, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Vanishing' }) + '\n', 'utf8')
+    await fs.writeFile(okFile, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Survivor' }) + '\n', 'utf8')
+
+    const origOpen = fs.open.bind(fs)
+    const openSpy = vi.spyOn(fs, 'open').mockImplementation(async (p, ...rest) => {
+      if (String(p) === goneFile) {
+        const err = new Error('ENOENT') as NodeJS.ErrnoException
+        err.code = 'ENOENT'
+        throw err
+      }
+      return origOpen(p, ...rest)
+    })
+
+    try {
+      const agy = createAgySource({ getExcludedIds: () => new Set(), defaultRootDir: agyRoot })
+      const agyRes = await agy.collect({ cursor: undefined })
+      expect(agyRes.items.map((i) => i.sourceRef)).toEqual(['agy:conv-ok'])
+    } finally {
+      openSpy.mockRestore()
+    }
   })
 })

@@ -138,7 +138,8 @@ export function createGithubSource(deps: {
     async collect({ cursor, config, limit = 20, since, signal }) {
       const prev = parseCursor(cursor)
       const nextUnpushedByRoot = { ...(prev.unpushedByRoot ?? {}) }
-      if (signal?.aborted) {
+      const maxItems = Math.max(0, limit)
+      if (signal?.aborted || maxItems === 0) {
         return {
           items: [],
           nextCursor: {
@@ -174,7 +175,7 @@ export function createGithubSource(deps: {
         throw new Error('gh api user did not return a login name')
       }
 
-      const perPage = Math.max(1, Math.min(30, limit))
+      const perPage = Math.max(1, Math.min(30, maxItems))
       const [eventsRes, issuesRes] = await Promise.all([
         deps.runner.run({
           argv: [ghBin, 'api', `users/${encodeURIComponent(login)}/events?per_page=${perPage}`],
@@ -220,15 +221,13 @@ export function createGithubSource(deps: {
               ? sinceMs
               : NaN
 
-      const items: ActivityItem[] = []
-      let maxTsMs = Number.isFinite(prevTsMs) ? prevTsMs : NaN
-
-      const recordMaxTs = (iso: string): void => {
-        const ms = Date.parse(iso)
-        if (Number.isFinite(ms) && (!Number.isFinite(maxTsMs) || ms > maxTsMs)) {
-          maxTsMs = ms
-        }
+      type Candidate = {
+        item: ActivityItem
+        remoteTsMs?: number
+        unpushed?: { root: string; digest: string }
       }
+      const remoteCandidates: Candidate[] = []
+      const unpushedCandidates: Candidate[] = []
 
       const events = JSON.parse(eventsRes.stdout) as GithubEventRaw[]
       if (Array.isArray(events)) {
@@ -238,23 +237,26 @@ export function createGithubSource(deps: {
           if (!isRepoAllowed(repoName, allowSet, denySet)) continue
           const ts = toIsoTimestamp(ev.created_at)
           if (!ts) continue
-          if (Number.isFinite(cutoffMs) && Date.parse(ts) <= cutoffMs) continue
+          const tsMs = Date.parse(ts)
+          if (Number.isFinite(cutoffMs) && tsMs <= cutoffMs) continue
 
-          recordMaxTs(ts)
           const evType = ev.type ?? 'Event'
-          items.push({
-            id: createId('act'),
-            sourceId: 'github',
-            sourceRef: `github:event:${String(ev.id)}`,
-            timestamp: ts,
-            title: `[${repoName ?? 'github'}] ${evType}`,
-            summary: `${ev.actor?.login ?? login}: ${evType}`,
-            ...(ev.actor?.login ? { actor: ev.actor.login } : {}),
-            ...(repoName ? { project: repoName } : {}),
-            kind: 'github_event',
-            metadata: {
-              eventId: String(ev.id),
-              type: evType,
+          remoteCandidates.push({
+            remoteTsMs: tsMs,
+            item: {
+              id: createId('act'),
+              sourceId: 'github',
+              sourceRef: `github:event:${String(ev.id)}`,
+              timestamp: ts,
+              title: `[${repoName ?? 'github'}] ${evType}`,
+              summary: `${ev.actor?.login ?? login}: ${evType}`,
+              ...(ev.actor?.login ? { actor: ev.actor.login } : {}),
+              ...(repoName ? { project: repoName } : {}),
+              kind: 'github_event',
+              metadata: {
+                eventId: String(ev.id),
+                type: evType,
+              },
             },
           })
         }
@@ -268,30 +270,33 @@ export function createGithubSource(deps: {
         if (!isRepoAllowed(repoName, allowSet, denySet)) continue
         const ts = toIsoTimestamp(issue.updated_at)
         if (!ts) continue
-        if (Number.isFinite(cutoffMs) && Date.parse(ts) <= cutoffMs) continue
+        const tsMs = Date.parse(ts)
+        if (Number.isFinite(cutoffMs) && tsMs <= cutoffMs) continue
 
-        recordMaxTs(ts)
         const isPr = Boolean(issue.pull_request)
         const kindLabel = isPr ? 'PR' : 'Issue'
         const refSlug = repoName ? `${repoName}#${issue.number}` : `#${issue.number}`
 
-        items.push({
-          id: createId('act'),
-          sourceId: 'github',
-          sourceRef: `github:${isPr ? 'pr' : 'issue'}:${refSlug}`,
-          timestamp: ts,
-          title: `[${refSlug}] ${issue.title ?? kindLabel}`,
-          summary: `${kindLabel} (${issue.state ?? 'open'}) updated`,
-          ...(typeof issue.body === 'string' && issue.body.trim()
-            ? { rawExcerpt: truncateText(issue.body.trim(), 600) }
-            : {}),
-          ...(issue.html_url ? { urlOrPath: issue.html_url } : {}),
-          ...(issue.user?.login ? { actor: issue.user.login } : {}),
-          ...(repoName ? { project: repoName } : {}),
-          kind: isPr ? 'pull_request' : 'issue',
-          metadata: {
-            number: issue.number,
-            state: issue.state,
+        remoteCandidates.push({
+          remoteTsMs: tsMs,
+          item: {
+            id: createId('act'),
+            sourceId: 'github',
+            sourceRef: `github:${isPr ? 'pr' : 'issue'}:${refSlug}`,
+            timestamp: ts,
+            title: `[${refSlug}] ${issue.title ?? kindLabel}`,
+            summary: `${kindLabel} (${issue.state ?? 'open'}) updated`,
+            ...(typeof issue.body === 'string' && issue.body.trim()
+              ? { rawExcerpt: truncateText(issue.body.trim(), 600) }
+              : {}),
+            ...(issue.html_url ? { urlOrPath: issue.html_url } : {}),
+            ...(issue.user?.login ? { actor: issue.user.login } : {}),
+            ...(repoName ? { project: repoName } : {}),
+            kind: isPr ? 'pull_request' : 'issue',
+            metadata: {
+              number: issue.number,
+              state: issue.state,
+            },
           },
         })
       }
@@ -326,27 +331,48 @@ export function createGithubSource(deps: {
             if (nextUnpushedByRoot[root] === digest) {
               continue
             }
-            nextUnpushedByRoot[root] = digest
 
             const lineCount = output.split(/\r?\n/).length
-            items.push({
-              id: createId('act'),
-              sourceId: 'github',
-              sourceRef: `github:unpushed:${root}`,
-              timestamp: new Date().toISOString(),
-              title: `Unpushed commits in ${path.basename(root) || root}`,
-              summary: `${lineCount} local commit(s) not pushed to remotes`,
-              rawExcerpt: truncateText(output, MAX_SOURCE_EXCERPT_CHARS),
-              urlOrPath: root,
-              project: root,
-              kind: 'unpushed_commits',
-              metadata: {
-                root,
-                digest,
-                commitCount: lineCount,
+            unpushedCandidates.push({
+              unpushed: { root, digest },
+              item: {
+                id: createId('act'),
+                sourceId: 'github',
+                sourceRef: `github:unpushed:${root}`,
+                timestamp: new Date().toISOString(),
+                title: `Unpushed commits in ${path.basename(root) || root}`,
+                summary: `${lineCount} local commit(s) not pushed to remotes`,
+                rawExcerpt: truncateText(output, MAX_SOURCE_EXCERPT_CHARS),
+                urlOrPath: root,
+                project: root,
+                kind: 'unpushed_commits',
+                metadata: {
+                  root,
+                  digest,
+                  commitCount: lineCount,
+                },
               },
             })
           }
+        }
+      }
+
+      // Sort remote items ascending by timestamp before capping so advancing lastTimestamp
+      // never skips older un-emitted items; append local unpushed snapshots afterward.
+      remoteCandidates.sort((a, b) => (a.remoteTsMs ?? 0) - (b.remoteTsMs ?? 0))
+      const selected = [...remoteCandidates, ...unpushedCandidates].slice(0, maxItems)
+
+      let maxTsMs = Number.isFinite(prevTsMs) ? prevTsMs : NaN
+      for (const entry of selected) {
+        if (
+          entry.remoteTsMs !== undefined &&
+          Number.isFinite(entry.remoteTsMs) &&
+          (!Number.isFinite(maxTsMs) || entry.remoteTsMs > maxTsMs)
+        ) {
+          maxTsMs = entry.remoteTsMs
+        }
+        if (entry.unpushed) {
+          nextUnpushedByRoot[entry.unpushed.root] = entry.unpushed.digest
         }
       }
 
@@ -355,7 +381,7 @@ export function createGithubSource(deps: {
         : prev.lastTimestamp
 
       return {
-        items: items.slice(0, Math.max(0, limit)),
+        items: selected.map((c) => c.item),
         nextCursor: {
           ...(nextLastTimestamp ? { lastTimestamp: nextLastTimestamp } : {}),
           unpushedByRoot: nextUnpushedByRoot,
