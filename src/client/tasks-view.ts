@@ -33,6 +33,14 @@ export function filterTaskCards(cards: readonly TaskCard[], filter: TaskFilterKe
   }
 }
 
+export function resolveDispatchOutcomeError(res: {
+  status: string
+  reason?: string
+}): string | null {
+  if (res.status !== 'rejected') return null
+  return res.reason?.trim() || 'Task dispatch rejected'
+}
+
 function statusPillClass(status: TaskCard['status']): string {
   switch (status) {
     case 'running':
@@ -74,7 +82,8 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
     const [cards, setCards] = React.useState<TaskCard[]>([])
     const [runsByCardId, setRunsByCardId] = React.useState<Record<string, TaskRun[]>>({})
     const [loading, setLoading] = React.useState(true)
-    const [error, setError] = React.useState<string | null>(null)
+    const [loadError, setLoadError] = React.useState<string | null>(null)
+    const [actionError, setActionError] = React.useState<string | null>(null)
     const [filter, setFilter] = React.useState<TaskFilterKey>('all')
     const [showCreate, setShowCreate] = React.useState(false)
     const [newTitle, setNewTitle] = React.useState('')
@@ -122,7 +131,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
           if (ac.signal.aborted) return
           const loadedCards = res.tasks ?? []
           setCards(loadedCards)
-          setError(null)
+          setLoadError(null)
           setLoading(false)
 
           const dshRunCards = loadedCards.filter((c) => c.engine === 'dsh' && Boolean(c.latestRunId))
@@ -146,7 +155,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
         })
         .catch((err) => {
           if ((err as Error)?.name === 'AbortError') return
-          setError(formatApiError(err))
+          setLoadError(formatApiError(err))
           setLoading(false)
         })
 
@@ -173,15 +182,21 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
     const isOwner = snap.bootstrap?.lease?.isOwner ?? false
     const hasRunningCard = cards.some((c) => c.status === 'running')
 
-    async function runCardAction(cardId: string, fn: () => Promise<void>): Promise<void> {
+    async function runCardAction(
+      cardId: string,
+      fn: () => Promise<string | null | void>,
+    ): Promise<void> {
       setBusyCardId(cardId)
-      setError(null)
+      setActionError(null)
       try {
-        await fn()
+        const outcomeError = await fn()
         await store.refresh()
         setReloadTick((n) => n + 1)
+        if (outcomeError) {
+          setActionError(outcomeError)
+        }
       } catch (err) {
-        setError(formatApiError(err))
+        setActionError(formatApiError(err))
       } finally {
         setBusyCardId(null)
       }
@@ -192,7 +207,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
       const title = newTitle.trim()
       if (!title || creating || !isOwner) return
       setCreating(true)
-      setError(null)
+      setActionError(null)
       try {
         await api.createTask({
           title,
@@ -207,7 +222,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
         await store.refresh()
         setReloadTick((n) => n + 1)
       } catch (err) {
-        setError(formatApiError(err))
+        setActionError(formatApiError(err))
       } finally {
         setCreating(false)
       }
@@ -299,11 +314,28 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
           )
         : null,
 
-      error
+      actionError
         ? h(
             'div',
             { className: 'dfy-banner dfy-banner-error', role: 'alert' },
-            `${t('common.errorPrefix')}${error}`,
+            h('span', null, `${t('common.errorPrefix')}${actionError}`),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+                onClick: () => setActionError(null),
+              },
+              t('common.close'),
+            ),
+          )
+        : null,
+
+      loadError
+        ? h(
+            'div',
+            { className: 'dfy-banner dfy-banner-error', role: 'alert' },
+            `${t('common.errorPrefix')}${loadError}`,
           )
         : null,
 
@@ -588,9 +620,7 @@ export function createTasksView(store: DafeiyuClientStore): React.FC<SegmentSlot
                           onClick: () =>
                             void runCardAction(card.id, async () => {
                               const res = await api.dispatchTask(card.id)
-                              if (res.status === 'rejected' && res.reason) {
-                                setError(res.reason)
-                              }
+                              return resolveDispatchOutcomeError(res)
                             }),
                         },
                         card.status === 'failed'

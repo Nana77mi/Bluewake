@@ -1,10 +1,16 @@
+import { execFile } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import vm from 'node:vm'
 import React from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
+const execFileAsync = promisify(execFile)
 const ROOT_DIR = process.cwd()
+const CLIENT_BUNDLE_PATH = path.join(ROOT_DIR, 'lib/client.js')
+
+const CORDIS_CORE_KEYS = new Set(['get', 'on', 'effect', 'root', 'scope', 'uid', 'then'])
 
 interface RegisteredSlotEntry {
   decl: {
@@ -21,7 +27,7 @@ interface RegisteredSlotEntry {
 
 function createFakeClientContext(opts?: {
   initialSessionId?: string | null
-  hasDocument?: boolean
+  declaredInject?: readonly string[]
 }) {
   const registrations: RegisteredSlotEntry[] = []
   const disposers: Array<() => void> = []
@@ -30,6 +36,9 @@ function createFakeClientContext(opts?: {
   const activities = new Map<string, unknown>()
   const selectedPanels: Array<string | null> = []
   const openedSessions: string[] = []
+  const declaredInject = new Set(
+    opts?.declaredInject ?? ['slots', 'layout', 'locale', 'uiWorkspace'],
+  )
 
   let currentSessionId: string | null = opts?.initialSessionId ?? null
 
@@ -69,7 +78,7 @@ function createFakeClientContext(opts?: {
     sessionPanelActivities: sessionPanelActivitiesService,
   }
 
-  const ctx: any = {
+  const rawCtx: Record<string | symbol, unknown> = {
     slots: {
       inject(_ownerKey: string, factory: () => () => void) {
         return factory()
@@ -94,7 +103,6 @@ function createFakeClientContext(opts?: {
       },
     },
     uiWorkspace: uiWorkspaceService,
-    sessions: sessionsService,
     get(name: string) {
       return serviceMap[name]
     },
@@ -116,6 +124,18 @@ function createFakeClientContext(opts?: {
       }
     },
   }
+
+  const ctx: any = new Proxy(rawCtx, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'symbol') {
+        return Reflect.get(target, prop, receiver)
+      }
+      if (!CORDIS_CORE_KEYS.has(prop) && !declaredInject.has(prop)) {
+        throw new Error(`cannot get property "${prop}" without inject`)
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
 
   function activeRegistrations(slotName?: string, id?: string): RegisteredSlotEntry[] {
     return registrations.filter(
@@ -152,12 +172,152 @@ function createFakeClientContext(opts?: {
   }
 }
 
-function createBootstrapResponse() {
+function createMiniReactHost() {
+  interface HookCell {
+    state?: unknown
+    ref?: { current: unknown }
+    memo?: { value: unknown; deps: unknown[] | undefined }
+    effect?: { deps: unknown[] | undefined; cleanup?: (() => void) | void }
+  }
+
+  let hooks: HookCell[] = []
+  let hookIdx = 0
+  let pendingEffects: Array<{ cell: HookCell; fn: () => (() => void) | void; deps?: unknown[] }> = []
+  let currentComponent: ((props: any) => any) | null = null
+  let currentProps: any = {}
+  let latestTree: any = null
+
+  function depsChanged(prev: unknown[] | undefined, next: unknown[] | undefined): boolean {
+    if (!prev || !next) return true
+    if (prev.length !== next.length) return true
+    return next.some((v, i) => !Object.is(v, prev[i]))
+  }
+
+  const miniReact = {
+    Fragment: Symbol('Fragment'),
+    createElement(type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) {
+      const flatChildren = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false)
+      return {
+        type,
+        props: {
+          ...(props ?? {}),
+          children: flatChildren.length === 0 ? undefined : flatChildren.length === 1 ? flatChildren[0] : flatChildren,
+        },
+      }
+    },
+    useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+      const idx = hookIdx++
+      if (!hooks[idx]) {
+        hooks[idx] = {
+          state: typeof initial === 'function' ? (initial as () => T)() : initial,
+        }
+      }
+      const cell = hooks[idx]!
+      const setState = (next: T | ((prev: T) => T)) => {
+        const nextVal = typeof next === 'function' ? (next as (prev: T) => T)(cell.state as T) : next
+        if (!Object.is(nextVal, cell.state)) {
+          cell.state = nextVal
+          render()
+        }
+      }
+      return [cell.state as T, setState]
+    },
+    useRef<T>(initial: T): { current: T } {
+      const idx = hookIdx++
+      if (!hooks[idx]) {
+        hooks[idx] = { ref: { current: initial } }
+      }
+      return hooks[idx]!.ref as { current: T }
+    },
+    useMemo<T>(factory: () => T, deps?: unknown[]): T {
+      const idx = hookIdx++
+      const cell = (hooks[idx] ??= {})
+      if (!cell.memo || depsChanged(cell.memo.deps, deps)) {
+        cell.memo = { value: factory(), deps }
+      }
+      return cell.memo.value as T
+    },
+    useEffect(fn: () => (() => void) | void, deps?: unknown[]): void {
+      const idx = hookIdx++
+      const cell = (hooks[idx] ??= {})
+      if (!cell.effect || depsChanged(cell.effect.deps, deps)) {
+        pendingEffects.push({ cell, fn, deps })
+      }
+    },
+  }
+
+  function render() {
+    if (!currentComponent) return null
+    hookIdx = 0
+    pendingEffects = []
+    latestTree = currentComponent(currentProps)
+    const toRun = [...pendingEffects]
+    pendingEffects = []
+    for (const item of toRun) {
+      item.cell.effect?.cleanup?.()
+      const cleanup = item.fn()
+      item.cell.effect = { deps: item.deps, cleanup }
+    }
+    return latestTree
+  }
+
+  function mount(component: (props: any) => any, props: any = {}) {
+    currentComponent = component
+    currentProps = props
+    return render()
+  }
+
+  function unmount() {
+    for (const cell of hooks) {
+      cell.effect?.cleanup?.()
+    }
+    hooks = []
+    currentComponent = null
+    latestTree = null
+  }
+
+  function findAll(predicate: (node: any) => boolean, node: any = latestTree, out: any[] = []): any[] {
+    if (!node || typeof node !== 'object') return out
+    if (predicate(node)) out.push(node)
+    const children = node.props?.children
+    if (Array.isArray(children)) {
+      for (const child of children) findAll(predicate, child, out)
+    } else if (children) {
+      findAll(predicate, children, out)
+    }
+    return out
+  }
+
+  return {
+    react: miniReact,
+    mount,
+    render,
+    unmount,
+    findAll,
+    getTree: () => latestTree,
+  }
+}
+
+function createBootstrapResponse(settingsOverrides?: Record<string, unknown>) {
   return {
     onboarded: true,
-    activeSegment: { id: 's1', seq: 1, sessionId: 'sess_dfy_1', status: 'active', createdAt: '2026-12-16T00:00:00Z', compactionCount: 0 },
+    activeSegment: {
+      id: 's1',
+      seq: 1,
+      sessionId: 'sess_dfy_1',
+      status: 'active',
+      createdAt: '2026-12-16T00:00:00Z',
+      compactionCount: 0,
+    },
     segments: [
-      { id: 's1', seq: 1, sessionId: 'sess_dfy_1', status: 'active', createdAt: '2026-12-16T00:00:00Z', compactionCount: 0 },
+      {
+        id: 's1',
+        seq: 1,
+        sessionId: 'sess_dfy_1',
+        status: 'active',
+        createdAt: '2026-12-16T00:00:00Z',
+        compactionCount: 0,
+      },
     ],
     counts: {
       totalTasks: 1,
@@ -190,75 +350,133 @@ function createBootstrapResponse() {
         expiresAt: 30_000,
       },
     },
+    settings: {
+      displayName: 'Dafeiyu',
+      language: 'en' as 'zh' | 'en',
+      timezone: 'UTC',
+      allowlistRoots: ['/workspace/demo'],
+      compactThresholdRatio: 0.65,
+      compactCooldownTurns: 2,
+      rotateAfterCompactRatio: 0.55,
+      maxCompactionsPerSegment: 3,
+      minTurnsForDailyRotate: 6,
+      quietHours: { start: '23:00', end: '08:00' },
+      approvalTimeoutMs: 1_800_000,
+      autonomousDailyTokenCap: 2_000_000,
+      watcherDailyTokenCap: 500_000,
+      autonomousMissingUsageRunCap: 20,
+      retentionDays: { activity: 30, taskSessions: 30, segments: 90, rejectCooldown: 14 },
+      models: { fallbacks: [] },
+      enabledSources: {},
+      stewardFallbackEnabled: true,
+      enginePaths: {},
+      onboarded: true,
+      ...(settingsOverrides ?? {}),
+    },
   }
 }
 
-async function flushMicrotasks(ticks = 6): Promise<void> {
+interface LoadedSandboxModule {
+  id: string
+  factory: (req: (id: string) => unknown) => any
+}
+
+function loadBuiltClientInSandbox(opts: {
+  bundleCode: string
+  reactImpl: unknown
+  fetchImpl?: unknown
+}): {
+  loadedModule: LoadedSandboxModule | null
+  sandboxRequire: ReturnType<typeof vi.fn<(id: string) => unknown>>
+} {
+  let loadedModule: LoadedSandboxModule | null = null
+  const sandboxRequire = vi.fn<(id: string) => unknown>((id: string) => {
+    if (id === 'react') return opts.reactImpl
+    throw new Error(`Forbidden runtime require in client bundle: "${id}"`)
+  })
+
+  const sandboxGlobals: Record<string, unknown> = {
+    window: {
+      __ModuleLoader__: {
+        load(entry: LoadedSandboxModule) {
+          loadedModule = entry
+        },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    AbortController,
+    URLSearchParams,
+    URL,
+    Intl,
+    Promise,
+    Response,
+    ...(opts.fetchImpl !== undefined ? { fetch: opts.fetchImpl } : {}),
+  }
+  sandboxGlobals.globalThis = sandboxGlobals
+
+  vm.runInNewContext(opts.bundleCode, sandboxGlobals, { filename: 'lib/client.js' })
+  return { loadedModule, sandboxRequire }
+}
+
+async function flushMicrotasks(ticks = 20): Promise<void> {
   for (let i = 0; i < ticks; i += 1) {
     await Promise.resolve()
   }
 }
 
+async function flushAsync(): Promise<void> {
+  await flushMicrotasks(12)
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  await flushMicrotasks(12)
+}
+
+beforeAll(async () => {
+  await execFileAsync(process.execPath, [path.join(ROOT_DIR, 'scripts/build.mjs')], {
+    cwd: ROOT_DIR,
+  })
+})
+
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   delete (globalThis as any).document
   delete (globalThis as any).fetch
 })
 
 describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', () => {
-  it('builds lib/client.js without forbidden imports and executes cleanly in __ModuleLoader__ sandbox', async () => {
-    const esbuild = await import('esbuild')
-    const result = await esbuild.build({
-      entryPoints: [path.join(ROOT_DIR, 'src/client/index.ts')],
-      bundle: true,
-      write: false,
-      format: 'cjs',
-      platform: 'browser',
-      target: 'es2022',
-      external: ['react'],
-      banner: {
-        js: "window.__ModuleLoader__.load({ id: 'dsh-dafeiyu', factory(require) { const module = { exports: {} }; const exports = module.exports;\n",
-      },
-      footer: {
-        js: '\nreturn module.exports.default ?? module.exports; } });',
-      },
-    })
-
-    const bundleCode = result.outputFiles[0]!.text
+  it('loads built lib/client.js without forbidden imports and applies cleanly under strict Cordis inject Proxy', async () => {
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
     expect(bundleCode).toContain('window.__ModuleLoader__.load')
     expect(bundleCode).not.toContain('dsh-client-ui-primitives')
     expect(bundleCode).not.toContain('node:')
     expect(bundleCode).not.toContain('dangerouslySetInnerHTML')
     expect(bundleCode).not.toMatch(/ZodError|safeParse/)
 
-    let loadedModule: { id: string; factory: (req: (id: string) => unknown) => any } | null = null
-    const sandboxRequire = vi.fn((id: string) => {
-      if (id === 'react') return React
-      throw new Error(`Forbidden runtime require in client bundle: "${id}"`)
+    const mockFetch = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrapResponse()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ tasks: [], items: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
     })
 
-    const sandboxGlobals: Record<string, unknown> = {
-      window: {
-        __ModuleLoader__: {
-          load(entry: { id: string; factory: (req: (id: string) => unknown) => any }) {
-            loadedModule = entry
-          },
-        },
-      },
-      console,
-      setTimeout,
-      clearTimeout,
-      setInterval,
-      clearInterval,
-      AbortController,
-      URLSearchParams,
-      URL,
-      Intl,
-      Promise,
-    }
-    sandboxGlobals.globalThis = sandboxGlobals
-
-    vm.runInNewContext(bundleCode, sandboxGlobals, { filename: 'lib/client.js' })
+    const { loadedModule, sandboxRequire } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: React,
+      fetchImpl: mockFetch,
+    })
 
     expect(loadedModule).not.toBeNull()
     expect(loadedModule!.id).toBe('dsh-dafeiyu')
@@ -268,10 +486,21 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(plugin.inject).toEqual(expect.arrayContaining(['slots', 'layout', 'locale', 'uiWorkspace']))
     expect(typeof plugin.apply).toBe('function')
     expect(sandboxRequire).toHaveBeenCalledWith('react')
+
+    // Apply built plugin under strict Cordis-like inject Proxy (throws on direct ctx.sessions read!)
+    const fake = createFakeClientContext({
+      initialSessionId: 'sess_dfy_1',
+      declaredInject: plugin.inject,
+    })
+    expect(() => plugin.apply(fake.ctx)).not.toThrow()
+    await flushAsync()
+    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(1)
+    fake.disposeAll()
+    expect(fake.activeRegistrations()).toHaveLength(0)
   })
 
   it('registers global slots once and mounts/disposes Steward session slots dynamically without polluting ordinary sessions', async () => {
-    const { apply } = await import('../src/client/index.js')
+    const { apply, inject } = await import('../src/client/index.js')
 
     const mockFetch = vi.fn(async (input: string | URL) => {
       const url = String(input)
@@ -288,7 +517,13 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     })
     ;(globalThis as any).fetch = mockFetch
 
-    const fake = createFakeClientContext({ initialSessionId: 'sess_ordinary' })
+    const fake = createFakeClientContext({
+      initialSessionId: 'sess_ordinary',
+      declaredInject: inject,
+    })
+    // Confirm the strict Cordis Proxy throws on un-injected direct ctx.sessions access
+    expect(() => fake.ctx.sessions).toThrow('cannot get property "sessions" without inject')
+
     apply(fake.ctx)
     await flushMicrotasks()
 
@@ -327,6 +562,221 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(fake.activeRegistrations()).toHaveLength(0)
   })
 
+  it('preserves unsaved SettingsSection draft across 15s background polling and resets dirty state on save', async () => {
+    vi.useFakeTimers()
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    const miniHost = createMiniReactHost()
+
+    let pollCount = 0
+    let serverSettings = createBootstrapResponse().settings
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        pollCount += 1
+        // Every poll returns a fresh JSON object with updated timezone
+        const nextTz =
+          pollCount === 1 ? 'UTC' : pollCount === 2 ? 'Asia/Shanghai' : 'Europe/London'
+        return new Response(
+          JSON.stringify(
+            createBootstrapResponse({
+              ...serverSettings,
+              timezone: nextTz,
+            }),
+          ),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/settings') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body))
+        serverSettings = { ...serverSettings, ...body }
+        return new Response(
+          JSON.stringify({
+            settings: serverSettings,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({ tasks: [], items: [] }), { status: 200 })
+    })
+
+    const { loadedModule } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost.react,
+      fetchImpl: mockFetch,
+    })
+    const plugin = loadedModule!.factory((id: string) => {
+      if (id === 'react') return miniHost.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake = createFakeClientContext({
+      initialSessionId: 'sess_ordinary',
+      declaredInject: plugin.inject,
+    })
+    plugin.apply(fake.ctx)
+    await vi.advanceTimersByTimeAsync(0)
+    await flushMicrotasks()
+
+    const settingsEntry = fake.activeRegistrations('settings.section', 'dafeiyu-settings')[0]!
+    miniHost.mount(settingsEntry.component as any)
+    await flushMicrotasks()
+
+    const findThresholdInput = () =>
+      miniHost.findAll((n) => n.type === 'input' && n.props?.step === '0.05')[0]!
+    const findTimezoneInput = () =>
+      miniHost.findAll(
+        (n) => n.type === 'input' && n.props?.type === 'text' && (n.props?.value === 'UTC' || n.props?.value === 'Asia/Shanghai' || n.props?.value === 'Europe/London'),
+      )[0]!
+    expect(findThresholdInput().props.value).toBe(0.65)
+
+    // User edits compactThresholdRatio to 0.85 -> marks draft dirty
+    findThresholdInput().props.onChange({ target: { value: '0.85' } })
+    expect(findThresholdInput().props.value).toBe(0.85)
+
+    // Advance 15s poll interval -> fresh server JSON arrives, must NOT clobber unsaved 0.85 edit!
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushMicrotasks()
+    expect(pollCount).toBeGreaterThanOrEqual(2)
+    expect(findThresholdInput().props.value).toBe(0.85)
+    expect(findTimezoneInput().props.value).toBe('UTC')
+
+    // Save settings -> clears dirty and persists 0.85
+    const formNode = miniHost.findAll((n) => n.type === 'form')[0]!
+    await formNode.props.onSubmit({ preventDefault() {} })
+    await flushMicrotasks()
+    expect(findThresholdInput().props.value).toBe(0.85)
+
+    // Subsequent 15s poll after save CAN sync external updates since dirty was reset
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushMicrotasks()
+    expect(findTimezoneInput().props.value).toBe('Europe/London')
+    expect(findThresholdInput().props.value).toBe(0.85)
+
+    miniHost.unmount()
+    fake.disposeAll()
+
+    // Pure helper unit verification
+    const { shouldSyncSettingsDraft, serializeSettingsSnapshot } = await import(
+      '../src/client/settings-section.js'
+    )
+    const s1 = createBootstrapResponse().settings
+    const s2 = { ...s1, timezone: 'Asia/Tokyo' }
+    expect(shouldSyncSettingsDraft({ dirty: false, nextSettings: s1, lastSyncedSerialized: null })).toBe(true)
+    expect(
+      shouldSyncSettingsDraft({
+        dirty: false,
+        nextSettings: { ...s1 },
+        lastSyncedSerialized: serializeSettingsSnapshot(s1),
+      }),
+    ).toBe(false)
+    expect(
+      shouldSyncSettingsDraft({
+        dirty: true,
+        nextSettings: s2,
+        lastSyncedSerialized: serializeSettingsSnapshot(s1),
+      }),
+    ).toBe(false)
+    expect(
+      shouldSyncSettingsDraft({
+        dirty: false,
+        nextSettings: s2,
+        lastSyncedSerialized: serializeSettingsSnapshot(s1),
+      }),
+    ).toBe(true)
+  })
+
+  it('retains TasksView dispatch rejection error across post-action reload and separates loadError', async () => {
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    const miniHost = createMiniReactHost()
+
+    const mockCards = [
+      {
+        id: 'tc_1',
+        title: 'Run AGY task',
+        description: 'Should reject in M1',
+        status: 'todo',
+        priority: 'normal',
+        engine: 'agy',
+        origin: 'manual',
+        isCandidate: false,
+        followUpCount: 0,
+        createdAt: '2026-12-16T00:00:00Z',
+        updatedAt: '2026-12-16T00:00:00Z',
+        tags: [],
+      },
+    ]
+
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrapResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/tasks')) {
+        return new Response(JSON.stringify({ tasks: mockCards }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/tasks/tc_1/dispatch') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            card: mockCards[0],
+            status: 'rejected',
+            reason: 'Engine "agy" is disabled by default in M1',
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 })
+    })
+
+    const { loadedModule } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost.react,
+      fetchImpl: mockFetch,
+    })
+    const plugin = loadedModule!.factory((id: string) => {
+      if (id === 'react') return miniHost.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake = createFakeClientContext({
+      initialSessionId: 'sess_dfy_1',
+      declaredInject: plugin.inject,
+    })
+    plugin.apply(fake.ctx)
+    await flushAsync()
+
+    const tasksEntry = fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')[0]!
+    miniHost.mount(tasksEntry.component as any, { sessionId: 'sess_dfy_1' })
+    await flushAsync()
+
+    const dispatchBtn = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.children === 'Dispatch',
+    )[0]!
+    expect(dispatchBtn).toBeDefined()
+
+    // Click Dispatch -> rejected with reason -> triggers store.refresh() & listTasks() reload
+    dispatchBtn.props.onClick()
+    await flushAsync()
+
+    // Action rejection alert must remain visible AFTER post-action listTasks reload completes!
+    const alerts = miniHost.findAll((n) => n.props?.role === 'alert')
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0].props.children[0].props.children).toContain(
+      'Engine "agy" is disabled by default in M1',
+    )
+
+    // Dismissing actionError removes the alert cleanly
+    alerts[0].props.children[1].props.onClick()
+    expect(miniHost.findAll((n) => n.props?.role === 'alert')).toHaveLength(0)
+
+    miniHost.unmount()
+    fake.disposeAll()
+
+    const { resolveDispatchOutcomeError } = await import('../src/client/tasks-view.js')
+    expect(resolveDispatchOutcomeError({ status: 'running' })).toBeNull()
+    expect(resolveDispatchOutcomeError({ status: 'rejected', reason: 'Disabled engine' })).toBe(
+      'Disabled engine',
+    )
+    expect(resolveDispatchOutcomeError({ status: 'rejected' })).toBe('Task dispatch rejected')
+  })
+
   it('uses only --dsw-alias-* theme tokens in styles.ts and cleans up injected <style> idempotently', async () => {
     const stylesSource = await fs.readFile(path.join(ROOT_DIR, 'src/client/styles.ts'), 'utf8')
     expect(stylesSource).toContain('--dsw-alias-')
@@ -335,12 +785,10 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(stylesSource).not.toMatch(/\bhsla?\s*\(/i)
 
     const { mountDafeiyuStyles } = await import('../src/client/styles.js')
-    // No-op safely when document is undefined
     const noopDispose = mountDafeiyuStyles()
     expect(typeof noopDispose).toBe('function')
     noopDispose()
 
-    // Mock DOM head + style element
     const appended: any[] = []
     const removed: any[] = []
     const fakeDoc = {
@@ -393,7 +841,12 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
       calls.push({ url, init })
       if (url.includes('/tasks/tc%2Fspecial/cancel')) {
         return new Response(
-          JSON.stringify({ error: 'passive_mode', code: 'passive_mode', message: 'Host is in passive mode', ownerPid: 4242 }),
+          JSON.stringify({
+            error: 'passive_mode',
+            code: 'passive_mode',
+            message: 'Host is in passive mode',
+            ownerPid: 4242,
+          }),
           { status: 409, headers: { 'Content-Type': 'application/json' } },
         )
       }
@@ -411,7 +864,6 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
 
     const api = new DafeiyuApiClient(fetchStub as any)
 
-    // JSON body POST
     await api.createTask({ title: 'Test task' })
     expect(calls[0]!.url).toBe('/__dafeiyu/tasks')
     expect(calls[0]!.init.method).toBe('POST')
@@ -419,14 +871,12 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect((calls[0]!.init.headers as Record<string, string>)['X-Dafeiyu-CSRF']).toBe('1')
     expect((calls[0]!.init.headers as Record<string, string>)['Content-Type']).toBe('application/json')
 
-    // Body-less POST
     await api.takeoverLease()
     expect(calls[1]!.url).toBe('/__dafeiyu/lease/takeover')
     expect(calls[1]!.init.method).toBe('POST')
     expect((calls[1]!.init.headers as Record<string, string>)['X-Dafeiyu-CSRF']).toBe('1')
     expect((calls[1]!.init.headers as Record<string, string>)['Content-Type']).toBeUndefined()
 
-    // URL-encoded param + 409 passive_mode parsing
     await expect(api.cancelTask('tc/special')).rejects.toMatchObject({
       name: 'DafeiyuApiError',
       status: 409,
@@ -456,19 +906,16 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
       openSession: (id) => opened.push(id),
     })
 
-    // Trailing badge hidden at 0, shows count > 0, caps display at 99+
     expect(renderTrailingBadgeContent(store, 0)).toBeNull()
     const badge2 = renderTrailingBadgeContent(store, 2)
     expect(badge2?.props.children).toBe('2')
     const badge120 = renderTrailingBadgeContent(store, 120)
     expect(badge120?.props.children).toBe('99+')
 
-    // openStewardSession updates activeSessionId and forwards to uiWorkspace.openSession
     store.openStewardSession('sess_dfy_1')
     expect(store.getSnapshot().activeSessionId).toBe('sess_dfy_1')
     expect(opened).toEqual(['sess_dfy_1'])
 
-    // Handoff target resolves previous archived segment's handoffFile when viewing active segment #2
     const seg1 = {
       id: 's1',
       seq: 1,
@@ -488,9 +935,10 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     }
     expect(resolveHandoffTargetSegment(seg2, [seg2, seg1])?.id).toBe('s1')
     expect(resolveHandoffTargetSegment(seg1, [seg2, seg1])?.id).toBe('s1')
-    expect(resolveHandoffTargetSegment({ ...seg1, status: 'active', handoffFile: undefined }, [seg1])).toBeNull()
+    expect(
+      resolveHandoffTargetSegment({ ...seg1, status: 'active', handoffFile: undefined }, [seg1]),
+    ).toBeNull()
 
-    // Task card status filters
     const cards: any[] = [
       { id: 'c1', status: 'candidate' },
       { id: 'c2', status: 'todo' },
@@ -507,12 +955,10 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(filterTaskCards(cards, 'waitingWatch').map((c) => c.id)).toEqual(['c5'])
     expect(filterTaskCards(cards, 'completed').map((c) => c.id)).toEqual(['c6', 'c7'])
 
-    // Session panel section hides when both active cards and open attention items are empty
     expect(shouldRenderPanelSection([], [])).toBe(false)
     expect(shouldRenderPanelSection([cards[2]], [])).toBe(true)
     expect(shouldRenderPanelSection([], [{ id: 'a1' } as any])).toBe(true)
 
-    // Settings patch preserves rejectCooldown and bounds numeric ratios
     const draft = createSettingsDraft()
     draft.compactThresholdRatio = 0.7
     draft.activityDays = 45
@@ -526,4 +972,3 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     })
   })
 })
-

@@ -66,6 +66,19 @@ export function buildSettingsPatch(draft: SettingsDraft): Partial<SettingsState>
   }
 }
 
+export function serializeSettingsSnapshot(settings: SettingsState | undefined): string | null {
+  return settings ? JSON.stringify(settings) : null
+}
+
+export function shouldSyncSettingsDraft(opts: {
+  dirty: boolean
+  nextSettings: SettingsState | undefined
+  lastSyncedSerialized: string | null
+}): boolean {
+  if (opts.dirty || !opts.nextSettings) return false
+  return serializeSettingsSnapshot(opts.nextSettings) !== opts.lastSyncedSerialized
+}
+
 export function createSettingsSection(store: DafeiyuClientStore): React.FC {
   return function SettingsSection(): React.ReactElement {
     const snap = useDafeiyuStore(store)
@@ -74,12 +87,15 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
     const [draft, setDraft] = React.useState<SettingsDraft>(() =>
       createSettingsDraft(snap.bootstrap?.settings),
     )
+    const [dirty, setDirty] = React.useState(false)
     const [newRoot, setNewRoot] = React.useState('')
     const [saving, setSaving] = React.useState(false)
     const [takingOver, setTakingOver] = React.useState(false)
     const [savedNotice, setSavedNotice] = React.useState(false)
     const [error, setError] = React.useState<string | null>(null)
-    const syncedSettingsRef = React.useRef<SettingsState | undefined>(snap.bootstrap?.settings)
+    const lastSyncedSerializedRef = React.useRef<string | null>(
+      serializeSettingsSnapshot(snap.bootstrap?.settings),
+    )
 
     React.useEffect(() => {
       if (!snap.bootstrap && !snap.loading) {
@@ -91,34 +107,45 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
     }, [snap.bootstrap, snap.loading])
 
     React.useEffect(() => {
-      if (snap.bootstrap?.settings && snap.bootstrap.settings !== syncedSettingsRef.current) {
-        syncedSettingsRef.current = snap.bootstrap.settings
-        setDraft(createSettingsDraft(snap.bootstrap.settings))
+      const nextSettings = snap.bootstrap?.settings
+      if (
+        shouldSyncSettingsDraft({
+          dirty,
+          nextSettings,
+          lastSyncedSerialized: lastSyncedSerializedRef.current,
+        })
+      ) {
+        lastSyncedSerializedRef.current = serializeSettingsSnapshot(nextSettings)
+        setDraft(createSettingsDraft(nextSettings))
       }
-    }, [snap.bootstrap?.settings])
+    }, [snap.bootstrap?.settings, dirty])
 
     const lease = snap.bootstrap?.lease
     const isOwner = lease?.isOwner ?? false
 
+    function updateDraft(updater: (prev: SettingsDraft) => SettingsDraft): void {
+      setDirty(true)
+      setSavedNotice(false)
+      setDraft(updater)
+    }
+
     function handleAddRoot(): void {
       const trimmed = newRoot.trim()
       if (!trimmed) return
-      setDraft((prev) => ({
+      updateDraft((prev) => ({
         ...prev,
         allowlistRoots: prev.allowlistRoots.includes(trimmed)
           ? prev.allowlistRoots
           : [...prev.allowlistRoots, trimmed],
       }))
       setNewRoot('')
-      setSavedNotice(false)
     }
 
     function handleRemoveRoot(root: string): void {
-      setDraft((prev) => ({
+      updateDraft((prev) => ({
         ...prev,
         allowlistRoots: prev.allowlistRoots.filter((item) => item !== root),
       }))
-      setSavedNotice(false)
     }
 
     async function handleSave(evt: React.FormEvent): Promise<void> {
@@ -128,7 +155,12 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
       setError(null)
       setSavedNotice(false)
       try {
-        await api.patchSettings(buildSettingsPatch(draft))
+        const res = await api.patchSettings(buildSettingsPatch(draft))
+        if (res?.settings) {
+          lastSyncedSerializedRef.current = serializeSettingsSnapshot(res.settings)
+          setDraft(createSettingsDraft(res.settings))
+        }
+        setDirty(false)
         await store.refresh()
         setSavedNotice(true)
       } catch (err) {
@@ -300,10 +332,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.compactThresholdRatio,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, compactThresholdRatio: Number(e.target.value) }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, compactThresholdRatio: Number(e.target.value) })),
             }),
           ),
           h(
@@ -318,10 +348,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.rotateAfterCompactRatio,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, rotateAfterCompactRatio: Number(e.target.value) }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, rotateAfterCompactRatio: Number(e.target.value) })),
             }),
           ),
           h(
@@ -334,10 +362,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.maxCompactionsPerSegment,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, maxCompactionsPerSegment: Number(e.target.value) }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, maxCompactionsPerSegment: Number(e.target.value) })),
             }),
           ),
           h(
@@ -350,10 +376,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.minTurnsForDailyRotate,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, minTurnsForDailyRotate: Number(e.target.value) }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, minTurnsForDailyRotate: Number(e.target.value) })),
             }),
           ),
         ),
@@ -369,10 +393,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               'aria-checked': draft.stewardFallbackEnabled,
               className: 'dfy-switch',
               disabled: !isOwner || saving,
-              onClick: () => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, stewardFallbackEnabled: !p.stewardFallbackEnabled }))
-              },
+              onClick: () =>
+                updateDraft((p) => ({ ...p, stewardFallbackEnabled: !p.stewardFallbackEnabled })),
             },
             h('span', { className: 'dfy-switch-thumb' }),
           ),
@@ -395,10 +417,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.quietStart,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, quietStart: e.target.value }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, quietStart: e.target.value })),
             }),
           ),
           h(
@@ -410,10 +430,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.quietEnd,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, quietEnd: e.target.value }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, quietEnd: e.target.value })),
             }),
           ),
           h(
@@ -425,10 +443,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.timezone,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, timezone: e.target.value }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, timezone: e.target.value })),
             }),
           ),
           h(
@@ -441,10 +457,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
                 className: 'dfy-select',
                 value: draft.language,
                 disabled: !isOwner || saving,
-                onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
-                  setSavedNotice(false)
-                  setDraft((p) => ({ ...p, language: e.target.value === 'en' ? 'en' : 'zh' }))
-                },
+                onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                  updateDraft((p) => ({ ...p, language: e.target.value === 'en' ? 'en' : 'zh' })),
               },
               h('option', { value: 'zh' }, '中文'),
               h('option', { value: 'en' }, 'English'),
@@ -470,10 +484,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.activityDays,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, activityDays: Number(e.target.value) }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, activityDays: Number(e.target.value) })),
             }),
           ),
           h(
@@ -486,10 +498,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.taskSessionDays,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, taskSessionDays: Number(e.target.value) }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, taskSessionDays: Number(e.target.value) })),
             }),
           ),
           h(
@@ -502,10 +512,8 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
               className: 'dfy-input',
               value: draft.segmentDays,
               disabled: !isOwner || saving,
-              onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
-                setSavedNotice(false)
-                setDraft((p) => ({ ...p, segmentDays: Number(e.target.value) }))
-              },
+              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                updateDraft((p) => ({ ...p, segmentDays: Number(e.target.value) })),
             }),
           ),
         ),

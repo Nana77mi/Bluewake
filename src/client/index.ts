@@ -75,8 +75,15 @@ function extractSessionIdFromArg(arg: unknown): string | null | undefined {
   return undefined
 }
 
+function getOptionalService<T>(ctx: DafeiyuClientContext, name: string): T | undefined {
+  if (typeof ctx.get === 'function') {
+    return ctx.get(name) as T | undefined
+  }
+  return (ctx as unknown as Record<string, unknown>)[name] as T | undefined
+}
+
 function readActiveSessionFromCtx(ctx: DafeiyuClientContext): string | null | undefined {
-  const sessions = (ctx.sessions ?? ctx.get?.('sessions')) as DafeiyuClientContext['sessions']
+  const sessions = getOptionalService<NonNullable<DafeiyuClientContext['sessions']>>(ctx, 'sessions')
   if (sessions) {
     if (typeof sessions.getCurrentSessionId === 'function') {
       const id = sessions.getCurrentSessionId()
@@ -102,7 +109,9 @@ function readActiveSessionFromCtx(ctx: DafeiyuClientContext): string | null | un
     }
   }
 
-  const ws = (ctx.uiWorkspace ?? ctx.get?.('uiWorkspace')) as DafeiyuClientContext['uiWorkspace']
+  const ws =
+    ctx.uiWorkspace ??
+    getOptionalService<NonNullable<DafeiyuClientContext['uiWorkspace']>>(ctx, 'uiWorkspace')
   if (ws) {
     if (typeof ws.getCurrentSessionId === 'function') {
       const id = ws.getCurrentSessionId()
@@ -163,7 +172,9 @@ export function apply(ctx: DafeiyuClientContext): void {
     locale: ctx.locale,
     initialSessionId,
     openSession: (sessionId) => {
-      const ws = (ctx.uiWorkspace ?? ctx.get?.('uiWorkspace')) as DafeiyuClientContext['uiWorkspace']
+      const ws =
+        ctx.uiWorkspace ??
+        getOptionalService<NonNullable<DafeiyuClientContext['uiWorkspace']>>(ctx, 'uiWorkspace')
       if (typeof ws?.openSession === 'function') {
         ws.openSession(sessionId)
       } else {
@@ -216,9 +227,10 @@ export function apply(ctx: DafeiyuClientContext): void {
       }
       activityDisposer = null
     }
-    const activities = ctx.get?.('sessionPanelActivities') as
-      | { delete?: (id: string) => void }
-      | undefined
+    const activities = getOptionalService<{ delete?: (id: string) => void }>(
+      ctx,
+      'sessionPanelActivities',
+    )
     if (lastActivityCount !== null && typeof activities?.delete === 'function') {
       try {
         activities.delete(ACTIVITY_ID)
@@ -230,14 +242,12 @@ export function apply(ctx: DafeiyuClientContext): void {
   }
 
   function syncSessionPanelActivity(isSteward: boolean, runningTasks: number): void {
-    const activities = ctx.get?.('sessionPanelActivities') as
-      | {
-          set?: (id: string, payload: unknown) => void
-          delete?: (id: string) => void
-          register?: (payload: unknown) => (() => void) | void
-          publish?: (id: string, payload: unknown) => (() => void) | void
-        }
-      | undefined
+    const activities = getOptionalService<{
+      set?: (id: string, payload: unknown) => void
+      delete?: (id: string) => void
+      register?: (payload: unknown) => (() => void) | void
+      publish?: (id: string, payload: unknown) => (() => void) | void
+    }>(ctx, 'sessionPanelActivities')
     if (!activities) return
 
     if (!isSteward || runningTasks <= 0) {
@@ -382,7 +392,7 @@ export function apply(ctx: DafeiyuClientContext): void {
 
     cleanups.push(store.subscribe(syncDynamicSlots))
 
-    const sessions = (ctx.sessions ?? ctx.get?.('sessions')) as DafeiyuClientContext['sessions']
+    const sessions = getOptionalService<NonNullable<DafeiyuClientContext['sessions']>>(ctx, 'sessions')
     if (typeof sessions?.subscribe === 'function') {
       const unsub = sessions.subscribe(syncSessionFromServices)
       if (typeof unsub === 'function') cleanups.push(unsub)
@@ -391,7 +401,9 @@ export function apply(ctx: DafeiyuClientContext): void {
       if (typeof unsub === 'function') cleanups.push(unsub)
     }
 
-    const ws = (ctx.uiWorkspace ?? ctx.get?.('uiWorkspace')) as DafeiyuClientContext['uiWorkspace']
+    const ws =
+      ctx.uiWorkspace ??
+      getOptionalService<NonNullable<DafeiyuClientContext['uiWorkspace']>>(ctx, 'uiWorkspace')
     if (typeof ws?.subscribe === 'function') {
       const unsub = ws.subscribe(syncSessionFromServices)
       if (typeof unsub === 'function') cleanups.push(unsub)
