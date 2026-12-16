@@ -2,12 +2,14 @@ import * as React from 'react'
 import { SLOTS } from '../shared/constants.js'
 import {
   DafeiyuApiClient,
+  FALLBACK_EN,
+  FALLBACK_ZH,
   createDafeiyuClientStore,
   useDafeiyuStore,
   type DafeiyuClientStore,
   type LocaleLike,
 } from './api.js'
-import { WhaleSidebarIcon } from './icons.js'
+import { WhaleSidebarIcon, type WhaleIconProps } from './icons.js'
 import { createMainDafeiyuView } from './onboarding.js'
 import { createPanelSection } from './panel-section.js'
 import { createSegmentBar } from './segment-bar.js'
@@ -19,6 +21,38 @@ const h = React.createElement
 
 const REFRESH_INTERVAL_MS = 15_000
 const ACTIVITY_ID = 'dafeiyu-tasks'
+
+interface ObservableSnapshotLike<T> {
+  getSnapshot(): T
+  subscribe(listener: () => void): (() => void) | void
+}
+
+interface SessionListEntryLike {
+  id?: string
+  sessionId?: string
+  retainedBy?: Record<string, number>
+}
+
+interface SessionListSnapshotLike {
+  byId?: Record<string, SessionListEntryLike>
+}
+
+interface SessionPanelActivityItemLike {
+  readonly id: string
+  readonly status: 'running' | 'attention' | 'waiting' | 'done' | 'failed' | 'canceled' | 'inactive'
+  readonly text: string
+}
+
+interface SessionPanelActivityLike {
+  readonly id: string
+  readonly title: () => string
+  readonly order?: number
+  readonly observe: (
+    sessionId: string,
+  ) => ObservableSnapshotLike<readonly SessionPanelActivityItemLike[]>
+}
+
+const EMPTY_ACTIVITY_ITEMS: readonly SessionPanelActivityItemLike[] = Object.freeze([])
 
 export interface ClientSlotDeclaration {
   name: string
@@ -32,7 +66,7 @@ export interface ClientSlotDeclaration {
 export interface DafeiyuClientContext {
   slots: {
     register(decl: ClientSlotDeclaration, component: React.ComponentType<any>): () => void
-    inject?(ownerKey: string, factory: () => () => void): () => void
+    inject?(ownerKey: string, factory: () => () => void): (() => void) | void
   }
   layout: {
     selectPanel(id: string | null): void
@@ -49,10 +83,16 @@ export interface DafeiyuClientContext {
     on?(event: string, listener: (...args: any[]) => void): () => void
   }
   sessions?: {
-    list?(): Array<{ id?: string; sessionId?: string; retainedBy?: Record<string, number> }>
-    entries?(): Iterable<[string, { id?: string; sessionId?: string; retainedBy?: Record<string, number> }]>
-    values?(): Iterable<{ id?: string; sessionId?: string; retainedBy?: Record<string, number> }>
-    getSnapshot?(): Array<{ id?: string; sessionId?: string; retainedBy?: Record<string, number> }>
+    // DSH 0.3.0-rc.2 ISessions exposes `list` as a SnapshotStore<{ byId }>, not a function.
+    list?:
+      | ObservableSnapshotLike<SessionListSnapshotLike | SessionListEntryLike[]>
+      | (() => SessionListEntryLike[])
+    retainInfo?(
+      sessionId: string,
+    ): ObservableSnapshotLike<{ retainedBy?: Record<string, number> }>
+    entries?(): Iterable<[string, SessionListEntryLike]>
+    values?(): Iterable<SessionListEntryLike>
+    getSnapshot?(): SessionListSnapshotLike | SessionListEntryLike[]
     currentSessionId?: string | null
     activeSessionId?: string | null
     getCurrentSessionId?(): string | null | undefined
@@ -82,7 +122,34 @@ function getOptionalService<T>(ctx: DafeiyuClientContext, name: string): T | und
   return (ctx as unknown as Record<string, unknown>)[name] as T | undefined
 }
 
+function extractSessionEntries(raw: unknown): SessionListEntryLike[] | undefined {
+  if (Array.isArray(raw)) return raw as SessionListEntryLike[]
+  if (raw && typeof raw === 'object') {
+    const byId = (raw as SessionListSnapshotLike).byId
+    if (byId && typeof byId === 'object') {
+      return Object.entries(byId).map(([key, entry]) =>
+        entry && typeof entry === 'object'
+          ? { ...entry, id: entry.id ?? key }
+          : { id: key },
+      )
+    }
+  }
+  return undefined
+}
+
 function readActiveSessionFromCtx(ctx: DafeiyuClientContext): string | null | undefined {
+  const uiSession = getOptionalService<{
+    adapter?: {
+      current?: ObservableSnapshotLike<{ key?: unknown }>
+    }
+  }>(ctx, 'uiSession')
+  if (typeof uiSession?.adapter?.current?.getSnapshot === 'function') {
+    const binding = uiSession.adapter.current.getSnapshot()
+    if (typeof binding?.key === 'string' && binding.key.length > 0) {
+      return binding.key
+    }
+  }
+
   const sessions = getOptionalService<NonNullable<DafeiyuClientContext['sessions']>>(ctx, 'sessions')
   if (sessions) {
     if (typeof sessions.getCurrentSessionId === 'function') {
@@ -92,16 +159,34 @@ function readActiveSessionFromCtx(ctx: DafeiyuClientContext): string | null | un
     if (sessions.currentSessionId !== undefined) return sessions.currentSessionId ?? null
     if (sessions.activeSessionId !== undefined) return sessions.activeSessionId ?? null
 
-    const rawItems =
-      sessions.list?.() ??
-      sessions.getSnapshot?.() ??
-      (sessions.values ? Array.from(sessions.values()) : undefined) ??
-      (sessions.entries
-        ? Array.from(sessions.entries(), ([k, v]) => ({ ...v, id: v.id ?? k }))
-        : undefined)
+    let rawItems: SessionListEntryLike[] | undefined
+    if (typeof sessions.list === 'function') {
+      rawItems = extractSessionEntries(sessions.list())
+    } else if (sessions.list && typeof sessions.list.getSnapshot === 'function') {
+      rawItems = extractSessionEntries(sessions.list.getSnapshot())
+    } else if (typeof sessions.getSnapshot === 'function') {
+      rawItems = extractSessionEntries(sessions.getSnapshot())
+    } else if (typeof sessions.values === 'function') {
+      rawItems = Array.from(sessions.values())
+    } else if (typeof sessions.entries === 'function') {
+      rawItems = Array.from(sessions.entries(), ([k, v]) => ({ ...v, id: v.id ?? k }))
+    }
 
     if (Array.isArray(rawItems)) {
-      const mainSession = rawItems.find((s) => (s?.retainedBy?.mainView ?? 0) > 0)
+      const mainSession = rawItems.find((s) => {
+        if ((s?.retainedBy?.mainView ?? 0) > 0) return true
+        const candidateId = s?.id ?? s?.sessionId
+        if (!s?.retainedBy && candidateId && typeof sessions.retainInfo === 'function') {
+          try {
+            const info = sessions.retainInfo(candidateId)
+            const snap = typeof info?.getSnapshot === 'function' ? info.getSnapshot() : undefined
+            return (snap?.retainedBy?.mainView ?? 0) > 0
+          } catch {
+            return false
+          }
+        }
+        return false
+      })
       if (mainSession) {
         return mainSession.id ?? mainSession.sessionId ?? null
       }
@@ -190,20 +275,26 @@ export function apply(ctx: DafeiyuClientContext): void {
   const PanelSection = createPanelSection(store)
   const SettingsSection = createSettingsSection(store)
 
-  function registerDynamicSlot(
+  function SidebarIcon(props: { size?: number } = {}): React.ReactElement {
+    return h(WhaleSidebarIcon as React.FC<WhaleIconProps>, {
+      size: props.size ?? 18,
+      'aria-hidden': true,
+    })
+  }
+
+  function registerSlot(
     decl: ClientSlotDeclaration,
     component: React.ComponentType<any>,
   ): () => void {
     if (typeof ctx.slots.inject === 'function') {
-      return ctx.slots.inject(decl.name, () => ctx.slots.register(decl, component))
+      const dispose = ctx.slots.inject(decl.name, () => ctx.slots.register(decl, component))
+      return typeof dispose === 'function' ? dispose : () => {}
     }
     return ctx.slots.register(decl, component)
   }
 
   let dynamicDisposers: Array<() => void> = []
   let mountedForSteward = false
-  let activityDisposer: (() => void) | null = null
-  let lastActivityCount: number | null = null
   let disposed = false
 
   function disposeDynamicSlots(): void {
@@ -218,70 +309,52 @@ export function apply(ctx: DafeiyuClientContext): void {
     mountedForSteward = false
   }
 
-  function clearSessionPanelActivity(): void {
-    if (activityDisposer) {
-      try {
-        activityDisposer()
-      } catch {
-        // Ignore cleanup errors
-      }
-      activityDisposer = null
-    }
-    const activities = getOptionalService<{ delete?: (id: string) => void }>(
-      ctx,
-      'sessionPanelActivities',
-    )
-    if (lastActivityCount !== null && typeof activities?.delete === 'function') {
-      try {
-        activities.delete(ACTIVITY_ID)
-      } catch {
-        // Ignore optional service errors
-      }
-    }
-    lastActivityCount = null
-  }
-
-  function syncSessionPanelActivity(isSteward: boolean, runningTasks: number): void {
+  function registerSessionPanelActivity(): (() => void) | null {
     const activities = getOptionalService<{
-      set?: (id: string, payload: unknown) => void
-      delete?: (id: string) => void
-      register?: (payload: unknown) => (() => void) | void
-      publish?: (id: string, payload: unknown) => (() => void) | void
+      register?: (activity: SessionPanelActivityLike) => (() => void) | void
     }>(ctx, 'sessionPanelActivities')
-    if (!activities) return
+    if (typeof activities?.register !== 'function') return null
 
-    if (!isSteward || runningTasks <= 0) {
-      clearSessionPanelActivity()
-      return
-    }
-
-    if (lastActivityCount === runningTasks) {
-      return
-    }
-
-    clearSessionPanelActivity()
-    const payload = {
+    const activity: SessionPanelActivityLike = {
       id: ACTIVITY_ID,
+      title: () => store.t('panelSection.activeTasks'),
       order: 20,
-      count: runningTasks,
-      label: store.t('panelSection.activeTasks'),
+      observe: (sessionId: string) => {
+        let cachedKey = ''
+        let cachedItems: readonly SessionPanelActivityItemLike[] = EMPTY_ACTIVITY_ITEMS
+        return {
+          getSnapshot: () => {
+            const snap = store.getSnapshot()
+            const isSteward = Boolean(
+              snap.bootstrap?.segments.some((s) => s.sessionId === sessionId),
+            )
+            const running = snap.bootstrap?.counts?.runningTasks ?? 0
+            if (!isSteward || running <= 0) {
+              cachedKey = ''
+              cachedItems = EMPTY_ACTIVITY_ITEMS
+              return EMPTY_ACTIVITY_ITEMS
+            }
+            const text = store.t('segmentBar.runningTasks', { count: running })
+            const key = `${running}:${text}`
+            if (key !== cachedKey) {
+              cachedKey = key
+              cachedItems = Object.freeze([
+                { id: 'running-summary', status: 'running', text },
+              ])
+            }
+            return cachedItems
+          },
+          subscribe: (listener: () => void) => store.subscribe(listener),
+        }
+      },
     }
 
     try {
-      if (typeof activities.set === 'function') {
-        activities.set(ACTIVITY_ID, payload)
-        lastActivityCount = runningTasks
-      } else if (typeof activities.publish === 'function') {
-        const ret = activities.publish(ACTIVITY_ID, payload)
-        if (typeof ret === 'function') activityDisposer = ret
-        lastActivityCount = runningTasks
-      } else if (typeof activities.register === 'function') {
-        const ret = activities.register(payload)
-        if (typeof ret === 'function') activityDisposer = ret
-        lastActivityCount = runningTasks
-      }
+      const dispose = activities.register(activity)
+      return typeof dispose === 'function' ? dispose : null
     } catch {
       // Optional activity service errors must never disrupt UI
+      return null
     }
   }
 
@@ -296,7 +369,7 @@ export function apply(ctx: DafeiyuClientContext): void {
     if (isSteward && !mountedForSteward) {
       mountedForSteward = true
       dynamicDisposers = [
-        registerDynamicSlot(
+        registerSlot(
           {
             name: SLOTS.conversationInputDock,
             id: 'dafeiyu-segment-bar',
@@ -304,7 +377,7 @@ export function apply(ctx: DafeiyuClientContext): void {
           },
           SegmentBar,
         ),
-        registerDynamicSlot(
+        registerSlot(
           {
             name: SLOTS.conversationView,
             id: 'dafeiyu-tasks',
@@ -314,11 +387,13 @@ export function apply(ctx: DafeiyuClientContext): void {
           },
           TasksView,
         ),
-        registerDynamicSlot(
+        registerSlot(
           {
             name: SLOTS.sessionPanelSection,
             id: 'dafeiyu-panel',
             order: 20,
+            label: () => store.t('panelSection.title'),
+            locale: 'dafeiyu',
           },
           PanelSection,
         ),
@@ -326,9 +401,6 @@ export function apply(ctx: DafeiyuClientContext): void {
     } else if (!isSteward && mountedForSteward) {
       disposeDynamicSlots()
     }
-
-    const runningTasks = snap.bootstrap?.counts?.runningTasks ?? 0
-    syncSessionPanelActivity(isSteward, runningTasks)
   }
 
   function syncSessionFromServices(): void {
@@ -341,10 +413,22 @@ export function apply(ctx: DafeiyuClientContext): void {
   ctx.effect(() => {
     const cleanups: Array<() => void> = []
 
+    if (typeof ctx.locale?.register === 'function') {
+      try {
+        const disposeLocale = ctx.locale.register('dafeiyu', {
+          en: FALLBACK_EN,
+          zh: FALLBACK_ZH,
+        })
+        if (typeof disposeLocale === 'function') cleanups.push(disposeLocale)
+      } catch {
+        // Ignore if host already registered the 'dafeiyu' locale namespace
+      }
+    }
+
     cleanups.push(mountDafeiyuStyles())
 
     cleanups.push(
-      ctx.slots.register(
+      registerSlot(
         {
           name: SLOTS.sidebarPanellist,
           id: 'dafeiyu',
@@ -352,12 +436,12 @@ export function apply(ctx: DafeiyuClientContext): void {
           label: () => store.t('panel'),
           locale: 'dafeiyu',
         },
-        WhaleSidebarIcon,
+        SidebarIcon,
       ),
     )
 
     cleanups.push(
-      ctx.slots.register(
+      registerSlot(
         {
           name: SLOTS.sidebarPanellistTrailing,
           id: 'dafeiyu',
@@ -367,10 +451,9 @@ export function apply(ctx: DafeiyuClientContext): void {
     )
 
     cleanups.push(
-      ctx.slots.register(
+      registerSlot(
         {
           name: SLOTS.main,
-          id: 'dafeiyu',
           key: 'dafeiyu',
         },
         MainDafeiyuView,
@@ -378,7 +461,7 @@ export function apply(ctx: DafeiyuClientContext): void {
     )
 
     cleanups.push(
-      ctx.slots.register(
+      registerSlot(
         {
           name: SLOTS.settingsSection,
           id: 'dafeiyu-settings',
@@ -390,14 +473,64 @@ export function apply(ctx: DafeiyuClientContext): void {
       ),
     )
 
+    const disposeActivity = registerSessionPanelActivity()
+    if (disposeActivity) cleanups.push(disposeActivity)
+
     cleanups.push(store.subscribe(syncDynamicSlots))
 
+    let retainUnsub: (() => void) | null = null
+    let watchedRetainId: string | null = null
     const sessions = getOptionalService<NonNullable<DafeiyuClientContext['sessions']>>(ctx, 'sessions')
+
+    function syncRetainWatcher(currentId: string | null): void {
+      if (typeof sessions?.retainInfo !== 'function') return
+      if (currentId === watchedRetainId) return
+      if (retainUnsub) {
+        try {
+          retainUnsub()
+        } catch {
+          // Ignore retainInfo unsubscribe errors
+        }
+        retainUnsub = null
+      }
+      watchedRetainId = currentId
+      if (currentId) {
+        try {
+          const info = sessions.retainInfo(currentId)
+          if (typeof info?.subscribe === 'function') {
+            const unsub = info.subscribe(onSessionChange)
+            if (typeof unsub === 'function') retainUnsub = unsub
+          }
+        } catch {
+          // Ignore unknown session retainInfo lookup
+        }
+      }
+    }
+
+    function onSessionChange(): void {
+      syncSessionFromServices()
+      syncRetainWatcher(store.getSnapshot().activeSessionId)
+    }
+
+    const uiSession = getOptionalService<{
+      adapter?: {
+        current?: ObservableSnapshotLike<{ key?: unknown }>
+      }
+    }>(ctx, 'uiSession')
+    if (typeof uiSession?.adapter?.current?.subscribe === 'function') {
+      const unsub = uiSession.adapter.current.subscribe(onSessionChange)
+      if (typeof unsub === 'function') cleanups.push(unsub)
+    }
+
+    if (sessions?.list && typeof sessions.list !== 'function' && typeof sessions.list.subscribe === 'function') {
+      const unsub = sessions.list.subscribe(onSessionChange)
+      if (typeof unsub === 'function') cleanups.push(unsub)
+    }
     if (typeof sessions?.subscribe === 'function') {
-      const unsub = sessions.subscribe(syncSessionFromServices)
+      const unsub = sessions.subscribe(onSessionChange)
       if (typeof unsub === 'function') cleanups.push(unsub)
     } else if (typeof sessions?.on === 'function') {
-      const unsub = sessions.on('change', syncSessionFromServices)
+      const unsub = sessions.on('change', onSessionChange)
       if (typeof unsub === 'function') cleanups.push(unsub)
     }
 
@@ -405,10 +538,10 @@ export function apply(ctx: DafeiyuClientContext): void {
       ctx.uiWorkspace ??
       getOptionalService<NonNullable<DafeiyuClientContext['uiWorkspace']>>(ctx, 'uiWorkspace')
     if (typeof ws?.subscribe === 'function') {
-      const unsub = ws.subscribe(syncSessionFromServices)
+      const unsub = ws.subscribe(onSessionChange)
       if (typeof unsub === 'function') cleanups.push(unsub)
     } else if (typeof ws?.on === 'function') {
-      const unsub = ws.on('change', syncSessionFromServices)
+      const unsub = ws.on('change', onSessionChange)
       if (typeof unsub === 'function') cleanups.push(unsub)
     }
 
@@ -425,15 +558,16 @@ export function apply(ctx: DafeiyuClientContext): void {
           const nextId = extractSessionIdFromArg(arg)
           if (nextId !== undefined) {
             store.setActiveSessionId(nextId)
+            syncRetainWatcher(nextId)
           } else {
-            syncSessionFromServices()
+            onSessionChange()
           }
         })
         if (typeof unsub === 'function') cleanups.push(unsub)
       }
     }
 
-    syncSessionFromServices()
+    onSessionChange()
     syncDynamicSlots()
 
     const initAbort = new AbortController()
@@ -451,7 +585,14 @@ export function apply(ctx: DafeiyuClientContext): void {
       initAbort.abort()
       store.dispose()
       globalThis.clearInterval(pollTimer)
-      clearSessionPanelActivity()
+      if (retainUnsub) {
+        try {
+          retainUnsub()
+        } catch {
+          // Ignore retainInfo unsubscribe errors
+        }
+        retainUnsub = null
+      }
       disposeDynamicSlots()
       while (cleanups.length > 0) {
         const fn = cleanups.pop()!

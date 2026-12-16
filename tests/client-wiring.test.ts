@@ -32,8 +32,12 @@ function createFakeClientContext(opts?: {
   const registrations: RegisteredSlotEntry[] = []
   const disposers: Array<() => void> = []
   const sessionListeners = new Set<() => void>()
+  const retainListeners = new Map<string, Set<() => void>>()
   const eventListeners = new Map<string, Set<(...args: any[]) => void>>()
-  const activities = new Map<string, unknown>()
+  const activities = new Map<string, any>()
+  const localeListeners = new Set<() => void>()
+  const localeDicts = new Map<string, Record<string, Record<string, string>>>()
+  let activeLocale = 'en'
   const selectedPanels: Array<string | null> = []
   const openedSessions: string[] = []
   const declaredInject = new Set(
@@ -42,15 +46,42 @@ function createFakeClientContext(opts?: {
 
   let currentSessionId: string | null = opts?.initialSessionId ?? null
 
+  // Matches DSH 0.3.0-rc.2 ISessions (`@deepseek-ai/dsh-api-session-controller/client`):
+  // `sessions.list` is a SnapshotStore (`{ getSnapshot: () => { byId }, subscribe }`), NOT a function.
   const sessionsService = {
-    list() {
-      if (!currentSessionId) return []
-      return [{ id: currentSessionId, retainedBy: { mainView: 1 } }]
+    list: {
+      getSnapshot() {
+        const byId: Record<string, { id: string; retainedBy: Record<string, number> }> = {}
+        if (currentSessionId) {
+          byId[currentSessionId] = { id: currentSessionId, retainedBy: { mainView: 1 } }
+        }
+        return { byId }
+      },
+      subscribe(listener: () => void) {
+        sessionListeners.add(listener)
+        return () => {
+          sessionListeners.delete(listener)
+        }
+      },
     },
-    subscribe(listener: () => void) {
-      sessionListeners.add(listener)
-      return () => {
-        sessionListeners.delete(listener)
+    retainInfo(sessionId: string) {
+      return {
+        getSnapshot() {
+          return {
+            retainedBy: { mainView: currentSessionId === sessionId ? 1 : 0 },
+          }
+        },
+        subscribe(listener: () => void) {
+          let set = retainListeners.get(sessionId)
+          if (!set) {
+            set = new Set()
+            retainListeners.set(sessionId, set)
+          }
+          set.add(listener)
+          return () => {
+            set?.delete(listener)
+          }
+        },
       }
     },
   }
@@ -58,17 +89,25 @@ function createFakeClientContext(opts?: {
   const uiWorkspaceService = {
     openSession(target: string) {
       openedSessions.push(target)
-      currentSessionId = target
-      for (const listener of sessionListeners) listener()
+      switchSession(target)
     },
   }
 
+  // Matches DSH 0.3.0-rc.2 SessionPanelActivities (`register({ id, title, order?, observe })`).
   const sessionPanelActivitiesService = {
-    set(id: string, payload: unknown) {
-      activities.set(id, payload)
-    },
-    delete(id: string) {
-      activities.delete(id)
+    register(activity: { id: string; title: () => string; order?: number; observe: (sessionId: string) => any }) {
+      if (activities.has(activity.id)) {
+        throw new Error(`sessionPanelActivities: activity "${activity.id}" is already registered`)
+      }
+      if (typeof activity.title !== 'function' || typeof activity.observe !== 'function') {
+        throw new Error('sessionPanelActivities: activity requires title() and observe()')
+      }
+      activities.set(activity.id, activity)
+      return () => {
+        if (activities.get(activity.id) === activity) {
+          activities.delete(activity.id)
+        }
+      }
     },
   }
 
@@ -97,9 +136,32 @@ function createFakeClientContext(opts?: {
       },
     },
     locale: {
-      current: 'en',
-      t(key: string) {
-        return key
+      getSnapshot() {
+        return { active: activeLocale, revision: 0, locales: [] }
+      },
+      subscribe(listener: () => void) {
+        localeListeners.add(listener)
+        return () => {
+          localeListeners.delete(listener)
+        }
+      },
+      register(ns: string, dicts: Record<string, Record<string, string>>) {
+        localeDicts.set(ns, dicts)
+        return () => {
+          localeDicts.delete(ns)
+        }
+      },
+      bind(ns: string) {
+        return (key: string, params?: Record<string, unknown>) => {
+          const nsDict = localeDicts.get(ns)
+          const base = activeLocale.split('-')[0] ?? activeLocale
+          const table = nsDict?.[activeLocale] ?? nsDict?.[base] ?? nsDict?.en
+          const template = table?.[key] ?? key
+          if (!params) return template
+          return template.replace(/\{(\w+)\}/g, (m, name) =>
+            name in params ? String(params[name]) : m,
+          )
+        }
       },
     },
     uiWorkspace: uiWorkspaceService,
@@ -147,10 +209,22 @@ function createFakeClientContext(opts?: {
   }
 
   function switchSession(sessionId: string | null) {
+    const prev = currentSessionId
     currentSessionId = sessionId
     for (const listener of sessionListeners) {
       listener()
     }
+    if (prev && retainListeners.has(prev)) {
+      for (const listener of Array.from(retainListeners.get(prev)!)) listener()
+    }
+    if (sessionId && retainListeners.has(sessionId)) {
+      for (const listener of Array.from(retainListeners.get(sessionId)!)) listener()
+    }
+  }
+
+  function setLocale(next: string) {
+    activeLocale = next
+    for (const listener of Array.from(localeListeners)) listener()
   }
 
   function disposeAll() {
@@ -169,6 +243,9 @@ function createFakeClientContext(opts?: {
     selectedPanels,
     openedSessions,
     activities,
+    serviceMap,
+    localeDicts,
+    setLocale,
   }
 }
 
@@ -544,9 +621,23 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     await flushMicrotasks()
 
     expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(1)
-    expect(fake.activeRegistrations('conversation.session.panel.section', 'dafeiyu-panel')).toHaveLength(1)
+    const panelRegs = fake.activeRegistrations('conversation.session.panel.section', 'dafeiyu-panel')
+    expect(panelRegs).toHaveLength(1)
+    const panelLabel = panelRegs[0]!.decl.label
+    expect(typeof panelLabel === 'function' ? panelLabel() : panelLabel).toBeTruthy()
     expect(fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(1)
-    expect(fake.activities.size).toBeGreaterThan(0)
+
+    // Real DSH 0.3.0-rc.2 SessionPanelActivities contract: registered once, returns items per session
+    const registeredActivity = fake.activities.get('dafeiyu-tasks')
+    expect(registeredActivity).toBeDefined()
+    expect(registeredActivity.title()).toBeTruthy()
+    const stewardObs = registeredActivity.observe('sess_dfy_1')
+    const ordinaryObs = registeredActivity.observe('sess_ordinary')
+    const stewardSnap1 = stewardObs.getSnapshot()
+    expect(stewardSnap1).toHaveLength(1)
+    expect(stewardSnap1[0].status).toBe('running')
+    expect(stewardObs.getSnapshot()).toBe(stewardSnap1) // stable uSES reference
+    expect(ordinaryObs.getSnapshot()).toEqual([])
 
     // Switch back to ordinary session -> disposers invoked, zero active Steward session slots
     fake.switchSession('sess_ordinary')
@@ -555,11 +646,12 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(0)
     expect(fake.activeRegistrations('conversation.session.panel.section', 'dafeiyu-panel')).toHaveLength(0)
     expect(fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(0)
-    expect(fake.activities.size).toBe(0)
 
-    // Unload plugin -> global slots also disposed
+    // Unload plugin -> global slots, activity, and locale dictionaries also disposed
     fake.disposeAll()
     expect(fake.activeRegistrations()).toHaveLength(0)
+    expect(fake.activities.size).toBe(0)
+    expect(fake.localeDicts.has('dafeiyu')).toBe(false)
   })
 
   it('preserves unsaved SettingsSection draft across 15s background polling and resets dirty state on save', async () => {
@@ -1518,5 +1610,109 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     ])
     c2.host.unmount()
     c2.fake.disposeAll()
+  })
+
+  it('supports DSH 0.3.0-rc.2 uiSession.adapter.current, deferred slots.inject, locale.getSnapshot().active, and SidebarIcon prop filtering', async () => {
+    const { apply, inject } = await import('../src/client/index.js')
+    const mockFetch = vi.fn(async () =>
+      new Response(JSON.stringify(createBootstrapResponse()), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    ;(globalThis as any).fetch = mockFetch
+
+    const declaredSlots = new Set<string>()
+    const pendingInjects = new Map<string, Array<() => () => void>>()
+    const registrations: RegisteredSlotEntry[] = []
+    let uiSessionKey: string | undefined = undefined
+    const uiSessionListeners = new Set<() => void>()
+    const fake = createFakeClientContext({ initialSessionId: null, declaredInject: inject })
+    fake.serviceMap.uiSession = {
+      adapter: {
+        current: {
+          getSnapshot: () => ({ key: uiSessionKey }),
+          subscribe: (fn: () => void) => {
+            uiSessionListeners.add(fn)
+            return () => uiSessionListeners.delete(fn)
+          },
+        },
+      },
+    }
+    // Enforce that ctx.slots.register throws if slot is not yet declared (like ui-slots 0.3.0-rc.2)
+    fake.ctx.slots.register = (decl: RegisteredSlotEntry['decl'], component: unknown) => {
+      if (!declaredSlots.has(decl.name)) {
+        throw new Error(`slot "${decl.name}" is not declared`)
+      }
+      const entry: RegisteredSlotEntry = { decl, component, disposed: false }
+      registrations.push(entry)
+      return () => {
+        entry.disposed = true
+      }
+    }
+    fake.ctx.slots.inject = (slotName: string, factory: () => () => void) => {
+      if (declaredSlots.has(slotName)) return factory()
+      let innerDispose: (() => void) | null = null
+      const wrapped = () => {
+        innerDispose = factory()
+        return innerDispose
+      }
+      const list = pendingInjects.get(slotName) ?? []
+      list.push(wrapped)
+      pendingInjects.set(slotName, list)
+      return () => {
+        const cur = pendingInjects.get(slotName)
+        if (cur) pendingInjects.set(slotName, cur.filter((f) => f !== wrapped))
+        innerDispose?.()
+      }
+    }
+    function declareSlot(name: string) {
+      declaredSlots.add(name)
+      for (const fn of pendingInjects.get(name) ?? []) fn()
+    }
+
+    fake.setLocale('zh-CN')
+    expect(() => apply(fake.ctx)).not.toThrow()
+    await flushMicrotasks()
+
+    // Global slots wait cleanly until declared
+    expect(registrations.filter((r) => !r.disposed)).toHaveLength(0)
+    for (const name of ['sidebar.panellist', 'sidebar.panellist.trailing', 'main', 'settings.section']) {
+      declareSlot(name)
+    }
+    const sidebarEntry = registrations.find((r) => r.decl.name === 'sidebar.panellist' && !r.disposed)!
+    expect(sidebarEntry).toBeDefined()
+    expect((sidebarEntry.decl.label as () => string)()).toBe('大肥鱼')
+
+    // SidebarIcon must forward size without leaking host slot props (active, renderSlot, t) onto <svg>
+    const renderedIcon = (sidebarEntry.component as any)({
+      size: 16,
+      active: true,
+      wide: true,
+      renderSlot: () => null,
+      renderFactorySlot: () => null,
+      t: (k: string) => k,
+    })
+    expect(renderedIcon.props.size).toBe(16)
+    expect(renderedIcon.props['aria-hidden']).toBe(true)
+    expect(renderedIcon.props.active).toBeUndefined()
+    expect(renderedIcon.props.renderSlot).toBeUndefined()
+    expect(renderedIcon.props.t).toBeUndefined()
+
+    // Switch locale live via LocaleRuntime.getSnapshot().active
+    fake.setLocale('en')
+    expect((sidebarEntry.decl.label as () => string)()).toBe('Dafeiyu')
+
+    // uiSession.adapter.current switches active session to Steward -> dynamic slots mount via inject
+    for (const name of ['conversation.view', 'conversation.session.panel.section', 'conversation.input.dock']) {
+      declareSlot(name)
+    }
+    uiSessionKey = 'sess_dfy_1'
+    for (const fn of uiSessionListeners) fn()
+    await flushMicrotasks()
+    expect(registrations.filter((r) => !r.disposed && r.decl.name === 'conversation.view')).toHaveLength(1)
+
+    fake.disposeAll()
+    expect(registrations.filter((r) => !r.disposed)).toHaveLength(0)
   })
 })

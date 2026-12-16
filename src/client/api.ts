@@ -332,7 +332,7 @@ export class DafeiyuApiClient {
   }
 }
 
-const FALLBACK_EN: Record<string, string> = {
+export const FALLBACK_EN: Record<string, string> = {
   'meta.title': 'Dafeiyu',
   panel: 'Dafeiyu',
   'sidebar.label': 'Dafeiyu',
@@ -472,7 +472,7 @@ const FALLBACK_EN: Record<string, string> = {
   'common.errorPrefix': 'Error: ',
 }
 
-const FALLBACK_ZH: Record<string, string> = {
+export const FALLBACK_ZH: Record<string, string> = {
   'meta.title': '大肥鱼',
   panel: '大肥鱼',
   'sidebar.label': '大肥鱼',
@@ -619,6 +619,12 @@ export interface LocaleLike {
   language?: string
   t?: (key: string, vars?: Record<string, unknown>) => string
   bind?: (ns: string) => (key: string, vars?: Record<string, unknown>) => string
+  getSnapshot?: () => { active?: string; revision?: number }
+  subscribe?: (listener: () => void) => () => void
+  register?: (
+    ns: string,
+    dicts: Record<string, Record<string, string>>,
+  ) => (() => void) | void
 }
 
 function interpolateVars(template: string, vars?: Record<string, string | number>): string {
@@ -629,7 +635,10 @@ function interpolateVars(template: string, vars?: Record<string, string | number
 }
 
 function detectLanguage(locale?: LocaleLike, settingsLang?: 'zh' | 'en'): 'zh' | 'en' {
+  const snapshotActive =
+    typeof locale?.getSnapshot === 'function' ? locale.getSnapshot()?.active : undefined
   const raw =
+    snapshotActive ??
     locale?.current ??
     locale?.language ??
     settingsLang ??
@@ -644,8 +653,9 @@ export function createTranslator(
   getSettingsLang?: () => 'zh' | 'en' | undefined,
 ): TranslateFn {
   const boundNs = (() => {
+    if (typeof locale?.bind !== 'function') return undefined
     try {
-      return locale?.bind?.('dafeiyu') ?? locale?.bind?.('dsh-dafeiyu')
+      return locale.bind('dafeiyu') ?? locale.bind('dsh-dafeiyu')
     } catch {
       return undefined
     }
@@ -765,6 +775,21 @@ export function createDafeiyuClientStore(opts: {
   const activeFetchControllers = new Set<AbortController>()
 
   const t = createTranslator(opts.locale, () => snapshot.bootstrap?.settings?.language)
+  let localeUnsub: (() => void) | null = null
+  if (typeof opts.locale?.subscribe === 'function') {
+    try {
+      const unsub = opts.locale.subscribe(() => {
+        if (!disposed) {
+          update({})
+        }
+      })
+      if (typeof unsub === 'function') {
+        localeUnsub = unsub
+      }
+    } catch {
+      // Ignore optional locale subscription errors
+    }
+  }
 
   function emit(): void {
     for (const listener of Array.from(listeners)) {
@@ -875,6 +900,14 @@ export function createDafeiyuClientStore(opts: {
     dispose() {
       if (disposed) return
       disposed = true
+      if (localeUnsub) {
+        try {
+          localeUnsub()
+        } catch {
+          // Ignore locale unsubscribe errors
+        }
+        localeUnsub = null
+      }
       refreshGeneration += 1
       inFlightRefresh = null
       for (const ac of Array.from(activeFetchControllers)) {
