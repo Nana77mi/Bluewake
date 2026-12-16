@@ -1172,9 +1172,14 @@ describe('prompts & SegmentManager', () => {
     const seg = await manager.ensureActiveSegment()
 
     // Case 1: Wake failed from idle state -> openTurns cleared and turnOrigin restored to 'user'
-    const idleSnap = manager.getTurnState(seg.sessionId)
-    expect(idleSnap).toEqual({ hadTurnOrigin: false, turnOrigin: undefined, wasOpen: false })
-    manager.markTurnStart(seg.sessionId, 'system')
+    const idleSnap = manager.markTurnStart(seg.sessionId, 'system')
+    expect(idleSnap).toMatchObject({
+      hadTurnOrigin: false,
+      turnOrigin: undefined,
+      wasOpen: false,
+      mutated: true,
+    })
+    expect(idleSnap.expectedEpoch).toBeGreaterThan(0)
     expect(manager.getTurnOrigin(seg.sessionId)).toBe('system')
     manager.rollbackTurnStart(seg.sessionId, idleSnap)
     expect(manager.getTurnOrigin(seg.sessionId)).toBe('user')
@@ -1183,13 +1188,78 @@ describe('prompts & SegmentManager', () => {
     const rotated = await manager.rotateSegment('manual')
     expect(rotated.seq).toBe(2)
 
-    // Case 2: Active system turn already in progress -> rollback preserves openTurns and 'system'
+    // Case 2: Active system turn already in progress -> rollback restores openTurns and 'system'
     manager.markTurnStart(rotated.sessionId, 'system')
-    const activeSysSnap = manager.getTurnState(rotated.sessionId)
-    expect(activeSysSnap).toEqual({ hadTurnOrigin: true, turnOrigin: 'system', wasOpen: true })
-    manager.markTurnStart(rotated.sessionId, 'user')
-    manager.rollbackTurnStart(rotated.sessionId, activeSysSnap)
+    const userSnap = manager.markTurnStart(rotated.sessionId, 'user')
+    expect(userSnap).toMatchObject({
+      hadTurnOrigin: true,
+      turnOrigin: 'system',
+      wasOpen: true,
+      mutated: true,
+    })
+    manager.rollbackTurnStart(rotated.sessionId, userSnap)
     expect(manager.getTurnOrigin(rotated.sessionId)).toBe('system')
     expect(ownershipMap.get(rotated.sessionId)?.turnOrigin).toBe('system')
+    expect(manager.getTurnState(rotated.sessionId).wasOpen).toBe(true)
+  })
+
+  it('[Task 7 Fix Round 2 / Important #1] rollbackTurnStart ignores mutated:false, stale turn epochs (onTurnEnd / cleanupSessionState), and disposed managers', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const ownershipMap = new Map<string, SessionOwnership>()
+    const fake = createFakeBridge()
+
+    const manager = new SegmentManager({
+      store: ctx.store,
+      bridge: fake.bridge,
+      ownershipRegistry: {
+        register: (sid, o) => ownershipMap.set(sid, o),
+        unregister: (sid) => ownershipMap.delete(sid),
+      },
+    })
+
+    const seg = await manager.ensureActiveSegment()
+
+    // 1. mutated: false is a strict no-op (even if turn state changed since snapshot)
+    manager.markTurnStart(seg.sessionId, 'system')
+    const noOpSnap = { ...manager.getTurnState(seg.sessionId), mutated: false }
+    await manager.onTurnEnd(seg.sessionId)
+    expect(manager.getTurnState(seg.sessionId).wasOpen).toBe(false)
+    expect(manager.getTurnOrigin(seg.sessionId)).toBe('user')
+    manager.rollbackTurnStart(seg.sessionId, noOpSnap)
+    expect(manager.getTurnState(seg.sessionId).wasOpen).toBe(false)
+    expect(manager.getTurnOrigin(seg.sessionId)).toBe('user')
+
+    // 2. Stale epoch after onTurnEnd -> rollback must NOT re-open turn or restore 'system'
+    const sysSnap = manager.markTurnStart(seg.sessionId, 'system')
+    expect(sysSnap.mutated).toBe(true)
+    await manager.onTurnEnd(seg.sessionId)
+    expect(manager.getTurnState(seg.sessionId).wasOpen).toBe(false)
+    expect(manager.getTurnOrigin(seg.sessionId)).toBe('user')
+    manager.rollbackTurnStart(seg.sessionId, sysSnap)
+    expect(manager.getTurnState(seg.sessionId).wasOpen).toBe(false)
+    expect(manager.getTurnOrigin(seg.sessionId)).toBe('user')
+
+    // Rotation succeeds immediately because openTurns remained clear
+    const seg2 = await manager.rotateSegment('manual')
+    expect(seg2.seq).toBe(2)
+
+    // 3. Stale epoch after cleanupSessionState (rotation) -> rollback on archived session is a no-op
+    const sysSnap2 = manager.markTurnStart(seg2.sessionId, 'system')
+    await manager.onTurnEnd(seg2.sessionId)
+    const seg3 = await manager.rotateSegment('manual')
+    expect(seg3.seq).toBe(3)
+    expect(ownershipMap.get(seg2.sessionId)?.accessMode).toBe('readonly')
+    expect(ownershipMap.get(seg2.sessionId)?.turnOrigin).toBe('user')
+    manager.rollbackTurnStart(seg2.sessionId, sysSnap2)
+    expect(manager.getTurnState(seg2.sessionId).wasOpen).toBe(false)
+    expect(ownershipMap.get(seg2.sessionId)?.accessMode).toBe('readonly')
+    expect(ownershipMap.get(seg2.sessionId)?.turnOrigin).toBe('user')
+
+    // 4. Disposed manager -> rollback is a strict no-op
+    const seg3Snap = manager.markTurnStart(seg3.sessionId, 'system')
+    await manager.dispose()
+    // Should not throw or mutate after dispose
+    manager.rollbackTurnStart(seg3.sessionId, seg3Snap)
   })
 })

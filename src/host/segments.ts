@@ -20,6 +20,8 @@ export interface TurnStateSnapshot {
   hadTurnOrigin: boolean
   turnOrigin?: TurnOrigin
   wasOpen: boolean
+  mutated: boolean
+  expectedEpoch: number
 }
 
 export interface SegmentHostBridge {
@@ -175,11 +177,13 @@ export class SegmentManager {
   private readonly defaultAccessMode: SessionAccessMode
 
   private readonly turnOrigins = new Map<string, TurnOrigin>()
+  private readonly turnEpochs = new Map<string, number>()
   private readonly sessionAccessModes = new Map<string, SessionAccessMode>()
   private readonly openTurns = new Set<string>()
   private readonly inputBuffer: BufferedInput[] = []
   private readonly conclusionsBySegment = new Map<string, string[]>()
 
+  private nextTurnEpoch = 0
   private ensurePromise: Promise<StewardSegment> | null = null
   private rotationPromise: Promise<StewardSegment> | null = null
   private flushingBuffer = false
@@ -244,7 +248,14 @@ export class SegmentManager {
     }
   }
 
+  private bumpTurnEpoch(sessionId: string): number {
+    const next = ++this.nextTurnEpoch
+    this.turnEpochs.set(sessionId, next)
+    return next
+  }
+
   private cleanupSessionState(seg: StewardSegment): void {
+    this.bumpTurnEpoch(seg.sessionId)
     this.turnOrigins.delete(seg.sessionId)
     this.sessionAccessModes.delete(seg.sessionId)
     this.openTurns.delete(seg.sessionId)
@@ -340,21 +351,39 @@ export class SegmentManager {
       hadTurnOrigin: this.turnOrigins.has(sessionId),
       turnOrigin: this.turnOrigins.get(sessionId),
       wasOpen: this.openTurns.has(sessionId),
+      mutated: true,
+      expectedEpoch: this.turnEpochs.get(sessionId) ?? 0,
     }
   }
 
-  /** Mark the start of a Steward turn and update `Sentinel` ownership metadata. */
-  markTurnStart(sessionId: string, origin: TurnOrigin): void {
+  /** Mark the start of a Steward turn, update `Sentinel` ownership metadata, and return a rollback snapshot. */
+  markTurnStart(sessionId: string, origin: TurnOrigin): TurnStateSnapshot {
+    const preHadTurnOrigin = this.turnOrigins.has(sessionId)
+    const preTurnOrigin = this.turnOrigins.get(sessionId)
+    const preWasOpen = this.openTurns.has(sessionId)
     this.turnOrigins.set(sessionId, origin)
     this.openTurns.add(sessionId)
+    const expectedEpoch = this.bumpTurnEpoch(sessionId)
     const seg = this.listSegments().find((s) => s.sessionId === sessionId)
     if (seg && seg.status !== 'archived') {
       this.registerActiveOwnership(sessionId)
+    }
+    return {
+      hadTurnOrigin: preHadTurnOrigin,
+      turnOrigin: preTurnOrigin,
+      wasOpen: preWasOpen,
+      mutated: true,
+      expectedEpoch,
     }
   }
 
   /** Restore prior `openTurns` and `turnOrigin` state if a wakeup failed before starting a turn. */
   rollbackTurnStart(sessionId: string, snapshot: TurnStateSnapshot): void {
+    if (this.disposed || !snapshot.mutated) return
+    if ((this.turnEpochs.get(sessionId) ?? 0) !== snapshot.expectedEpoch) {
+      return
+    }
+    this.bumpTurnEpoch(sessionId)
     if (snapshot.wasOpen) {
       this.openTurns.add(sessionId)
     } else {
@@ -507,6 +536,7 @@ export class SegmentManager {
     this.assertNotDisposed()
 
     // Always reset turnOrigin to 'user' immediately as the turn closes.
+    this.bumpTurnEpoch(sessionId)
     this.openTurns.delete(sessionId)
     this.turnOrigins.set(sessionId, 'user')
 
@@ -1133,6 +1163,8 @@ export class SegmentManager {
     this.inputBuffer.length = 0
     this.openTurns.clear()
     this.turnOrigins.clear()
+    this.turnEpochs.clear()
+    this.nextTurnEpoch += 1
     this.sessionAccessModes.clear()
     this.conclusionsBySegment.clear()
     if (this.pendingRotation) {

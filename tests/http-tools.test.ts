@@ -1415,4 +1415,235 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(toolBashBlock).not.toContain('timeoutMs')
     expect(toolPwshBlock).not.toContain('timeoutMs')
   })
+
+  it('[Fix Round 2 / Important #1] concurrent wake failure after turn/end closes active system turn does not re-open turn or block rotation', async () => {
+    const { ctx, agents, dafeiyu, emitDsh } = await bootHarness()
+    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
+    await stewardFiber
+
+    // Sub-case A: Active 'system' turn ends via turn/end while concurrent user wakeup awaits agent.followup, then followup rejects
+    const seg1 = await dafeiyu.segments.ensureActiveSegment()
+    const agent1 = agents.service.get(seg1.sessionId)!
+    dafeiyu.segments.markTurnStart(seg1.sessionId, 'system')
+    expect(dafeiyu.segments.getTurnState(seg1.sessionId).wasOpen).toBe(true)
+
+    let markFollowup1Started!: () => void
+    const followup1Started = new Promise<void>((r) => {
+      markFollowup1Started = r
+    })
+    let rejectFollowup1!: (err: Error) => void
+    agent1.followup = () => {
+      markFollowup1Started()
+      return new Promise<void>((_res, rej) => {
+        rejectFollowup1 = rej
+      })
+    }
+
+    const wakePromise1 = dafeiyu.segments.enqueueInput('Concurrent user wake', {
+      wake: true,
+      origin: 'user',
+    })
+    await followup1Started
+    // Active system turn closes via DSH turn/end while followup is still awaiting
+    emitDsh('session/event', { id: seg1.sessionId }, { type: 'turn/end', turn: 1 })
+    await new Promise((r) => setTimeout(r, 15))
+    expect(dafeiyu.segments.getTurnState(seg1.sessionId).wasOpen).toBe(false)
+    expect(dafeiyu.segments.getTurnOrigin(seg1.sessionId)).toBe('user')
+
+    rejectFollowup1(new Error('followup failed after turn/end'))
+    await expect(wakePromise1).rejects.toThrow(/followup failed after turn\/end/)
+
+    expect(dafeiyu.segments.getTurnState(seg1.sessionId).wasOpen).toBe(false)
+    expect(dafeiyu.segments.getTurnOrigin(seg1.sessionId)).toBe('user')
+    const seg2 = await dafeiyu.segments.rotateSegment('manual')
+    expect(seg2.seq).toBe(2)
+
+    // Sub-case B: Wakeup opened a 'system' turn from idle, turn/end closes it mid-followup, then followup rejects -> stale epoch ignored
+    const agent2 = agents.service.get(seg2.sessionId)!
+    let markFollowup2Started!: () => void
+    const followup2Started = new Promise<void>((r) => {
+      markFollowup2Started = r
+    })
+    let rejectFollowup2!: (err: Error) => void
+    agent2.followup = () => {
+      markFollowup2Started()
+      return new Promise<void>((_res, rej) => {
+        rejectFollowup2 = rej
+      })
+    }
+
+    const wakePromise2 = dafeiyu.segments.enqueueInput('System wake that turns out slow', {
+      wake: true,
+      origin: 'system',
+    })
+    await followup2Started
+    emitDsh('session/event', { id: seg2.sessionId }, { type: 'turn/end', turn: 1 })
+    await new Promise((r) => setTimeout(r, 15))
+
+    rejectFollowup2(new Error('slow system followup failed'))
+    await expect(wakePromise2).rejects.toThrow(/slow system followup failed/)
+
+    expect(dafeiyu.segments.getTurnState(seg2.sessionId).wasOpen).toBe(false)
+    expect(dafeiyu.segments.getTurnOrigin(seg2.sessionId)).toBe('user')
+    const seg3 = await dafeiyu.segments.rotateSegment('manual')
+    expect(seg3.seq).toBe(3)
+
+    await stewardFiber.dispose()
+  })
+
+  it('[Fix Round 2 / Important #2] lease demotion suspends TaskManager and disposes workers cleanly without mutating storage, draining queue, or hanging sendAndWait', async () => {
+    const { ctx, temp, agents, dafeiyu, emitDsh } = await bootHarness()
+    const workerFiber = ctx.plugin(policyPlugin, { role: 'worker-readonly' })
+    await workerFiber
+
+    await dafeiyu.store.updateSettings({ allowlistRoots: [dafeiyu.store.paths.workspaceDir] })
+
+    // Wrap builtin 'dsh' executor start() to observe whether every worker handle.result (sendAndWait) settles cleanly
+    const dshAdapter = dafeiyu.executors.get('dsh')!
+    const origStart = dshAdapter.start.bind(dshAdapter)
+    const settledResults: Array<Promise<string>> = []
+    dshAdapter.start = async (req) => {
+      const handle = await origStart(req)
+      settledResults.push(
+        handle.result.then(
+          (r) => `ok:${r.outcome}`,
+          (err) => `err:${err instanceof Error ? err.message : String(err)}`,
+        ),
+      )
+      return handle
+    }
+
+    // Dispatch 4 concurrent active runs (3 system + 1 user) + 1 queued system run (all dsh/readonly)
+    const activeEntries: Array<{ cardId: string; runId: string; workerSid: string }> = []
+    for (let i = 0; i < 3; i += 1) {
+      const card = (await dafeiyu.createTask({ title: `Sys worker ${i}`, origin: 'manual', isCandidate: false })).card!
+      const res = await dafeiyu.dispatchTask({
+        taskCardId: card.id,
+        prompt: `Run system worker ${i}`,
+        engine: 'dsh',
+        cwd: dafeiyu.store.paths.workspaceDir,
+        permissionTier: 'readonly',
+        origin: 'system',
+        accessMode: 'workspace-write',
+      })
+      expect(res.status).toBe('running')
+      activeEntries.push({ cardId: card.id, runId: res.run!.id, workerSid: res.run!.externalRef! })
+    }
+
+    const userCard = (await dafeiyu.createTask({ title: 'User worker', origin: 'manual', isCandidate: false })).card!
+    const userRes = await dafeiyu.dispatchTask({
+      taskCardId: userCard.id,
+      prompt: 'Run user worker',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(userRes.status).toBe('running')
+    activeEntries.push({
+      cardId: userCard.id,
+      runId: userRes.run!.id,
+      workerSid: userRes.run!.externalRef!,
+    })
+
+    const queuedCard = (await dafeiyu.createTask({ title: 'Queued worker', origin: 'manual', isCandidate: false })).card!
+    const queuedRes = await dafeiyu.dispatchTask({
+      taskCardId: queuedCard.id,
+      prompt: 'Queued work',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    expect(queuedRes.status).toBe('queued')
+    expect(settledResults).toHaveLength(4)
+
+    // Cover both cancel() behaviors:
+    // - workers 0,1,3: cancel() does NOT emit turn/end synchronously
+    // - worker 2: cancel() DOES emit turn/end synchronously
+    const syncCancelSid = activeEntries[2]!.workerSid
+    const syncCancelAgent = agents.service.get(syncCancelSid)!
+    syncCancelAgent.cancel = async () => {
+      emitDsh('session/event', { id: syncCancelSid }, { type: 'turn/end', reason: { kind: 'cancelled' } })
+    }
+
+    const createdCountBeforeDemote = agents.createdCalls.length
+
+    // Overwrite owner.lease with another live PID and trigger OwnerLease tick -> handleLeaseDemoted()
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'other_live_inst',
+        pid: process.pid,
+        hostKind: 'dsh',
+        acquiredAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    await dafeiyu.lease.tick()
+    expect(dafeiyu.lease.status().isOwner).toBe(false)
+
+    // Every in-flight sendAndWait must settle cleanly (zero hung promises)
+    const outcomes = await Promise.all(settledResults.splice(0, settledResults.length))
+    expect(outcomes).toHaveLength(4)
+    expect(outcomes.every((o) => o.startsWith('err:'))).toBe(true)
+
+    await new Promise((r) => setTimeout(r, 25))
+
+    // Workers disposed, turnEndListeners cleaned up, TaskManager runningRuns empty
+    for (const entry of activeEntries) {
+      expect(agents.disposedIds).toContain(entry.workerSid)
+      expect(agents.service.get(entry.workerSid)).toBeUndefined()
+      expect(dafeiyu.tasks.listRuns(entry.cardId)[0]?.status).toBe('running')
+      expect(dafeiyu.tasks.getCard(entry.cardId)?.status).toBe('running')
+    }
+    expect((dafeiyu as any).adapter.turnEndListeners.size).toBe(0)
+    expect((dafeiyu as any).tasks.runningRuns.size).toBe(0)
+
+    // Queued run stayed queued (drainQueue did NOT launch it) and zero task_failed attentions were created
+    expect(dafeiyu.tasks.listRuns(queuedCard.id)[0]?.status).toBe('queued')
+    expect(agents.createdCalls.length).toBe(createdCountBeforeDemote)
+    expect(dafeiyu.tasks.listAttention('open').filter((a) => a.kind === 'task_failed')).toHaveLength(0)
+
+    // Reclaim ownership later -> reconcileOnOwnerStart re-queues & drains cleanly
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'dead_inst_reclaim',
+        pid: 999_999_999,
+        hostKind: 'dsh',
+        acquiredAt: Date.now() - 1000,
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    expect(await dafeiyu.lease.forceTakeoverIfDead()).toBe(true)
+    await (dafeiyu as any).ownerReconcilePromise
+    await new Promise((r) => setTimeout(r, 180))
+
+    // 4 reconciled dsh/readonly runs started on fresh worker sessions
+    const newWorkers = agents.createdCalls.slice(createdCountBeforeDemote)
+    expect(newWorkers).toHaveLength(4)
+    for (const w of newWorkers) {
+      emitDsh('session/event', { id: w.sessionId }, { type: 'turn/end', reason: { kind: 'stop' }, text: 'Recovered ok' })
+    }
+    await new Promise((r) => setTimeout(r, 40))
+
+    // The 5th queued run also drains and starts after a slot opens
+    const finalWorkers = agents.createdCalls.slice(createdCountBeforeDemote + 4)
+    expect(finalWorkers).toHaveLength(1)
+    emitDsh('session/event', { id: finalWorkers[0]!.sessionId }, { type: 'turn/end', reason: { kind: 'stop' }, text: 'Queued ok' })
+    await Promise.all(settledResults)
+    await new Promise((r) => setTimeout(r, 40))
+
+    for (const entry of activeEntries) {
+      expect(dafeiyu.tasks.getCard(entry.cardId)?.status).toBe('done')
+    }
+    expect(dafeiyu.tasks.getCard(queuedCard.id)?.status).toBe('done')
+
+    await workerFiber.dispose()
+  })
 })

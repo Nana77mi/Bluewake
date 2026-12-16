@@ -696,7 +696,18 @@ export class DshRuntimeAdapter {
         // Best-effort disposer cleanup
       }
     }
+    const listeners = this.turnEndListeners.get(sessionId)
     this.turnEndListeners.delete(sessionId)
+    if (listeners && listeners.size > 0) {
+      const err = new Error(`Agent session "${sessionId}" disposed before turn/end`)
+      for (const cb of Array.from(listeners)) {
+        try {
+          cb({ error: err })
+        } catch {
+          // Ignore listener cleanup errors
+        }
+      }
+    }
   }
 
   async disposeWorkerSession(sessionId: string): Promise<void> {

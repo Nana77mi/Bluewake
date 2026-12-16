@@ -195,6 +195,7 @@ export class TaskManager {
 
   private draining = false
   private drainRequested = false
+  private suspended = false
   private disposed = false
   private reconcileDrainTimer: ReturnType<typeof globalThis.setTimeout> | undefined
 
@@ -508,6 +509,9 @@ export class TaskManager {
     if (this.disposed) {
       throw new Error('TaskManager is disposed')
     }
+    if (this.suspended) {
+      throw new Error('TaskManager is suspended in passive mode')
+    }
 
     const lockKey = req.taskCardId
     if (lockKey) {
@@ -738,7 +742,16 @@ export class TaskManager {
       throw err
     }
 
-    if (entry.cancelled || this.disposed) {
+    if (entry.cancelled || this.disposed || this.suspended) {
+      if (this.suspended) {
+        this.releaseActiveEntry(entry)
+        return {
+          card: this.store.table('task_cards').get(card.id) ?? runningCard,
+          run: this.store.table('task_runs').get(run.id) ?? runningRun,
+          launched: false,
+          reason: 'Run suspended on lease loss',
+        }
+      }
       if (!entry.settlingPromise) {
         entry.settlingPromise = this.settleCancelledBeforeHandle(entry)
       }
@@ -752,7 +765,7 @@ export class TaskManager {
     }
 
     const timer = globalThis.setTimeout(() => {
-      if (entry.settled || entry.cancelled || entry.settlingPromise || this.disposed) return
+      if (entry.settled || entry.cancelled || entry.settlingPromise || this.disposed || this.suspended) return
       const p = this.handleTimeout(entry, executor)
       entry.settlingPromise = p
       p.catch(() => {})
@@ -774,7 +787,7 @@ export class TaskManager {
         maxWallMs: this.taskMaxWallMs,
       })
     } catch (err) {
-      if (entry.cancelled || entry.timedOut) {
+      if (entry.cancelled || entry.timedOut || this.suspended) {
         if (entry.settlingPromise) {
           await entry.settlingPromise
         }
@@ -797,9 +810,18 @@ export class TaskManager {
       }
     }
 
-    if (entry.cancelled || entry.timedOut || this.disposed) {
+    if (entry.cancelled || entry.timedOut || this.disposed || this.suspended) {
       handle.result.catch(() => {})
       await executor.cancel(run.id).catch(() => {})
+      if (this.suspended) {
+        this.releaseActiveEntry(entry)
+        return {
+          card: this.store.table('task_cards').get(card.id) ?? runningCard,
+          run: this.store.table('task_runs').get(run.id) ?? runningRun,
+          launched: false,
+          reason: 'Run suspended on lease loss',
+        }
+      }
       if (!entry.settled && !entry.settlingPromise) {
         entry.settlingPromise = this.settleCancelledBeforeHandle(entry)
       }
@@ -832,13 +854,13 @@ export class TaskManager {
     // Attach settlement listener synchronously so fast rejections never go unhandled.
     handle.result.then(
       (res) => {
-        if (entry.settled || entry.cancelled || entry.timedOut || entry.settlingPromise) return
+        if (entry.settled || entry.cancelled || entry.timedOut || entry.settlingPromise || this.suspended) return
         const p = this.settleOutcome(entry, res)
         entry.settlingPromise = p
         p.catch(() => {})
       },
       (err) => {
-        if (entry.settled || entry.cancelled || entry.timedOut || entry.settlingPromise) return
+        if (entry.settled || entry.cancelled || entry.timedOut || entry.settlingPromise || this.suspended) return
         const p = this.settleFailureOrIgnore(entry, err)
         entry.settlingPromise = p
         p.catch(() => {})
@@ -846,7 +868,7 @@ export class TaskManager {
     )
 
     await persistStart
-    if (!entry.settled) {
+    if (!entry.settled && !this.suspended) {
       this.emitEvent({ kind: 'task.started', card: runningCard, run: runningRun })
     }
 
@@ -854,7 +876,7 @@ export class TaskManager {
   }
 
   private async settleCancelledBeforeHandle(entry: ActiveRunEntry): Promise<void> {
-    if (entry.settled) return
+    if (entry.settled || this.suspended || this.disposed) return
     entry.settled = true
     const nowIso = this.nowIso()
     try {
@@ -879,11 +901,15 @@ export class TaskManager {
   }
 
   private async settleOutcome(entry: ActiveRunEntry, res: ExecutorRunResult): Promise<void> {
-    if (entry.settled || entry.cancelled || entry.timedOut) return
+    if (entry.settled || entry.cancelled || entry.timedOut || this.suspended || this.disposed) return
     entry.settled = true
 
     if (entry.startPersistPromise) {
       await entry.startPersistPromise.catch(() => {})
+    }
+    if (this.suspended || this.disposed) {
+      this.releaseActiveEntry(entry)
+      return
     }
 
     const nowMs = this.now()
@@ -896,6 +922,7 @@ export class TaskManager {
 
     try {
       const resultFile = await this.store.writeRunOutput(entry.runId, res.text)
+      if (this.suspended || this.disposed) return
       const resultSummary = normalizeResultSummary(res.text)
       const externalRef = res.externalRef ?? entry.externalRef
 
@@ -976,16 +1003,20 @@ export class TaskManager {
   }
 
   private async settleFailureOrIgnore(entry: ActiveRunEntry, err: unknown): Promise<void> {
-    if (entry.settled || entry.cancelled || entry.timedOut) return
+    if (entry.settled || entry.cancelled || entry.timedOut || this.suspended || this.disposed) return
     await this.settleFailed(entry, err)
   }
 
   private async settleFailed(entry: ActiveRunEntry, err: unknown): Promise<void> {
-    if (entry.settled) return
+    if (entry.settled || this.suspended || this.disposed) return
     entry.settled = true
 
     if (entry.startPersistPromise) {
       await entry.startPersistPromise.catch(() => {})
+    }
+    if (this.suspended || this.disposed) {
+      this.releaseActiveEntry(entry)
+      return
     }
 
     const nowMs = this.now()
@@ -1042,7 +1073,7 @@ export class TaskManager {
   }
 
   private async handleTimeout(entry: ActiveRunEntry, executor: ExecutorAdapter): Promise<void> {
-    if (entry.settled || entry.cancelled || this.disposed) return
+    if (entry.settled || entry.cancelled || this.disposed || this.suspended) return
     entry.timedOut = true
     entry.settled = true
 
@@ -1051,6 +1082,10 @@ export class TaskManager {
 
     if (entry.startPersistPromise) {
       await entry.startPersistPromise.catch(() => {})
+    }
+    if (this.suspended || this.disposed) {
+      this.releaseActiveEntry(entry)
+      return
     }
 
     const nowMs = this.now()
@@ -1107,6 +1142,7 @@ export class TaskManager {
   }
 
   private async drainQueue(): Promise<void> {
+    if (this.disposed || this.suspended) return
     if (this.draining) {
       this.drainRequested = true
       return
@@ -1114,7 +1150,7 @@ export class TaskManager {
     this.draining = true
 
     try {
-      while (!this.disposed) {
+      while (!this.disposed && !this.suspended) {
         this.drainRequested = false
         let picked: QueuedRunEntry | undefined
 
@@ -1147,7 +1183,7 @@ export class TaskManager {
       }
     } finally {
       this.draining = false
-      if (this.drainRequested && !this.disposed) {
+      if (this.drainRequested && !this.disposed && !this.suspended) {
         void this.drainQueue()
       }
     }
@@ -1609,6 +1645,7 @@ export class TaskManager {
   }
 
   async reconcileOnOwnerStart(): Promise<{ requeued: number; interrupted: number }> {
+    this.suspended = false
     const runs = this.store.table('task_runs').list()
     const nowMs = this.now()
     const nowIso = this.nowIso(nowMs)
@@ -1702,10 +1739,10 @@ export class TaskManager {
       interrupted += 1
     }
 
-    if (requeued > 0 && !this.disposed && !this.reconcileDrainTimer) {
+    if (requeued > 0 && !this.disposed && !this.suspended && !this.reconcileDrainTimer) {
       const timer = globalThis.setTimeout(() => {
         this.reconcileDrainTimer = undefined
-        if (!this.disposed) {
+        if (!this.disposed && !this.suspended) {
           void this.drainQueue()
         }
       }, 0)
@@ -1714,6 +1751,40 @@ export class TaskManager {
     }
 
     return { requeued, interrupted }
+  }
+
+  /**
+   * Pause local in-memory execution on OwnerLease loss without mutating persisted
+   * `task_cards` / `task_runs` / `attention_items`, preserving crash-recovery semantics.
+   * Reversible when `reconcileOnOwnerStart()` runs on subsequent lease acquisition.
+   */
+  async suspendOnLeaseLoss(): Promise<void> {
+    if (this.disposed || this.suspended) return
+    this.suspended = true
+
+    if (this.reconcileDrainTimer !== undefined) {
+      globalThis.clearTimeout(this.reconcileDrainTimer)
+      this.reconcileDrainTimer = undefined
+    }
+
+    this.queuedUserRuns.length = 0
+    this.queuedSystemRuns.length = 0
+
+    const entries = Array.from(this.runningRuns.values())
+    this.runningRuns.clear()
+    this.activeCardRuns.clear()
+
+    await Promise.all(
+      entries.map(async (entry) => {
+        entry.cancelled = true
+        entry.settled = true
+        this.clearRunTimer(entry)
+        this.unregisterWorkerOwnership(entry)
+        entry.abortController.abort(new Error('TaskManager suspended on lease loss'))
+        const executor = this.registries.executors.get(entry.engine)
+        await executor?.cancel(entry.runId).catch(() => {})
+      }),
+    )
   }
 
   async pruneOldTaskSessions(nowMs: number = this.now()): Promise<number> {

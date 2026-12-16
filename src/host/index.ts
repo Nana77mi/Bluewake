@@ -191,12 +191,12 @@ export default class DafeiyuService extends Service {
 
     const bridge = this.adapter.createSegmentHostBridge({
       onBeforeWake: (sessionId, origin) => {
-        const snapshot = this.segments.getTurnState(sessionId)
+        const pre = this.segments.getTurnState(sessionId)
         // Preserve an active 'system' turn rather than downgrading it mid-turn if another input arrives.
-        const effectiveOrigin =
-          snapshot.wasOpen && snapshot.turnOrigin === 'system' ? 'system' : origin
-        this.segments.markTurnStart(sessionId, effectiveOrigin)
-        return snapshot
+        if (pre.wasOpen && pre.turnOrigin === 'system') {
+          return { ...pre, mutated: false }
+        }
+        return this.segments.markTurnStart(sessionId, origin)
       },
       onWakeFailed: (sessionId, snapshot) => {
         this.segments.rollbackTurnStart(sessionId, snapshot)
@@ -330,7 +330,10 @@ export default class DafeiyuService extends Service {
   private handleLeaseDemoted(): void {
     this.stopMaintenanceTimer()
     this.sentinel.cancelAllPending()
-    void this.adapter.disposeAllWorkers().catch(() => {})
+    const suspendPromise = this.tasks.suspendOnLeaseLoss()
+    void suspendPromise
+      .then(() => this.adapter.disposeAllWorkers())
+      .catch(() => {})
   }
 
   private async runMaintenanceTick(): Promise<void> {

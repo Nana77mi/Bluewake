@@ -1112,4 +1112,144 @@ describe('TaskManager', () => {
       outsideRoot,
     ])
   })
+
+  it('[Task 7 Fix Round 2 / Important #2] suspendOnLeaseLoss stops active runs and queues without mutating storage, ignores late settlement while suspended, and allows subsequent reconcileOnOwnerStart', async () => {
+    const ctx: TestStoreContext = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const allowedRoot = path.join(ctx.dshHome, 'allowed')
+    await fs.mkdir(allowedRoot, { recursive: true })
+    await ctx.store.updateSettings({ allowlistRoots: [allowedRoot] })
+
+    const registries = createDafeiyuRegistries()
+    const dshCtrl = createControlledExecutor('dsh')
+    const sentinel = new Sentinel()
+    const manager = new TaskManager({
+      store: ctx.store,
+      registries,
+      sentinel,
+    })
+    cleanups.push(() => manager.dispose())
+
+    // Register a custom executor where:
+    // - run #0..#2 ignore abort/cancel so we can test late async settlement while suspended
+    // - run #3 rejects immediately on abort (matching normal AbortController executors) so we ALSO
+    //   verify abort-triggered synchronous rejection during suspendOnLeaseLoss never mutates storage
+    const lateHandles = new Map<string, ReturnType<typeof createDeferred<ExecutorRunResult>>>()
+    const lateStarted: string[] = []
+    const lateCancelled: string[] = []
+    const disposeLateExecutor = registries.executors.register({
+      id: 'dsh',
+      label: 'DSH-LATE-TEST',
+      supportsResume: true,
+      probe: async () => ({ available: true }),
+      start: async (req) => {
+        const idx = lateStarted.length
+        lateStarted.push(req.runId)
+        const d = createDeferred<ExecutorRunResult>()
+        lateHandles.set(req.runId, d)
+        if (idx === 3) {
+          req.signal.addEventListener(
+            'abort',
+            () => {
+              d.reject(new Error('Aborted synchronously during suspend'))
+            },
+            { once: true },
+          )
+        }
+        return {
+          runId: req.runId,
+          externalRef: `sess_${req.runId}`,
+          result: d.promise,
+        }
+      },
+      cancel: async (runId) => {
+        lateCancelled.push(runId)
+      },
+      pruneSession: async () => {},
+    })
+
+    // Fill all 4 global slots (3 system + 1 user) + 1 queued system run (all dsh/readonly)
+    const activeRuns: Array<{ cardId: string; runId: string }> = []
+    for (let i = 0; i < 3; i += 1) {
+      const res = await manager.dispatchTask({
+        title: `Sys active ${i}`,
+        prompt: `run sys ${i}`,
+        engine: 'dsh',
+        cwd: allowedRoot,
+        permissionTier: 'readonly',
+        origin: 'system',
+        accessMode: 'workspace-write',
+      })
+      expect(res.status).toBe('running')
+      activeRuns.push({ cardId: res.card.id, runId: res.run!.id })
+    }
+    const userRes = await manager.dispatchTask({
+      title: 'User active',
+      prompt: 'run user',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(userRes.status).toBe('running')
+    activeRuns.push({ cardId: userRes.card.id, runId: userRes.run!.id })
+
+    const queuedRes = await manager.dispatchTask({
+      title: 'Queued after limit',
+      prompt: 'queued work',
+      engine: 'dsh',
+      cwd: allowedRoot,
+      permissionTier: 'readonly',
+      origin: 'system',
+      accessMode: 'workspace-write',
+    })
+    expect(queuedRes.status).toBe('queued')
+    expect(lateStarted).toHaveLength(4)
+
+    await manager.suspendOnLeaseLoss()
+    await flushAsync()
+
+    // Active runs had cancel() invoked, queued run was NOT launched, and persisted storage was NOT mutated to failed/cancelled
+    expect(lateCancelled.sort()).toEqual(activeRuns.map((r) => r.runId).sort())
+    expect(lateStarted).toHaveLength(4)
+    expect(manager.listAttention('open')).toHaveLength(0)
+
+    for (const r of activeRuns) {
+      expect(ctx.store.table('task_runs').get(r.runId)?.status).toBe('running')
+      expect(manager.getCard(r.cardId)?.status).toBe('running')
+    }
+    expect(ctx.store.table('task_runs').get(queuedRes.run!.id)?.status).toBe('queued')
+    expect(manager.getCard(queuedRes.card.id)?.status).toBe('todo')
+
+    // Late resolve and late reject while suspended must be ignored and must NOT trigger drainQueue()
+    lateHandles.get(activeRuns[0]!.runId)!.resolve({
+      outcome: 'succeeded',
+      text: 'Late result should be ignored',
+      usage: null,
+      externalRef: `sess_${activeRuns[0]!.runId}`,
+    })
+    lateHandles.get(activeRuns[1]!.runId)!.reject(new Error('Late error should be ignored'))
+    await flushAsync()
+
+    expect(lateStarted).toHaveLength(4)
+    expect(manager.listAttention('open')).toHaveLength(0)
+    expect(ctx.store.table('task_runs').get(activeRuns[0]!.runId)?.status).toBe('running')
+    expect(ctx.store.table('task_runs').get(activeRuns[1]!.runId)?.status).toBe('running')
+    expect(ctx.store.table('task_runs').get(queuedRes.run!.id)?.status).toBe('queued')
+
+    // Unregister late executor, register controlled executor, and regain ownership -> reconcileOnOwnerStart re-queues cleanly
+    disposeLateExecutor()
+    registries.executors.register(dshCtrl.executor)
+    const rec = await manager.reconcileOnOwnerStart()
+    // All 5 dsh/readonly runs (4 previously running + 1 already queued) are re-queued
+    expect(rec).toEqual({ requeued: 5, interrupted: 0 })
+
+    // Wait for the 100ms drain timer scheduled by reconcileOnOwnerStart
+    await new Promise((r) => setTimeout(r, 140))
+    await flushAsync()
+
+    // Queued runs launch (respecting 3+1 global queue limits: 3 system + 1 user = 4 started immediately)
+    expect(dshCtrl.startedOrder).toHaveLength(4)
+  })
 })
