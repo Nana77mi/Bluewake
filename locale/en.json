@@ -1,0 +1,150 @@
+{
+  "meta": {
+    "title": "Dafeiyu",
+    "description": "Continuous personal steward, cross-engine task cards, and privacy-first always-on watchers for DSH."
+  },
+  "panel": "Dafeiyu",
+  "sidebar": {
+    "label": "Dafeiyu",
+    "attentionBadge": "{count} items need attention",
+    "passiveBadge": "Passive"
+  },
+  "onboarding": {
+    "title": "Meet Dafeiyu",
+    "subtitle": "Your continuous personal steward in DSH.",
+    "step1Title": "1. Allowed workspace folders",
+    "step1Hint": "Choose directories where Dafeiyu tasks may inspect or modify files.",
+    "addRootPlaceholder": "Enter an absolute workspace path",
+    "addRootButton": "Add folder",
+    "step2Title": "2. Quiet hours and timezone",
+    "quietStartLabel": "Quiet start",
+    "quietEndLabel": "Quiet end",
+    "timezoneLabel": "Timezone",
+    "step3Title": "3. Ready to begin",
+    "step3Body": "Dafeiyu manages long-running tasks in isolated sessions and rotates context automatically so your main conversation stays sharp.",
+    "startButton": "Start continuous steward",
+    "starting": "Starting...",
+    "loading": "Loading Dafeiyu state...",
+    "passiveNotice": "Another DSH process (PID {pid}) currently holds the active lease. Actions are read-only until you take over.",
+    "takeOverButton": "Take over lease"
+  },
+  "segmentBar": {
+    "segmentLabel": "Segment #{seq}",
+    "archivedBanner": "Read-only archived segment",
+    "backToActive": "Back to active segment",
+    "startNewSegment": "Start new segment",
+    "rotating": "Rotating segment...",
+    "handoffToggle": "Previous segment handoff",
+    "handoffEmpty": "No handoff summary for this segment yet.",
+    "runningTasks": "{count} running",
+    "openAttention": "{count} need attention",
+    "passiveBanner": "Passive mode (owner PID {pid})"
+  },
+  "tabs": {
+    "taskCards": "Task cards",
+    "watchers": "Always-on watchers",
+    "recapAndHabits": "Recap and habits"
+  },
+  "tasks": {
+    "title": "Task cards",
+    "newCard": "New card",
+    "createSubmit": "Create card",
+    "cancel": "Cancel",
+    "cardTitleLabel": "Title",
+    "cardTitlePlaceholder": "Describe the task",
+    "cardDescriptionLabel": "Description",
+    "cardDescriptionPlaceholder": "Optional context or acceptance criteria",
+    "cardPriorityLabel": "Priority",
+    "cardEngineLabel": "Engine",
+    "cardCwdLabel": "Workspace directory",
+    "empty": "No task cards match the current filter.",
+    "filters": {
+      "all": "All",
+      "candidate": "Candidates",
+      "active": "Active",
+      "waitingHuman": "Needs attention",
+      "waitingWatch": "Waiting",
+      "completed": "Completed"
+    },
+    "status": {
+      "candidate": "Candidate",
+      "todo": "To do",
+      "running": "Running",
+      "waiting_human": "Needs input",
+      "waiting_watch": "Watching",
+      "blocked": "Blocked",
+      "review": "In review",
+      "done": "Done",
+      "failed": "Failed",
+      "cancelled": "Cancelled"
+    },
+    "priority": {
+      "low": "Low",
+      "normal": "Normal",
+      "high": "High"
+    },
+    "actions": {
+      "dispatch": "Dispatch",
+      "retry": "Retry",
+      "cancel": "Cancel",
+      "markDone": "Mark done",
+      "reply": "Reply",
+      "acceptCandidate": "Accept",
+      "dismissCandidate": "Ignore",
+      "viewOutput": "View output",
+      "openSession": "Open session"
+    },
+    "externalSandboxBadge": "External sandbox",
+    "outputModalTitle": "Task run output",
+    "closeModal": "Close",
+    "replyPlaceholder": "Enter your answer..."
+  },
+  "panelSection": {
+    "title": "Dafeiyu attention",
+    "activeTasks": "Active tasks",
+    "pendingItems": "Pending decisions",
+    "allowOnce": "Allow once",
+    "allowAndAdd": "Allow and add to allowlist",
+    "deny": "Deny",
+    "answerPlaceholder": "Reply to continue...",
+    "sendReply": "Send reply",
+    "dismiss": "Dismiss"
+  },
+  "settings": {
+    "title": "Dafeiyu",
+    "subtitle": "Continuous steward, security boundaries, and lifecycle settings.",
+    "allowlistTitle": "Allowed workspace roots",
+    "allowlistEmpty": "No workspace roots configured yet.",
+    "addPathPlaceholder": "Add absolute directory path",
+    "addButton": "Add",
+    "removeButton": "Remove",
+    "thresholdsTitle": "Context compaction and rotation",
+    "compactThreshold": "Auto-compact threshold",
+    "rotateThreshold": "Post-compact rotate threshold",
+    "maxCompactions": "Max compactions per segment",
+    "quietHoursTitle": "Quiet hours and timezone",
+    "quietStart": "Quiet start (HH:MM)",
+    "quietEnd": "Quiet end (HH:MM)",
+    "timezone": "Timezone",
+    "retentionTitle": "Data retention (days)",
+    "activityDays": "Activity pool",
+    "taskSessionDays": "Completed task sessions",
+    "segmentDays": "Archived segments",
+    "leaseTitle": "Owner lease and diagnostics",
+    "leaseOwner": "Active owner (PID {pid}, {hostKind})",
+    "leasePassive": "Passive mode — owner is PID {pid}",
+    "leaseUnknown": "No active lease owner",
+    "takeOver": "Take over",
+    "save": "Save settings",
+    "saved": "Settings saved",
+    "m2NoteTitle": "Coming in M2",
+    "m2NoteBody": "History source connectors (DSH, AGY, Codex, GitHub, folders) and external Codex or AGY engine setup will appear here in M2."
+  },
+  "common": {
+    "save": "Save",
+    "cancel": "Cancel",
+    "close": "Close",
+    "loading": "Loading...",
+    "errorPrefix": "Error: "
+  }
+}

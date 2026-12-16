@@ -1,0 +1,17 @@
+{
+  "meta": {
+    "title": "Dafeiyu policy",
+    "description": "Security guard, approval forwarding, and role-scoped hooks for Dafeiyu steward and worker presets."
+  },
+  "config": {
+    "role": {
+      "label": "Policy role",
+      "description": "Role assigned to the mounted preset session.",
+      "options": {
+        "steward": "Steward (continuous primary assistant)",
+        "worker-readonly": "Read-only worker",
+        "worker-write": "Workspace-write worker"
+      }
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "meta": {
+    "title": "大肥鱼策略",
+    "description": "面向大肥鱼总管与执行工预设的安全门禁、审批转发与按角色隔离钩子。"
+  },
+  "config": {
+    "role": {
+      "label": "策略角色",
+      "description": "分配给所挂载预设会话的角色。",
+      "options": {
+        "steward": "总管（连续主助理）",
+        "worker-readonly": "只读执行工",
+        "worker-write": "可写工作区执行工"
+      }
+    }
+  }
+}
