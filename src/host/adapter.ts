@@ -10,8 +10,8 @@ import {
   type TurnOrigin,
 } from '../shared/schemas.js'
 import type { DshSessionRunner } from './executors/dsh-executor.js'
-import { buildHandoffPrompt } from './prompts.js'
-import type { SegmentHostBridge } from './segments.js'
+import { buildHandoffPrompt, buildStewardFrozenPrompt } from './prompts.js'
+import type { SegmentHostBridge, TurnStateSnapshot } from './segments.js'
 import type { SentinelEnv, SessionAccessMode, SessionOwnership } from './sentinel.js'
 import {
   dafeiyuDomainSchemas,
@@ -248,25 +248,27 @@ const DSH_STORAGE_DOMAIN_PKG = '@deepseek-ai/dsh-storage-domain'
 export async function openDafeiyuStorageDomain(
   storageDomain: DshStorageDomainService,
 ): Promise<StorageDomainHandle> {
-  let specToOpen: unknown = dafeiyuDomainSpec
+  let mod: Partial<DshStorageDomainModule> | undefined
   try {
-    const mod = (await import(
+    mod = (await import(
       /* @vite-ignore */ DSH_STORAGE_DOMAIN_PKG
     )) as Partial<DshStorageDomainModule>
-    if (typeof mod.domainTable === 'function' && typeof mod.defineDomain === 'function') {
-      const tables: Record<string, unknown> = {}
-      for (const [tableName, schema] of Object.entries(dafeiyuDomainSchemas)) {
-        tables[tableName] = mod.domainTable(schema)
-      }
-      specToOpen = mod.defineDomain({
-        name: dafeiyuDomainSpec.name,
-        version: dafeiyuDomainSpec.version,
-        invalidRecords: 'backup-and-skip',
-        tables,
-      })
-    }
   } catch {
     // Host-provided `@deepseek-ai/dsh-storage-domain` is externalized outside live DSH runtime.
+  }
+
+  let specToOpen: unknown = dafeiyuDomainSpec
+  if (mod && typeof mod.domainTable === 'function' && typeof mod.defineDomain === 'function') {
+    const tables: Record<string, unknown> = {}
+    for (const [tableName, schema] of Object.entries(dafeiyuDomainSchemas)) {
+      tables[tableName] = mod.domainTable(schema)
+    }
+    specToOpen = mod.defineDomain({
+      name: dafeiyuDomainSpec.name,
+      version: dafeiyuDomainSpec.version,
+      invalidRecords: 'backup-and-skip',
+      tables,
+    })
   }
 
   const domain = await storageDomain.open(specToOpen)
@@ -422,6 +424,100 @@ function extractUsageFromSession(session: DshSession): TaskRun['usage'] {
   return null
 }
 
+const HANDOFF_TIMEOUT_MS = 30_000
+const HANDOFF_HISTORY_MAX_MESSAGES = 20
+const HANDOFF_HISTORY_MAX_CHARS = 12_000
+const HANDOFF_MSG_EXCERPT_CHARS = 1200
+
+function extractRecentConversationForHandoff(
+  session: DshSession | undefined,
+): Array<{ role: 'user' | 'assistant'; content: Array<{ type: 'text'; text: string }> }> {
+  const events = session?.getEvents?.() ?? session?.events
+  if (!Array.isArray(events) || events.length === 0) return []
+
+  const collected: Array<{ role: 'user' | 'assistant'; text: string }> = []
+  let totalChars = 0
+
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (collected.length >= HANDOFF_HISTORY_MAX_MESSAGES) break
+    const evt = events[i]
+    if (!evt || typeof evt !== 'object') continue
+    const rec = evt as Record<string, unknown>
+
+    let role: 'user' | 'assistant' | null = null
+    if (rec.type === 'user/message' || rec.role === 'user') {
+      role = 'user'
+    } else if (rec.type === 'assistant/message' || rec.role === 'assistant') {
+      role = 'assistant'
+    }
+    if (!role) continue
+
+    const rawText = extractTextFromAssistantPayload(rec.message ?? rec).trim()
+    if (!rawText) continue
+
+    const excerpt =
+      rawText.length <= HANDOFF_MSG_EXCERPT_CHARS
+        ? rawText
+        : `${rawText.slice(0, HANDOFF_MSG_EXCERPT_CHARS - 3)}...`
+
+    if (totalChars + excerpt.length > HANDOFF_HISTORY_MAX_CHARS && collected.length > 0) {
+      break
+    }
+    totalChars += excerpt.length
+    collected.push({ role, text: excerpt })
+  }
+
+  if (collected.length === 0) return []
+  collected.reverse()
+
+  const merged: Array<{ role: 'user' | 'assistant'; content: Array<{ type: 'text'; text: string }> }> = []
+  for (const item of collected) {
+    const prev = merged[merged.length - 1]
+    if (prev && prev.role === item.role) {
+      prev.content[0]!.text = `${prev.content[0]!.text}\n\n${item.text}`
+    } else {
+      merged.push({ role: item.role, content: [{ type: 'text', text: item.text }] })
+    }
+  }
+  return merged
+}
+
+function extractTurnEndFailure(rec: Record<string, unknown>): string | null {
+  if (rec.error) {
+    return rec.error instanceof Error ? rec.error.message : String(rec.error)
+  }
+  const failureReasons = new Set([
+    'error',
+    'aborted',
+    'cancelled',
+    'canceled',
+    'failed',
+    'max-steps',
+    'max_steps',
+  ])
+  const reason = rec.reason ?? rec.stopReason
+  if (typeof reason === 'string') {
+    if (failureReasons.has(reason)) {
+      return `Worker turn ended with reason: ${reason}`
+    }
+    return null
+  }
+  if (reason && typeof reason === 'object') {
+    const r = reason as Record<string, unknown>
+    const kind = typeof r.kind === 'string' ? r.kind : undefined
+    if (kind && failureReasons.has(kind)) {
+      const detail = r.failure ?? r.message ?? r.error
+      return detail
+        ? `Worker turn ${kind}: ${detail instanceof Error ? detail.message : String(detail)}`
+        : `Worker turn ended with reason: ${kind}`
+    }
+  }
+  if (rec.aborted === true || rec.cancelled === true || rec.canceled === true) {
+    return 'Worker turn aborted'
+  }
+  return null
+}
+
 function parseHandoffOneLine(markdown: string): string {
   const match = markdown.match(/##\s*5\.\s*One-Line Summary\s*\r?\n+([^\r\n]+)/i)
   if (match?.[1]) {
@@ -475,6 +571,7 @@ export class DshRuntimeAdapter {
 
   private readonly turnEndListeners = new Map<string, Set<(event: unknown) => void>>()
   private readonly activeSendSessions = new Set<string>()
+  private readonly handoffAbortControllers = new Set<AbortController>()
   private disposed = false
 
   constructor(opts: DshRuntimeAdapterOptions) {
@@ -538,6 +635,41 @@ export class DshRuntimeAdapter {
 
   getStewardFrozenPrompt(sessionId: string): string | undefined {
     return this.frozenPrompts.get(sessionId)
+  }
+
+  /**
+   * Ensure the frozen system prompt for `sessionId` is cached (reconstructing from memory
+   * snapshot + prior archived `handoffFile` after a Host restart or agent resume).
+   */
+  async ensureStewardFrozenPrompt(sessionId: string): Promise<string | undefined> {
+    const existing = this.frozenPrompts.get(sessionId)
+    if (existing !== undefined) return existing
+
+    const segments = this.store.table('segments').list().sort((a, b) => a.seq - b.seq)
+    const seg = segments.find((s) => s.sessionId === sessionId)
+    if (!seg) return undefined
+
+    let handoffMarkdown: string | undefined
+    const prevArchived = [...segments]
+      .reverse()
+      .find((s) => s.seq < seg.seq && s.status === 'archived' && s.handoffFile)
+    if (prevArchived?.handoffFile) {
+      const loaded = await this.store.readRelativeFile(prevArchived.handoffFile).catch(() => null)
+      if (loaded) {
+        handoffMarkdown = loaded
+      }
+    }
+
+    const settings = this.store.getSettings()
+    const memory = await this.store.readMemorySnapshot()
+    const frozenPrompt = buildStewardFrozenPrompt({
+      memory: { user: memory.user, memory: memory.memory, habits: memory.habits },
+      ...(handoffMarkdown ? { handoffMarkdown } : {}),
+      displayName: settings.displayName,
+      timezone: settings.timezone,
+    })
+    this.frozenPrompts.set(sessionId, frozenPrompt)
+    return frozenPrompt
   }
 
   trackAgentDisposer(sessionId: string, disposer: () => void): void {
@@ -612,8 +744,8 @@ export class DshRuntimeAdapter {
   }
 
   createSegmentHostBridge(callbacks: {
-    onBeforeWake: (sessionId: string, origin: TurnOrigin) => void
-    onWakeFailed: (sessionId: string) => void
+    onBeforeWake: (sessionId: string, origin: TurnOrigin) => TurnStateSnapshot
+    onWakeFailed: (sessionId: string, snapshot: TurnStateSnapshot) => void
   }): SegmentHostBridge {
     return {
       createStewardSession: async ({ cwd, frozenPrompt }) => {
@@ -635,18 +767,6 @@ export class DshRuntimeAdapter {
             },
             agentOptions: {
               ...this.getModelOptions(),
-            },
-            setup: async (agentCtx) => {
-              const sysPrompt = getOptionalService<DshSystemPromptService>(agentCtx, 'systemPrompt')
-              if (sysPrompt?.section) {
-                const disposeSection = sysPrompt.section({
-                  name: 'dafeiyu-steward-frozen',
-                  order: 20,
-                  text: frozenPrompt,
-                  interpolate: false,
-                })
-                this.trackAgentDisposer(sessionId, disposeSection)
-              }
             },
           })
         } catch (err) {
@@ -715,50 +835,101 @@ export class DshRuntimeAdapter {
 
         const handoffCtx = this.getHandoffContext(sessionId)
         const prompt = buildHandoffPrompt(handoffCtx)
+        const historyMessages = extractRecentConversationForHandoff(agent?.session)
+        const messages: Array<{ role: 'user' | 'assistant'; content: Array<{ type: 'text'; text: string }> }> =
+          historyMessages.length > 0 && historyMessages[historyMessages.length - 1]!.role === 'user'
+            ? [
+                ...historyMessages.slice(0, -1),
+                {
+                  role: 'user',
+                  content: [
+                    {
+                      type: 'text',
+                      text: `${historyMessages[historyMessages.length - 1]!.content[0]!.text}\n\n${prompt}`,
+                    },
+                  ],
+                },
+              ]
+            : [...historyMessages, { role: 'user', content: [{ type: 'text', text: prompt }] }]
+
         const ac = new AbortController()
-        const prepared = await llm.prepareCall(
-          {
-            provider,
-            model,
-            ...(modelCfg?.reasoningEffort ? { reasoningEffort: modelCfg.reasoningEffort } : {}),
-            maxTokens: 2048,
-          },
-          ac.signal,
-        )
+        this.handoffAbortControllers.add(ac)
+        const timeoutTimer = globalThis.setTimeout(() => {
+          ac.abort(new Error('Handoff summarization timed out'))
+        }, HANDOFF_TIMEOUT_MS)
+        timeoutTimer.unref?.()
 
-        let markdown = ''
-        let terminalReason: string | undefined
-        let terminalFailure: unknown
-
-        for await (const chunk of prepared.stream({
-          ...prepared.config,
-          system: 'Summarize the Steward session cleanly using the exact 5-section Markdown structure.',
-          messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-          signal: ac.signal,
-        })) {
-          if (typeof chunk.delta === 'string') {
-            markdown += chunk.delta
-          } else if (typeof chunk.text === 'string' && chunk.type !== 'finish') {
-            markdown += chunk.text
-          }
-          if (chunk.type === 'finish') {
-            terminalReason = chunk.reason?.kind
-            terminalFailure = chunk.reason?.failure
-          }
-        }
-
-        if (terminalReason && terminalReason !== 'stop' && terminalReason !== 'max-tokens') {
-          throw new Error(
-            `Handoff LLM stream finished abnormally (${terminalReason}): ${String(terminalFailure ?? '')}`,
+        try {
+          const prepared = await llm.prepareCall(
+            {
+              provider,
+              model,
+              ...(modelCfg?.reasoningEffort ? { reasoningEffort: modelCfg.reasoningEffort } : {}),
+              maxTokens: 2048,
+            },
+            ac.signal,
           )
-        }
-        if (!markdown.trim()) {
-          throw new Error('Handoff LLM returned empty output')
-        }
 
-        return {
-          markdown,
-          oneLine: parseHandoffOneLine(markdown),
+          let markdown = ''
+          let sawFinish = false
+          let terminalReason: string | undefined
+          let terminalFailure: unknown
+
+          for await (const chunk of prepared.stream({
+            ...prepared.config,
+            system: 'Summarize the Steward session cleanly using the exact 5-section Markdown structure.',
+            messages,
+            signal: ac.signal,
+          })) {
+            if (chunk.type === 'error') {
+              throw new Error(`Handoff LLM stream error: ${String(chunk.error ?? 'unknown')}`)
+            }
+            if (chunk.type === 'finish') {
+              sawFinish = true
+              terminalReason = chunk.reason?.kind
+              terminalFailure = chunk.reason?.failure
+              continue
+            }
+            if (
+              chunk.type === 'text-delta' ||
+              chunk.type === 'text' ||
+              chunk.type === 'delta' ||
+              chunk.type === 'output_text' ||
+              chunk.type === 'message'
+            ) {
+              const piece =
+                typeof chunk.delta === 'string'
+                  ? chunk.delta
+                  : typeof chunk.text === 'string'
+                    ? chunk.text
+                    : ''
+              if (piece) markdown += piece
+            }
+          }
+
+          if (!sawFinish) {
+            throw new Error('Handoff LLM stream ended without terminal finish chunk')
+          }
+          if (
+            terminalReason !== 'stop' &&
+            terminalReason !== 'max-tokens' &&
+            terminalReason !== 'length'
+          ) {
+            throw new Error(
+              `Handoff LLM stream finished abnormally (${String(terminalReason)}): ${String(terminalFailure ?? '')}`,
+            )
+          }
+          if (!markdown.trim()) {
+            throw new Error('Handoff LLM returned empty output')
+          }
+
+          return {
+            markdown,
+            oneLine: parseHandoffOneLine(markdown),
+          }
+        } finally {
+          globalThis.clearTimeout(timeoutTimer)
+          this.handoffAbortControllers.delete(ac)
         }
       },
 
@@ -778,6 +949,8 @@ export class DshRuntimeAdapter {
       },
 
       deliverMessage: async (sessionId, text, opts) => {
+        await this.ensureStewardFrozenPrompt(sessionId)
+
         let agent = this.getAgent(sessionId)
         if (!agent) {
           const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
@@ -810,11 +983,11 @@ export class DshRuntimeAdapter {
 
         // CRITICAL (Review Focus #4): mark turn origin strictly BEFORE waking the agent
         // so system-initiated wakeups never inherit 'user' ahead of tool guards.
-        callbacks.onBeforeWake(sessionId, opts.origin)
+        const snapshot = callbacks.onBeforeWake(sessionId, opts.origin)
         try {
           await agent.followup(msg)
         } catch (err) {
-          callbacks.onWakeFailed(sessionId)
+          callbacks.onWakeFailed(sessionId, snapshot)
           throw err
         }
       },
@@ -861,14 +1034,15 @@ export class DshRuntimeAdapter {
             setup: async (agentCtx, agent) => {
               let stepCount = 0
               const stopStepWatch = agentCtx.on('session/event' as never, ((
-                _sess: unknown,
+                sess: { id?: string } | undefined,
                 evt: { type?: string } | undefined,
               ) => {
-                if (evt?.type === 'step/end') {
-                  stepCount += 1
-                  if (stepCount >= DEFAULTS.taskMaxSteps) {
-                    void agent.cancel?.()
-                  }
+                if (evt?.type !== 'step/end') return
+                const evtSessId = sess?.id ?? agent.session?.id
+                if (evtSessId !== sessionId) return
+                stepCount += 1
+                if (stepCount >= DEFAULTS.taskMaxSteps) {
+                  void agent.cancel?.()
                 }
               }) as never)
               this.trackAgentDisposer(sessionId, stopStepWatch)
@@ -925,8 +1099,9 @@ export class DshRuntimeAdapter {
             settled = true
             cleanup()
             const rec = (event && typeof event === 'object' ? event : {}) as Record<string, unknown>
-            if (rec.error || rec.reason === 'error') {
-              reject(new Error(String(rec.error ?? 'Worker turn failed')))
+            const failureMsg = extractTurnEndFailure(rec)
+            if (failureMsg) {
+              reject(new Error(failureMsg))
               return
             }
             const text =
@@ -982,9 +1157,36 @@ export class DshRuntimeAdapter {
     }
   }
 
+  async disposeAllWorkers(): Promise<void> {
+    const workerIds: string[] = []
+    for (const [sessionId, ownership] of this.ownershipMap.entries()) {
+      if (ownership.role === 'worker') {
+        workerIds.push(sessionId)
+      }
+    }
+    for (const sessionId of this.agentHandles.keys()) {
+      if (sessionId.startsWith('wkr_') && !workerIds.includes(sessionId)) {
+        workerIds.push(sessionId)
+      }
+    }
+    await Promise.allSettled(
+      workerIds.map(async (sessionId) => {
+        this.ownershipMap.delete(sessionId)
+        const agent = this.getAgent(sessionId)
+        await agent?.cancel?.()
+        await this.disposeWorkerSession(sessionId)
+      }),
+    )
+  }
+
   async disposeAll(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+
+    for (const ac of Array.from(this.handoffAbortControllers)) {
+      ac.abort(new Error('Dafeiyu adapter disposed'))
+    }
+    this.handoffAbortControllers.clear()
 
     for (const sessionId of Array.from(this.agentDisposers.keys())) {
       this.cleanupAgent(sessionId)

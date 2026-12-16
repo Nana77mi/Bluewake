@@ -139,14 +139,35 @@ class HttpError extends Error {
   }
 }
 
-function getHeader(req: IncomingMessage, name: string): string | undefined {
+function getSingleHeader(
+  req: IncomingMessage,
+  name: string,
+  conflictStatus: number = 400,
+): string | undefined {
   const raw = req.headers[name.toLowerCase()]
+  if (raw === undefined) return undefined
   if (typeof raw === 'string') return raw
-  if (Array.isArray(raw)) return raw[0]
+  if (Array.isArray(raw)) {
+    const trimmed = raw.map((v) => v.trim()).filter((v) => v.length > 0)
+    if (trimmed.length === 0) return undefined
+    const first = trimmed[0]!
+    if (trimmed.length > 1 || raw.length > 1) {
+      const hasConflict = trimmed.some((v) => v !== first)
+      if (hasConflict || trimmed.length > 1) {
+        throw new HttpError(
+          conflictStatus,
+          conflictStatus === 403 ? 'csrf_failed' : 'invalid_header',
+          `Multiple "${name}" headers are not allowed`,
+        )
+      }
+    }
+    return first
+  }
   return undefined
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent || res.writableEnded) return
   const payload = JSON.stringify(body)
   res.statusCode = status
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
@@ -155,13 +176,13 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 function assertCsrf(req: IncomingMessage): void {
-  const secFetchSite = getHeader(req, 'sec-fetch-site')?.trim().toLowerCase()
+  const secFetchSite = getSingleHeader(req, 'sec-fetch-site', 403)?.trim().toLowerCase()
   if (secFetchSite === 'cross-site') {
     throw new HttpError(403, 'csrf_failed', 'Cross-site request rejected')
   }
 
-  const origin = getHeader(req, 'origin')?.trim()
-  const host = getHeader(req, 'host')?.trim()
+  const origin = getSingleHeader(req, 'origin', 403)?.trim()
+  const host = getSingleHeader(req, 'host', 400)?.trim()
 
   if (origin) {
     if (!host || origin === 'null') {
@@ -182,7 +203,7 @@ function assertCsrf(req: IncomingMessage): void {
     return
   }
 
-  const csrfToken = getHeader(req, 'x-dafeiyu-csrf')?.trim()
+  const csrfToken = getSingleHeader(req, 'x-dafeiyu-csrf', 403)?.trim()
   if (csrfToken !== '1') {
     throw new HttpError(403, 'csrf_failed', 'Missing Origin or X-Dafeiyu-CSRF: 1 header')
   }
@@ -197,16 +218,34 @@ function assertOwnerLease(service: DafeiyuHttpHost): void {
   }
 }
 
+function assertJsonContentTypeIfPresent(req: IncomingMessage): void {
+  const ct = getSingleHeader(req, 'content-type', 400)?.trim()
+  if (!ct) return
+  const mediaType = ct.split(';')[0]!.trim().toLowerCase()
+  if (mediaType !== 'application/json' && !mediaType.endsWith('+json')) {
+    throw new HttpError(
+      415,
+      'unsupported_media_type',
+      `Unsupported Content-Type "${mediaType}"; expected application/json`,
+    )
+  }
+}
+
 async function readJsonBody(req: IncomingMessage, allowEmpty = false): Promise<unknown> {
+  assertJsonContentTypeIfPresent(req)
+
   const raw = await new Promise<string>((resolve, reject) => {
     const chunks: Buffer[] = []
     let total = 0
     let done = false
+    let ended = false
 
     const cleanup = () => {
       req.removeListener('data', onData)
       req.removeListener('end', onEnd)
       req.removeListener('error', onError)
+      req.removeListener('aborted', onAborted)
+      req.removeListener('close', onClose)
     }
 
     const fail = (err: unknown) => {
@@ -220,6 +259,7 @@ async function readJsonBody(req: IncomingMessage, allowEmpty = false): Promise<u
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
       total += buf.length
       if (total > MAX_BODY_BYTES) {
+        ;(req as { destroy?: () => void }).destroy?.()
         fail(new HttpError(413, 'payload_too_large', 'Request body exceeds 1 MiB limit'))
         return
       }
@@ -227,6 +267,7 @@ async function readJsonBody(req: IncomingMessage, allowEmpty = false): Promise<u
     }
 
     const onEnd = () => {
+      ended = true
       if (done) return
       done = true
       cleanup()
@@ -237,9 +278,22 @@ async function readJsonBody(req: IncomingMessage, allowEmpty = false): Promise<u
       fail(err)
     }
 
+    const onAborted = () => {
+      fail(new HttpError(400, 'request_aborted', 'Request body stream was aborted'))
+    }
+
+    const onClose = () => {
+      if (done) return
+      if (!ended && !(req as { readableEnded?: boolean }).readableEnded) {
+        fail(new HttpError(400, 'request_aborted', 'Request stream closed before completion'))
+      }
+    }
+
     req.on('data', onData)
     req.on('end', onEnd)
     req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
   })
 
   if (!raw) {
@@ -290,6 +344,7 @@ function parseUrl(req: IncomingMessage): URL {
 }
 
 function handleCaughtError(res: ServerResponse, err: unknown): void {
+  if (res.headersSent || res.writableEnded) return
   if (err instanceof HttpError) {
     sendJson(res, err.status, {
       error: err.code,

@@ -16,6 +16,12 @@ import type { TaskManager } from './tasks.js'
 
 export type SegmentRotateReason = 'overflow' | 'compaction_cap' | 'daily_rollover' | 'manual'
 
+export interface TurnStateSnapshot {
+  hadTurnOrigin: boolean
+  turnOrigin?: TurnOrigin
+  wasOpen: boolean
+}
+
 export interface SegmentHostBridge {
   createStewardSession(opts: {
     cwd: string
@@ -328,10 +334,37 @@ export class SegmentManager {
     return this.turnOrigins.get(sessionId) ?? 'user'
   }
 
+  /** Snapshot current turn-tracking state for `sessionId` so failed wakeups can roll back safely. */
+  getTurnState(sessionId: string): TurnStateSnapshot {
+    return {
+      hadTurnOrigin: this.turnOrigins.has(sessionId),
+      turnOrigin: this.turnOrigins.get(sessionId),
+      wasOpen: this.openTurns.has(sessionId),
+    }
+  }
+
   /** Mark the start of a Steward turn and update `Sentinel` ownership metadata. */
   markTurnStart(sessionId: string, origin: TurnOrigin): void {
     this.turnOrigins.set(sessionId, origin)
     this.openTurns.add(sessionId)
+    const seg = this.listSegments().find((s) => s.sessionId === sessionId)
+    if (seg && seg.status !== 'archived') {
+      this.registerActiveOwnership(sessionId)
+    }
+  }
+
+  /** Restore prior `openTurns` and `turnOrigin` state if a wakeup failed before starting a turn. */
+  rollbackTurnStart(sessionId: string, snapshot: TurnStateSnapshot): void {
+    if (snapshot.wasOpen) {
+      this.openTurns.add(sessionId)
+    } else {
+      this.openTurns.delete(sessionId)
+    }
+    if (snapshot.hadTurnOrigin && snapshot.turnOrigin !== undefined) {
+      this.turnOrigins.set(sessionId, snapshot.turnOrigin)
+    } else {
+      this.turnOrigins.delete(sessionId)
+    }
     const seg = this.listSegments().find((s) => s.sessionId === sessionId)
     if (seg && seg.status !== 'archived') {
       this.registerActiveOwnership(sessionId)

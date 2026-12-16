@@ -42,9 +42,16 @@ function createMockWebServer() {
   async function dispatch(opts: {
     method: string
     url: string
-    headers?: Record<string, string>
+    headers?: Record<string, string | string[]>
     body?: string
-  }): Promise<{ status: number; headers: Record<string, string>; text: string; json: any }> {
+    abortMidStream?: boolean
+  }): Promise<{
+    status: number
+    headers: Record<string, string>
+    text: string
+    json: any
+    destroyed: boolean
+  }> {
     const pathname = opts.url.split('?')[0]!
     const exactMatch = routes.find((r) => r.kind === 'exact' && r.path === pathname)
     const prefixMatch = routes
@@ -52,12 +59,17 @@ function createMockWebServer() {
       .sort((a, b) => b.path.length - a.path.length)[0]
     const route = exactMatch ?? prefixMatch
     if (!route) {
-      return { status: 404, headers: {}, text: 'Not found', json: null }
+      return { status: 404, headers: {}, text: 'Not found', json: null, destroyed: false }
     }
 
     const req = new EventEmitter() as unknown as IncomingMessage
+    let destroyed = false
     ;(req as any).method = opts.method
     ;(req as any).url = opts.url
+    ;(req as any).readableEnded = false
+    ;(req as any).destroy = () => {
+      destroyed = true
+    }
     ;(req as any).headers = Object.fromEntries(
       Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
     )
@@ -73,6 +85,12 @@ function createMockWebServer() {
       },
       set statusCode(code: number) {
         statusCode = code
+      },
+      get headersSent() {
+        return finished
+      },
+      get writableEnded() {
+        return finished
       },
       setHeader(k: string, v: string) {
         resHeaders[k.toLowerCase()] = String(v)
@@ -100,9 +118,16 @@ function createMockWebServer() {
 
     const handlerPromise = Promise.resolve(route.handler(req, res))
     queueMicrotask(() => {
+      if (opts.abortMidStream) {
+        req.emit('data', Buffer.from('{"title":"par', 'utf8'))
+        req.emit('aborted')
+        req.emit('close')
+        return
+      }
       if (opts.body !== undefined) {
         req.emit('data', Buffer.from(opts.body, 'utf8'))
       }
+      ;(req as any).readableEnded = true
       req.emit('end')
     })
     await handlerPromise
@@ -117,7 +142,7 @@ function createMockWebServer() {
     } catch {
       json = null
     }
-    return { status: statusCode, headers: resHeaders, text, json }
+    return { status: statusCode, headers: resHeaders, text, json, destroyed }
   }
 
   return { routes, service, dispatch }
@@ -272,8 +297,11 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     }
   })
 
-  async function bootHarness(opts?: { foreignOwnerPid?: number }) {
-    const temp = await createTempDshHome()
+  async function bootHarness(opts?: { foreignOwnerPid?: number; dshHome?: string; llm?: any }) {
+    const ownTemp = !opts?.dshHome
+    const temp = opts?.dshHome
+      ? { dshHome: opts.dshHome, cleanup: async () => {} }
+      : await createTempDshHome()
     const ctx = new Context()
     const web = createMockWebServer()
     const agents = createMockAgentsService()
@@ -333,6 +361,9 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     ctx.provide('compaction', {
       compactNow: vi.fn(async () => ({ ok: true })),
     })
+    if (opts?.llm) {
+      ctx.provide('llm', opts.llm)
+    }
 
     const serviceFiber = ctx.plugin(DafeiyuService)
     await serviceFiber
@@ -345,7 +376,9 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
 
     cleanups.push(async () => {
       await serviceFiber.dispose()
-      await temp.cleanup()
+      if (ownTemp) {
+        await temp.cleanup()
+      }
     })
 
     return {
@@ -1033,5 +1066,353 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(takeoverRes.status).toBe(200)
     expect(takeoverRes.json?.ok).toBe(true)
     expect(dafeiyu.lease.status().isOwner).toBe(true)
+  })
+
+  it('[Fix Round 1 / Critical #1] wakeup failure does not jam openTurns or downgrade an active system turn', async () => {
+    const { ctx, agents, tools, dafeiyu } = await bootHarness()
+    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
+    await stewardFiber
+
+    const seg1 = await dafeiyu.segments.ensureActiveSegment()
+    const agent1 = agents.service.get(seg1.sessionId)!
+    const origFollowup = agent1.followup.bind(agent1)
+
+    // 1) Idle session: system wakeup fails -> openTurns is rolled back so manual rotation succeeds
+    agent1.followup = async () => {
+      throw new Error('Transport disconnect')
+    }
+    await expect(
+      dafeiyu.segments.enqueueInput('Failed wake', { wake: true, origin: 'system' }),
+    ).rejects.toThrow(/Transport disconnect/)
+    expect(dafeiyu.segments.getTurnOrigin(seg1.sessionId)).toBe('user')
+    expect(dafeiyu.segments.getTurnState(seg1.sessionId).wasOpen).toBe(false)
+
+    agent1.followup = origFollowup
+    const seg2 = await dafeiyu.segments.rotateSegment('manual')
+    expect(seg2.seq).toBe(2)
+
+    // 2) Active system turn: concurrent failed user wake must NOT downgrade turnOrigin to 'user'
+    const agent2 = agents.service.get(seg2.sessionId)!
+    dafeiyu.segments.markTurnStart(seg2.sessionId, 'system')
+    agent2.followup = async () => {
+      throw new Error('Concurrent wake error')
+    }
+    await expect(
+      dafeiyu.segments.enqueueInput('Concurrent user msg', { wake: true, origin: 'user' }),
+    ).rejects.toThrow(/Concurrent wake error/)
+    expect(dafeiyu.segments.getTurnOrigin(seg2.sessionId)).toBe('system')
+    expect(dafeiyu.segments.getTurnState(seg2.sessionId).wasOpen).toBe(true)
+    const denials = tools.guards
+      .map((g) =>
+        g({
+          name: 'dafeiyu_dispatch_task',
+          arguments: {
+            prompt: 'Write',
+            cwd: dafeiyu.store.paths.workspaceDir,
+            permissionTier: 'workspace-write',
+          },
+          agent: agent2,
+        }),
+      )
+      .filter(Boolean)
+    expect(denials.length).toBeGreaterThan(0)
+
+    await stewardFiber.dispose()
+  })
+
+  it('[Fix Round 1 / Important #1 & #2] registers single frozen prompt section, reconstructs prompt after restart, and isolates/deduplicates turn/end across worker & steward fibers', async () => {
+    const { ctx, temp, promptSections, dafeiyu, emitDsh } = await bootHarness()
+    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
+    const workerFiber = ctx.plugin(policyPlugin, { role: 'worker-readonly' })
+    await stewardFiber
+    await workerFiber
+
+    await fs.writeFile(path.join(temp.dshHome, 'dafeiyu', 'memory', 'USER.md'), 'User likes TypeScript\n', 'utf8')
+    const seg1 = await dafeiyu.segments.ensureActiveSegment()
+    expect(promptSections.filter((s) => s.name === 'dafeiyu-steward-frozen')).toHaveLength(1)
+
+    // Emit both session/event and turn/end with distinct objects carrying same turn number -> counted once!
+    const beforeCount = dafeiyu.segments.getActiveSegment()!.turnCount ?? 0
+    emitDsh('session/event', { id: seg1.sessionId }, { type: 'turn/end', turn: 1 })
+    emitDsh('turn/end', { session: { id: seg1.sessionId } }, { turn: 1 })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(dafeiyu.segments.getActiveSegment()!.turnCount).toBe(beforeCount + 1)
+
+    // Rotate to seg2 so seg2 has handoff from seg1, then verify frozen prompt reconstruction on fresh DafeiyuService restart
+    const seg2 = await dafeiyu.segments.rotateSegment('manual')
+    await dafeiyu.store.updateSettings({ onboarded: true })
+
+    // Simulate restart on a new DafeiyuService sharing the same domain snapshot via reopened disk/memory store:
+    // Here we verify ensureStewardFrozenPrompt after clearing adapter cache (simulating cold restart)
+    ;(dafeiyu as any).adapter.frozenPrompts.clear()
+    expect(dafeiyu.getStewardFrozenPrompt(seg2.sessionId)).toBeUndefined()
+    const rebuilt = await dafeiyu.ensureStewardFrozenPrompt(seg2.sessionId)
+    expect(rebuilt).toContain('User likes TypeScript')
+    expect(rebuilt).toContain('Previous Segment Handoff')
+    expect(rebuilt).toContain('Steward Segment Handoff')
+
+    const renderedSection = promptSections.find((s) => s.name === 'dafeiyu-steward-frozen')!
+    const sectionText =
+      typeof renderedSection.text === 'function' ? renderedSection.text() : renderedSection.text
+    expect(sectionText).toContain('User likes TypeScript')
+
+    await workerFiber.dispose()
+    await stewardFiber.dispose()
+  })
+
+  it('[Fix Round 1 / Important #3] stop() awaits active owner reconciliation and lease demotion cancels pending approvals & worker handles', async () => {
+    const { ctx, temp, agents, dafeiyu, serviceFiber } = await bootHarness()
+    const workerFiber = ctx.plugin(policyPlugin, { role: 'worker-write' })
+    await workerFiber
+
+    await dafeiyu.store.updateSettings({ allowlistRoots: [dafeiyu.store.paths.workspaceDir] })
+
+    // Verify runMaintenanceTick overlap guard prevents concurrent tickFollowUps execution
+    let releaseTick!: () => void
+    const tickSpy = vi.spyOn(dafeiyu.tasks, 'tickFollowUps').mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          releaseTick = () => res([])
+        }),
+    )
+    const t1 = (dafeiyu as any).runMaintenanceTick()
+    const t2 = (dafeiyu as any).runMaintenanceTick()
+    expect(tickSpy).toHaveBeenCalledTimes(1)
+    releaseTick()
+    await Promise.all([t1, t2])
+    tickSpy.mockRestore()
+
+    // Start a worker run and pending approval
+    const card = (await dafeiyu.createTask({ title: 'Long worker', origin: 'manual', isCandidate: false })).card!
+    const dispatchRes = await dafeiyu.dispatchTask({
+      taskCardId: card.id,
+      prompt: 'Run long task',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'workspace-write',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(dispatchRes.status).toBe('running')
+    const workerSid = dispatchRes.run!.externalRef!
+
+    const pendingApproval = dafeiyu.sentinel.createPendingApproval('apr_demote', 60_000)
+
+    // Overwrite owner.lease with another live PID and trigger OwnerLease tick -> demotion
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'other_live_inst',
+        pid: process.pid,
+        hostKind: 'dsh',
+        acquiredAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    await dafeiyu.lease.tick()
+    expect(dafeiyu.lease.status().isOwner).toBe(false)
+    await expect(pendingApproval).resolves.toBe('denied')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(agents.disposedIds).toContain(workerSid)
+
+    // Reclaim lease with in-flight reconcile + stop() awaiting active ownerReconcilePromise
+    await fs.writeFile(
+      path.join(temp.dshHome, 'dafeiyu', 'owner.lease'),
+      JSON.stringify({
+        instanceId: 'dead_inst_2',
+        pid: 999_999_999,
+        hostKind: 'dsh',
+        acquiredAt: Date.now() - 1000,
+        expiresAt: Date.now() + 60_000,
+      }),
+      'utf8',
+    )
+    const reconcileSpy = vi.spyOn(dafeiyu.tasks, 'reconcileOnOwnerStart')
+    let releaseReconcile!: () => void
+    reconcileSpy.mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          releaseReconcile = () => res({ requeued: 0, interrupted: 0 })
+        }),
+    )
+    await dafeiyu.lease.forceTakeoverIfDead()
+    const acqPromise = dafeiyu.onLeaseAcquired()
+    const stopPromise = serviceFiber.dispose()
+    await new Promise((r) => setTimeout(r, 15))
+    // Domain must not be closed while ownerReconcilePromise is still running
+    expect((dafeiyu as any).domain).not.toBeNull()
+    releaseReconcile()
+    await Promise.all([acqPromise, stopPromise])
+    expect((dafeiyu as any).domain).toBeNull()
+  })
+
+  it('[Fix Round 1 / Important #4] treats object-shaped error/aborted/cancelled turn/end reasons as worker failure and scopes step/end by session', async () => {
+    const { agents, dafeiyu, emitDsh } = await bootHarness()
+    await dafeiyu.store.updateSettings({ allowlistRoots: [dafeiyu.store.paths.workspaceDir] })
+    const card = (await dafeiyu.createTask({ title: 'Object reason fail', origin: 'manual', isCandidate: false })).card!
+    const res = await dafeiyu.dispatchTask({
+      taskCardId: card.id,
+      prompt: 'Do work',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    const workerSid = res.run!.externalRef!
+    const workerAgent = agents.service.get(workerSid)!
+    const cancelSpy = vi.spyOn(workerAgent, 'cancel')
+
+    // step/end from another session must NOT cancel this worker
+    for (let i = 0; i < DEFAULTS.taskMaxSteps + 2; i += 1) {
+      workerAgent.ctx.emit('session/event', { id: 'other_worker_sid' }, { type: 'step/end' })
+    }
+    expect(cancelSpy).not.toHaveBeenCalled()
+
+    // Object-shaped aborted reason must fail the TaskRun instead of succeeding
+    emitDsh('session/event', { id: workerSid }, {
+      type: 'turn/end',
+      reason: { kind: 'aborted', failure: 'step limit exceeded' },
+      text: 'Partial text',
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    expect(dafeiyu.tasks.getCard(card.id)?.status).toBe('failed')
+    expect(dafeiyu.tasks.listRuns(card.id)[0]?.status).toBe('failed')
+    expect(dafeiyu.tasks.listRuns(card.id)[0]?.errorRaw).toContain('aborted')
+  })
+
+  it('[Fix Round 1 / Important #5] rejects multi-value headers, unsupported Content-Type, aborted streams, and oversized bodies cleanly', async () => {
+    const { web } = await bootHarness()
+
+    const dupOrigin = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: ['http://127.0.0.1:3080', 'https://evil.example'],
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Bad origin' }),
+    })
+    expect(dupOrigin.status).toBe(403)
+
+    const wrongCt = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+        'content-type': 'text/plain; charset=utf-8',
+      },
+      body: JSON.stringify({ title: 'Bad CT' }),
+    })
+    expect(wrongCt.status).toBe(415)
+
+    const abortedRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+        'content-type': 'application/json; charset=utf-8',
+      },
+      abortMidStream: true,
+    })
+    expect(abortedRes.status).toBe(400)
+
+    const bigRes = await web.dispatch({
+      method: 'POST',
+      url: '/__dafeiyu/tasks',
+      headers: {
+        host: '127.0.0.1:3080',
+        origin: 'http://127.0.0.1:3080',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'x'.repeat(1024 * 1024 + 64) }),
+    })
+    expect(bigRes.status).toBe(413)
+    expect(bigRes.destroyed).toBe(true)
+  })
+
+  it('[Fix Round 1 / Important #6, #7, #8] surfaces storageDomain spec errors, supplies bounded history without delta/text duplication or incomplete-stream acceptance, and isolates shell group in cordis.patch.yml', async () => {
+    // Important #6: openDafeiyuStorageDomain must not swallow domainTable/defineDomain errors
+    vi.resetModules()
+    vi.doMock('@deepseek-ai/dsh-storage-domain', () => ({
+      domainTable: () => {
+        throw new Error('Schema validation boom')
+      },
+      defineDomain: (s: unknown) => s,
+    }))
+    try {
+      const adapterMod = await import('../src/host/adapter.js')
+      await expect(
+        adapterMod.openDafeiyuStorageDomain({ open: vi.fn() } as any),
+      ).rejects.toThrow(/Schema validation boom/)
+    } finally {
+      vi.doUnmock('@deepseek-ai/dsh-storage-domain')
+      vi.resetModules()
+    }
+
+    // Important #7: summarizeForHandoff conversation history + non-duplication + incomplete stream fallback
+    const streamCalls: any[] = []
+    let streamMode: 'normal' | 'incomplete' = 'normal'
+    const llm = {
+      async prepareCall(cfg: any) {
+        return {
+          config: cfg,
+          async *stream(opts: any) {
+            streamCalls.push(opts)
+            if (streamMode === 'incomplete') {
+              yield { type: 'text-delta', delta: 'Partial summary without finish' }
+              return
+            }
+            yield {
+              type: 'text-delta',
+              delta: '## 1. Active & Waiting Task Cards\n- None.\n\n## 5. One-Line Summary\nLLM handoff ok.',
+              text: 'DUPLICATE_TEXT_MUST_BE_IGNORED',
+            }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }
+      },
+    }
+
+    const { agents, dafeiyu } = await bootHarness({ llm })
+    await dafeiyu.store.updateSettings({
+      models: { primary: { provider: 'deepseek', model: 'deepseek-chat' }, fallbacks: [] },
+    })
+    const seg1 = await dafeiyu.segments.ensureActiveSegment()
+    const a1 = agents.service.get(seg1.sessionId)!
+    a1.session.events = [
+      { type: 'user/message', content: [{ type: 'text', text: 'Remember alpha' }] },
+      { type: 'assistant/message', content: [{ type: 'text', text: 'Noted alpha' }] },
+    ]
+
+    const seg2 = await dafeiyu.segments.rotateSegment('manual')
+    expect(streamCalls).toHaveLength(1)
+    expect(JSON.stringify(streamCalls[0].messages)).toContain('Remember alpha')
+    expect(JSON.stringify(streamCalls[0].messages)).toContain('Noted alpha')
+    expect(seg1.id).toBeTruthy()
+    const seg1Updated = dafeiyu.segments.listSegments().find((s) => s.id === seg1.id)!
+    const handoff1 = await dafeiyu.store.readRelativeFile(seg1Updated.handoffFile!)
+    expect(handoff1).toContain('LLM handoff ok.')
+    expect(handoff1).not.toContain('DUPLICATE_TEXT_MUST_BE_IGNORED')
+
+    // Missing finish chunk triggers deterministic HANDOFF.md fallback
+    streamMode = 'incomplete'
+    await dafeiyu.segments.rotateSegment('manual')
+    const seg2Updated = dafeiyu.segments.listSegments().find((s) => s.id === seg2.id)!
+    const handoff2 = await dafeiyu.store.readRelativeFile(seg2Updated.handoffFile!)
+    expect(handoff2).toContain('Steward Segment Handoff')
+    expect(handoff2).not.toContain('Partial summary without finish')
+
+    // Important #8: cordis.patch.yml wraps worker shell in cordis:group isolate: { shell: true } with timeoutMs only on sandboxes
+    const patchRaw = await fs.readFile(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8')
+    expect(patchRaw).toMatch(/id:\s*shell\r?\n\s+name:\s*cordis:group\r?\n\s+group:\s*true\r?\n\s+isolate:\r?\n\s+shell:\s*true/)
+    const toolBashBlock = patchRaw.split('- id: tool-bash')[1]!.split('- id: pwsh-sandbox')[0]!
+    const toolPwshBlock = patchRaw.split('- id: tool-pwsh')[1]!.split('- id: tool-fs')[0]!
+    expect(toolBashBlock).not.toContain('timeoutMs')
+    expect(toolPwshBlock).not.toContain('timeoutMs')
   })
 })

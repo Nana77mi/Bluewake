@@ -62,26 +62,28 @@
                 You are a workspace-write Dafeiyu worker agent executing a single bounded task in {{cwd}}.
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
-          - id: bash-sandbox
-            name: '@deepseek-ai/dsh-bash-sandbox'
-            disabled: !!js process.platform === 'win32'
+          - id: shell
+            name: cordis:group
+            group: true
+            isolate:
+              shell: true
             config:
-              timeoutMs: 5000
-          - id: tool-bash
-            name: '@deepseek-ai/dsh-tool-bash'
-            disabled: !!js process.platform === 'win32'
-            config:
-              timeoutMs: 5000
-          - id: pwsh-sandbox
-            name: '@deepseek-ai/dsh-pwsh-sandbox'
-            disabled: !!js process.platform !== 'win32'
-            config:
-              timeoutMs: 5000
-          - id: tool-pwsh
-            name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: !!js process.platform !== 'win32'
-            config:
-              timeoutMs: 5000
+              - id: bash-sandbox
+                name: '@deepseek-ai/dsh-bash-sandbox'
+                disabled: !!js process.platform === 'win32'
+                config:
+                  timeoutMs: 5000
+              - id: tool-bash
+                name: '@deepseek-ai/dsh-tool-bash'
+                disabled: !!js process.platform === 'win32'
+              - id: pwsh-sandbox
+                name: '@deepseek-ai/dsh-pwsh-sandbox'
+                disabled: !!js process.platform !== 'win32'
+                config:
+                  timeoutMs: 5000
+              - id: tool-pwsh
+                name: '@deepseek-ai/dsh-tool-pwsh'
+                disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
           - id: tool-fs-search

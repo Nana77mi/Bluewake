@@ -1153,4 +1153,43 @@ describe('prompts & SegmentManager', () => {
       `deliver-end:${seg2.sessionId}:nested-during-idle`,
     ])
   })
+
+  it('[Task 7 Fix Round 1 / Critical #1] getTurnState and rollbackTurnStart restore openTurns and protect active system turns', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const ownershipMap = new Map<string, SessionOwnership>()
+    const fake = createFakeBridge()
+
+    const manager = new SegmentManager({
+      store: ctx.store,
+      bridge: fake.bridge,
+      ownershipRegistry: {
+        register: (sid, o) => ownershipMap.set(sid, o),
+        unregister: (sid) => ownershipMap.delete(sid),
+      },
+    })
+
+    const seg = await manager.ensureActiveSegment()
+
+    // Case 1: Wake failed from idle state -> openTurns cleared and turnOrigin restored to 'user'
+    const idleSnap = manager.getTurnState(seg.sessionId)
+    expect(idleSnap).toEqual({ hadTurnOrigin: false, turnOrigin: undefined, wasOpen: false })
+    manager.markTurnStart(seg.sessionId, 'system')
+    expect(manager.getTurnOrigin(seg.sessionId)).toBe('system')
+    manager.rollbackTurnStart(seg.sessionId, idleSnap)
+    expect(manager.getTurnOrigin(seg.sessionId)).toBe('user')
+    expect(ownershipMap.get(seg.sessionId)?.turnOrigin).toBe('user')
+    // Must not block rotation since openTurns was rolled back
+    const rotated = await manager.rotateSegment('manual')
+    expect(rotated.seq).toBe(2)
+
+    // Case 2: Active system turn already in progress -> rollback preserves openTurns and 'system'
+    manager.markTurnStart(rotated.sessionId, 'system')
+    const activeSysSnap = manager.getTurnState(rotated.sessionId)
+    expect(activeSysSnap).toEqual({ hadTurnOrigin: true, turnOrigin: 'system', wasOpen: true })
+    manager.markTurnStart(rotated.sessionId, 'user')
+    manager.rollbackTurnStart(rotated.sessionId, activeSysSnap)
+    expect(manager.getTurnOrigin(rotated.sessionId)).toBe('system')
+    expect(ownershipMap.get(rotated.sessionId)?.turnOrigin).toBe('system')
+  })
 })

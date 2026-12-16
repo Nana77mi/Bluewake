@@ -126,6 +126,7 @@ export default class DafeiyuService extends Service {
   private disposeBuiltinExecutor: (() => void) | null = null
   private disposeHttpRoutes: (() => void) | null = null
   private maintenanceTimer: ReturnType<typeof globalThis.setInterval> | null = null
+  private maintenanceInFlight: Promise<void> | null = null
   private ownerReconcilePromise: Promise<void> | null = null
   private stopped = false
 
@@ -190,10 +191,15 @@ export default class DafeiyuService extends Service {
 
     const bridge = this.adapter.createSegmentHostBridge({
       onBeforeWake: (sessionId, origin) => {
-        this.segments.markTurnStart(sessionId, origin)
+        const snapshot = this.segments.getTurnState(sessionId)
+        // Preserve an active 'system' turn rather than downgrading it mid-turn if another input arrives.
+        const effectiveOrigin =
+          snapshot.wasOpen && snapshot.turnOrigin === 'system' ? 'system' : origin
+        this.segments.markTurnStart(sessionId, effectiveOrigin)
+        return snapshot
       },
-      onWakeFailed: (sessionId) => {
-        this.segments.markTurnStart(sessionId, 'user')
+      onWakeFailed: (sessionId, snapshot) => {
+        this.segments.rollbackTurnStart(sessionId, snapshot)
       },
     })
 
@@ -289,8 +295,11 @@ export default class DafeiyuService extends Service {
     this.lease = new OwnerLease({
       leaseFile: paths.leaseFile,
       onChange: (status) => {
-        if (status.isOwner && !this.stopped) {
+        if (this.stopped) return
+        if (status.isOwner) {
           void this.onLeaseAcquired().catch(() => {})
+        } else {
+          this.handleLeaseDemoted()
         }
       },
     })
@@ -298,8 +307,12 @@ export default class DafeiyuService extends Service {
     const initialLease = await this.lease.start()
     if (initialLease.isOwner) {
       await this.onLeaseAcquired()
+      this.startMaintenanceTimer()
     }
+  }
 
+  private startMaintenanceTimer(): void {
+    if (this.stopped || this.maintenanceTimer || !this.lease?.status().isOwner) return
     this.maintenanceTimer = globalThis.setInterval(() => {
       if (this.stopped || !this.lease.status().isOwner) return
       void this.runMaintenanceTick().catch(() => {})
@@ -307,27 +320,69 @@ export default class DafeiyuService extends Service {
     this.maintenanceTimer.unref?.()
   }
 
+  private stopMaintenanceTimer(): void {
+    if (this.maintenanceTimer) {
+      globalThis.clearInterval(this.maintenanceTimer)
+      this.maintenanceTimer = null
+    }
+  }
+
+  private handleLeaseDemoted(): void {
+    this.stopMaintenanceTimer()
+    this.sentinel.cancelAllPending()
+    void this.adapter.disposeAllWorkers().catch(() => {})
+  }
+
   private async runMaintenanceTick(): Promise<void> {
-    await this.tasks.tickFollowUps()
-    await this.segments.maybeDailyRollover()
-    await this.tasks.pruneOldTaskSessions()
+    if (this.maintenanceInFlight || this.stopped || !this.lease.status().isOwner) {
+      return this.maintenanceInFlight ?? undefined
+    }
+    const tick = (async () => {
+      if (this.stopped || !this.lease.status().isOwner) return
+      await this.tasks.tickFollowUps()
+      if (this.stopped || !this.lease.status().isOwner) return
+      await this.segments.maybeDailyRollover()
+      if (this.stopped || !this.lease.status().isOwner) return
+      await this.tasks.pruneOldTaskSessions()
+    })().finally(() => {
+      if (this.maintenanceInFlight === tick) {
+        this.maintenanceInFlight = null
+      }
+    })
+    this.maintenanceInFlight = tick
+    return tick
   }
 
   async onLeaseAcquired(): Promise<void> {
-    if (this.stopped) return
+    if (this.stopped || !this.lease.status().isOwner) return
+    this.startMaintenanceTimer()
     if (this.ownerReconcilePromise) {
       return this.ownerReconcilePromise
     }
-    this.ownerReconcilePromise = (async () => {
+    const reconcile = (async () => {
+      if (this.stopped || !this.lease.status().isOwner) return
       await this.tasks.reconcileOnOwnerStart()
+      if (this.stopped || !this.lease.status().isOwner) return
       await this.segments.recoverOnOwnerStart()
-      if (this.store.getMeta().onboarded && !this.stopped) {
-        await this.segments.ensureActiveSegment()
+      if (this.stopped || !this.lease.status().isOwner) return
+      if (this.store.getMeta().onboarded) {
+        const seg = await this.segments.ensureActiveSegment()
+        if (!this.stopped) {
+          await this.adapter.ensureStewardFrozenPrompt(seg.sessionId)
+        }
+      } else {
+        const active = this.segments.getActiveSegment()
+        if (active && !this.stopped) {
+          await this.adapter.ensureStewardFrozenPrompt(active.sessionId)
+        }
       }
     })().finally(() => {
-      this.ownerReconcilePromise = null
+      if (this.ownerReconcilePromise === reconcile) {
+        this.ownerReconcilePromise = null
+      }
     })
-    return this.ownerReconcilePromise
+    this.ownerReconcilePromise = reconcile
+    return reconcile
   }
 
   private async handleTaskManagerEvent(evt: TaskManagerEvent): Promise<void> {
@@ -562,6 +617,10 @@ export default class DafeiyuService extends Service {
     return this.adapter.getStewardFrozenPrompt(sessionId)
   }
 
+  async ensureStewardFrozenPrompt(sessionId: string): Promise<string | undefined> {
+    return this.adapter.ensureStewardFrozenPrompt(sessionId)
+  }
+
   trackAgentDisposer(sessionId: string, disposer: () => void): void {
     this.adapter.trackAgentDisposer(sessionId, disposer)
   }
@@ -570,12 +629,16 @@ export default class DafeiyuService extends Service {
     if (this.stopped) return
     this.stopped = true
 
-    if (this.maintenanceTimer) {
-      globalThis.clearInterval(this.maintenanceTimer)
-      this.maintenanceTimer = null
+    this.stopMaintenanceTimer()
+    this.sentinel.cancelAllPending()
+
+    const inFlightOps: Promise<void>[] = []
+    if (this.ownerReconcilePromise) inFlightOps.push(this.ownerReconcilePromise)
+    if (this.maintenanceInFlight) inFlightOps.push(this.maintenanceInFlight)
+    if (inFlightOps.length > 0) {
+      await Promise.allSettled(inFlightOps)
     }
 
-    this.sentinel.cancelAllPending()
     this.segments?.dispose()
     await this.tasks?.dispose().catch(() => {})
     await this.adapter?.disposeAll().catch(() => {})
