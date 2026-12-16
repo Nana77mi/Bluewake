@@ -12,6 +12,7 @@ import type {
   TaskRun,
   TurnOrigin,
 } from '../shared/schemas.js'
+import type { BudgetTracker } from './budget.js'
 import type { DafeiyuRegistries } from './registry.js'
 import type { Sentinel, SessionAccessMode, SessionOwnership } from './sentinel.js'
 import type { DafeiyuStore } from './storage.js'
@@ -42,11 +43,14 @@ export interface TaskManagerOptions {
   store: DafeiyuStore
   registries: DafeiyuRegistries
   sentinel: Sentinel
+  budget?: BudgetTracker
   now?: () => number
   platform?: NodeJS.Platform
   taskMaxWallMs?: number
   ownershipRegistry?: WorkerOwnershipRegistry
   onEvent?: (evt: TaskManagerEvent) => void | Promise<void>
+  onApproveWatcherUpgrade?: (watcherId: string, item: AttentionItem) => Promise<void> | void
+  trackExternalRef?: (id: string, active: boolean) => void
 }
 
 export interface CreateCardInput {
@@ -112,6 +116,7 @@ interface ActiveRunEntry {
   permissionTier: PermissionTier
   cwd: string
   abortController: AbortController
+  handle?: ExecutorRunHandle
   externalRef?: string
   timer?: ReturnType<typeof globalThis.setTimeout>
   startPersistPromise?: Promise<void>
@@ -178,14 +183,21 @@ export class TaskManager {
   private readonly store: DafeiyuStore
   private readonly registries: DafeiyuRegistries
   private readonly sentinel: Sentinel
+  private readonly budget?: BudgetTracker
   private readonly now: () => number
   private readonly platform: NodeJS.Platform
   private readonly taskMaxWallMs: number
   private readonly ownershipRegistry?: WorkerOwnershipRegistry
   private readonly onEvent?: (evt: TaskManagerEvent) => void | Promise<void>
+  private readonly onApproveWatcherUpgrade?: (
+    watcherId: string,
+    item: AttentionItem,
+  ) => Promise<void> | void
+  private readonly trackExternalRef?: (id: string, active: boolean) => void
 
   private readonly runningRuns = new Map<string, ActiveRunEntry>()
   private readonly activeCardRuns = new Map<string, string>()
+  private readonly runAccessModes = new Map<string, SessionAccessMode>()
   private readonly pendingCardDispatches = new Set<string>()
   private readonly answeringCardIds = new Set<string>()
   private readonly cancellingCards = new Map<string, Promise<TaskCard>>()
@@ -203,11 +215,14 @@ export class TaskManager {
     this.store = options.store
     this.registries = options.registries
     this.sentinel = options.sentinel
+    this.budget = options.budget
     this.now = options.now ?? (() => Date.now())
     this.platform = options.platform ?? process.platform
     this.taskMaxWallMs = options.taskMaxWallMs ?? DEFAULTS.taskMaxWallMs
     this.ownershipRegistry = options.ownershipRegistry
     this.onEvent = options.onEvent
+    this.onApproveWatcherUpgrade = options.onApproveWatcherUpgrade
+    this.trackExternalRef = options.trackExternalRef
   }
 
   private nowIso(nowMs: number = this.now()): string {
@@ -411,7 +426,7 @@ export class TaskManager {
     return this.updateCard(id, { status: 'todo', isCandidate: false })
   }
 
-  async dismissCandidate(id: string): Promise<void> {
+  async dismissCandidate(id: string, reason?: string): Promise<void> {
     const existing = this.store.table('task_cards').get(id)
     if (!existing) {
       throw new Error(`TaskCard "${id}" not found`)
@@ -422,27 +437,45 @@ export class TaskManager {
 
     const nowMs = this.now()
     const nowIso = this.nowIso(nowMs)
+    const trimmedReason = reason?.trim() || undefined
     await this.updateCard(id, { status: 'cancelled' })
 
     if (existing.sourceRef) {
       await this.store.table('dismissed_refs').put(existing.sourceRef, {
         sourceRef: existing.sourceRef,
         dismissedAt: nowIso,
+        ...(trimmedReason ? { reason: trimmedReason } : {}),
       })
     }
 
     const fbId = createId('fb', nowMs)
+    const detail = trimmedReason ?? existing.sourceRef
     await this.store.table('feedback_events').put(fbId, {
       id: fbId,
       kind: 'candidate_dismissed',
       refId: existing.id,
-      ...(existing.sourceRef ? { detail: existing.sourceRef } : {}),
+      ...(detail ? { detail } : {}),
       createdAt: nowIso,
     })
   }
 
   async dispatchTask(req: DispatchTaskRequest): Promise<DispatchTaskResult> {
     return this.dispatchTaskInternal(req, { bypassCwdAllowlistOnce: false })
+  }
+
+  private checkSystemBudgetAllowance(origin: TurnOrigin, engine: TaskRun['engine']): string | null {
+    if (origin !== 'system' || !this.budget) return null
+    const autoCheck = this.budget.canRunAutomatic()
+    if (!autoCheck.allowed) {
+      return 'budget_tripped'
+    }
+    if (engine !== 'dsh') {
+      const missingCheck = this.budget.canRunSystemMissingUsage()
+      if (!missingCheck.allowed) {
+        return 'missing_usage_cap'
+      }
+    }
+    return null
   }
 
   private checkDispatchPreconditions(
@@ -487,10 +520,6 @@ export class TaskManager {
       }
     }
 
-    if (req.engine === 'agy') {
-      return { ok: false, reason: 'Engine "agy" is disabled by default in M1' }
-    }
-
     if (!isRunEngine(req.engine)) {
       return { ok: false, reason: `Unsupported execution engine "${req.engine}"` }
     }
@@ -499,12 +528,17 @@ export class TaskManager {
       return { ok: false, reason: `No executor registered for engine "${req.engine}"` }
     }
 
+    const budgetRejection = this.checkSystemBudgetAllowance(req.origin, req.engine)
+    if (budgetRejection) {
+      return { ok: false, reason: budgetRejection }
+    }
+
     return { ok: true, engine: req.engine }
   }
 
   private async dispatchTaskInternal(
     req: DispatchTaskRequest,
-    opts: { bypassCwdAllowlistOnce: boolean },
+    opts: { bypassCwdAllowlistOnce: boolean; bypassApprovalOnce?: boolean },
   ): Promise<DispatchTaskResult> {
     if (this.disposed) {
       throw new Error('TaskManager is disposed')
@@ -616,6 +650,76 @@ export class TaskManager {
         }
       }
 
+      if (precheck.engine === 'codex' || precheck.engine === 'agy') {
+        const executor = this.registries.executors.get(precheck.engine)!
+        const probe = await executor.probe()
+        if (!probe.available) {
+          const summary =
+            probe.setupHint ??
+            probe.reason ??
+            `Engine "${precheck.engine}" is currently unavailable`
+          const attention: AttentionItem = {
+            id: createId('att', nowMs),
+            kind: 'engine_unavailable',
+            title: `Engine "${precheck.engine}" unavailable for "${card.title}"`,
+            summary,
+            relatedId: card.id,
+            payload: {
+              engine: precheck.engine,
+              ...(probe.reason ? { reason: probe.reason } : {}),
+              ...(probe.setupHint ? { setupHint: probe.setupHint } : {}),
+              taskCardId: card.id,
+            },
+            status: 'open',
+            createdAt: nowIso,
+          }
+          await this.store.table('attention_items').put(attention.id, attention)
+          this.emitEvent({ kind: 'attention.opened', card, attention })
+          return {
+            card,
+            attention,
+            status: 'rejected',
+            reason: probe.reason ?? summary,
+          }
+        }
+      }
+
+      if (
+        precheck.engine === 'agy' &&
+        req.permissionTier === 'workspace-write' &&
+        req.accessMode !== 'danger-full-access' &&
+        !opts.bypassApprovalOnce
+      ) {
+        const blockedCard = await this.updateCard(card.id, {
+          status: 'blocked',
+          cwd: card.cwd ?? req.cwd,
+        })
+        const reason = 'AGY workspace-write dispatch requires explicit user approval'
+        const attention: AttentionItem = {
+          id: createId('att', nowMs),
+          kind: 'approval',
+          title: `Approve workspace-write for AGY task "${blockedCard.title}"`,
+          summary: reason,
+          relatedId: blockedCard.id,
+          payload: {
+            engine: 'agy',
+            permissionTier: req.permissionTier,
+            taskCardId: blockedCard.id,
+            dispatchReq: { ...req, taskCardId: blockedCard.id },
+          },
+          status: 'open',
+          createdAt: nowIso,
+        }
+        await this.store.table('attention_items').put(attention.id, attention)
+        this.emitEvent({ kind: 'attention.opened', card: blockedCard, attention })
+        return {
+          card: blockedCard,
+          attention,
+          status: 'awaiting_approval',
+          reason,
+        }
+      }
+
       const run: TaskRun = {
         id: createId('run', nowMs),
         taskCardId: card.id,
@@ -628,6 +732,7 @@ export class TaskManager {
       }
       await this.store.table('task_runs').put(run.id, run)
       this.activeCardRuns.set(card.id, run.id)
+      this.runAccessModes.set(run.id, req.accessMode)
 
       if (this.canStartOrigin(req.origin)) {
         const launchRes = await this.launchRun(run, card)
@@ -680,6 +785,7 @@ export class TaskManager {
   ): Promise<{ card: TaskCard; run: TaskRun; launched: boolean; reason?: string }> {
     const executor = this.registries.executors.get(run.engine)
     if (!executor) {
+      this.runAccessModes.delete(run.id)
       if (this.activeCardRuns.get(card.id) === run.id) {
         this.activeCardRuns.delete(card.id)
       }
@@ -699,6 +805,31 @@ export class TaskManager {
         run: failedRun,
         launched: false,
         reason: failedRun.errorRaw,
+      }
+    }
+
+    const budgetRejection = this.checkSystemBudgetAllowance(run.origin, run.engine)
+    if (budgetRejection) {
+      this.runAccessModes.delete(run.id)
+      if (this.activeCardRuns.get(card.id) === run.id) {
+        this.activeCardRuns.delete(card.id)
+      }
+      const failedRun = await this.store.table('task_runs').update(run.id, (cur) => ({
+        ...cur,
+        status: 'failed',
+        endedAt: this.nowIso(),
+        errorRaw: budgetRejection,
+      }))
+      const failedCard = await this.store.table('task_cards').update(card.id, (cur) => ({
+        ...cur,
+        status: 'failed',
+        updatedAt: this.nowIso(),
+      }))
+      return {
+        card: failedCard,
+        run: failedRun,
+        launched: false,
+        reason: budgetRejection,
       }
     }
 
@@ -773,6 +904,7 @@ export class TaskManager {
     ;(timer as { unref?: () => void } | undefined)?.unref?.()
     entry.timer = timer
 
+    const accessMode = this.runAccessModes.get(run.id)
     let handle: ExecutorRunHandle
     try {
       handle = await executor.start({
@@ -781,6 +913,7 @@ export class TaskManager {
         prompt: run.prompt,
         cwd: run.cwd,
         permissionTier: run.permissionTier,
+        ...(accessMode ? { accessMode } : {}),
         origin: run.origin,
         signal: abortController.signal,
         maxSteps: DEFAULTS.taskMaxSteps,
@@ -836,6 +969,7 @@ export class TaskManager {
       }
     }
 
+    entry.handle = handle
     if (handle.externalRef) {
       entry.externalRef = handle.externalRef
       this.registerWorkerOwnership(entry)
@@ -894,9 +1028,31 @@ export class TaskManager {
   private releaseActiveEntry(entry: ActiveRunEntry): void {
     this.clearRunTimer(entry)
     this.unregisterWorkerOwnership(entry)
+    this.runAccessModes.delete(entry.runId)
     this.runningRuns.delete(entry.runId)
     if (this.activeCardRuns.get(entry.cardId) === entry.runId) {
       this.activeCardRuns.delete(entry.cardId)
+    }
+  }
+
+  private async recordBudgetUsage(
+    origin: TurnOrigin,
+    usage: TaskRun['usage'] | null | undefined,
+    recordMissingOnSystem: boolean,
+  ): Promise<void> {
+    if (!this.budget) return
+    if (usage) {
+      if (origin === 'user') {
+        await this.budget.recordInteractive(usage.billableEquivalentTokens).catch(() => {})
+      } else {
+        await this.budget
+          .recordAutonomous({ tokens: usage.billableEquivalentTokens })
+          .catch(() => {})
+      }
+      return
+    }
+    if (origin === 'system' && recordMissingOnSystem) {
+      await this.budget.recordAutonomousMissingUsage().catch(() => {})
     }
   }
 
@@ -914,6 +1070,12 @@ export class TaskManager {
 
     const nowMs = this.now()
     const nowIso = this.nowIso(nowMs)
+    const externalRef = res.externalRef ?? entry.handle?.externalRef ?? entry.externalRef
+    let trackedExternalRef: string | undefined
+    if (externalRef && this.trackExternalRef) {
+      trackedExternalRef = externalRef
+      this.trackExternalRef(externalRef, true)
+    }
 
     let settledCard: TaskCard | undefined
     let settledRun: TaskRun | undefined
@@ -924,7 +1086,6 @@ export class TaskManager {
       const resultFile = await this.store.writeRunOutput(entry.runId, res.text)
       if (this.suspended || this.disposed) return
       const resultSummary = normalizeResultSummary(res.text)
-      const externalRef = res.externalRef ?? entry.externalRef
 
       if (res.outcome === 'needs_input') {
         const questionText = res.questionText?.trim() || 'Input required'
@@ -986,7 +1147,12 @@ export class TaskManager {
         }))
         eventKind = 'task.completed'
       }
+
+      await this.recordBudgetUsage(entry.origin, res.usage ?? null, true)
     } finally {
+      if (trackedExternalRef) {
+        this.trackExternalRef?.(trackedExternalRef, false)
+      }
       this.releaseActiveEntry(entry)
     }
 
@@ -1022,6 +1188,7 @@ export class TaskManager {
     const nowMs = this.now()
     const nowIso = this.nowIso(nowMs)
     const errorMessage = err instanceof Error ? err.message : String(err)
+    const externalRef = entry.handle?.externalRef ?? entry.externalRef
 
     let failedRun: TaskRun | undefined
     let failedCard: TaskCard | undefined
@@ -1031,6 +1198,7 @@ export class TaskManager {
       failedRun = await this.store.table('task_runs').update(entry.runId, (cur) => ({
         ...cur,
         status: 'failed',
+        ...(externalRef ? { externalRef } : {}),
         endedAt: nowIso,
         errorRaw: errorMessage,
       }))
@@ -1056,6 +1224,9 @@ export class TaskManager {
         createdAt: nowIso,
       }
       await this.store.table('attention_items').put(attention.id, attention)
+      if (entry.handle !== undefined) {
+        await this.recordBudgetUsage(entry.origin, null, true)
+      }
     } finally {
       this.releaseActiveEntry(entry)
     }
@@ -1091,6 +1262,7 @@ export class TaskManager {
     const nowMs = this.now()
     const nowIso = this.nowIso(nowMs)
     const errorMessage = `Timed out after ${this.taskMaxWallMs}ms`
+    const externalRef = entry.handle?.externalRef ?? entry.externalRef
 
     let timedOutRun: TaskRun | undefined
     let failedCard: TaskCard | undefined
@@ -1100,6 +1272,7 @@ export class TaskManager {
       timedOutRun = await this.store.table('task_runs').update(entry.runId, (cur) => ({
         ...cur,
         status: 'timed_out',
+        ...(externalRef ? { externalRef } : {}),
         endedAt: nowIso,
         errorRaw: errorMessage,
       }))
@@ -1125,6 +1298,7 @@ export class TaskManager {
         createdAt: nowIso,
       }
       await this.store.table('attention_items').put(attention.id, attention)
+      await this.recordBudgetUsage(entry.origin, null, true)
     } finally {
       this.releaseActiveEntry(entry)
     }
@@ -1326,6 +1500,7 @@ export class TaskManager {
       const queued = this.removeQueuedByRunId(activeRunId)
       if (queued) {
         this.activeCardRuns.delete(taskCardId)
+        this.runAccessModes.delete(queued.runId)
         cancelledRun = await this.store.table('task_runs').update(queued.runId, (cur) => ({
           ...cur,
           status: 'cancelled',
@@ -1355,11 +1530,13 @@ export class TaskManager {
             if (entry.startPersistPromise) {
               await entry.startPersistPromise.catch(() => {})
             }
+            const externalRef = entry.handle?.externalRef ?? entry.externalRef
             let runAfterCancel: TaskRun | undefined
             try {
               runAfterCancel = await this.store.table('task_runs').update(entry.runId, (cur) => ({
                 ...cur,
                 status: 'cancelled',
+                ...(externalRef ? { externalRef } : {}),
                 endedAt: nowIso,
               }))
             } finally {
@@ -1429,6 +1606,34 @@ export class TaskManager {
     return (status === 'all' ? all : all.filter((a) => a.status === 'open')).sort((a, b) =>
       a.id.localeCompare(b.id),
     )
+  }
+
+  private async resumeGatedDispatch(
+    attentionId: string,
+    dispatchReq: DispatchTaskRequest,
+    opts: { bypassCwdAllowlistOnce: boolean; bypassApprovalOnce: boolean },
+  ): Promise<{ card: TaskCard; run: TaskRun }> {
+    const targetCard = dispatchReq.taskCardId
+      ? this.store.table('task_cards').get(dispatchReq.taskCardId)
+      : undefined
+    if (dispatchReq.taskCardId && !targetCard) {
+      throw new Error(`TaskCard "${dispatchReq.taskCardId}" not found`)
+    }
+    if (targetCard) {
+      const precheck = this.checkDispatchPreconditions(targetCard, dispatchReq)
+      if (!precheck.ok) {
+        throw new Error(precheck.reason)
+      }
+    }
+
+    const dispatchRes = await this.dispatchTaskInternal(dispatchReq, opts)
+    if ((dispatchRes.status !== 'running' && dispatchRes.status !== 'queued') || !dispatchRes.run) {
+      throw new Error(
+        dispatchRes.reason ??
+          `Failed to dispatch task for attention "${attentionId}" (${dispatchRes.status})`,
+      )
+    }
+    return { card: dispatchRes.card, run: dispatchRes.run }
   }
 
   async resolveAttention(id: string, resolution: AttentionResolutionInput): Promise<AttentionItem> {
@@ -1512,29 +1717,10 @@ export class TaskManager {
             throw new Error(`AttentionItem "${id}" dispatchReq.cwd does not match allowlist payload cwd`)
           }
 
-          const targetCard = dispatchReq.taskCardId
-            ? this.store.table('task_cards').get(dispatchReq.taskCardId)
-            : undefined
-          if (dispatchReq.taskCardId && !targetCard) {
-            throw new Error(`TaskCard "${dispatchReq.taskCardId}" not found`)
-          }
-          if (targetCard) {
-            const precheck = this.checkDispatchPreconditions(targetCard, dispatchReq)
-            if (!precheck.ok) {
-              throw new Error(precheck.reason)
-            }
-          }
-
-          const dispatchRes = await this.dispatchTaskInternal(dispatchReq, {
+          const dispatchRes = await this.resumeGatedDispatch(id, dispatchReq, {
             bypassCwdAllowlistOnce: true,
+            bypassApprovalOnce: false,
           })
-
-          if ((dispatchRes.status !== 'running' && dispatchRes.status !== 'queued') || !dispatchRes.run) {
-            throw new Error(
-              dispatchRes.reason ??
-                `Failed to dispatch task for attention "${id}" (${dispatchRes.status})`,
-            )
-          }
 
           if (resolution.decision === 'allow_and_add') {
             const currentSettings = this.store.getSettings()
@@ -1580,7 +1766,52 @@ export class TaskManager {
           item.id
         const allowed =
           resolution.decision === 'allow_once' || resolution.decision === 'allow_and_add'
+        const dispatchReq = item.payload?.dispatchReq as DispatchTaskRequest | undefined
+
+        if (dispatchReq && allowed) {
+          const dispatchRes = await this.resumeGatedDispatch(id, dispatchReq, {
+            bypassCwdAllowlistOnce: false,
+            bypassApprovalOnce: true,
+          })
+          const updated = await this.store.table('attention_items').update(id, (cur) => ({
+            ...cur,
+            status: 'resolved',
+            resolvedAt: nowIso,
+            resolution: resolution.decision,
+          }))
+          this.emitEvent({
+            kind: 'attention.resolved',
+            card: dispatchRes.card,
+            run: dispatchRes.run,
+            attention: updated,
+          })
+          return updated
+        }
+
         this.sentinel.resolvePendingApproval(approvalId, allowed ? 'allowed-once' : 'denied')
+
+        const updated = await this.store.table('attention_items').update(id, (cur) => ({
+          ...cur,
+          status: resolution.decision === 'dismiss' ? 'dismissed' : 'resolved',
+          resolvedAt: nowIso,
+          resolution: resolution.decision,
+        }))
+        return updated
+      }
+
+      if (item.kind === 'watcher_auto_upgrade') {
+        const allowed =
+          resolution.decision === 'allow_once' || resolution.decision === 'allow_and_add'
+        if (allowed) {
+          const watcherId =
+            (typeof item.payload?.watcherId === 'string' && item.payload.watcherId) ||
+            item.relatedId ||
+            ''
+          if (!watcherId) {
+            throw new Error(`AttentionItem "${id}" is missing watcherId`)
+          }
+          await this.onApproveWatcherUpgrade?.(watcherId, item)
+        }
 
         const updated = await this.store.table('attention_items').update(id, (cur) => ({
           ...cur,
@@ -1791,6 +2022,7 @@ export class TaskManager {
 
     this.queuedUserRuns.length = 0
     this.queuedSystemRuns.length = 0
+    this.runAccessModes.clear()
 
     const entries = Array.from(this.runningRuns.values())
     this.runningRuns.clear()
@@ -1852,6 +2084,7 @@ export class TaskManager {
 
     this.queuedUserRuns.length = 0
     this.queuedSystemRuns.length = 0
+    this.runAccessModes.clear()
 
     const entries = Array.from(this.runningRuns.values())
     this.runningRuns.clear()

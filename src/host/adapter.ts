@@ -6,13 +6,16 @@ import { createId } from '../shared/ids.js'
 import {
   computeBillableEquivalentTokens,
   type ExecutorProbeResult,
+  type ModelRef,
   type TaskRun,
+  type TaskRunUsage,
   type TurnOrigin,
 } from '../shared/schemas.js'
 import type { DshSessionRunner } from './executors/dsh-executor.js'
 import { buildHandoffPrompt, buildStewardFrozenPrompt } from './prompts.js'
 import type { SegmentHostBridge, TurnStateSnapshot } from './segments.js'
 import type { SentinelEnv, SessionAccessMode, SessionOwnership } from './sentinel.js'
+import { SubprocessRunner, type DshSubprocessService } from './subprocess.js'
 import {
   dafeiyuDomainSchemas,
   dafeiyuDomainSpec,
@@ -160,8 +163,46 @@ export interface DshStreamChunk {
   type: string
   delta?: string
   text?: string
-  reason?: { kind?: string; failure?: unknown }
+  usage?: {
+    inputTokens?: number
+    outputTokens?: number
+    totalTokens?: number
+    cacheReadTokens?: number
+    cacheWriteTokens?: number
+    reasoningTokens?: number
+    cachedTokens?: number
+  }
+  reason?: string | { kind?: string; failure?: unknown; message?: string }
   error?: unknown
+}
+
+export interface DshAgentDefaultModelService {
+  currentSelection?(): ModelRef | undefined
+}
+
+export interface DshSubagentActivation {
+  childId: string
+  result: Promise<unknown>
+  dispose: () => Promise<void> | void
+}
+
+export interface DshSubagentProviderInfo {
+  name: string
+  capabilities?: unknown
+  continuable?: boolean
+}
+
+export interface DshSubagentsService {
+  getProvider?(name: string): DshSubagentProviderInfo | undefined
+  startActivation(opts: {
+    provider: string
+    label: string
+    cwd: string
+    prompt: string
+    parent: DshAgent
+    signal: AbortSignal
+    delivery: 'caller'
+  }): Promise<DshSubagentActivation>
 }
 
 export interface DshLlmService {
@@ -573,10 +614,178 @@ function mapAccessModeFromHeader(header?: DshSessionHeader): SessionAccessMode |
   return undefined
 }
 
+const AUTH_ERROR_RE = /\b(401|403|unauthorized|forbidden|invalid[_ ]api[_ ]key|authentication)\b/i
+const RETRYABLE_ERROR_RE =
+  /\b(429|5\d{2}|rate[ _-]?limit|too many requests|quota|insufficient_quota|overloaded|timeout|timed out|service unavailable|bad gateway|gateway timeout)\b/i
+const RETRYABLE_ERR_CODES = new Set([
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'ESOCKETTIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+])
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'Operation aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true
+  if (err && typeof err === 'object') {
+    const rec = err as { name?: unknown; code?: unknown }
+    if (rec.name === 'AbortError' || rec.code === 'ABORT_ERR') return true
+  }
+  return false
+}
+
+function extractErrorStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined
+  const rec = err as Record<string, unknown>
+  for (const key of ['status', 'statusCode']) {
+    const val = rec[key]
+    if (typeof val === 'number' && Number.isFinite(val)) return val
+  }
+  if (rec.cause && typeof rec.cause === 'object') {
+    return extractErrorStatus(rec.cause)
+  }
+  return undefined
+}
+
+function isRetryableLlmError(err: unknown): boolean {
+  const status = extractErrorStatus(err)
+  if (status === 401 || status === 403) return false
+  const msg = err instanceof Error ? err.message : String(err)
+  if (AUTH_ERROR_RE.test(msg)) return false
+
+  if (status !== undefined && (status === 429 || (status >= 500 && status <= 599))) {
+    return true
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { name?: unknown; code?: unknown }
+    if (rec.name === 'TimeoutError') return true
+    if (typeof rec.code === 'string' && RETRYABLE_ERR_CODES.has(rec.code)) return true
+  }
+  return RETRYABLE_ERROR_RE.test(msg)
+}
+
+async function streamLlmCompletion(opts: {
+  llm: DshLlmService
+  model: { provider: string; model: string; reasoningEffort?: string }
+  maxTokens?: number
+  system: string
+  messages: Array<{ role: 'user' | 'assistant'; content: Array<{ type: 'text'; text: string }> }>
+  signal: AbortSignal
+}): Promise<{ text: string; usage: TaskRunUsage | null }> {
+  const { llm, model, maxTokens, system, messages, signal } = opts
+  if (signal.aborted) {
+    throw createAbortError(signal.reason)
+  }
+
+  const prepared = await llm.prepareCall(
+    {
+      provider: model.provider,
+      model: model.model,
+      ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+    },
+    signal,
+  )
+  if (signal.aborted) {
+    throw createAbortError(signal.reason)
+  }
+
+  let text = ''
+  let usage: TaskRunUsage | null = null
+  let sawFinish = false
+  let terminalReason: string | undefined
+  let terminalFailure: unknown
+
+  for await (const chunk of prepared.stream({
+    ...prepared.config,
+    system,
+    messages,
+    signal,
+  })) {
+    if (signal.aborted) {
+      throw createAbortError(signal.reason)
+    }
+    if (chunk.type === 'error') {
+      if (chunk.error instanceof Error) throw chunk.error
+      throw new Error(`LLM stream error: ${String(chunk.error ?? 'unknown')}`)
+    }
+    if (chunk.type === 'usage') {
+      const parsedUsage = normalizeUsage(chunk.usage ?? chunk) ?? null
+      if (parsedUsage !== null) {
+        usage = parsedUsage
+      }
+      continue
+    }
+    if (chunk.type === 'finish') {
+      sawFinish = true
+      if (typeof chunk.reason === 'string') {
+        terminalReason = chunk.reason
+      } else if (chunk.reason && typeof chunk.reason === 'object') {
+        terminalReason = chunk.reason.kind
+        terminalFailure = chunk.reason.failure ?? chunk.reason.message
+      }
+      continue
+    }
+    if (
+      chunk.type === 'text-delta' ||
+      chunk.type === 'text' ||
+      chunk.type === 'delta' ||
+      chunk.type === 'output_text' ||
+      chunk.type === 'message'
+    ) {
+      const piece =
+        typeof chunk.delta === 'string'
+          ? chunk.delta
+          : typeof chunk.text === 'string'
+            ? chunk.text
+            : ''
+      if (piece) text += piece
+    }
+  }
+
+  if (!sawFinish) {
+    throw new Error('LLM stream ended without terminal finish chunk')
+  }
+  if (
+    terminalReason !== 'stop' &&
+    terminalReason !== 'max-tokens' &&
+    terminalReason !== 'length'
+  ) {
+    const failureDetail =
+      terminalFailure instanceof Error
+        ? terminalFailure.message
+        : terminalFailure !== undefined
+          ? String(terminalFailure)
+          : ''
+    const err = new Error(
+      `LLM finished with reason: ${String(terminalReason)}${failureDetail ? ` (${failureDetail})` : ''}`,
+    )
+    const failureStatus = extractErrorStatus(terminalFailure)
+    if (failureStatus !== undefined) {
+      ;(err as unknown as Record<string, unknown>).status = failureStatus
+    }
+    throw err
+  }
+  if (!text.trim()) {
+    throw new Error('LLM returned empty output')
+  }
+
+  return { text, usage }
+}
+
 export interface DshRuntimeAdapterOptions {
   ctx: Context
   store: DafeiyuStore
   isArchivedStewardSession: (sessionId: string) => boolean
+  getActiveStewardSessionId?: () => string | undefined
   onActiveSegmentChanged?: (sessionId: string) => void
   getHandoffContext: (sessionId: string) => {
     segmentSeq: number
@@ -587,12 +796,14 @@ export interface DshRuntimeAdapterOptions {
 
 /**
  * Coordinates DSH `0.3.0-rc.2` runtime primitives (`agents`, `tokenMeter`, `compaction`, `llm`,
- * `sessionController`, `systemPrompt`) and guarantees `AgentHandle` + per-agent disposer cleanup (`C26`).
+ * `sessionController`, `systemPrompt`, `subagents`, `subprocess`) and guarantees `AgentHandle`
+ * + per-agent disposer cleanup (`C26`).
  */
 export class DshRuntimeAdapter {
   private readonly ctx: Context
   private readonly store: DafeiyuStore
   private readonly isArchivedStewardSession: (sessionId: string) => boolean
+  private readonly getActiveStewardSessionId?: () => string | undefined
   private readonly onActiveSegmentChangedCb?: (sessionId: string) => void
   private readonly getHandoffContext: DshRuntimeAdapterOptions['getHandoffContext']
 
@@ -600,18 +811,306 @@ export class DshRuntimeAdapter {
   readonly agentDisposers = new Map<string, () => void>()
   readonly ownershipMap = new Map<string, SessionOwnership>()
   readonly frozenPrompts = new Map<string, string>()
+  readonly inFlightExternalRunIds = new Set<string>()
 
   private readonly turnEndListeners = new Map<string, Set<(event: unknown) => void>>()
   private readonly activeSendSessions = new Set<string>()
   private readonly handoffAbortControllers = new Set<AbortController>()
+  private readonly externalRunRefCounts = new Map<string, number>()
+  private readonly activeSubagentCounts = new Map<string, number>()
+  private readonly deferredDisposals = new Map<string, Array<() => Promise<void> | void>>()
+  private subprocessRunner?: SubprocessRunner
   private disposed = false
 
   constructor(opts: DshRuntimeAdapterOptions) {
     this.ctx = opts.ctx
     this.store = opts.store
     this.isArchivedStewardSession = opts.isArchivedStewardSession
+    this.getActiveStewardSessionId = opts.getActiveStewardSessionId
     this.onActiveSegmentChangedCb = opts.onActiveSegmentChanged
     this.getHandoffContext = opts.getHandoffContext
+  }
+
+  getSubprocessRunner(): SubprocessRunner {
+    if (!this.subprocessRunner) {
+      this.subprocessRunner = new SubprocessRunner({
+        getService: () => getOptionalService<DshSubprocessService>(this.ctx, 'subprocess'),
+      })
+    }
+    return this.subprocessRunner
+  }
+
+  hasSubagentProvider(name: string): boolean {
+    const subagents = getOptionalService<DshSubagentsService>(this.ctx, 'subagents')
+    return Boolean(subagents?.getProvider?.(name))
+  }
+
+  trackExternalRunId(id: string, active: boolean): void {
+    const trimmed = id.trim()
+    if (!trimmed) return
+    if (active) {
+      this.externalRunRefCounts.set(trimmed, (this.externalRunRefCounts.get(trimmed) ?? 0) + 1)
+      this.inFlightExternalRunIds.add(trimmed)
+      return
+    }
+    const next = (this.externalRunRefCounts.get(trimmed) ?? 1) - 1
+    if (next <= 0) {
+      this.externalRunRefCounts.delete(trimmed)
+      this.inFlightExternalRunIds.delete(trimmed)
+    } else {
+      this.externalRunRefCounts.set(trimmed, next)
+    }
+  }
+
+  getExcludedExternalRunIds(): Set<string> {
+    const excluded = new Set<string>(this.inFlightExternalRunIds)
+    for (const run of this.store.table('task_runs').list()) {
+      if (run.externalRef) {
+        excluded.add(run.externalRef)
+      }
+    }
+    return excluded
+  }
+
+  private getDefaultLlmModel(): ModelRef | undefined {
+    const defaultModelSvc = getOptionalService<DshAgentDefaultModelService>(
+      this.ctx,
+      'agentDefaultModel',
+    )
+    const selected = defaultModelSvc?.currentSelection?.()
+    if (selected?.provider && selected?.model) {
+      return selected
+    }
+    return this.store.getSettings().models.primary
+  }
+
+  /**
+   * Invoke DSH `ctx.llm` with structured single-turn prompt, usage extraction, and transient
+   * fallback retries (`429`/`5xx`/timeout/quota), never retrying `401`/`403` or aborts.
+   */
+  async callLlm(opts: {
+    system: string
+    prompt: string
+    model?: ModelRef
+    fallbacks: ModelRef[]
+    signal: AbortSignal
+  }): Promise<{ text: string; usage: TaskRunUsage | null; modelUsed?: ModelRef }> {
+    if (this.disposed) {
+      throw new Error('Dafeiyu adapter disposed')
+    }
+    if (opts.signal.aborted) {
+      throw createAbortError(opts.signal.reason)
+    }
+
+    const llm = getOptionalService<DshLlmService>(this.ctx, 'llm')
+    if (!llm?.prepareCall) {
+      throw new Error('DSH llm service unavailable')
+    }
+
+    const rawCandidates: Array<ModelRef | undefined> = [
+      opts.model ?? this.getDefaultLlmModel(),
+      ...opts.fallbacks,
+    ]
+    const candidates: ModelRef[] = []
+    const seen = new Set<string>()
+    for (const cand of rawCandidates) {
+      if (!cand?.provider || !cand?.model) continue
+      const key = `${cand.provider}:${cand.model}:${cand.reasoningEffort ?? ''}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      candidates.push(cand)
+    }
+
+    if (candidates.length === 0) {
+      throw new Error('No LLM model configured or available')
+    }
+
+    const messages: Array<{ role: 'user'; content: Array<{ type: 'text'; text: string }> }> = [
+      { role: 'user', content: [{ type: 'text', text: opts.prompt }] },
+    ]
+
+    let lastError: unknown
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (opts.signal.aborted) {
+        throw createAbortError(opts.signal.reason)
+      }
+      const candidate = candidates[i]!
+      try {
+        const res = await streamLlmCompletion({
+          llm,
+          model: candidate,
+          system: opts.system,
+          messages,
+          signal: opts.signal,
+        })
+        return {
+          text: res.text,
+          usage: res.usage,
+          modelUsed: candidate,
+        }
+      } catch (err) {
+        lastError = err
+        if (isAbortLikeError(err, opts.signal)) {
+          throw err
+        }
+        const hasNext = i < candidates.length - 1
+        if (hasNext && isRetryableLlmError(err)) {
+          continue
+        }
+        throw err
+      }
+    }
+
+    throw lastError instanceof Error ? lastError : new Error('LLM call failed')
+  }
+
+  private async flushDeferredDisposals(sessionId: string): Promise<void> {
+    const queue = this.deferredDisposals.get(sessionId)
+    if (!queue || queue.length === 0) return
+    this.deferredDisposals.delete(sessionId)
+    await Promise.allSettled(queue.map((fn) => Promise.resolve(fn())))
+  }
+
+  private resolveActiveStewardSessionId(explicitSessionId?: string): string | undefined {
+    if (explicitSessionId) return explicitSessionId
+    const fromCallback = this.getActiveStewardSessionId?.()
+    if (fromCallback) return fromCallback
+
+    const segments = this.store.table('segments').list()
+    const activeSeg = segments.find((s) => s.status === 'active')
+    if (activeSeg) return activeSeg.sessionId
+
+    const activeSegId = this.store.getMeta().activeSegmentId
+    if (activeSegId) {
+      const byId = segments.find((s) => s.id === activeSegId)
+      if (byId) return byId.sessionId
+    }
+
+    for (const [sessionId, ownership] of this.ownershipMap.entries()) {
+      if (ownership.role === 'steward' && !this.isArchivedStewardSession(sessionId)) {
+        return sessionId
+      }
+    }
+    return undefined
+  }
+
+  private async ensureLiveStewardAgent(sessionId: string): Promise<DshAgent> {
+    let agent = this.getAgent(sessionId)
+    if (!agent) {
+      const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
+      if (agents?.resume) {
+        const handle = await agents.resume({
+          sessionId,
+          meta: {
+            cwd: this.store.paths.workspaceDir,
+            agentPreset: PRESET_STEWARD,
+          },
+          agentOptions: {
+            ...this.getModelOptions(),
+          },
+          setup: async (agentCtx) => {
+            const presets = getOptionalService<DshAgentPresetsService>(this.ctx, 'agentPresets')
+            if (presets?.mount) {
+              await presets.mount(agentCtx, PRESET_STEWARD)
+            }
+          },
+        })
+        this.agentHandles.set(sessionId, handle)
+        agent = handle.agent
+      }
+    }
+    if (!agent) {
+      throw new Error(`Steward agent "${sessionId}" is not live`)
+    }
+    return agent
+  }
+
+  /**
+   * Start a `ctx.subagents` activation anchored to the live active Steward parent agent and
+   * reference-count that parent session so `archiveSession` defers `handle.dispose()` until settle.
+   */
+  async startSubagentActivation(opts: {
+    provider: string
+    label: string
+    cwd: string
+    prompt: string
+    signal: AbortSignal
+    parentSessionId?: string
+  }): Promise<{
+    childId: string
+    result: Promise<unknown>
+    dispose: () => Promise<void>
+  }> {
+    if (this.disposed) {
+      throw new Error('Dafeiyu adapter disposed')
+    }
+    const subagents = getOptionalService<DshSubagentsService>(this.ctx, 'subagents')
+    if (!subagents?.startActivation) {
+      throw new Error('DSH subagents service is unavailable')
+    }
+
+    const parentSessionId = this.resolveActiveStewardSessionId(opts.parentSessionId)
+    if (!parentSessionId) {
+      throw new Error('No active Steward segment session available as subagent parent')
+    }
+
+    const parentAgent = await this.ensureLiveStewardAgent(parentSessionId)
+    this.activeSubagentCounts.set(
+      parentSessionId,
+      (this.activeSubagentCounts.get(parentSessionId) ?? 0) + 1,
+    )
+
+    let released = false
+    const releaseParentRef = async (): Promise<void> => {
+      if (released) return
+      released = true
+      const next = (this.activeSubagentCounts.get(parentSessionId) ?? 1) - 1
+      if (next <= 0) {
+        this.activeSubagentCounts.delete(parentSessionId)
+        await this.flushDeferredDisposals(parentSessionId)
+      } else {
+        this.activeSubagentCounts.set(parentSessionId, next)
+      }
+    }
+
+    let activation: DshSubagentActivation
+    try {
+      activation = await subagents.startActivation({
+        provider: opts.provider,
+        label: opts.label,
+        cwd: opts.cwd,
+        prompt: opts.prompt,
+        parent: parentAgent,
+        signal: opts.signal,
+        delivery: 'caller',
+      })
+    } catch (err) {
+      await releaseParentRef()
+      throw err
+    }
+
+    const wrappedResult = activation.result.then(
+      async (value) => {
+        await releaseParentRef()
+        return value
+      },
+      async (err) => {
+        await releaseParentRef()
+        throw err
+      },
+    )
+
+    return {
+      childId: activation.childId,
+      result: wrappedResult,
+      dispose: async () => {
+        try {
+          await Promise.resolve(activation.dispose())
+        } finally {
+          await releaseParentRef()
+        }
+      },
+    }
   }
 
   getSentinelEnv(): SentinelEnv {
@@ -965,74 +1464,18 @@ export class DshRuntimeAdapter {
         timeoutTimer.unref?.()
 
         try {
-          const prepared = await llm.prepareCall(
-            {
+          const { text: markdown } = await streamLlmCompletion({
+            llm,
+            model: {
               provider,
               model,
               ...(modelCfg?.reasoningEffort ? { reasoningEffort: modelCfg.reasoningEffort } : {}),
-              maxTokens: 2048,
             },
-            ac.signal,
-          )
-          if (ac.signal.aborted) {
-            throw new Error('Handoff summarization aborted')
-          }
-
-          let markdown = ''
-          let sawFinish = false
-          let terminalReason: string | undefined
-          let terminalFailure: unknown
-
-          for await (const chunk of prepared.stream({
-            ...prepared.config,
+            maxTokens: 2048,
             system: 'Summarize the Steward session cleanly using the exact 5-section Markdown structure.',
             messages,
             signal: ac.signal,
-          })) {
-            if (ac.signal.aborted) {
-              throw new Error('Handoff summarization aborted')
-            }
-            if (chunk.type === 'error') {
-              throw new Error(`Handoff LLM stream error: ${String(chunk.error ?? 'unknown')}`)
-            }
-            if (chunk.type === 'finish') {
-              sawFinish = true
-              terminalReason = chunk.reason?.kind
-              terminalFailure = chunk.reason?.failure
-              continue
-            }
-            if (
-              chunk.type === 'text-delta' ||
-              chunk.type === 'text' ||
-              chunk.type === 'delta' ||
-              chunk.type === 'output_text' ||
-              chunk.type === 'message'
-            ) {
-              const piece =
-                typeof chunk.delta === 'string'
-                  ? chunk.delta
-                  : typeof chunk.text === 'string'
-                    ? chunk.text
-                    : ''
-              if (piece) markdown += piece
-            }
-          }
-
-          if (!sawFinish) {
-            throw new Error('Handoff LLM stream ended without terminal finish chunk')
-          }
-          if (
-            terminalReason !== 'stop' &&
-            terminalReason !== 'max-tokens' &&
-            terminalReason !== 'length'
-          ) {
-            throw new Error(
-              `Handoff LLM stream finished abnormally (${String(terminalReason)}): ${String(terminalFailure ?? '')}`,
-            )
-          }
-          if (!markdown.trim()) {
-            throw new Error('Handoff LLM returned empty output')
-          }
+          })
 
           return {
             markdown,
@@ -1050,7 +1493,13 @@ export class DshRuntimeAdapter {
         this.agentHandles.delete(sessionId)
         this.frozenPrompts.delete(sessionId)
         if (handle) {
-          await handle.dispose().catch(() => {})
+          if ((this.activeSubagentCounts.get(sessionId) ?? 0) > 0) {
+            const queue = this.deferredDisposals.get(sessionId) ?? []
+            queue.push(() => handle.dispose())
+            this.deferredDisposals.set(sessionId, queue)
+          } else {
+            await handle.dispose().catch(() => {})
+          }
         }
         // Leave rotated Steward segments unarchived in DSH's workspaceRegistry so historical
         // segments remain visible in the Dafeiyu workspace (read-only is enforced by policy).
@@ -1058,35 +1507,7 @@ export class DshRuntimeAdapter {
 
       deliverMessage: async (sessionId, text, opts) => {
         await this.ensureStewardFrozenPrompt(sessionId)
-
-        let agent = this.getAgent(sessionId)
-        if (!agent) {
-          const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
-          if (agents?.resume) {
-            const handle = await agents.resume({
-              sessionId,
-              meta: {
-                cwd: this.store.paths.workspaceDir,
-                agentPreset: PRESET_STEWARD,
-              },
-              agentOptions: {
-                ...this.getModelOptions(),
-              },
-              setup: async (agentCtx) => {
-                const presets = getOptionalService<DshAgentPresetsService>(this.ctx, 'agentPresets')
-                if (presets?.mount) {
-                  await presets.mount(agentCtx, PRESET_STEWARD)
-                }
-              },
-            })
-            this.agentHandles.set(sessionId, handle)
-            agent = handle.agent
-          }
-        }
-
-        if (!agent) {
-          throw new Error(`Steward agent "${sessionId}" is not live`)
-        }
+        const agent = await this.ensureLiveStewardAgent(sessionId)
 
         const msg = createDshUserMessage(text, opts.origin)
         if (!opts.wake) {
@@ -1310,12 +1731,20 @@ export class DshRuntimeAdapter {
     }
 
     const handles = Array.from(this.agentHandles.values())
+    const deferred = Array.from(this.deferredDisposals.values()).flat()
     this.agentHandles.clear()
     this.frozenPrompts.clear()
     this.ownershipMap.clear()
     this.turnEndListeners.clear()
+    this.deferredDisposals.clear()
+    this.activeSubagentCounts.clear()
+    this.externalRunRefCounts.clear()
+    this.inFlightExternalRunIds.clear()
 
-    await Promise.allSettled(handles.map((h) => h.dispose()))
+    await Promise.allSettled([
+      ...handles.map((h) => h.dispose()),
+      ...deferred.map((fn) => Promise.resolve(fn())),
+    ])
   }
 }
 
