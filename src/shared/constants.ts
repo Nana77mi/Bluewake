@@ -14,6 +14,8 @@ export const SLOTS = {
   conversationHeader: 'conversation.header',
   conversationView: 'conversation.view',
   conversationInputDock: 'conversation.input.dock',
+  conversationHeroBrandMark: 'conversation.hero.brand.mark',
+  conversationHeroHeadline: 'conversation.hero.headline',
   sessionPanelSection: 'conversation.session.panel.section',
   settingsSection: 'settings.section',
 } as const
@@ -41,4 +43,24 @@ export const DEFAULTS = {
   watcherDailyTokenCap: 500_000,
   autonomousMissingUsageRunCap: 20,
   retentionDays: { activity: 30, taskSessions: 30, segments: 90, rejectCooldown: 14 },
+} as const
+
+export const M2_DEFAULTS = {
+  proactiveIntervalMinutes: 120,
+  agentIdleDebounceSec: 45,
+  fileBurstThreshold: 10,
+  fileBurstWindowSec: 300,
+  fileBurstDebounceSec: 45,
+  cooldownMinutes: 20,
+  dailyRecapTime: '22:00',
+  watcherMaxWallMs: DEFAULTS.watcherMaxWallMs,
+  schedulerTickMs: 15_000,
+  sourcePollStatMs: 15_000,
+  linuxWatchPollMs: 30_000,
+  webhookTimeoutMs: 10_000,
+  webhookRetries: 2,
+  folderMaxDepth: 4,
+  folderMaxFileBytes: 512 * 1024,
+  maxRedactionPatternLen: 200,
+  poolSeenKeyLimit: 2000,
 } as const

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { DEFAULTS } from './constants.js'
+import { DEFAULTS, M2_DEFAULTS } from './constants.js'
 
 export const turnOriginSchema = z.enum(['user', 'system'])
 export type TurnOrigin = z.infer<typeof turnOriginSchema>
@@ -216,8 +216,32 @@ export const watcherInstanceSchema = z.strictObject({
   lastRunAt: z.string().optional(),
   lastSuccessAt: z.string().optional(),
   lastStatus: z.enum(['noop', 'ok', 'observed', 'error', 'budget_tripped']).optional(),
+  triggers: z.array(z.enum(['schedule', 'agent_idle', 'file_burst'])).optional(),
+  cooldownMinutes: z.number().int().nonnegative().optional(),
+  lastNotifiedAt: z.string().optional(),
+  allowEmptyRun: z.boolean().optional(),
+  lastError: z.string().optional(),
 })
 export type WatcherInstance = z.infer<typeof watcherInstanceSchema>
+
+export const watcherLlmOutputSchema = z.object({
+  status: z.enum(['noop', 'digest', 'actionable']),
+  headline: z.string().optional(),
+  markdown: z.string().optional(),
+  candidateCards: z
+    .array(
+      z.object({
+        title: z.string(),
+        description: z.string(),
+        priority: z.enum(['low', 'normal', 'high']).optional(),
+        sourceRef: z.string().optional(),
+        suggestedEngine: z.enum(['dsh', 'codex', 'agy']).optional(),
+        tags: z.array(z.string()).optional(),
+      }),
+    )
+    .optional(),
+})
+export type WatcherLlmOutput = z.infer<typeof watcherLlmOutputSchema>
 
 export const sourceCursorSchema = z.object({
   sourceId: z.string(),
@@ -283,6 +307,8 @@ export const attentionKindSchema = z.enum([
   'watcher_demoted',
   'recovery_needed',
   'engine_unavailable',
+  'watcher_actionable',
+  'recap_conflict',
 ])
 export type AttentionKind = z.infer<typeof attentionKindSchema>
 
@@ -362,6 +388,37 @@ export const deferredNotificationSchema = z.object({
 })
 export type DeferredNotification = z.infer<typeof deferredNotificationSchema>
 
+export const proactiveSettingsSchema = z.object({
+  enabled: z.boolean().optional(),
+  intervalMinutes: z.number().int().positive().optional(),
+  agentIdleDebounceSec: z.number().int().nonnegative().optional(),
+  fileBurstThreshold: z.number().int().positive().optional(),
+  fileBurstWindowSec: z.number().int().positive().optional(),
+  fileBurstDebounceSec: z.number().int().nonnegative().optional(),
+  cooldownMinutes: z.number().int().nonnegative().optional(),
+  greetOnFirstEnable: z.boolean().optional(),
+  wakeOnAgentIdle: z.boolean().optional(),
+  wakeOnFileBurst: z.boolean().optional(),
+  watchedRoots: z.array(z.string()).optional(),
+  ignorePatterns: z.array(z.string()).optional(),
+})
+export type ProactiveSettings = z.infer<typeof proactiveSettingsSchema>
+
+export interface ResolvedProactiveSettings {
+  enabled: boolean
+  intervalMinutes: number
+  agentIdleDebounceSec: number
+  fileBurstThreshold: number
+  fileBurstWindowSec: number
+  fileBurstDebounceSec: number
+  cooldownMinutes: number
+  greetOnFirstEnable: boolean
+  wakeOnAgentIdle: boolean
+  wakeOnFileBurst: boolean
+  watchedRoots?: string[]
+  ignorePatterns: string[]
+}
+
 export const settingsStateSchema = z.object({
   displayName: z.string(),
   language: z.enum(['zh', 'en']),
@@ -396,8 +453,52 @@ export const settingsStateSchema = z.object({
   stewardFallbackEnabled: z.boolean(),
   enginePaths: z.record(z.string(), z.string()),
   onboarded: z.boolean(),
+  proactive: proactiveSettingsSchema.optional(),
+  sourceConfigs: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
+  redactionPatterns: z.array(z.string()).optional(),
+  globalEventRoutes: z.record(z.string(), z.array(z.string())).optional(),
+  dailyRecapTime: z.string().optional(),
 })
 export type SettingsState = z.infer<typeof settingsStateSchema>
+
+/** Resolve optional M2 settings fields with safe defaults without mutating M1 stored settings. */
+export function resolveM2Settings(settings: SettingsState): {
+  proactive: ResolvedProactiveSettings
+  sourceConfigs: Record<string, Record<string, unknown>>
+  redactionPatterns: string[]
+  globalEventRoutes: Record<string, string[]>
+  dailyRecapTime: string
+} {
+  const p = settings.proactive
+  return {
+    proactive: {
+      enabled: p?.enabled ?? false,
+      intervalMinutes: p?.intervalMinutes ?? M2_DEFAULTS.proactiveIntervalMinutes,
+      agentIdleDebounceSec: p?.agentIdleDebounceSec ?? M2_DEFAULTS.agentIdleDebounceSec,
+      fileBurstThreshold: p?.fileBurstThreshold ?? M2_DEFAULTS.fileBurstThreshold,
+      fileBurstWindowSec: p?.fileBurstWindowSec ?? M2_DEFAULTS.fileBurstWindowSec,
+      fileBurstDebounceSec: p?.fileBurstDebounceSec ?? M2_DEFAULTS.fileBurstDebounceSec,
+      cooldownMinutes: p?.cooldownMinutes ?? M2_DEFAULTS.cooldownMinutes,
+      greetOnFirstEnable: p?.greetOnFirstEnable ?? true,
+      wakeOnAgentIdle: p?.wakeOnAgentIdle ?? true,
+      wakeOnFileBurst: p?.wakeOnFileBurst ?? true,
+      watchedRoots: p?.watchedRoots ? [...p.watchedRoots] : undefined,
+      ignorePatterns: p?.ignorePatterns ? [...p.ignorePatterns] : [],
+    },
+    sourceConfigs: settings.sourceConfigs
+      ? Object.fromEntries(
+          Object.entries(settings.sourceConfigs).map(([k, v]) => [k, { ...v }]),
+        )
+      : {},
+    redactionPatterns: settings.redactionPatterns ? [...settings.redactionPatterns] : [],
+    globalEventRoutes: settings.globalEventRoutes
+      ? Object.fromEntries(
+          Object.entries(settings.globalEventRoutes).map(([k, v]) => [k, [...v]]),
+        )
+      : {},
+    dailyRecapTime: settings.dailyRecapTime || M2_DEFAULTS.dailyRecapTime,
+  }
+}
 
 export function createDefaultSettings(overrides?: Partial<SettingsState>): SettingsState {
   const detectedTz = (() => {
@@ -451,6 +552,10 @@ export const activityItemSchema = z.object({
   timestamp: z.string(),
   title: z.string(),
   summary: z.string(),
+  rawExcerpt: z.string().optional(),
+  urlOrPath: z.string().optional(),
+  actor: z.string().optional(),
+  contentHash: z.string().optional(),
   project: z.string().optional(),
   kind: z.string().optional(),
   tags: z.array(z.string()).optional(),
@@ -487,6 +592,7 @@ export interface ExecutorRunRequest {
   prompt: string
   cwd: string
   permissionTier: PermissionTier
+  accessMode?: 'readonly' | 'workspace-write' | 'danger-full-access'
   origin: TurnOrigin
   signal: AbortSignal
   maxSteps?: number
@@ -511,6 +617,7 @@ export interface ExecutorProbeResult {
   available: boolean
   version?: string
   reason?: string
+  setupHint?: string
 }
 
 export interface ExecutorAdapter {
@@ -526,10 +633,18 @@ export interface ExecutorAdapter {
 export interface SourceAdapter {
   readonly id: string
   readonly label: string
+  detect?(config?: Record<string, unknown>): Promise<{
+    available: boolean
+    path?: string
+    reason?: string
+    setupHint?: string
+  }>
   collect(opts: {
     cursor: unknown
     config?: Record<string, unknown>
     limit?: number
+    since?: string
+    signal?: AbortSignal
   }): Promise<{
     items: ActivityItem[]
     nextCursor: unknown
@@ -553,4 +668,7 @@ export interface TemplateDefinition {
   readonly defaultPrompt: string
   readonly defaultSchedule: WatcherInstance['schedule']
   readonly defaultOutputPolicy: WatcherInstance['outputPolicy']
+  readonly defaultSources?: WatcherInstance['sources']
+  readonly defaultTriggers?: Array<'schedule' | 'agent_idle' | 'file_burst'>
+  readonly defaultCooldownMinutes?: number
 }

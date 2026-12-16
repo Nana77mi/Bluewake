@@ -171,10 +171,44 @@ function truncateMemoryContent(raw: string, limit: number): string {
 }
 
 function assertSafeFilenameToken(token: string, label: string): string {
-  if (!token || token === '.' || token === '..' || token.includes('/') || token.includes('\\') || token.includes('..')) {
+  if (
+    !token ||
+    token === '.' ||
+    token === '..' ||
+    token.includes('/') ||
+    token.includes('\\') ||
+    token.includes('..') ||
+    token.includes('\0')
+  ) {
     throw new Error(`Invalid ${label}: "${token}"`)
   }
   return token
+}
+
+const DATE_TOKEN_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function assertSafeDateToken(date: string): string {
+  if (!DATE_TOKEN_RE.test(date)) {
+    throw new Error(`Invalid date token: "${date}"`)
+  }
+  const [year, month, day] = date.split('-').map(Number)
+  const dt = new Date(Date.UTC(year!, month! - 1, day!))
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month! - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    throw new Error(`Invalid calendar date: "${date}"`)
+  }
+  return date
+}
+
+function resolveWithinDir(dir: string, filename: string, label: string): string {
+  const target = path.join(dir, filename)
+  if (!isPathWithinRoot(target, dir)) {
+    throw new Error(`${label} escapes target directory: "${filename}"`)
+  }
+  return target
 }
 
 /** Canonical filesystem layout under `$DSH_HOME/dafeiyu/`. */
@@ -187,6 +221,8 @@ export class DafeiyuPaths {
   readonly activityDir: string
   readonly segmentsDir: string
   readonly recapsDir: string
+  readonly recapsDiffsDir: string
+  readonly recapsSnapshotsDir: string
   readonly watchersDir: string
   readonly runsDir: string
   readonly workspaceDir: string
@@ -200,6 +236,8 @@ export class DafeiyuPaths {
     this.activityDir = path.join(this.root, 'activity')
     this.segmentsDir = path.join(this.root, 'segments')
     this.recapsDir = path.join(this.root, 'recaps')
+    this.recapsDiffsDir = path.join(this.recapsDir, '.diffs')
+    this.recapsSnapshotsDir = path.join(this.recapsDir, '.snapshots')
     this.watchersDir = path.join(this.root, 'watchers')
     this.runsDir = path.join(this.root, 'runs')
     this.workspaceDir = path.join(this.root, 'workspace')
@@ -218,11 +256,57 @@ export class DafeiyuPaths {
 
   runOutputFile(runId: string): string {
     const safeRunId = assertSafeFilenameToken(runId, 'runId')
-    const target = path.join(this.runsDir, `${safeRunId}.md`)
-    if (!isPathWithinRoot(target, this.runsDir)) {
-      throw new Error(`Run output path escapes runs directory: "${runId}"`)
-    }
-    return target
+    return resolveWithinDir(this.runsDir, `${safeRunId}.md`, 'Run output path')
+  }
+
+  activityFile(date: string): string {
+    const safeDate = assertSafeDateToken(date)
+    return resolveWithinDir(this.activityDir, `${safeDate}.jsonl`, 'Activity path')
+  }
+
+  recapFile(date: string): string {
+    const safeDate = assertSafeDateToken(date)
+    return resolveWithinDir(this.recapsDir, `${safeDate}.md`, 'Recap path')
+  }
+
+  recapDiffFile(date: string, stamp: string): string {
+    const safeDate = assertSafeDateToken(date)
+    const safeStamp = assertSafeFilenameToken(stamp, 'stamp')
+    return resolveWithinDir(this.recapsDiffsDir, `${safeDate}-${safeStamp}.diff`, 'Recap diff path')
+  }
+
+  recapSnapshotFile(date: string, stamp: string): string {
+    const safeDate = assertSafeDateToken(date)
+    const safeStamp = assertSafeFilenameToken(stamp, 'stamp')
+    return resolveWithinDir(this.recapsSnapshotsDir, `${safeDate}-${safeStamp}.md`, 'Recap snapshot path')
+  }
+
+  watcherDir(id: string): string {
+    const safeId = assertSafeFilenameToken(id, 'watcherId')
+    return resolveWithinDir(this.watchersDir, safeId, 'Watcher directory')
+  }
+
+  watcherConfigFile(id: string): string {
+    return resolveWithinDir(this.watcherDir(id), 'watcher.json', 'Watcher config path')
+  }
+
+  watcherPromptFile(id: string): string {
+    return resolveWithinDir(this.watcherDir(id), 'PROMPT.md', 'Watcher prompt path')
+  }
+
+  watcherHabitsFile(id: string): string {
+    return resolveWithinDir(this.watcherDir(id), 'HABITS.md', 'Watcher habits path')
+  }
+
+  watcherRunsDir(id: string): string {
+    return resolveWithinDir(this.watcherDir(id), 'runs', 'Watcher runs directory')
+  }
+
+  watcherRunFile(id: string, date: string, runId: string): string {
+    const runsDir = this.watcherRunsDir(id)
+    const safeDate = assertSafeDateToken(date)
+    const safeRunId = assertSafeFilenameToken(runId, 'runId')
+    return resolveWithinDir(runsDir, `${safeDate}-${safeRunId}.json`, 'Watcher run path')
   }
 
   async ensureLayout(): Promise<void> {

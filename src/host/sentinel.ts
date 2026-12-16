@@ -1470,6 +1470,13 @@ export class Sentinel {
           reason: 'System-initiated turns cannot set a watcher to auto mode',
         }
       }
+      if (toolName === 'dafeiyu_run_watcher') {
+        return {
+          allow: false,
+          code: 'SYSTEM_TURN_RUN_WATCHER_DENIED',
+          reason: 'System-initiated turns cannot trigger watcher runs',
+        }
+      }
     }
 
     const readOnly = ownership.accessMode === 'readonly' || ownership.permissionTier === 'readonly'
