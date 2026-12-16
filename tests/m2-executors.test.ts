@@ -1817,5 +1817,176 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
         expect(parentDisposeSpy).toHaveBeenCalledTimes(1)
       }
     })
+
+    it('Fix Round 2: does not leak inFlightExternalRunIds on late onExternalRef after cancel/suspendOnLeaseLoss or late handle.externalRef after entry.settled during start()', async () => {
+      // 1A. Late onExternalRef after cancelCard has completed releaseActiveEntry
+      {
+        const testStore = await createTestStore()
+        cleanups.push(testStore.cleanup)
+        const adapter = new DshRuntimeAdapter({
+          ctx: new Context(),
+          store: testStore.store,
+          isArchivedStewardSession: () => false,
+          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        })
+
+        let capturedOnExternalRef: ((ref: string) => void) | undefined
+        const registries = createDafeiyuRegistries()
+        registries.executors.register({
+          id: 'codex',
+          label: 'Codex',
+          probe: async () => ({ available: true }),
+          start: async (req): Promise<ExecutorRunHandle> => {
+            capturedOnExternalRef = req.onExternalRef
+            return {
+              runId: req.runId,
+              result: new Promise<ExecutorRunResult>(() => {}),
+            }
+          },
+          cancel: async () => {},
+        })
+
+        const manager = new TaskManager({
+          store: testStore.store,
+          registries,
+          sentinel: new Sentinel(),
+          trackExternalRef: (id, active) => adapter.trackExternalRunId(id, active),
+        })
+
+        const d = await manager.dispatchTask({
+          title: 'Cancel late ref',
+          prompt: 'run',
+          engine: 'codex',
+          cwd: testStore.paths.workspaceDir,
+          permissionTier: 'readonly',
+          origin: 'user',
+          accessMode: 'workspace-write',
+        })
+        await manager.cancelCard(d.card.id)
+        capturedOnExternalRef?.('thr_late_after_cancel')
+        expect(adapter.inFlightExternalRunIds.size).toBe(0)
+        expect(adapter.getExcludedExternalRunIds().has('thr_late_after_cancel')).toBe(false)
+      }
+
+      // 1B. Late onExternalRef emitted synchronously during executor.cancel triggered by suspendOnLeaseLoss
+      {
+        const testStore = await createTestStore()
+        cleanups.push(testStore.cleanup)
+        const adapter = new DshRuntimeAdapter({
+          ctx: new Context(),
+          store: testStore.store,
+          isArchivedStewardSession: () => false,
+          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        })
+
+        let capturedOnExternalRef: ((ref: string) => void) | undefined
+        const registries = createDafeiyuRegistries()
+        registries.executors.register({
+          id: 'codex',
+          label: 'Codex',
+          probe: async () => ({ available: true }),
+          start: async (req): Promise<ExecutorRunHandle> => {
+            capturedOnExternalRef = req.onExternalRef
+            return {
+              runId: req.runId,
+              result: new Promise<ExecutorRunResult>(() => {}),
+            }
+          },
+          cancel: async () => {
+            // Simulate stdout flush emitting thread_id during termination after suspendOnLeaseLoss cleared refs
+            capturedOnExternalRef?.('thr_late_on_suspend')
+          },
+        })
+
+        const manager = new TaskManager({
+          store: testStore.store,
+          registries,
+          sentinel: new Sentinel(),
+          trackExternalRef: (id, active) => adapter.trackExternalRunId(id, active),
+        })
+
+        await manager.dispatchTask({
+          title: 'Suspend late ref',
+          prompt: 'run',
+          engine: 'codex',
+          cwd: testStore.paths.workspaceDir,
+          permissionTier: 'readonly',
+          origin: 'user',
+          accessMode: 'workspace-write',
+        })
+        await manager.suspendOnLeaseLoss()
+        expect(adapter.inFlightExternalRunIds.size).toBe(0)
+        expect(adapter.getExcludedExternalRunIds().has('thr_late_on_suspend')).toBe(false)
+      }
+
+      // 2. executor.start() resolves with handle.externalRef AFTER entry.settled (cancel, timeout, dispose)
+      for (const mode of ['cancel', 'timeout', 'dispose'] as const) {
+        const testStore = await createTestStore()
+        cleanups.push(testStore.cleanup)
+        const adapter = new DshRuntimeAdapter({
+          ctx: new Context(),
+          store: testStore.store,
+          isArchivedStewardSession: () => false,
+          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        })
+
+        const startEntered = createDeferred<void>()
+        const startGate = createDeferred<ExecutorRunHandle>()
+        const registries = createDafeiyuRegistries()
+        registries.executors.register({
+          id: 'codex',
+          label: 'Codex',
+          probe: async () => ({ available: true }),
+          start: async () => {
+            startEntered.resolve()
+            return startGate.promise
+          },
+          cancel: async () => {},
+        })
+
+        const manager = new TaskManager({
+          store: testStore.store,
+          registries,
+          sentinel: new Sentinel(),
+          taskMaxWallMs: mode === 'timeout' ? 20 : 60_000,
+          trackExternalRef: (id, active) => adapter.trackExternalRunId(id, active),
+        })
+
+        const cardRes = await manager.createCard({
+          title: `Late handle ${mode}`,
+          origin: 'manual',
+          isCandidate: false,
+        })
+        const dispatchPromise = manager.dispatchTask({
+          taskCardId: cardRes.card!.id,
+          prompt: 'run',
+          engine: 'codex',
+          cwd: testStore.paths.workspaceDir,
+          permissionTier: 'readonly',
+          origin: 'user',
+          accessMode: 'workspace-write',
+        })
+        await startEntered.promise
+
+        if (mode === 'cancel') {
+          await manager.cancelCard(cardRes.card!.id)
+        } else if (mode === 'timeout') {
+          await new Promise((r) => setTimeout(r, 45))
+        } else {
+          await manager.dispose()
+        }
+
+        const lateRef = `thr_late_handle_${mode}`
+        startGate.resolve({
+          runId: 'ignored',
+          externalRef: lateRef,
+          result: Promise.reject(new Error('late aborted')),
+        })
+        await dispatchPromise
+
+        expect(adapter.inFlightExternalRunIds.size).toBe(0)
+        expect(adapter.getExcludedExternalRunIds().has(lateRef)).toBe(false)
+      }
+    })
   })
 })

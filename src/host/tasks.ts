@@ -125,6 +125,7 @@ interface ActiveRunEntry {
   settled: boolean
   cancelled: boolean
   timedOut: boolean
+  released?: boolean
 }
 
 interface QueuedRunEntry {
@@ -921,6 +922,7 @@ export class TaskManager {
         maxSteps: DEFAULTS.taskMaxSteps,
         maxWallMs: this.taskMaxWallMs,
         onExternalRef: (ref) => {
+          if (entry.released || this.suspended || this.disposed) return
           this.retainTrackedExternalRef(entry, ref)
           if (!entry.externalRef) {
             entry.externalRef = ref
@@ -953,7 +955,13 @@ export class TaskManager {
 
     if (entry.cancelled || entry.timedOut || this.disposed || this.suspended) {
       handle.result.catch(() => {})
-      if (handle.externalRef) {
+      if (
+        handle.externalRef &&
+        !entry.settled &&
+        !entry.released &&
+        !this.suspended &&
+        !this.disposed
+      ) {
         this.retainTrackedExternalRef(entry, handle.externalRef)
         if (!entry.externalRef) entry.externalRef = handle.externalRef
       }
@@ -1023,6 +1031,7 @@ export class TaskManager {
   }
 
   private retainTrackedExternalRef(entry: ActiveRunEntry, externalRef: string | undefined): void {
+    if (entry.released || this.suspended || this.disposed) return
     const trimmed = externalRef?.trim()
     if (!trimmed || !this.trackExternalRef) return
     if (!entry.trackedExternalRefs) {
@@ -1061,6 +1070,7 @@ export class TaskManager {
   }
 
   private releaseActiveEntry(entry: ActiveRunEntry): void {
+    entry.released = true
     this.clearRunTimer(entry)
     this.unregisterWorkerOwnership(entry)
     this.releaseTrackedExternalRefs(entry)
@@ -2070,6 +2080,7 @@ export class TaskManager {
       entries.map(async (entry) => {
         entry.cancelled = true
         entry.settled = true
+        entry.released = true
         this.clearRunTimer(entry)
         this.unregisterWorkerOwnership(entry)
         this.releaseTrackedExternalRefs(entry)
@@ -2133,6 +2144,7 @@ export class TaskManager {
       entries.map(async (entry) => {
         entry.cancelled = true
         entry.settled = true
+        entry.released = true
         this.clearRunTimer(entry)
         this.unregisterWorkerOwnership(entry)
         this.releaseTrackedExternalRefs(entry)
