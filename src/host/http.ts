@@ -15,12 +15,15 @@ import {
 import {
   commitmentStateSchema,
   companionModeSchema,
+  kbModeSchema,
   matterStateSchema,
   memoryLayerSchema,
   memoryStatusSchema,
   type CommitmentItem,
   type CommitmentState,
   type CompanionSegment,
+  type KbConfigState,
+  type KbSyncRecord,
   type MatterItem,
   type MatterState,
   type MemoryLayer,
@@ -43,6 +46,7 @@ import {
 import { RecapConflictError } from './recaps.js'
 import type { DafeiyuServiceApi } from './tools.js'
 import { WatcherAlreadyRunningError } from './watchers.js'
+import type { KbBridgeStatus, KbRevokeResult } from './wiki-bridge.js'
 
 export interface DafeiyuBootstrapState {
   onboarded: boolean
@@ -100,6 +104,13 @@ export interface DafeiyuMemoryHttpApi {
   transitionCommitmentState(id: string, state: CommitmentState): Promise<CommitmentItem | null>
 }
 
+export interface DafeiyuWikiBridgeHttpApi {
+  getStatus(): Promise<KbBridgeStatus>
+  configure(patch: Partial<KbConfigState>): Promise<KbConfigState>
+  revokeCandidate(syncRecordId: string): Promise<KbRevokeResult>
+  listSyncRecords(limit?: number): Promise<KbSyncRecord[]>
+}
+
 export interface DafeiyuHttpHost extends DafeiyuServiceApi {
   getBootstrapState(): DafeiyuBootstrapState
   completeOnboarding(patch: Partial<SettingsState>): Promise<{
@@ -110,6 +121,7 @@ export interface DafeiyuHttpHost extends DafeiyuServiceApi {
   readonly m3Store?: M3Store
   readonly companion?: DafeiyuCompanionHttpApi
   readonly memory?: DafeiyuMemoryHttpApi
+  readonly wikiBridge?: DafeiyuWikiBridgeHttpApi
   updateCompanionConsent?(patch: {
     sources?: Partial<SourceConsentState>
     globalBgProactiveEnabled?: boolean
@@ -314,6 +326,21 @@ const patchCompanionMatterBodySchema = z
 const patchCompanionCommitmentBodySchema = z
   .object({
     state: commitmentStateSchema,
+  })
+  .strict()
+
+const companionKbConfigBodySchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    vaultDir: z.string().max(1024).optional(),
+    mode: kbModeSchema.optional(),
+    writeAuthorized: z.boolean().optional(),
+  })
+  .strict()
+
+const companionKbRevokeBodySchema = z
+  .object({
+    syncRecordId: z.string().trim().min(1).max(200),
   })
   .strict()
 
@@ -1911,6 +1938,86 @@ export function registerDafeiyuHttpRoutes(
           throw new HttpError(404, 'not_found', `Commitment "${commitmentId}" not found`)
         }
         sendJson(res, 200, { ok: true, commitment })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/kb/status`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        if (!service.wikiBridge) {
+          throw new HttpError(503, 'kb_bridge_unavailable', 'Knowledge base bridge is unavailable')
+        }
+        const rawLimit = url.searchParams.get('limit')
+        let limit = 50
+        if (rawLimit !== null && rawLimit !== '') {
+          const parsed = Number(rawLimit)
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+            throw new HttpError(400, 'invalid_parameter', 'Invalid limit query parameter')
+          }
+          limit = parsed
+        }
+        const [status, records] = await Promise.all([
+          service.wikiBridge.getStatus(),
+          service.wikiBridge.listSyncRecords(limit),
+        ])
+        sendJson(res, 200, { status, records })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/kb/config`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.wikiBridge) {
+          throw new HttpError(503, 'kb_bridge_unavailable', 'Knowledge base bridge is unavailable')
+        }
+        const raw = await readJsonBody(req)
+        const body = parseWithSchema(companionKbConfigBodySchema, raw)
+        const kbConfig = await service.wikiBridge.configure(body)
+        const status = await service.wikiBridge.getStatus()
+        sendJson(res, 200, { ok: true, kbConfig, status })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/kb/revoke`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.wikiBridge) {
+          throw new HttpError(503, 'kb_bridge_unavailable', 'Knowledge base bridge is unavailable')
+        }
+        const raw = await readJsonBody(req)
+        const body = parseWithSchema(companionKbRevokeBodySchema, raw)
+        const result = await service.wikiBridge.revokeCandidate(body.syncRecordId)
+        if (result.revoked) {
+          sendJson(res, 200, { ok: true, ...result })
+          return
+        }
+        const statusCode =
+          result.reason === 'not_found'
+            ? 404
+            : result.reason === 'path_escape'
+              ? 403
+              : result.reason === 'unavailable'
+                ? 503
+                : result.reason === 'io_error'
+                  ? 500
+                  : 409
+        sendJson(res, statusCode, { error: result.reason, code: result.reason, ...result })
       }),
     },
   ]

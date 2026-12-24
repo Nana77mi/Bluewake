@@ -1263,9 +1263,17 @@ export class MemoryEngine {
     return { indexed, skippedUnconsented }
   }
 
+  /** Clear cached external Wiki snippets so disabling the bridge takes effect immediately. */
+  clearWikiCache(): void {
+    this.cachedWikiSnippets = []
+    this.cachedPromptSnapshot = null
+  }
+
   /** Refresh and cache the companion system prompt snapshot (optionally enriching with Wiki). */
   async buildCachedPromptSnapshot(opts?: { queryHint?: string }): Promise<string> {
-    if (this.wikiBridge && opts?.queryHint !== undefined) {
+    if (!this.m3Store.getCompanionMeta().kbConfig.enabled) {
+      this.cachedWikiSnippets = []
+    } else if (this.wikiBridge && opts?.queryHint !== undefined) {
       const hint = opts.queryHint.trim()
       if (!hint) {
         this.cachedWikiSnippets = []

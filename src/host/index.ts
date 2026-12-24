@@ -43,6 +43,7 @@ import { CompanionRuntime, type CompanionPublicState } from './companion-runtime
 import type { CompanionMode, SourceConsentState } from '../shared/m3-schemas.js'
 import { M3Store, type M3StorageHandle } from './m3-storage.js'
 import { MemoryEngine } from './memory-engine.js'
+import { WikiKnowledgeBridge } from './wiki-bridge.js'
 import { BudgetTracker, formatDateInTimezone } from './budget.js'
 import { CredentialHelper, toSinkCredentialRef, type DshCredentialsService } from './credentials.js'
 import { createAgyExecutor } from './executors/agy-executor.js'
@@ -315,6 +316,7 @@ export default class DafeiyuService extends Service {
 
   store!: DafeiyuStore
   m3Store!: M3Store
+  wikiBridge!: WikiKnowledgeBridge
   memory!: MemoryEngine
   companion!: CompanionRuntime
   lease!: OwnerLease
@@ -377,12 +379,6 @@ export default class DafeiyuService extends Service {
 
     this.m3Domain = await openM3StorageDomain(storageDomain)
     this.m3Store = new M3Store(this.m3Domain)
-    this.memory = new MemoryEngine({
-      m3Store: this.m3Store,
-      getLanguage: () => this.store.getSettings().language,
-      getTimezone: () => this.store.getSettings().timezone,
-      getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
-    })
 
     this.credentials = new CredentialHelper(() =>
       getOptionalService<DshCredentialsService>(this.ctx, 'credentials'),
@@ -428,6 +424,23 @@ export default class DafeiyuService extends Service {
           openAttention: this.tasks?.listAttention('open') ?? [],
         }
       },
+    })
+
+    this.wikiBridge = new WikiKnowledgeBridge({
+      m3Store: this.m3Store,
+      runner: this.adapter.getSubprocessRunner(),
+      getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
+      onConfigChanged: () => {
+        this.memory?.clearWikiCache()
+        void this.memory?.buildCachedPromptSnapshot().catch(() => {})
+      },
+    })
+    this.memory = new MemoryEngine({
+      m3Store: this.m3Store,
+      wikiBridge: this.wikiBridge,
+      getLanguage: () => this.store.getSettings().language,
+      getTimezone: () => this.store.getSettings().timezone,
+      getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
     })
 
     const companionCwd = path.join(paths.root, 'companion')
