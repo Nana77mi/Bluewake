@@ -90,9 +90,9 @@ export interface CompanionToolsHost {
     limit?: number
   }): Promise<CollectSourcesResult>
   /**
-   * Optional hook returning a host-verified one-shot approval token for L3 operations.
+   * Optional hook returning a host-verified one-shot approval token for L2 or L3 operations.
    * Deliberately decoupled from LLM-supplied `explicitConfirmation` booleans so the model
-   * cannot self-approve L3 git commit/push/PR/tag dispatches.
+   * cannot self-approve L2 workspace edits or L3 git commit/push/PR/tag dispatches.
    */
   getPerActionApprovalToken?: (info: {
     sessionId: string
@@ -308,14 +308,14 @@ async function resolveWorkspaceCandidates(
   })
 
   const seenPaths = new Set<string>()
-  const fromProjects: WorkspaceCandidate[] = []
+  const candidates: WorkspaceCandidate[] = []
 
   for (const mem of projectMemories) {
     for (const rawPath of mem.rootPaths ?? []) {
       const normalized = normalizeFsPath(rawPath, platform)
       if (!normalized || seenPaths.has(normalized)) continue
       seenPaths.add(normalized)
-      fromProjects.push({
+      candidates.push({
         projectId: mem.projectId ?? mem.title,
         title: mem.title,
         cwd: rawPath,
@@ -324,23 +324,18 @@ async function resolveWorkspaceCandidates(
     }
   }
 
-  if (fromProjects.length > 0) {
-    return fromProjects
-  }
-
-  const fromAllowlist: WorkspaceCandidate[] = []
   for (const root of allowlistRoots) {
     const normalized = normalizeFsPath(root, platform)
     if (!normalized || seenPaths.has(normalized)) continue
     seenPaths.add(normalized)
     const base = path.basename(root.replace(/[\\/]+$/, '')) || root
-    fromAllowlist.push({
+    candidates.push({
       projectId: base,
       title: base,
       cwd: root,
     })
   }
-  return fromAllowlist
+  return candidates
 }
 
 function matchWorkspaceCandidate(candidate: WorkspaceCandidate, hintLower: string): boolean {
@@ -634,11 +629,17 @@ function buildCompanionToolDefinitions(
           const card = host.getTaskCard(cardId)
           if (!card || TERMINAL_CARD_STATUSES.has(card.status)) continue
 
+          const runs = host.listTaskRuns?.(card.id) ?? []
           const hasRunningRun =
-            card.status === 'running' ||
-            (host.listTaskRuns?.(card.id).some((r) => r.status === 'running') ?? false)
+            card.status === 'running' || runs.some((r) => r.status === 'running')
           if (hasRunningRun) {
             runningTaskCardIds.push(card.id)
+            continue
+          }
+
+          if (runs.some((r) => r.status === 'queued')) {
+            await host.cancelTask(card.id)
+            closedTaskCardIds.push(card.id)
             continue
           }
 
@@ -1023,23 +1024,19 @@ function buildCompanionToolDefinitions(
         }
 
         const requestedLevel: PermissionLevel = args.permissionLevel ?? 'L0'
-        const approvalToken = host.getPerActionApprovalToken?.({
-          sessionId: caller.sessionId,
-          level: requestedLevel,
-          targetWorkspace,
-          command: args.commandPreview,
-        })
+        const sentinelEnv = host.getSentinelEnv()
 
-        const decision = host.sentinel.evaluateTieredExecution({
+        // Evaluate first without any confirmation or token so effective level reflects commandPreview
+        // and we never trust LLM-supplied explicitConfirmation booleans for L2 or L3.
+        let decision = host.sentinel.evaluateTieredExecution({
           level: requestedLevel,
           turnOrigin: caller.turnOrigin,
           targetWorkspace,
           allowlistRoots,
           command: args.commandPreview,
-          explicitlyConfirmed: args.explicitConfirmation === true,
-          ...(approvalToken ? { perActionApprovalToken: approvalToken } : {}),
+          explicitlyConfirmed: false,
           accessMode: caller.accessMode,
-          env: host.getSentinelEnv(),
+          env: sentinelEnv,
         })
 
         // Hard-deny L4 regardless of approval token or danger-full-access: background task dispatch only maps L0-L3.
@@ -1050,6 +1047,41 @@ function buildCompanionToolDefinitions(
             reason: decision.reason ?? 'L4 operations cannot be dispatched via companion task tool',
             ruleId: decision.code ?? 'L4_DENIED',
             targetWorkspace,
+          }
+        }
+
+        if (
+          decision.action === 'ask' &&
+          (decision.code === 'L2_CONFIRMATION_REQUIRED' || decision.code === 'L3_APPROVAL_REQUIRED')
+        ) {
+          const approvalToken = host.getPerActionApprovalToken?.({
+            sessionId: caller.sessionId,
+            level: decision.level,
+            targetWorkspace,
+            command: args.commandPreview,
+          })
+          if (approvalToken) {
+            decision = host.sentinel.evaluateTieredExecution({
+              level: requestedLevel,
+              turnOrigin: caller.turnOrigin,
+              targetWorkspace,
+              allowlistRoots,
+              command: args.commandPreview,
+              explicitlyConfirmed: decision.level === 'L2',
+              perActionApprovalToken: approvalToken,
+              accessMode: caller.accessMode,
+              env: sentinelEnv,
+            })
+            if (decision.action === 'deny' || decision.level === 'L4') {
+              return {
+                status: 'denied',
+                level: decision.level,
+                reason:
+                  decision.reason ?? 'L4 operations cannot be dispatched via companion task tool',
+                ruleId: decision.code ?? 'L4_DENIED',
+                targetWorkspace,
+              }
+            }
           }
         }
 

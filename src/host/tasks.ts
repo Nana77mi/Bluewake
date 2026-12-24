@@ -245,6 +245,13 @@ export class TaskManager {
     return new Date(nowMs).toISOString()
   }
 
+  private stripRuntimeCorrelation(
+    req: DispatchTaskRequest,
+  ): Omit<DispatchTaskRequest, 'matterId' | 'commitmentId' | 'permissionLevel'> {
+    const { matterId: _m, commitmentId: _c, permissionLevel: _p, ...persisted } = req
+    return persisted
+  }
+
   private extractCorrelation(source: {
     matterId?: string
     commitmentId?: string
@@ -665,7 +672,7 @@ export class TaskManager {
             relatedId: blockedCard.id,
             payload: {
               cwd: req.cwd,
-              dispatchReq: { ...req, taskCardId: blockedCard.id },
+              dispatchReq: { ...this.stripRuntimeCorrelation(req), taskCardId: blockedCard.id },
             },
             status: 'open',
             createdAt: nowIso,
@@ -762,7 +769,7 @@ export class TaskManager {
             permissionTier: req.permissionTier,
             taskCardId: blockedCard.id,
             ...(opts.bypassCwdAllowlistOnce ? { cwdApprovedOnce: true } : {}),
-            dispatchReq: { ...req, taskCardId: blockedCard.id },
+            dispatchReq: { ...this.stripRuntimeCorrelation(req), taskCardId: blockedCard.id },
           },
           status: 'open',
           createdAt: nowIso,
@@ -1473,6 +1480,21 @@ export class TaskManager {
           if (this.activeCardRuns.get(picked.cardId) === picked.runId) {
             this.activeCardRuns.delete(picked.cardId)
           }
+          this.runAccessModes.delete(picked.runId)
+          this.runCorrelations.delete(picked.runId)
+          continue
+        }
+        if (card.status === 'done' || card.status === 'cancelled') {
+          if (this.activeCardRuns.get(picked.cardId) === picked.runId) {
+            this.activeCardRuns.delete(picked.cardId)
+          }
+          this.runAccessModes.delete(picked.runId)
+          this.runCorrelations.delete(picked.runId)
+          await this.store.table('task_runs').update(run.id, (cur) => ({
+            ...cur,
+            status: 'cancelled',
+            endedAt: this.nowIso(),
+          }))
           continue
         }
 

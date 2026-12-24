@@ -1788,11 +1788,19 @@ export class Sentinel {
     if (!ownership) return { allow: true }
 
     if (ownership.turnOrigin === 'system') {
-      if (toolName === 'dafeiyu_dispatch_task' && args.permissionTier !== 'readonly') {
-        return {
-          allow: false,
-          code: 'SYSTEM_TURN_DISPATCH_DENIED',
-          reason: 'System-initiated turns cannot dispatch non-readonly tasks',
+      if (toolName === 'dafeiyu_dispatch_task') {
+        const isReadonlyTier = args.permissionTier === 'readonly'
+        const isL0Level = args.permissionLevel === 'L0'
+        const hasConflictingTier =
+          args.permissionTier !== undefined && args.permissionTier !== 'readonly'
+        const hasConflictingLevel =
+          args.permissionLevel !== undefined && args.permissionLevel !== 'L0'
+        if ((!isReadonlyTier && !isL0Level) || hasConflictingTier || hasConflictingLevel) {
+          return {
+            allow: false,
+            code: 'SYSTEM_TURN_DISPATCH_DENIED',
+            reason: 'System-initiated turns cannot dispatch non-readonly tasks',
+          }
         }
       }
       if (toolName === 'dafeiyu_set_watcher_mode' && args.mode === 'auto') {

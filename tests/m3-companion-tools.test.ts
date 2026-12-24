@@ -15,6 +15,7 @@ import {
 import { M3Store, createInMemoryM3Domain } from '../src/host/m3-storage.js'
 import { MemoryEngine } from '../src/host/memory-engine.js'
 import { Sentinel, type SessionOwnership } from '../src/host/sentinel.js'
+import { mountCompanionPolicy } from '../src/host/policy.js'
 import { DafeiyuPaths, DafeiyuStore, createInMemoryDomain } from '../src/host/storage.js'
 import { createDafeiyuRegistries } from '../src/host/registry.js'
 import {
@@ -599,7 +600,7 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
       targetWorkspace: '/home/tester/projects/other-repo',
     })
 
-    // L2 inside allowlist requires explicitConfirmation, and dispatches as workspace-write once confirmed
+    // L2 inside allowlist cannot be self-approved by LLM-supplied explicitConfirmation alone
     const l2Unconfirmed = await h.execTool('dafeiyu_dispatch_task', {
       prompt: 'Patch summary_text column',
       cwd,
@@ -610,20 +611,54 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
       level: 'L2',
       targetWorkspace: cwd,
     })
-    const l2Confirmed = await h.execTool('dafeiyu_dispatch_task', {
+    const l2SelfConfirm = await h.execTool('dafeiyu_dispatch_task', {
       prompt: 'Patch summary_text column',
       cwd,
       permissionLevel: 'L2',
       explicitConfirmation: true,
     })
+    expect(l2SelfConfirm).toMatchObject({
+      status: 'needs_approval',
+      level: 'L2',
+      targetWorkspace: cwd,
+    })
+
+    // Host-verified L2 approval token allows dispatch as workspace-write
+    const l2ApprovedHarness = makeHarness({
+      ownership: { turnOrigin: 'user', accessMode: 'workspace-write' },
+      getPerActionApprovalToken: ({ level }) => (level === 'L2' ? 'host_tok_l2_once' : undefined),
+    })
+    const l2Confirmed = await l2ApprovedHarness.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Patch summary_text column',
+      cwd,
+      permissionLevel: 'L2',
+    })
     expect(l2Confirmed.status).toBe('dispatched')
-    expect(h.dispatchTask).toHaveBeenLastCalledWith(
+    expect(l2ApprovedHarness.dispatchTask).toHaveBeenLastCalledWith(
       expect.objectContaining({
         cwd,
         permissionTier: 'workspace-write',
         permissionLevel: 'L2',
       }),
     )
+
+    // Effective-level token binding: claiming L0 with an L3 command requests L3 token, not L0
+    const tokenRequests: string[] = []
+    const mismatchedTokenHarness = makeHarness({
+      ownership: { turnOrigin: 'user', accessMode: 'danger-full-access' },
+      getPerActionApprovalToken: ({ level }) => {
+        tokenRequests.push(level)
+        return level === 'L0' ? 'host_tok_l0_only' : undefined
+      },
+    })
+    const escalated = await mismatchedTokenHarness.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Push branch',
+      cwd,
+      permissionLevel: 'L0',
+      commandPreview: 'git push origin main',
+    })
+    expect(escalated).toMatchObject({ status: 'needs_approval', level: 'L3', targetWorkspace: cwd })
+    expect(tokenRequests).toEqual(['L3'])
 
     // L1 inside allowlist succeeds and links created taskCardId onto MatterItem
     const { matter } = await h.execTool('dafeiyu_manage_matter', {
@@ -938,5 +973,318 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
     expect(storedCard).not.toHaveProperty('matterId')
     expect(storedCard).not.toHaveProperty('commitmentId')
     expect(storedCard).not.toHaveProperty('permissionLevel')
+  })
+
+  it('allows L0 dafeiyu_dispatch_task through mountCompanionPolicy during system turn while denying L1-L4, omitted, and conflicting args', async () => {
+    const emitter = new EventEmitter()
+    const registered = new Map<string, DshToolDefinition>()
+    const toolsGuards: Array<(exec: any) => unknown> = []
+    const toolsSvc = {
+      register: (def: DshToolDefinition) => {
+        registered.set(def.name, def)
+        return () => {
+          if (registered.get(def.name) === def) registered.delete(def.name)
+        }
+      },
+      guard: (fn: (exec: any) => unknown) => {
+        toolsGuards.push(fn)
+        return () => {
+          const idx = toolsGuards.indexOf(fn)
+          if (idx !== -1) toolsGuards.splice(idx, 1)
+        }
+      },
+    }
+    const services = new Map<string, unknown>([['tools', toolsSvc]])
+    const agentCtx = {
+      get: (name: string) => services.get(name),
+      on: (event: string, listener: (...args: any[]) => any) => {
+        emitter.on(event, listener)
+        return () => emitter.off(event, listener)
+      },
+      plugin: () => {},
+      effect: (fn: () => () => void) => {
+        const d = fn()
+        return () => d()
+      },
+    } as any
+
+    const h = makeHarness({
+      ownership: { turnOrigin: 'system', accessMode: 'readonly' },
+    })
+
+    const disposePolicy = mountCompanionPolicy(
+      agentCtx,
+      {
+        sentinel: h.sentinel,
+        getSentinelEnv: () => TEST_ENV,
+        resolveOwnership: () => h.ownership,
+        getCompanionGuardOptions: () => ({
+          allowCua: false,
+          allowlistRoots: h.host.getAllowlistRoots(),
+          targetWorkspace: '/home/tester/projects/cmcc-crawler',
+        }),
+        isLeaseOwner: () => true,
+        isActiveCompanionSession: (sid) => sid === h.sessionId,
+      },
+      h.sessionId,
+    )
+    const disposeTools = registerCompanionTools(agentCtx, h.sessionId, h.host)
+
+    const runGuard = (args: Record<string, unknown>) =>
+      toolsGuards[0]!({
+        name: 'dafeiyu_dispatch_task',
+        arguments: args,
+        sessionId: h.sessionId,
+      })
+
+    const cwd = '/home/tester/projects/cmcc-crawler'
+    // L0 passes the policy guard seam and executes cleanly
+    expect(runGuard({ prompt: 'Read logs', cwd, permissionLevel: 'L0' })).toBeUndefined()
+    const l0Res = await registered.get('dafeiyu_dispatch_task')!.execute(
+      { prompt: 'Read logs', cwd, permissionLevel: 'L0' },
+      { name: 'dafeiyu_dispatch_task', sessionId: h.sessionId },
+    )
+    expect(l0Res).toMatchObject({ status: 'dispatched', permissionLevel: 'L0', targetWorkspace: cwd })
+
+    // L1-L4, omitted tier/level, and conflicting combinations are denied at the policy seam
+    for (const blockedArgs of [
+      { prompt: 'Run test', cwd, permissionLevel: 'L1' },
+      { prompt: 'Edit', cwd, permissionLevel: 'L2' },
+      { prompt: 'Commit', cwd, permissionLevel: 'L3' },
+      { prompt: 'Delete', cwd, permissionLevel: 'L4' },
+      { prompt: 'No tier or level', cwd },
+      { prompt: 'Conflict 1', cwd, permissionLevel: 'L0', permissionTier: 'workspace-write' },
+      { prompt: 'Conflict 2', cwd, permissionLevel: 'L2', permissionTier: 'readonly' },
+    ]) {
+      expect(typeof runGuard(blockedArgs), JSON.stringify(blockedArgs)).toBe('string')
+    }
+
+    // M2 Steward readonly permissionTier remains compatible
+    expect(runGuard({ prompt: 'Readonly M2', cwd, permissionTier: 'readonly' })).toBeUndefined()
+
+    disposeTools()
+    disposePolicy()
+  })
+
+  it('merges active project memories and allowlistRoots when disambiguating omitted cwd', async () => {
+    const h = makeHarness({
+      allowlistRoots: ['/home/tester/projects/repo-a', '/home/tester/projects/repo-b'],
+    })
+    await h.memory.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:repo-a',
+      projectId: 'repo-a',
+      title: 'repo-a',
+      summary: 'First repo',
+      rootPaths: ['/home/tester/projects/repo-a'],
+      sourceKind: 'user_edit',
+      sourceRef: 'seed:a',
+    })
+
+    const res = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Check status',
+      permissionLevel: 'L0',
+    })
+    expect(res.status).toBe('needs_disambiguation')
+    expect(res.candidates.map((c: any) => c.cwd).sort()).toEqual([
+      '/home/tester/projects/repo-a',
+      '/home/tester/projects/repo-b',
+    ])
+    expect(h.dispatchTask).not.toHaveBeenCalled()
+  })
+
+  it('cancels queued linked TaskCards on dafeiyu_manage_matter(close) and prevents TaskManager.drainQueue from launching closed cards', async () => {
+    const h = makeHarness()
+    const now = new Date().toISOString()
+    h.taskCards.set('tc_queued', {
+      id: 'tc_queued',
+      title: 'Queued check',
+      description: '',
+      status: 'todo',
+      priority: 'normal',
+      engine: 'dsh',
+      origin: 'steward_split',
+      isCandidate: false,
+      followUpCount: 0,
+      latestRunId: 'run_queued_1',
+      createdAt: now,
+      updatedAt: now,
+      tags: [],
+    })
+    h.taskRuns.set('run_queued_1', {
+      id: 'run_queued_1',
+      taskCardId: 'tc_queued',
+      engine: 'dsh',
+      prompt: 'Queued prompt',
+      cwd: '/home/tester/projects/cmcc-crawler',
+      permissionTier: 'readonly',
+      origin: 'user',
+      status: 'queued',
+    })
+
+    const { matter } = await h.execTool('dafeiyu_manage_matter', {
+      action: 'create',
+      title: 'Queued matter',
+      summary: 'Close while queued',
+      linkedTaskCardIds: ['tc_queued'],
+    })
+    const closed = await h.execTool('dafeiyu_manage_matter', {
+      action: 'close',
+      id: matter.id,
+      state: 'done',
+    })
+    expect(closed.closedTaskCardIds).toEqual(['tc_queued'])
+    expect(closed.runningTaskCardIds).toEqual([])
+    expect(h.host.cancelTask).toHaveBeenCalledWith('tc_queued')
+    expect(h.host.updateTaskCardStatus).not.toHaveBeenCalledWith('tc_queued', expect.anything())
+
+    // Also verify TaskManager.drainQueue refuses to launch a queued run whose card was closed externally
+    const store = new DafeiyuStore(
+      createInMemoryDomain(),
+      new DafeiyuPaths(path.join(os.tmpdir(), 'dafeiyu-tools-drain-closed')),
+    )
+    await store.updateSettings({ allowlistRoots: ['/home/tester/projects/cmcc-crawler'] })
+    const registries = createDafeiyuRegistries()
+    const sentinel = new Sentinel()
+    const resolvers: Array<() => void> = []
+    let launchedForClosed = false
+
+    const fakeExec: ExecutorAdapter = {
+      id: 'dsh',
+      label: 'DSH',
+      probe: async () => ({ available: true }),
+      start: async (req) => {
+        if (req.prompt === 'Should not launch after close') {
+          launchedForClosed = true
+        }
+        return {
+          runId: req.runId,
+          result: new Promise((resolve) => {
+            resolvers.push(() => resolve({ outcome: 'succeeded', text: 'ok', usage: null }))
+          }),
+        }
+      },
+      cancel: async () => {},
+    }
+    registries.executors.register(fakeExec)
+    const tasks = new TaskManager({ store, registries, sentinel, platform: 'linux' })
+
+    // Saturate 3 + 1 slots so the 5th task is queued
+    for (let i = 0; i < 4; i += 1) {
+      await tasks.dispatchTask({
+        prompt: `Filler ${i}`,
+        engine: 'dsh',
+        cwd: '/home/tester/projects/cmcc-crawler',
+        permissionTier: 'readonly',
+        origin: 'user',
+        accessMode: 'workspace-write',
+      })
+    }
+    const queued = await tasks.dispatchTask({
+      prompt: 'Should not launch after close',
+      engine: 'dsh',
+      cwd: '/home/tester/projects/cmcc-crawler',
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+    })
+    expect(queued.status).toBe('queued')
+
+    // Mark the card done directly before draining
+    await tasks.updateCard(queued.card.id, { status: 'done' })
+    for (const r of resolvers) r()
+    await new Promise((r) => setTimeout(r, 40))
+
+    expect(launchedForClosed).toBe(false)
+    expect(store.table('task_cards').get(queued.card.id)?.status).toBe('done')
+    expect(store.table('task_runs').get(queued.run!.id)?.status).toBe('cancelled')
+  })
+
+  it('strips M3 correlation keys from persisted dafeiyu_v1.attention_items dispatchReq payloads', async () => {
+    const store = new DafeiyuStore(
+      createInMemoryDomain(),
+      new DafeiyuPaths(path.join(os.tmpdir(), 'dafeiyu-tools-strip-att')),
+    )
+    await store.updateSettings({ allowlistRoots: ['/home/tester/projects/allowed'] })
+    const registries = createDafeiyuRegistries()
+    const sentinel = new Sentinel()
+    const events: TaskManagerEvent[] = []
+    registries.executors.register({
+      id: 'dsh',
+      label: 'DSH',
+      probe: async () => ({ available: true }),
+      start: async (req) => ({
+        runId: req.runId,
+        result: Promise.resolve({ outcome: 'succeeded', text: 'ok', usage: null }),
+      }),
+      cancel: async () => {},
+    })
+    registries.executors.register({
+      id: 'agy',
+      label: 'AGY',
+      probe: async () => ({ available: true }),
+      start: async (req) => ({
+        runId: req.runId,
+        result: Promise.resolve({ outcome: 'succeeded', text: 'ok', usage: null }),
+      }),
+      cancel: async () => {},
+    })
+    const tasks = new TaskManager({
+      store,
+      registries,
+      sentinel,
+      platform: 'linux',
+      onEvent: (evt) => {
+        events.push(evt)
+      },
+    })
+
+    // 1. cwd_allowlist attention item
+    const allowlistRes = await tasks.dispatchTask({
+      prompt: 'Outside cwd',
+      engine: 'dsh',
+      cwd: '/home/tester/projects/outside',
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+      matterId: 'mtr_strip_1',
+      commitmentId: 'cmt_strip_1',
+      permissionLevel: 'L0',
+    })
+    expect(allowlistRes.status).toBe('awaiting_allowlist')
+    const allowlistReq = allowlistRes.attention!.payload!.dispatchReq as Record<string, unknown>
+    expect(allowlistReq).not.toHaveProperty('matterId')
+    expect(allowlistReq).not.toHaveProperty('commitmentId')
+    expect(allowlistReq).not.toHaveProperty('permissionLevel')
+    expect(events[0]).toMatchObject({
+      kind: 'attention.opened',
+      matterId: 'mtr_strip_1',
+      commitmentId: 'cmt_strip_1',
+      permissionLevel: 'L0',
+    })
+
+    // 2. AGY workspace-write approval attention item
+    const agyRes = await tasks.dispatchTask({
+      prompt: 'Write via AGY',
+      engine: 'agy',
+      cwd: '/home/tester/projects/allowed',
+      permissionTier: 'workspace-write',
+      origin: 'user',
+      accessMode: 'workspace-write',
+      matterId: 'mtr_strip_2',
+      commitmentId: 'cmt_strip_2',
+      permissionLevel: 'L2',
+    })
+    expect(agyRes.status).toBe('awaiting_approval')
+    const agyReq = agyRes.attention!.payload!.dispatchReq as Record<string, unknown>
+    expect(agyReq).not.toHaveProperty('matterId')
+    expect(agyReq).not.toHaveProperty('commitmentId')
+    expect(agyReq).not.toHaveProperty('permissionLevel')
+    expect(events[1]).toMatchObject({
+      kind: 'attention.opened',
+      matterId: 'mtr_strip_2',
+      commitmentId: 'cmt_strip_2',
+      permissionLevel: 'L2',
+    })
   })
 })
