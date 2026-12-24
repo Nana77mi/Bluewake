@@ -416,6 +416,7 @@
     "recoveryMessage": "刚才的对话连接有点波动，点一下就能接着聊。",
     "recoveryAction": "重新连接对话",
     "reconnecting": "正在重新连接...",
+    "recoveryFailed": "刚才没能重新连上，稍后再点一次试试。",
     "loading": "正在准备对话...",
     "welcomeGreetingNamed": "你好，{name}。",
     "welcomeGreetingNeutral": "你好。",

@@ -1173,4 +1173,262 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     miniHost.unmount()
     store.dispose()
   })
+
+  it('bounds and makes .dfy-companion-history and .dfy-companion-welcome scrollable inside overflow-hidden body', async () => {
+    const stylesSource = await fs.readFile(path.join(process.cwd(), 'src/client/styles.ts'), 'utf8')
+    const viewsBlock = stylesSource.match(/\.dfy-companion-views\s*\{[^}]*\}/)?.[0] ?? ''
+    const welcomeBlock = stylesSource.match(/\.dfy-companion-welcome\s*\{[^}]*\}/)?.[0] ?? ''
+    const historyBlock = stylesSource.match(/\.dfy-companion-history\s*\{[^}]*\}/)?.[0] ?? ''
+
+    expect(viewsBlock).toContain('min-height: 0')
+    expect(viewsBlock).toContain('overflow: hidden')
+
+    expect(welcomeBlock).toContain('overflow-y: auto')
+    expect(welcomeBlock).toContain('max-height:')
+    expect(welcomeBlock).not.toContain('justify-content: center')
+
+    expect(historyBlock).toContain('overflow-y: auto')
+    expect(historyBlock).toContain('max-height:')
+    expect(historyBlock).toContain('min-height: 0')
+    expect(historyBlock).toContain('flex: 0 1 auto')
+
+    // Verify no literal colors slipped into styles.ts
+    expect(stylesSource).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+    expect(stylesSource).not.toMatch(/\brgba?\s*\(/i)
+    expect(stylesSource).not.toMatch(/\bhsla?\s*\(/i)
+  })
+
+  it('catches recovery rejection gracefully with calm user feedback and clears feedback on retry success', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    let failRecover = true
+    let state = createCompanionStateResponse({
+      onboarded: true,
+      recoveryError: 'Corrupt zstd frame at offset 99',
+    })
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(state), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/recover') && init.method === 'POST') {
+        if (failRecover) {
+          return new Response(
+            JSON.stringify({
+              error: 'passive_mode',
+              code: 'passive_mode',
+              message: 'Internal passive lease conflict',
+            }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        state = createCompanionStateResponse({ onboarded: true, activeSegmentId: 'cmp_recovered' })
+        return new Response(JSON.stringify({ ok: true, segment: { id: 'cmp_recovered' } }), {
+          status: 200,
+        })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const Main = createCompanionMain(store, { getOptionalService: () => undefined })
+    miniHost.mount(Main, {})
+
+    const findRecoverBtn = () =>
+      miniHost.findAll(
+        (n) => n.type === 'button' && miniHost.textOf(n).includes('重新连接对话'),
+      )[0]!
+
+    // First attempt rejects -> must NOT throw unhandled rejection, must show calm feedback
+    expect(() => findRecoverBtn().props.onClick()).not.toThrow()
+    await flushAsync()
+
+    const failedText = miniHost.textOf(miniHost.getTree())
+    expect(failedText).toContain('刚才没能重新连上')
+    expect(failedText).not.toContain('Internal passive lease conflict')
+    expect(failedText).not.toContain('Corrupt zstd frame')
+    assertNoForbiddenJargon(failedText, 'recovery failure banner')
+
+    // Second attempt succeeds -> banner and failure note disappear cleanly
+    failRecover = false
+    await findRecoverBtn().props.onClick()
+    await flushAsync()
+
+    const recoveredText = miniHost.textOf(miniHost.getTree())
+    expect(recoveredText).not.toContain('刚才没能重新连上')
+    expect(recoveredText).not.toContain('重新连接对话')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('issues exactly one GET /__dafeiyu/companion/state on init and per 15s poll even when /companion/state resolves before /state', async () => {
+    vi.useFakeTimers()
+    const { apply, inject } = await import('../src/client/index.js')
+
+    let companionStateCalls = 0
+    let resolveStateQueue: Array<(res: Response) => void> = []
+
+    ;(globalThis as any).fetch = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        companionStateCalls += 1
+        // Resolve immediately BEFORE /__dafeiyu/state finishes!
+        return new Response(JSON.stringify(createCompanionStateResponse({ onboarded: true })), {
+          status: 200,
+        })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return await new Promise<Response>((resolve) => {
+          resolveStateQueue.push(resolve)
+        })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const fake = createFakeClientContext({ declaredInject: inject, locale: 'zh' })
+    apply(fake.ctx)
+
+    // Let fast /companion/state settle while /state is still in flight
+    await vi.advanceTimersByTimeAsync(0)
+    expect(companionStateCalls).toBe(1)
+
+    // Now resolve /state -> must NOT trigger a redundant second /companion/state fetch
+    resolveStateQueue.shift()?.(
+      new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    expect(companionStateCalls).toBe(1)
+
+    // Advance 15s poll interval -> fast /companion/state resolves, then /state resolves -> still exactly 2 total
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(companionStateCalls).toBe(2)
+
+    resolveStateQueue.shift()?.(
+      new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    expect(companionStateCalls).toBe(2)
+
+    fake.disposeAll()
+  })
+
+  it('guards markCompanionRead() behind document visibility and window focus, and cleans up listeners on unmount', async () => {
+    const { apply, inject } = await import('../src/client/index.js')
+
+    let docHidden = true
+    let docFocused = false
+    const docListeners = new Map<string, Set<() => void>>()
+    const winListeners = new Map<string, Set<() => void>>()
+    let markReadCalls = 0
+    let unread = 2
+
+    const fakeDoc = {
+      documentElement: { lang: 'zh-CN' },
+      get hidden() {
+        return docHidden
+      },
+      hasFocus: () => docFocused,
+      addEventListener(type: string, fn: () => void) {
+        let set = docListeners.get(type)
+        if (!set) {
+          set = new Set()
+          docListeners.set(type, set)
+        }
+        set.add(fn)
+      },
+      removeEventListener(type: string, fn: () => void) {
+        docListeners.get(type)?.delete(fn)
+      },
+      getElementById: () => null,
+      createElement: (tag: string) => ({ tagName: tag.toUpperCase(), id: '', textContent: '', remove() {} }),
+      head: { appendChild() {} },
+    }
+    const prevWindow = (globalThis as any).window
+    const fakeWin = {
+      addEventListener(type: string, fn: () => void) {
+        let set = winListeners.get(type)
+        if (!set) {
+          set = new Set()
+          winListeners.set(type, set)
+        }
+        set.add(fn)
+      },
+      removeEventListener(type: string, fn: () => void) {
+        winListeners.get(type)?.delete(fn)
+      },
+    }
+    ;(globalThis as any).document = fakeDoc
+    ;(globalThis as any).window = fakeWin
+
+    try {
+      ;(globalThis as any).fetch = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+        const url = String(input)
+        if (url.endsWith('/__dafeiyu/companion/state')) {
+          return new Response(JSON.stringify(createCompanionStateResponse({ unreadCount: unread })), {
+            status: 200,
+          })
+        }
+        if (url.endsWith('/__dafeiyu/companion/mark-read') && init.method === 'POST') {
+          markReadCalls += 1
+          unread = 0
+          return new Response(JSON.stringify({ ok: true, unreadCount: 0 }), { status: 200 })
+        }
+        if (url.endsWith('/__dafeiyu/state')) {
+          return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+        }
+        return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+      })
+
+      const fake = createFakeClientContext({ declaredInject: inject, locale: 'zh' })
+      apply(fake.ctx)
+      await flushAsync()
+
+      const badgeComp = fake.active('sidebar.panellist.trailing', 'dafeiyu')[0]!.component
+      const mainComp = fake.active('main').find((r) => r.decl.key === 'dafeiyu')!.component
+      miniHost.mount(mainComp, {})
+      await flushAsync()
+
+      // Hidden & unfocused -> must NOT mark read
+      expect(markReadCalls).toBe(0)
+      expect(badgeComp({})?.props?.children).toBe('2')
+
+      // Visible but still unfocused -> must NOT mark read
+      docHidden = false
+      for (const fn of Array.from(docListeners.get('visibilitychange') ?? [])) fn()
+      await flushAsync()
+      expect(markReadCalls).toBe(0)
+
+      // Now focused -> marks read once and clears badge
+      docFocused = true
+      for (const fn of Array.from(winListeners.get('focus') ?? [])) fn()
+      await flushAsync()
+      expect(markReadCalls).toBe(1)
+      expect(badgeComp({})).toBeNull()
+
+      // Unmount removes both listeners cleanly
+      miniHost.unmount()
+      expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0)
+      expect(winListeners.get('focus')?.size ?? 0).toBe(0)
+
+      fake.disposeAll()
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as any).window
+      } else {
+        ;(globalThis as any).window = prevWindow
+      }
+    }
+  })
 })

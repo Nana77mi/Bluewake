@@ -1285,6 +1285,7 @@ export const FALLBACK_EN: Record<string, string> = {
     'This conversation lost its connection. Reconnect to pick up right where we left off.',
   'companion.recoveryAction': 'Reconnect conversation',
   'companion.reconnecting': 'Reconnecting...',
+  'companion.recoveryFailed': "Couldn't reconnect just now. Please try again in a moment.",
   'companion.loading': 'Getting things ready...',
   'companion.welcomeGreetingNamed': 'Hello, {name}.',
   'companion.welcomeGreetingNeutral': 'Hello there.',
@@ -1726,6 +1727,7 @@ export const FALLBACK_ZH: Record<string, string> = {
   'companion.recoveryMessage': '刚才的对话连接有点波动，点一下就能接着聊。',
   'companion.recoveryAction': '重新连接对话',
   'companion.reconnecting': '正在重新连接...',
+  'companion.recoveryFailed': '刚才没能重新连上，稍后再点一次试试。',
   'companion.loading': '正在准备对话...',
   'companion.welcomeGreetingNamed': '你好，{name}。',
   'companion.welcomeGreetingNeutral': '你好。',
@@ -2199,11 +2201,6 @@ export function createDafeiyuClientStore(opts: {
             loading: false,
             error: null,
           })
-          // Kick off companion state refresh after getState resolves so legacy callers
-          // never see concurrent second requests before bootstrap settles.
-          if (!inFlightCompanionRefresh) {
-            void refreshCompanionStateInternal(storeAc.signal)
-          }
           return data
         } catch (err) {
           if (disposed || gen !== refreshGeneration) {
@@ -2211,9 +2208,6 @@ export function createDafeiyuClientStore(opts: {
           }
           if ((err as Error)?.name === 'AbortError') {
             return null
-          }
-          if (!inFlightCompanionRefresh) {
-            void refreshCompanionStateInternal(storeAc.signal)
           }
           update({
             loading: false,

@@ -1291,6 +1291,20 @@ const DAFEIYU_CSS = `
   line-height: 19px;
 }
 
+.dfy-companion-recovery-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.dfy-companion-recovery-error {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--dsw-alias-state-error-primary);
+}
+
 .dfy-companion-body {
   position: relative;
   display: flex;
@@ -1316,18 +1330,23 @@ const DAFEIYU_CSS = `
   flex: 1;
   min-height: 0;
   width: 100%;
+  overflow: hidden;
 }
 
 .dfy-companion-welcome {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
   gap: 16px;
   width: 100%;
   max-width: 560px;
   margin: 0 auto;
-  padding: 40px 24px 28px;
+  padding: clamp(24px, 6vh, 56px) 24px 28px;
   text-align: center;
 }
 
@@ -1335,6 +1354,7 @@ const DAFEIYU_CSS = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 72px;
   height: 72px;
   border-radius: var(--dsw-radius-xl, 20px);
@@ -1369,6 +1389,7 @@ const DAFEIYU_CSS = `
 .dfy-companion-consent {
   width: 100%;
   max-width: 480px;
+  flex-shrink: 0;
   margin-top: 6px;
   padding: 16px 18px;
   border-radius: var(--dsw-radius-lg, 16px);
@@ -1415,6 +1436,10 @@ const DAFEIYU_CSS = `
 .dfy-companion-history {
   display: flex;
   flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
   gap: 10px;
   width: 100%;
   max-width: 768px;

@@ -416,6 +416,7 @@
     "recoveryMessage": "This conversation lost its connection. Reconnect to pick up right where we left off.",
     "recoveryAction": "Reconnect conversation",
     "reconnecting": "Reconnecting...",
+    "recoveryFailed": "Couldn't reconnect just now. Please try again in a moment.",
     "loading": "Getting things ready...",
     "welcomeGreetingNamed": "Hello, {name}.",
     "welcomeGreetingNeutral": "Hello there.",

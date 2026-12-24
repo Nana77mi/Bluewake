@@ -75,6 +75,13 @@ function isTargetInsideOverlay(target: unknown): boolean {
   }
 }
 
+export function isDocumentVisibleAndFocused(): boolean {
+  if (typeof document === 'undefined') return true
+  if (document.hidden) return false
+  if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false
+  return true
+}
+
 export function isCompanionSessionBusy(handle: RetainedSessionHandleLike | null): boolean {
   if (!handle) return false
   if (handle.isRunning || handle.running || handle.busy || handle.streaming) return true
@@ -222,17 +229,51 @@ export function createCompanionMain(
       null,
     )
     const [recovering, setRecovering] = React.useState(false)
+    const [recoveryFailed, setRecoveryFailed] = React.useState(false)
     const retainedRef = React.useRef<RetainedSessionHandleLike | null>(null)
     const activeSegIdRef = React.useRef<string | null>(activeSegmentId)
+    const unreadCountRef = React.useRef<number>(unreadCount)
     activeSegIdRef.current = activeSegmentId
+    unreadCountRef.current = unreadCount
 
     const sessions = ctx.getOptionalService<CompanionSessionsServiceLike>('sessions')
     const sessionsRef = React.useRef(sessions)
     sessionsRef.current = sessions
 
     React.useEffect(() => {
-      if (unreadCount > 0) {
-        void store.markCompanionRead()
+      if (!recoveryError) {
+        setRecoveryFailed(false)
+      }
+    }, [recoveryError])
+
+    React.useEffect(() => {
+      function maybeMarkRead(): void {
+        if (unreadCountRef.current > 0 && isDocumentVisibleAndFocused()) {
+          void store.markCompanionRead()
+        }
+      }
+
+      maybeMarkRead()
+
+      const hasDocEvents =
+        typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+      const hasWinEvents =
+        typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+
+      if (hasDocEvents) {
+        document.addEventListener('visibilitychange', maybeMarkRead)
+      }
+      if (hasWinEvents) {
+        window.addEventListener('focus', maybeMarkRead)
+      }
+
+      return () => {
+        if (hasDocEvents && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', maybeMarkRead)
+        }
+        if (hasWinEvents && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('focus', maybeMarkRead)
+        }
       }
     }, [unreadCount])
 
@@ -282,8 +323,14 @@ export function createCompanionMain(
     async function handleRecover(): Promise<void> {
       if (recovering) return
       setRecovering(true)
+      setRecoveryFailed(false)
       try {
-        await store.recoverCompanionSession()
+        const ok = await store.recoverCompanionSession()
+        if (!ok) {
+          setRecoveryFailed(true)
+        }
+      } catch {
+        setRecoveryFailed(true)
       } finally {
         setRecovering(false)
       }
@@ -371,7 +418,18 @@ export function createCompanionMain(
         ? h(
             'div',
             { className: 'dfy-companion-recovery', role: 'status' },
-            h('span', null, t('companion.recoveryMessage')),
+            h(
+              'div',
+              { className: 'dfy-companion-recovery-text' },
+              h('span', null, t('companion.recoveryMessage')),
+              recoveryFailed
+                ? h(
+                    'span',
+                    { className: 'dfy-companion-recovery-error', role: 'alert' },
+                    t('companion.recoveryFailed'),
+                  )
+                : null,
+            ),
             h(
               'button',
               {
