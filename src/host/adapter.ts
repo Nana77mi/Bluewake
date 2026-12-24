@@ -1372,13 +1372,22 @@ export class DshRuntimeAdapter {
         }
       : { ...this.getModelOptions() }
 
-    const handle = await agents.resume({
-      resumeSessionId: opts.sessionId,
-      agentOptions,
-      setup: async (agentCtx, agent) => {
-        await opts.setup(agentCtx, agent)
-      },
-    })
+    let handle: DshAgentHandle | undefined
+    try {
+      handle = await agents.resume({
+        resumeSessionId: opts.sessionId,
+        agentOptions,
+        setup: async (agentCtx, agent) => {
+          await opts.setup(agentCtx, agent)
+        },
+      })
+    } catch (err) {
+      this.cleanupAgent(opts.sessionId)
+      if (handle) {
+        await handle.dispose().catch(() => {})
+      }
+      throw err
+    }
 
     if (this.disposed) {
       this.cleanupAgent(opts.sessionId)
@@ -1386,9 +1395,16 @@ export class DshRuntimeAdapter {
       throw new Error('Dafeiyu adapter disposed')
     }
 
-    this.agentHandles.set(opts.sessionId, handle)
-    await applyApprovalPolicyBestEffort(handle.agent.session, 'ask')
-    return handle.agent
+    try {
+      this.agentHandles.set(opts.sessionId, handle)
+      await applyApprovalPolicyBestEffort(handle.agent.session, 'ask')
+      return handle.agent
+    } catch (err) {
+      this.agentHandles.delete(opts.sessionId)
+      this.cleanupAgent(opts.sessionId)
+      await handle.dispose().catch(() => {})
+      throw err
+    }
   }
 
   /** Read live session events or open cold persisted `session.v4.jsonl.zstd` via `sessionData`. */

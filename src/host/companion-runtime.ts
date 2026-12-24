@@ -53,6 +53,7 @@ export interface CompanionUnifiedHistoryResult {
   messages: CompanionHistoryMessage[]
   hasMore: boolean
   nextBeforeSegmentSeq?: number
+  nextBeforeSeq?: number
 }
 
 export interface CompanionRuntimeDeps {
@@ -545,6 +546,7 @@ export class CompanionRuntime {
    */
   async readUnifiedHistory(opts?: {
     beforeSegmentSeq?: number
+    beforeSeq?: number
     limit?: number
   }): Promise<CompanionUnifiedHistoryResult> {
     const rawLimit = opts?.limit ?? DEFAULT_HISTORY_LIMIT
@@ -567,18 +569,20 @@ export class CompanionRuntime {
 
     const eligible =
       opts?.beforeSegmentSeq !== undefined
-        ? combined.filter((s) => s.unifiedSeq < opts.beforeSegmentSeq!)
+        ? opts.beforeSeq !== undefined
+          ? combined.filter((s) => s.unifiedSeq <= opts.beforeSegmentSeq!)
+          : combined.filter((s) => s.unifiedSeq < opts.beforeSegmentSeq!)
         : combined
 
     if (eligible.length === 0) {
       return { messages: [], hasMore: false }
     }
 
-    const minAvailableSeq = eligible[0]!.unifiedSeq
     const chunks: CompanionHistoryMessage[][] = []
     let total = 0
-    let oldestIncludedSeq: number | undefined
-    let stoppedEarly = false
+    let hasMore = false
+    let nextBeforeSegmentSeq: number | undefined
+    let nextBeforeSeq: number | undefined
 
     for (let i = eligible.length - 1; i >= 0; i -= 1) {
       const seg = eligible[i]!
@@ -590,36 +594,43 @@ export class CompanionRuntime {
         continue
       }
 
-      const parsed = parseSessionEventsToHistory(events, seg)
+      let parsed = parseSessionEventsToHistory(events, seg).sort((a, b) => a.seq - b.seq)
+      if (opts?.beforeSegmentSeq === seg.unifiedSeq && opts?.beforeSeq !== undefined) {
+        parsed = parsed.filter((m) => m.seq < opts.beforeSeq!)
+      }
       if (parsed.length === 0) continue
 
-      if (total > 0 && total + parsed.length > limit) {
-        stoppedEarly = true
+      const remaining = limit - total
+      if (parsed.length > remaining) {
+        const slice = parsed.slice(parsed.length - remaining)
+        chunks.push(slice)
+        total += slice.length
+        hasMore = true
+        nextBeforeSegmentSeq = seg.unifiedSeq
+        nextBeforeSeq = slice[0]!.seq
         break
       }
 
-      const slice = parsed.length > limit && total === 0 ? parsed.slice(parsed.length - limit) : parsed
-      chunks.push(slice)
-      total += slice.length
-      oldestIncludedSeq = seg.unifiedSeq
+      chunks.push(parsed)
+      total += parsed.length
 
       if (total >= limit) {
-        if (i > 0) stoppedEarly = true
+        if (i > 0) {
+          hasMore = true
+          nextBeforeSegmentSeq = seg.unifiedSeq
+        }
         break
       }
     }
 
     chunks.reverse()
     const messages = chunks.flat()
-    const hasMore =
-      oldestIncludedSeq !== undefined && (stoppedEarly || oldestIncludedSeq > minAvailableSeq)
 
     return {
       messages,
       hasMore,
-      ...(hasMore && oldestIncludedSeq !== undefined
-        ? { nextBeforeSegmentSeq: oldestIncludedSeq }
-        : {}),
+      ...(hasMore && nextBeforeSegmentSeq !== undefined ? { nextBeforeSegmentSeq } : {}),
+      ...(hasMore && nextBeforeSeq !== undefined ? { nextBeforeSeq } : {}),
     }
   }
 

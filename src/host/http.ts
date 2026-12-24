@@ -46,6 +46,7 @@ export interface DafeiyuCompanionHttpApi {
   getPublicState(): Promise<CompanionPublicState>
   readUnifiedHistory(opts?: {
     beforeSegmentSeq?: number
+    beforeSeq?: number
     limit?: number
   }): Promise<CompanionUnifiedHistoryResult>
   markRead(): Promise<{ unreadCount: number }>
@@ -1371,6 +1372,22 @@ export function registerDafeiyuHttpRoutes(
           }
           beforeSegmentSeq = parsed
         }
+        const rawBeforeSeq = url.searchParams.get('beforeSeq')
+        let beforeSeq: number | undefined
+        if (rawBeforeSeq !== null && rawBeforeSeq !== '') {
+          const parsed = Number(rawBeforeSeq)
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            throw new HttpError(400, 'invalid_parameter', 'Invalid beforeSeq query parameter')
+          }
+          if (beforeSegmentSeq === undefined) {
+            throw new HttpError(
+              400,
+              'invalid_parameter',
+              'beforeSeq requires beforeSegmentSeq query parameter',
+            )
+          }
+          beforeSeq = parsed
+        }
         const rawLimit = url.searchParams.get('limit')
         let limit: number | undefined
         if (rawLimit !== null && rawLimit !== '') {
@@ -1382,6 +1399,7 @@ export function registerDafeiyuHttpRoutes(
         }
         const result = await service.companion.readUnifiedHistory({
           ...(beforeSegmentSeq !== undefined ? { beforeSegmentSeq } : {}),
+          ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           ...(limit !== undefined ? { limit } : {}),
         })
         sendJson(res, 200, result)

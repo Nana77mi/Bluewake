@@ -1034,4 +1034,242 @@ describe('M3 Companion Runtime (Task 2)', () => {
     expect(() => mod.assertIsolatedDshHome(path.join(os.homedir(), '.dsh'))).toThrow(/real.*dsh/i)
     expect(() => mod.assertIsolatedDshHome(path.join(os.homedir(), '.dsh', 'profiles', 'desktop'))).toThrow(/real.*dsh/i)
   })
+
+  it('paginates within a long segment via beforeSeq without dropping or duplicating messages and continues across older segments', async () => {
+    const longEvents = Array.from({ length: 30 }, (_, idx) => {
+      const n = idx + 1
+      return n % 2 === 1
+        ? {
+            type: 'user/message',
+            seq: n,
+            time: Date.parse('2026-12-23T10:00:00.000Z') + n * 1000,
+            data: { source: { kind: 'user' }, content: [{ type: 'text', text: `long-${n}` }] },
+          }
+        : {
+            type: 'assistant/message',
+            seq: n,
+            time: Date.parse('2026-12-23T10:00:00.000Z') + n * 1000,
+            data: { message: { content: [{ type: 'text', text: `long-${n}` }] } },
+          }
+    })
+
+    const olderM2Events = [
+      {
+        type: 'user/message',
+        seq: 0,
+        time: Date.parse('2026-12-22T09:00:00.000Z'),
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'm2-old-0' }] },
+      },
+      {
+        type: 'assistant/message',
+        seq: 1,
+        time: Date.parse('2026-12-22T09:00:05.000Z'),
+        data: { message: { content: [{ type: 'text', text: 'm2-old-1' }] } },
+      },
+    ]
+
+    const liveSessions = new Map<string, any>([
+      ['m3_long', { id: 'm3_long', getEvents: () => longEvents }],
+      ['m2_old', { id: 'm2_old', getEvents: () => olderM2Events }],
+    ])
+
+    const h = createHarness({ liveSessions })
+
+    await h.legacyStore.table('segments').put('m2_old', {
+      id: 'm2_old',
+      seq: 1,
+      sessionId: 'm2_old',
+      status: 'archived',
+      createdAt: '2026-12-22T08:59:00.000Z',
+      turnCount: 1,
+      compactionCount: 0,
+    })
+    await h.m3Store.table('companion_segments').put('m3_long', {
+      id: 'm3_long',
+      seq: 1,
+      sessionId: 'm3_long',
+      origin: 'side',
+      status: 'archived',
+      createdAt: '2026-12-23T09:59:00.000Z',
+      archivedAt: '2026-12-23T11:00:00.000Z',
+      turnCount: 15,
+    })
+    await h.m3Store.table('companion_segments').put('m3_active', {
+      id: 'm3_active',
+      seq: 2,
+      sessionId: 'm3_active',
+      origin: 'side',
+      status: 'active',
+      createdAt: '2026-12-23T11:00:00.000Z',
+      turnCount: 0,
+    })
+
+    // 30 messages with limit=20 -> page 1 returns 11..30 with intra-segment cursor
+    const page1 = await h.runtime.readUnifiedHistory({ limit: 20 })
+    expect(page1.hasMore).toBe(true)
+    expect(page1.nextBeforeSegmentSeq).toBe(2)
+    expect(page1.nextBeforeSeq).toBe(11)
+    expect(page1.messages.map((m) => m.text)).toEqual(
+      Array.from({ length: 20 }, (_, i) => `long-${i + 11}`),
+    )
+
+    // Page 2 resumes inside seg 2 at seq < 11, then seamlessly includes m2_old (0..1)
+    const page2 = await h.runtime.readUnifiedHistory({
+      beforeSegmentSeq: page1.nextBeforeSegmentSeq,
+      beforeSeq: page1.nextBeforeSeq,
+      limit: 20,
+    })
+    expect(page2.hasMore).toBe(false)
+    expect(page2.nextBeforeSegmentSeq).toBeUndefined()
+    expect(page2.nextBeforeSeq).toBeUndefined()
+    expect(page2.messages.map((m) => m.text)).toEqual([
+      'm2-old-0',
+      'm2-old-1',
+      ...Array.from({ length: 10 }, (_, i) => `long-${i + 1}`),
+    ])
+
+    // Verify exact 10-per-page traversal produces zero drops and zero duplicates across all 32 messages
+    const collected: string[] = []
+    let beforeSegmentSeq: number | undefined
+    let beforeSeq: number | undefined
+    let pages = 0
+    while (true) {
+      pages += 1
+      expect(pages).toBeLessThanOrEqual(5)
+      const p = await h.runtime.readUnifiedHistory({
+        ...(beforeSegmentSeq !== undefined ? { beforeSegmentSeq } : {}),
+        ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+        limit: 10,
+      })
+      collected.unshift(...p.messages.map((m) => m.text))
+      if (!p.hasMore) break
+      beforeSegmentSeq = p.nextBeforeSegmentSeq
+      beforeSeq = p.nextBeforeSeq
+    }
+    expect(collected).toEqual([
+      'm2-old-0',
+      'm2-old-1',
+      ...Array.from({ length: 30 }, (_, i) => `long-${i + 1}`),
+    ])
+
+    // Verify HTTP route /__dafeiyu/companion/history forwards and validates beforeSeq
+    const routes: DshWebRoute[] = []
+    registerDafeiyuHttpRoutes(
+      {
+        register(route: DshWebRoute) {
+          routes.push(route)
+          return () => {}
+        },
+      },
+      {
+        store: h.legacyStore,
+        m3Store: h.m3Store,
+        lease: { status: () => ({ isOwner: true, current: { pid: 1 } }) },
+        companion: h.runtime,
+        segments: { listSegments: () => [], getActiveSegment: () => undefined, rotateSegment: async () => ({}) },
+        tasks: {
+          listCards: () => [],
+          listAttention: () => [],
+          getCard: () => undefined,
+          listRuns: () => [],
+          acceptCandidate: async () => ({}),
+          dismissCandidate: async () => {},
+          answerQuestion: async () => ({}),
+          resolveAttention: async () => ({}),
+        },
+        watcherStore: { readPrompt: async () => '' },
+      } as unknown as DafeiyuHttpHost,
+    )
+
+    const httpPage1 = await invokeRoute(routes, 'GET', `${API_PREFIX}/companion/history?limit=20`)
+    expect(httpPage1.status).toBe(200)
+    expect(httpPage1.json.nextBeforeSegmentSeq).toBe(2)
+    expect(httpPage1.json.nextBeforeSeq).toBe(11)
+
+    const httpPage2 = await invokeRoute(
+      routes,
+      'GET',
+      `${API_PREFIX}/companion/history?beforeSegmentSeq=${httpPage1.json.nextBeforeSegmentSeq}&beforeSeq=${httpPage1.json.nextBeforeSeq}&limit=20`,
+    )
+    expect(httpPage2.status).toBe(200)
+    expect(httpPage2.json.hasMore).toBe(false)
+    expect(httpPage2.json.messages).toHaveLength(12)
+
+    const badBeforeSeqOnly = await invokeRoute(
+      routes,
+      'GET',
+      `${API_PREFIX}/companion/history?beforeSeq=5&limit=10`,
+    )
+    expect(badBeforeSeqOnly.status).toBe(400)
+    expect(badBeforeSeqOnly.json.code).toBe('invalid_parameter')
+
+    const badNegativeSeq = await invokeRoute(
+      routes,
+      'GET',
+      `${API_PREFIX}/companion/history?beforeSegmentSeq=2&beforeSeq=-1&limit=10`,
+    )
+    expect(badNegativeSeq.status).toBe(400)
+    expect(badNegativeSeq.json.code).toBe('invalid_parameter')
+  })
+
+  it('cleans up registered disposers when resumeCompanionSideSession() throws after setup()', async () => {
+    const promptDisposed = vi.fn()
+    const toolDisposed = vi.fn()
+    const guardDisposed = vi.fn()
+    const preExecDisposed = vi.fn()
+
+    const h = createHarness({
+      registerCompanionTools: () => toolDisposed,
+      resumeImpl: async (args) => {
+        const agentCtx = {
+          get: (name: string) => {
+            if (name === 'systemPrompt') {
+              return { section: () => promptDisposed, getSectionOrder: () => 10 }
+            }
+            if (name === 'tools') {
+              return { guard: () => guardDisposed, register: () => () => {} }
+            }
+            return undefined
+          },
+          on: (event: string) => {
+            if (event === 'tools/pre-execute') return preExecDisposed
+            return () => {}
+          },
+          plugin: () => {},
+          effect: (fn: () => () => void) => {
+            const d = fn()
+            return () => d()
+          },
+        }
+        await args.setup(agentCtx, { session: { id: args.resumeSessionId } })
+        throw new Error('resume failed after setup')
+      },
+    })
+
+    await h.m3Store.table('companion_segments').put('cmp_leak_check', {
+      id: 'cmp_leak_check',
+      seq: 1,
+      sessionId: 'cmp_leak_check',
+      origin: 'side',
+      status: 'active',
+      createdAt: '2026-12-24T01:00:00.000Z',
+      turnCount: 1,
+    })
+    await h.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      activeCompanionSegmentId: 'cmp_leak_check',
+    }))
+
+    const res = await h.runtime.ensureActiveSession()
+    expect(res.resumed).toBe(false)
+    expect(res.recoveryError).toContain('resume failed after setup')
+
+    expect(promptDisposed).toHaveBeenCalledTimes(1)
+    expect(toolDisposed).toHaveBeenCalledTimes(1)
+    expect(guardDisposed).toHaveBeenCalledTimes(1)
+    expect(preExecDisposed).toHaveBeenCalledTimes(1)
+    expect(h.adapter.agentDisposers.has('cmp_leak_check')).toBe(false)
+    expect(h.adapter.agentHandles.has('cmp_leak_check')).toBe(false)
+    expect(h.adapter.ownershipMap.has('cmp_leak_check')).toBe(false)
+  })
 })
