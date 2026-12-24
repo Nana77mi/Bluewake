@@ -1,10 +1,13 @@
 import * as React from 'react'
 import {
+  formatApiError,
   useDafeiyuStore,
   type CompanionActionableCardKind,
+  type CompanionCardActPayload,
   type CompanionCardAction,
   type CompanionClientCard,
   type DafeiyuClientStore,
+  type TranslateFn,
 } from './api.js'
 
 const h = React.createElement
@@ -58,6 +61,160 @@ function formatWorkspaceTag(targetWorkspace: string | undefined): string | null 
   return parts.length > 0 ? parts[parts.length - 1]! : targetWorkspace
 }
 
+function buildServerCardActions(
+  card: CompanionClientCard,
+  t: TranslateFn,
+  dispatch: (payload: CompanionCardActPayload) => Promise<void>,
+  busy: boolean,
+): CompanionCardAction[] {
+  const actions: CompanionCardAction[] = []
+
+  if (card.kind === 'l2_confirm') {
+    actions.push({
+      id: 'approve_l2',
+      label: t('companion.cards.approveL2'),
+      variant: 'primary',
+      disabled: busy,
+      onClick: () => dispatch({ action: 'approve_l2' }),
+    })
+    actions.push({
+      id: 'reject',
+      label: t('companion.cards.reject'),
+      variant: 'ghost',
+      disabled: busy,
+      onClick: () => dispatch({ action: 'reject' }),
+    })
+    return actions
+  }
+
+  if (card.kind === 'l3_confirm') {
+    actions.push({
+      id: 'approve_l3',
+      label: t('companion.cards.approveL3'),
+      variant: 'danger',
+      disabled: busy,
+      onClick: () => dispatch({ action: 'approve_l3' }),
+    })
+    actions.push({
+      id: 'reject',
+      label: t('companion.cards.reject'),
+      variant: 'ghost',
+      disabled: busy,
+      onClick: () => dispatch({ action: 'reject' }),
+    })
+    return actions
+  }
+
+  if (card.kind === 'kb_auth') {
+    actions.push({
+      id: 'kb_authorize',
+      label: t('companion.cards.kbAuthorize'),
+      variant: 'primary',
+      disabled: busy,
+      onClick: () => dispatch({ action: 'kb_authorize' }),
+    })
+    actions.push({
+      id: 'kb_standalone',
+      label: t('companion.cards.kbStandalone'),
+      variant: 'default',
+      disabled: busy,
+      onClick: () => dispatch({ action: 'kb_standalone' }),
+    })
+    return actions
+  }
+
+  if (card.kind === 'workspace_confirm') {
+    const rawCandidates = card.payload?.candidates
+    const candidatePaths: Array<{ label: string; cwd: string }> = []
+    if (Array.isArray(rawCandidates)) {
+      for (const item of rawCandidates) {
+        if (typeof item === 'string' && item.trim()) {
+          candidatePaths.push({ label: formatWorkspaceTag(item) ?? item, cwd: item.trim() })
+        } else if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>
+          const cwd = typeof rec.cwd === 'string' ? rec.cwd.trim() : ''
+          if (cwd) {
+            const label =
+              typeof rec.label === 'string' && rec.label.trim()
+                ? rec.label.trim()
+                : formatWorkspaceTag(cwd) ?? cwd
+            candidatePaths.push({ label, cwd })
+          }
+        }
+      }
+    }
+    if (candidatePaths.length > 0) {
+      for (const c of candidatePaths.slice(0, 4)) {
+        actions.push({
+          id: `pick:${c.cwd}`,
+          label: c.label,
+          variant: 'primary',
+          disabled: busy,
+          onClick: () => dispatch({ action: 'pick_workspace', targetWorkspace: c.cwd }),
+        })
+      }
+    } else if (card.targetWorkspace) {
+      actions.push({
+        id: 'pick_workspace',
+        label: t('companion.cards.pickWorkspace'),
+        variant: 'primary',
+        disabled: busy,
+        onClick: () => dispatch({ action: 'pick_workspace', targetWorkspace: card.targetWorkspace }),
+      })
+    }
+    actions.push({
+      id: 'reject',
+      label: t('companion.cards.reject'),
+      variant: 'ghost',
+      disabled: busy,
+      onClick: () => dispatch({ action: 'reject' }),
+    })
+    return actions
+  }
+
+  // followup / task_result / task_progress
+  actions.push({
+    id: 'resolved',
+    label: t('companion.cards.markDone'),
+    variant: 'primary',
+    disabled: busy,
+    onClick: () => dispatch({ action: 'resolved' }),
+  })
+  actions.push({
+    id: 'snooze',
+    label: t('companion.cards.snooze'),
+    variant: 'default',
+    disabled: busy,
+    onClick: () => dispatch({ action: 'snooze' }),
+  })
+  if (card.commitmentId && card.kind === 'followup') {
+    actions.push({
+      id: 'cancel_commitment',
+      label: t('companion.cards.cancelCommitment'),
+      variant: 'ghost',
+      disabled: busy,
+      onClick: () => dispatch({ action: 'cancel_commitment' }),
+    })
+  }
+  if (card.kbSyncId) {
+    actions.push({
+      id: 'kb_revoke',
+      label: t('companion.cards.kbRevoke'),
+      variant: 'ghost',
+      disabled: busy,
+      onClick: () => dispatch({ action: 'kb_revoke' }),
+    })
+  }
+  actions.push({
+    id: 'reject',
+    label: t('companion.cards.dismiss'),
+    variant: 'ghost',
+    disabled: busy,
+    onClick: () => dispatch({ action: 'reject' }),
+  })
+  return actions
+}
+
 /**
  * Filter pending actionable cards strictly for the active companion session and matching turn.
  */
@@ -92,6 +249,10 @@ export function createCompanionTurnTail(
 ): React.FC<CompanionTurnTailProps> {
   return function CompanionTurnTail(props: CompanionTurnTailProps = {}): React.ReactElement | null {
     const snap = useDafeiyuStore(store)
+    const { t } = store
+    const [busyIds, setBusyIds] = React.useState<Record<string, boolean>>({})
+    const [errorById, setErrorById] = React.useState<Record<string, string>>({})
+
     const cards = selectCompanionTurnTailCards({
       mode: store.getEffectiveMode(),
       activeSegmentId: snap.companionState?.activeSegmentId ?? null,
@@ -104,6 +265,31 @@ export function createCompanionTurnTail(
       return null
     }
 
+    async function handleServerCardAction(
+      cardId: string,
+      payload: CompanionCardActPayload,
+    ): Promise<void> {
+      if (busyIds[cardId]) return
+      setBusyIds((prev) => ({ ...prev, [cardId]: true }))
+      setErrorById((prev) => {
+        if (!(cardId in prev)) return prev
+        const next = { ...prev }
+        delete next[cardId]
+        return next
+      })
+      try {
+        await store.actOnCompanionCard(cardId, payload)
+      } catch (err) {
+        setErrorById((prev) => ({ ...prev, [cardId]: formatApiError(err) }))
+      } finally {
+        setBusyIds((prev) => {
+          const next = { ...prev }
+          delete next[cardId]
+          return next
+        })
+      }
+    }
+
     return h(
       'div',
       { className: 'dfy-companion-turn-cards' },
@@ -111,6 +297,18 @@ export function createCompanionTurnTail(
         const wsTag = formatWorkspaceTag(card.targetWorkspace)
         const levelTag =
           card.permissionLevel && card.permissionLevel !== 'L0' ? card.permissionLevel : null
+        const busy = Boolean(busyIds[card.id])
+        const cardError = errorById[card.id]
+        const actions =
+          card.actions && card.actions.length > 0
+            ? card.actions
+            : buildServerCardActions(
+                card,
+                t,
+                (payload) => handleServerCardAction(card.id, payload),
+                busy,
+              )
+
         return h(
           'div',
           {
@@ -133,18 +331,21 @@ export function createCompanionTurnTail(
               : null,
           ),
           card.summary ? h('p', { className: 'dfy-companion-turn-card-summary' }, card.summary) : null,
-          card.actions && card.actions.length > 0
+          cardError
+            ? h('div', { className: 'dfy-banner dfy-banner-error', role: 'alert' }, cardError)
+            : null,
+          actions.length > 0
             ? h(
                 'div',
                 { className: 'dfy-companion-turn-card-actions' },
-                ...card.actions.map((action) =>
+                ...actions.map((action) =>
                   h(
                     'button',
                     {
                       key: action.id,
                       type: 'button',
                       className: buttonClassForAction(action),
-                      disabled: Boolean(action.disabled),
+                      disabled: Boolean(action.disabled) || busy,
                       onClick: () => {
                         void action.onClick?.()
                       },

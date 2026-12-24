@@ -57,6 +57,142 @@ export interface CompanionPublicState {
   resumedFromDisk: boolean
   recoveryError?: string
   userDisplayName?: string
+  catchupStatus?: {
+    reason: 'cold_restart' | 'sleep_wake'
+    completed: boolean
+    pendingCount: number
+    failedCount: number
+    updatedAt: string
+  }
+}
+
+export type MemoryLayer = 'user' | 'project' | 'matter' | 'commitment' | 'episodic'
+export type MemoryStatus = 'active' | 'superseded' | 'forgotten' | 'archived'
+export type MemorySourceKind =
+  | 'companion_chat'
+  | 'dsh_session'
+  | 'codex_session'
+  | 'agy_session'
+  | 'github'
+  | 'user_edit'
+  | 'kb_import'
+  | 'm2_migration'
+
+export interface CompanionMemoryRecord {
+  id: string
+  layer: MemoryLayer
+  canonicalKey: string
+  status: MemoryStatus
+  provenance: Array<{
+    sourceKind: MemorySourceKind
+    sourceRef: string
+    observedAt: string
+    confidence: number
+    userConfirmed: boolean
+  }>
+  createdAt: string
+  updatedAt: string
+  title: string
+  summary: string
+  content: string
+  category?: string
+  projectId?: string
+  importance?: 'low' | 'normal' | 'high'
+}
+
+export type MatterState = 'active' | 'waiting_external' | 'blocked' | 'snoozed' | 'done' | 'dropped'
+export interface CompanionMatterItem {
+  id: string
+  title: string
+  summary: string
+  projectId?: string
+  targetWorkspace?: string
+  state: MatterState
+  waitingOn?: string
+  nextStep?: string
+  snoozeUntil?: string
+  linkedTaskCardIds: string[]
+  linkedCommitmentIds: string[]
+  linkedSourceRefs: string[]
+  lastActivityAt: string
+  createdAt: string
+  updatedAt: string
+}
+
+export type CommitmentState = 'active' | 'paused' | 'fulfilled' | 'cancelled' | 'expired'
+export interface CompanionCommitmentItem {
+  id: string
+  actor: 'user_asked' | 'companion_promised'
+  statement: string
+  kind: 'watch_condition' | 'follow_up_reminder' | 'deferred_action' | 'recurring_check'
+  projectId?: string
+  targetWorkspace?: string
+  matterId?: string
+  triggerSpec: {
+    conditionSummary: string
+    keywords?: string[]
+    sourceIds?: string[]
+    checkIntervalMinutes?: number
+    dueAt?: string
+  }
+  state: CommitmentState
+  actionPolicy: 'notify_only' | 'verify_readonly_then_notify'
+  lastCheckedAt?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CompanionKbSyncRecord {
+  id: string
+  vaultDir?: string
+  candidateRelPath: string
+  memoryId: string
+  sourceRef: string
+  topicKey: string
+  contentHash: string
+  suggestedTarget: 'projects' | 'decisions' | 'lessons' | 'people' | 'knowledge'
+  writtenAt: string
+  status: 'written' | 'revoked'
+  revokedAt?: string
+}
+
+export interface CompanionKbStatus {
+  enabled: boolean
+  available: boolean
+  mode: 'standalone' | 'readonly' | 'candidates_write'
+  vaultDir?: string
+  writeAuthorized: boolean
+  writeAuthorizedAt?: string
+  awikiAvailable: boolean
+  reason?: string
+}
+
+export type CompanionCardActionId =
+  | 'resolved'
+  | 'snooze'
+  | 'cancel_commitment'
+  | 'approve_l2'
+  | 'approve_l3'
+  | 'reject'
+  | 'kb_authorize'
+  | 'kb_standalone'
+  | 'kb_revoke'
+  | 'pick_workspace'
+  | 'dispatch_readonly'
+
+export interface CompanionCardActPayload {
+  action: CompanionCardActionId
+  snoozeUntil?: string
+  targetWorkspace?: string
+  prompt?: string
+}
+
+export interface CompanionCardActResponse {
+  ok: boolean
+  card: CompanionClientCard
+  receiptInjected: boolean
+  dispatch?: unknown
+  kb?: unknown
 }
 
 export interface CompanionHistoryMessage {
@@ -121,8 +257,17 @@ export interface CompanionClientCard {
   title: string
   summary: string
   status?: 'open' | 'resolved' | 'dismissed' | 'expired'
+  matterId?: string
+  commitmentId?: string
+  taskCardId?: string
+  taskRunId?: string
+  kbSyncId?: string
   targetWorkspace?: string
   permissionLevel?: 'L0' | 'L1' | 'L2' | 'L3' | 'L4'
+  payload?: Record<string, unknown>
+  createdAt?: string
+  resolvedAt?: string
+  resolution?: string
   actions?: CompanionCardAction[]
 }
 
@@ -902,6 +1047,152 @@ export class DafeiyuApiClient {
   recoverCompanionSession(signal?: AbortSignal): Promise<{ ok: boolean; segment: unknown }> {
     return this.request('POST', '/companion/recover', { signal })
   }
+
+  listCompanionCards(
+    filter?: { sessionId?: string; status?: string },
+    signal?: AbortSignal,
+  ): Promise<{ cards: CompanionClientCard[] }> {
+    const params = new URLSearchParams()
+    if (filter?.sessionId) params.set('sessionId', filter.sessionId)
+    if (filter?.status) params.set('status', filter.status)
+    const qs = params.toString()
+    return this.request('GET', qs ? `/companion/cards?${qs}` : '/companion/cards', { signal })
+  }
+
+  actOnCompanionCard(
+    cardId: string,
+    payload: CompanionCardActPayload,
+    signal?: AbortSignal,
+  ): Promise<CompanionCardActResponse> {
+    return this.request('POST', `/companion/cards/${encodeURIComponent(cardId)}/act`, {
+      body: payload,
+      signal,
+    })
+  }
+
+  listCompanionMemories(
+    filter?: {
+      layer?: MemoryLayer
+      status?: MemoryStatus
+      projectId?: string
+      query?: string
+      limit?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<{ memories: CompanionMemoryRecord[] }> {
+    const params = new URLSearchParams()
+    if (filter?.layer) params.set('layer', filter.layer)
+    if (filter?.status) params.set('status', filter.status)
+    if (filter?.projectId) params.set('projectId', filter.projectId)
+    if (filter?.query) params.set('query', filter.query)
+    if (filter?.limit !== undefined) params.set('limit', String(filter.limit))
+    const qs = params.toString()
+    return this.request('GET', qs ? `/companion/memories?${qs}` : '/companion/memories', { signal })
+  }
+
+  updateCompanionMemory(
+    memoryId: string,
+    patch: { title?: string; summary: string; content?: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; current: CompanionMemoryRecord }> {
+    return this.request('PATCH', `/companion/memories/${encodeURIComponent(memoryId)}`, {
+      body: patch,
+      signal,
+    })
+  }
+
+  deleteCompanionMemory(
+    memoryId: string,
+    opts?: { hard?: boolean },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; forgotten: boolean }> {
+    const qs = opts?.hard ? '?hard=true' : ''
+    return this.delete(`/companion/memories/${encodeURIComponent(memoryId)}${qs}`, undefined, signal)
+  }
+
+  listCompanionMatters(
+    filter?: { state?: string; projectId?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<{ matters: CompanionMatterItem[] }> {
+    const params = new URLSearchParams()
+    if (filter?.state) params.set('state', filter.state)
+    if (filter?.projectId) params.set('projectId', filter.projectId)
+    if (filter?.limit !== undefined) params.set('limit', String(filter.limit))
+    const qs = params.toString()
+    return this.request('GET', qs ? `/companion/matters?${qs}` : '/companion/matters', { signal })
+  }
+
+  updateCompanionMatter(
+    matterId: string,
+    patch: {
+      state?: MatterState
+      waitingOn?: string
+      nextStep?: string
+      snoozeUntil?: string
+      summary?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; matter: CompanionMatterItem }> {
+    return this.request('PATCH', `/companion/matters/${encodeURIComponent(matterId)}`, {
+      body: patch,
+      signal,
+    })
+  }
+
+  listCompanionCommitments(
+    filter?: { state?: string; projectId?: string; matterId?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<{ commitments: CompanionCommitmentItem[] }> {
+    const params = new URLSearchParams()
+    if (filter?.state) params.set('state', filter.state)
+    if (filter?.projectId) params.set('projectId', filter.projectId)
+    if (filter?.matterId) params.set('matterId', filter.matterId)
+    if (filter?.limit !== undefined) params.set('limit', String(filter.limit))
+    const qs = params.toString()
+    return this.request(
+      'GET',
+      qs ? `/companion/commitments?${qs}` : '/companion/commitments',
+      { signal },
+    )
+  }
+
+  updateCompanionCommitment(
+    commitmentId: string,
+    patch: { state: CommitmentState },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; commitment: CompanionCommitmentItem }> {
+    return this.request('PATCH', `/companion/commitments/${encodeURIComponent(commitmentId)}`, {
+      body: patch,
+      signal,
+    })
+  }
+
+  getCompanionKbStatus(
+    limit?: number,
+    signal?: AbortSignal,
+  ): Promise<{ status: CompanionKbStatus; records: CompanionKbSyncRecord[] }> {
+    const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : ''
+    return this.request('GET', `/companion/kb/status${qs}`, { signal })
+  }
+
+  configureCompanionKb(
+    patch: {
+      enabled?: boolean
+      vaultDir?: string
+      mode?: 'standalone' | 'readonly' | 'candidates_write'
+      writeAuthorized?: boolean
+    },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; kbConfig: KbConfigState; status: CompanionKbStatus }> {
+    return this.request('POST', '/companion/kb/config', { body: patch, signal })
+  }
+
+  revokeCompanionKbCandidate(
+    syncRecordId: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok?: boolean; revoked: boolean; reason?: string; detail?: string }> {
+    return this.request('POST', '/companion/kb/revoke', { body: { syncRecordId }, signal })
+  }
 }
 
 export const FALLBACK_EN: Record<string, string> = {
@@ -1312,6 +1603,17 @@ export const FALLBACK_EN: Record<string, string> = {
   'companion.historyTwoDaysAgo': 'Two days ago',
   'companion.historyNoticeLabel': 'Gentle note',
   'companion.unreadBadge': '{count} unread updates',
+  'companion.cards.markDone': 'Done',
+  'companion.cards.snooze': 'Later',
+  'companion.cards.dismiss': 'Dismiss',
+  'companion.cards.approveL2': 'Confirm edit',
+  'companion.cards.approveL3': 'Approve action',
+  'companion.cards.reject': 'Not now',
+  'companion.cards.kbAuthorize': 'Allow saving notes',
+  'companion.cards.kbStandalone': 'Keep local only',
+  'companion.cards.kbRevoke': 'Undo note',
+  'companion.cards.cancelCommitment': 'Stop watching',
+  'companion.cards.pickWorkspace': 'Use this folder',
   'companion.drawers.close': 'Close',
   'companion.drawers.mattersTitle': 'Matters & promises',
   'companion.drawers.mattersPromised': 'What I promised to watch',
@@ -1319,6 +1621,28 @@ export const FALLBACK_EN: Record<string, string> = {
   'companion.drawers.mattersDone': 'Recently completed',
   'companion.drawers.mattersEmpty':
     'Nothing here yet. You can ask me in chat anytime to keep track of something.',
+  'companion.drawers.mattersLoading': 'Loading matters...',
+  'companion.drawers.matterStateActive': 'In progress',
+  'companion.drawers.matterStateWaitingExternal': 'Waiting',
+  'companion.drawers.matterStateBlocked': 'Needs attention',
+  'companion.drawers.matterStateSnoozed': 'Snoozed',
+  'companion.drawers.matterStateDone': 'Done',
+  'companion.drawers.matterStateDropped': 'Stopped',
+  'companion.drawers.matterActionDone': 'Mark done',
+  'companion.drawers.matterActionSnooze': 'Snooze',
+  'companion.drawers.matterActionResume': 'Resume',
+  'companion.drawers.matterActionDrop': 'Stop following',
+  'companion.drawers.matterWaitingOn': 'Waiting on: {who}',
+  'companion.drawers.matterNextStep': 'Next: {step}',
+  'companion.drawers.commitmentStateActive': 'Watching',
+  'companion.drawers.commitmentStatePaused': 'Paused',
+  'companion.drawers.commitmentStateFulfilled': 'Done',
+  'companion.drawers.commitmentStateCancelled': 'Cancelled',
+  'companion.drawers.commitmentStateExpired': 'Expired',
+  'companion.drawers.commitmentActionPause': 'Pause',
+  'companion.drawers.commitmentActionResume': 'Resume',
+  'companion.drawers.commitmentActionFulfill': 'Mark done',
+  'companion.drawers.commitmentActionCancel': 'Cancel',
   'companion.drawers.memoryTitle': 'What Dafeiyu remembers',
   'companion.drawers.memoryPreferences': 'Your preferences',
   'companion.drawers.memoryProjects': 'Projects & context',
@@ -1326,6 +1650,26 @@ export const FALLBACK_EN: Record<string, string> = {
   'companion.drawers.memoryPromises': 'Promises',
   'companion.drawers.memoryRecent': 'Where we left off',
   'companion.drawers.memoryEmpty': 'No notes saved yet.',
+  'companion.drawers.memoryLoading': 'Loading notes...',
+  'companion.drawers.memorySearchPlaceholder': 'Search what I remember...',
+  'companion.drawers.memoryFilterAll': 'All',
+  'companion.drawers.memoryLayerUser': 'About you',
+  'companion.drawers.memoryLayerProject': 'Projects',
+  'companion.drawers.memoryLayerMatter': 'Following',
+  'companion.drawers.memoryLayerCommitment': 'Promises',
+  'companion.drawers.memoryLayerEpisodic': 'Recent notes',
+  'companion.drawers.memorySourceChat': 'Chat',
+  'companion.drawers.memorySourceUserEdit': 'Your edit',
+  'companion.drawers.memorySourceDsh': 'DSH',
+  'companion.drawers.memorySourceCodex': 'Codex',
+  'companion.drawers.memorySourceAgy': 'AGY',
+  'companion.drawers.memorySourceGithub': 'GitHub',
+  'companion.drawers.memorySourceKb': 'Knowledge base',
+  'companion.drawers.memorySourceMigration': 'Imported',
+  'companion.drawers.memoryActionEdit': 'Edit',
+  'companion.drawers.memoryActionForget': 'Forget',
+  'companion.drawers.memoryActionSave': 'Save',
+  'companion.drawers.memoryActionCancel': 'Cancel',
   'companion.drawers.memoryKbTitle': 'Optional external knowledge base',
   'companion.drawers.memoryKbStandalone':
     'No external knowledge base connected. Everything stays saved locally.',
@@ -1336,6 +1680,22 @@ export const FALLBACK_EN: Record<string, string> = {
   'companion.drawers.displayNamePlaceholder': 'Optional name',
   'companion.drawers.sourcesTitle': 'Readable tool sources',
   'companion.drawers.bgWatchTitle': 'Background attention',
+  'companion.drawers.catchupIncomplete':
+    'Last catch-up was incomplete ({pending} pending, {failed} failed). It will continue next time you open DSH.',
+  'companion.drawers.kbSectionTitle': 'Optional external knowledge base',
+  'companion.drawers.kbEnableToggle': 'Connect a local markdown knowledge base',
+  'companion.drawers.kbVaultDirLabel': 'Folder path',
+  'companion.drawers.kbVaultDirPlaceholder': 'Enter local markdown folder path',
+  'companion.drawers.kbModeLabel': 'Access mode',
+  'companion.drawers.kbModeReadonly': 'Read-only lookup',
+  'companion.drawers.kbModeCandidates': 'Save candidate notes after approval',
+  'companion.drawers.kbWriteAuthToggle': 'Allow saving candidate notes to candidates/',
+  'companion.drawers.kbSaveButton': 'Save knowledge base',
+  'companion.drawers.kbSyncHistoryTitle': 'Candidate note history',
+  'companion.drawers.kbSyncEmpty': 'No candidate notes written yet.',
+  'companion.drawers.kbSyncWritten': 'Written',
+  'companion.drawers.kbSyncRevoked': 'Undone',
+  'companion.drawers.kbActionRevoke': 'Undo',
   'companion.drawers.saveButton': 'Save',
   'companion.drawers.saving': 'Saving...',
   'companion.drawers.saved': 'Saved',
@@ -1752,12 +2112,45 @@ export const FALLBACK_ZH: Record<string, string> = {
   'companion.historyTwoDaysAgo': '前天',
   'companion.historyNoticeLabel': '顺便提醒',
   'companion.unreadBadge': '{count} 条新消息',
+  'companion.cards.markDone': '已处理',
+  'companion.cards.snooze': '稍后提醒',
+  'companion.cards.dismiss': '忽略',
+  'companion.cards.approveL2': '确认修改',
+  'companion.cards.approveL3': '批准本次操作',
+  'companion.cards.reject': '暂不执行',
+  'companion.cards.kbAuthorize': '允许写入候选笔记',
+  'companion.cards.kbStandalone': '继续独立保存',
+  'companion.cards.kbRevoke': '撤回候选笔记',
+  'companion.cards.cancelCommitment': '取消追踪',
+  'companion.cards.pickWorkspace': '选择这个目录',
   'companion.drawers.close': '关闭',
   'companion.drawers.mattersTitle': '事项与答应你的事',
   'companion.drawers.mattersPromised': '答应你盯着的事',
   'companion.drawers.mattersActive': '正在推进 / 等待外部',
   'companion.drawers.mattersDone': '近期完成',
   'companion.drawers.mattersEmpty': '暂时还没有记录。随时可以在对话里告诉我需要帮你记着的事。',
+  'companion.drawers.mattersLoading': '正在加载事项...',
+  'companion.drawers.matterStateActive': '推进中',
+  'companion.drawers.matterStateWaitingExternal': '等待外部',
+  'companion.drawers.matterStateBlocked': '需要处理',
+  'companion.drawers.matterStateSnoozed': '稍后提醒',
+  'companion.drawers.matterStateDone': '已完成',
+  'companion.drawers.matterStateDropped': '不再跟进',
+  'companion.drawers.matterActionDone': '标记完成',
+  'companion.drawers.matterActionSnooze': '暂停提醒',
+  'companion.drawers.matterActionResume': '恢复推进',
+  'companion.drawers.matterActionDrop': '不再跟进',
+  'companion.drawers.matterWaitingOn': '等待：{who}',
+  'companion.drawers.matterNextStep': '下一步：{step}',
+  'companion.drawers.commitmentStateActive': '盯着中',
+  'companion.drawers.commitmentStatePaused': '已暂停',
+  'companion.drawers.commitmentStateFulfilled': '已完成',
+  'companion.drawers.commitmentStateCancelled': '已取消',
+  'companion.drawers.commitmentStateExpired': '已过期',
+  'companion.drawers.commitmentActionPause': '暂停',
+  'companion.drawers.commitmentActionResume': '继续',
+  'companion.drawers.commitmentActionFulfill': '已完成',
+  'companion.drawers.commitmentActionCancel': '取消',
   'companion.drawers.memoryTitle': '大肥鱼记住了什么',
   'companion.drawers.memoryPreferences': '你的偏好',
   'companion.drawers.memoryProjects': '项目与背景',
@@ -1765,6 +2158,26 @@ export const FALLBACK_ZH: Record<string, string> = {
   'companion.drawers.memoryPromises': '答应你的事',
   'companion.drawers.memoryRecent': '最近聊到哪',
   'companion.drawers.memoryEmpty': '还没有记下内容。',
+  'companion.drawers.memoryLoading': '正在加载记忆...',
+  'companion.drawers.memorySearchPlaceholder': '搜索记住的内容...',
+  'companion.drawers.memoryFilterAll': '全部',
+  'companion.drawers.memoryLayerUser': '关于你',
+  'companion.drawers.memoryLayerProject': '项目',
+  'companion.drawers.memoryLayerMatter': '正在跟的事',
+  'companion.drawers.memoryLayerCommitment': '答应你的事',
+  'companion.drawers.memoryLayerEpisodic': '近期经历',
+  'companion.drawers.memorySourceChat': '对话',
+  'companion.drawers.memorySourceUserEdit': '你修改',
+  'companion.drawers.memorySourceDsh': 'DSH',
+  'companion.drawers.memorySourceCodex': 'Codex',
+  'companion.drawers.memorySourceAgy': 'AGY',
+  'companion.drawers.memorySourceGithub': 'GitHub',
+  'companion.drawers.memorySourceKb': '知识库',
+  'companion.drawers.memorySourceMigration': '旧版迁移',
+  'companion.drawers.memoryActionEdit': '修改',
+  'companion.drawers.memoryActionForget': '忘记',
+  'companion.drawers.memoryActionSave': '保存',
+  'companion.drawers.memoryActionCancel': '取消',
   'companion.drawers.memoryKbTitle': '可选外部知识库',
   'companion.drawers.memoryKbStandalone': '未连接外部知识库，当前独立保存。',
   'companion.drawers.memoryKbConnected': '已连接（仅只读查阅）。',
@@ -1774,6 +2187,22 @@ export const FALLBACK_ZH: Record<string, string> = {
   'companion.drawers.displayNamePlaceholder': '可选昵称',
   'companion.drawers.sourcesTitle': '允许查看的工具记录',
   'companion.drawers.bgWatchTitle': '后台持续留意',
+  'companion.drawers.catchupIncomplete':
+    '上次补查还没全部完成（待查 {pending} 项，失败 {failed} 项），下次打开会继续。',
+  'companion.drawers.kbSectionTitle': '可选外部知识库',
+  'companion.drawers.kbEnableToggle': '启用本地 Markdown 知识库',
+  'companion.drawers.kbVaultDirLabel': '知识库目录路径',
+  'companion.drawers.kbVaultDirPlaceholder': '输入本地 Markdown 知识库目录',
+  'companion.drawers.kbModeLabel': '访问模式',
+  'companion.drawers.kbModeReadonly': '仅只读查阅',
+  'companion.drawers.kbModeCandidates': '允许经确认后写入候选笔记',
+  'companion.drawers.kbWriteAuthToggle': '授权将候选笔记写入 candidates/ 目录',
+  'companion.drawers.kbSaveButton': '保存知识库设置',
+  'companion.drawers.kbSyncHistoryTitle': '候选笔记记录',
+  'companion.drawers.kbSyncEmpty': '还没有写入过候选笔记。',
+  'companion.drawers.kbSyncWritten': '已写入',
+  'companion.drawers.kbSyncRevoked': '已撤回',
+  'companion.drawers.kbActionRevoke': '撤回',
   'companion.drawers.saveButton': '保存',
   'companion.drawers.saving': '保存中...',
   'companion.drawers.saved': '已保存',
@@ -1910,6 +2339,11 @@ export interface DafeiyuClientStore {
   setCompanionMode(mode: CompanionMode): Promise<CompanionPublicState | null>
   updateLegacyWorkspace(payload: CompanionLegacyWorkspacePayload): Promise<void>
   recoverCompanionSession(): Promise<boolean>
+  refreshCompanionCards(signal?: AbortSignal): Promise<CompanionClientCard[]>
+  actOnCompanionCard(
+    cardId: string,
+    payload: CompanionCardActPayload,
+  ): Promise<CompanionCardActResponse | null>
   setCompanionCards(cards: CompanionClientCard[]): void
   setActiveDrawer(drawer: CompanionDrawerId | null): void
   setActiveSessionId(sessionId: string | null): void
@@ -1992,6 +2426,7 @@ export function createDafeiyuClientStore(opts: {
   let markReadInFlight: Promise<void> | null = null
   let inFlightRefresh: { gen: number; promise: Promise<BootstrapState | null> } | null = null
   let inFlightCompanionRefresh: { gen: number; promise: Promise<CompanionPublicState | null> } | null = null
+  let inFlightCardsRefresh: Promise<CompanionClientCard[]> | null = null
   const activeFetchControllers = new Set<AbortController>()
 
   const t = createTranslator(opts.locale, () => snapshot.bootstrap?.settings?.language)
@@ -2110,12 +2545,51 @@ export function createDafeiyuClientStore(opts: {
     void loadCompanionHistoryInternal({ reset: true, limit: 20 })
   }
 
+  function refreshCompanionCardsInternal(signal?: AbortSignal): Promise<CompanionClientCard[]> {
+    if (disposed || typeof opts.api.listCompanionCards !== 'function') {
+      return Promise.resolve(snapshot.companionCards)
+    }
+    if (inFlightCardsRefresh) {
+      return inFlightCardsRefresh
+    }
+    const activeSegId = snapshot.companionState?.activeSegmentId ?? undefined
+    const op = (async (): Promise<CompanionClientCard[]> => {
+      try {
+        const res = await opts.api.listCompanionCards(
+          {
+            ...(activeSegId ? { sessionId: activeSegId } : {}),
+            status: 'open',
+          },
+          signal,
+        )
+        if (disposed) return snapshot.companionCards
+        if (Array.isArray(res?.cards)) {
+          update({ companionCards: res.cards })
+          return res.cards
+        }
+        return snapshot.companionCards
+      } catch {
+        return snapshot.companionCards
+      }
+    })()
+    inFlightCardsRefresh = op
+    void op.finally(() => {
+      if (inFlightCardsRefresh === op) {
+        inFlightCardsRefresh = null
+      }
+    })
+    return op
+  }
+
   function commitCompanionState(next: CompanionPublicState): void {
     update({
       companionState: next,
       companionUnavailable: false,
     })
     maybeLoadInitialHistory(next)
+    if (next.mode === 'companion' && next.activeSegmentId) {
+      void refreshCompanionCardsInternal()
+    }
   }
 
   async function refreshCompanionStateInternal(
@@ -2328,6 +2802,29 @@ export function createDafeiyuClientStore(opts: {
       historyLoadedForSegmentId = null
       const refreshed = await refreshCompanionStateInternal()
       return Boolean(refreshed && !refreshed.recoveryError)
+    },
+    refreshCompanionCards(signal) {
+      return refreshCompanionCardsInternal(signal)
+    },
+    async actOnCompanionCard(cardId, payload) {
+      if (disposed || typeof opts.api.actOnCompanionCard !== 'function') return null
+      const prevCards = snapshot.companionCards
+      // Optimistically hide the card while the action completes.
+      update({
+        companionCards: prevCards.filter((c) => c.id !== cardId),
+      })
+      try {
+        const res = await opts.api.actOnCompanionCard(cardId, payload)
+        if (!disposed) {
+          void refreshCompanionCardsInternal()
+        }
+        return res
+      } catch (err) {
+        if (!disposed) {
+          update({ companionCards: prevCards })
+        }
+        throw err
+      }
     },
     setCompanionCards(cards) {
       if (disposed) return

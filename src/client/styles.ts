@@ -1617,6 +1617,76 @@ const DAFEIYU_CSS = `
   background: var(--dsw-alias-card-fill);
 }
 
+.dfy-companion-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dfy-companion-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.dfy-companion-item--muted {
+  opacity: 0.72;
+}
+
+.dfy-companion-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dfy-companion-item-title {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+  word-break: break-word;
+}
+
+.dfy-companion-item-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.dfy-companion-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.dfy-companion-memory-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dfy-companion-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.dfy-companion-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .dfy-companion-details {
   border-radius: var(--dsw-radius-md, 12px);
   border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l2);

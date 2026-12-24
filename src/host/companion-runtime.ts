@@ -41,6 +41,13 @@ export interface CompanionPublicState {
   resumedFromDisk: boolean
   recoveryError?: string
   userDisplayName?: string
+  catchupStatus?: {
+    reason: 'cold_restart' | 'sleep_wake'
+    completed: boolean
+    pendingCount: number
+    failedCount: number
+    updatedAt: string
+  }
 }
 
 export interface CompanionEnsureResult {
@@ -762,6 +769,17 @@ export class CompanionRuntime {
     const proactivity = this.deps.m3Store.getProactivityState()
     const segmentsCount = this.listSegments().length
 
+    const cp = proactivity.activeCatchupCheckpoint
+    const catchupStatus = cp
+      ? {
+          reason: cp.reason,
+          completed: cp.completed,
+          pendingCount: cp.items.filter((i) => i.status === 'pending').length,
+          failedCount: cp.items.filter((i) => i.status === 'failed').length,
+          updatedAt: cp.updatedAt,
+        }
+      : undefined
+
     return {
       mode: latestMeta.mode,
       onboarded: latestMeta.onboarded,
@@ -775,6 +793,7 @@ export class CompanionRuntime {
       resumedFromDisk: this.resumedFromDisk,
       ...(latestMeta.lastRecoveryError ? { recoveryError: latestMeta.lastRecoveryError } : {}),
       ...(latestMeta.userDisplayName ? { userDisplayName: latestMeta.userDisplayName } : {}),
+      ...(catchupStatus ? { catchupStatus } : {}),
     }
   }
 }

@@ -43,7 +43,14 @@ import {
 import { CompanionRuntime, type CompanionPublicState } from './companion-runtime.js'
 import { createCompanionToolsRegistrar, isSourceIdConsented } from './companion-tools.js'
 import { CatchupManager } from './catchup.js'
-import type { CompanionMode, SourceConsentState } from '../shared/m3-schemas.js'
+import type {
+  CompanionCard,
+  CompanionMode,
+  KbSuggestedTarget,
+  PermissionLevel,
+  SourceConsentState,
+} from '../shared/m3-schemas.js'
+import { hasLegacyM2State, runIdempotentM2ToM3Migration } from './m3-migration.js'
 import { M3Store, type M3StorageHandle } from './m3-storage.js'
 import { MemoryEngine } from './memory-engine.js'
 import { ProactivityEngine, hashSignal, type ThinkDecision, type ThinkOutput } from './proactivity.js'
@@ -53,10 +60,16 @@ import { CredentialHelper, toSinkCredentialRef, type DshCredentialsService } fro
 import { createAgyExecutor } from './executors/agy-executor.js'
 import { createCodexExecutor } from './executors/codex-executor.js'
 import { createDshExecutor } from './executors/dsh-executor.js'
-import { registerDafeiyuHttpRoutes, type DafeiyuBootstrapState } from './http.js'
+import {
+  CardActionError,
+  registerDafeiyuHttpRoutes,
+  type CompanionCardActInput,
+  type CompanionCardActResult,
+  type DafeiyuBootstrapState,
+} from './http.js'
 import { OwnerLease } from './lease.js'
 import { RecapManager } from './recaps.js'
-import { validateRedactionPattern } from './redaction.js'
+import { compileRedactor, validateRedactionPattern } from './redaction.js'
 import { createDafeiyuRegistries, type DafeiyuRegistries, type ExtensionRegistry } from './registry.js'
 import { WatcherScheduler, isInQuietHours, type TriggerEvent } from './scheduler.js'
 import { SegmentManager } from './segments.js'
@@ -168,6 +181,85 @@ function formatTaskEventNotice(evt: TaskManagerEvent): string {
       return `[Dafeiyu Event] ${evt.kind}: ${card.title}`
   }
 }
+
+function formatMatterBackflowNotice(
+  evt: TaskManagerEvent,
+  language: 'zh' | 'en',
+  redact: (text: string) => string,
+): { summary: string; text: string; nextStep: string } {
+  const title = redact(evt.card.title).trim()
+  const rawDetail =
+    evt.kind === 'task.completed'
+      ? evt.run?.resultSummary ?? ''
+      : evt.kind === 'task.failed'
+        ? evt.run?.errorRaw ?? evt.attention?.summary ?? ''
+        : evt.attention?.summary ?? evt.attention?.title ?? ''
+  const cleanDetail = redact(rawDetail).replace(/\s+/g, ' ').trim().slice(0, 220)
+
+  if (language === 'zh') {
+    if (evt.kind === 'task.completed') {
+      return {
+        summary: `「${title}」已完成`,
+        text: cleanDetail
+          ? `「${title}」已经跑完了：${cleanDetail}。你可以看看结果，决定要不要继续下一步。`
+          : `「${title}」已经跑完了，你可以看看结果，决定要不要继续下一步。`,
+        nextStep: `确认「${title}」的结果，决定下一步`,
+      }
+    }
+    if (evt.kind === 'task.failed') {
+      return {
+        summary: `「${title}」遇到了问题`,
+        text: cleanDetail
+          ? `「${title}」这次没能完成：${cleanDetail}。我先标成需要处理了，要我帮你看看原因吗？`
+          : `「${title}」这次没能完成，我先标成需要处理了，要我帮你看看原因吗？`,
+        nextStep: `处理「${title}」的问题并决定是否重试`,
+      }
+    }
+    return {
+      summary: `「${title}」需要你确认`,
+      text: cleanDetail
+        ? `「${title}」有个地方需要你拿个主意：${cleanDetail}。`
+        : `「${title}」有个地方需要你拿个主意。`,
+      nextStep: `等待你确认「${title}」`,
+    }
+  }
+
+  if (evt.kind === 'task.completed') {
+    return {
+      summary: `Finished "${title}"`,
+      text: cleanDetail
+        ? `I finished "${title}": ${cleanDetail}. Take a look whenever you're ready and let me know the next step.`
+        : `I finished "${title}". Take a look whenever you're ready and let me know the next step.`,
+      nextStep: `Review result for "${title}" and decide next step`,
+    }
+  }
+  if (evt.kind === 'task.failed') {
+    return {
+      summary: `Issue with "${title}"`,
+      text: cleanDetail
+        ? `"${title}" ran into an issue: ${cleanDetail}. I marked it blocked for now — want me to take a look?`
+        : `"${title}" ran into an issue, so I marked it blocked for now — want me to take a look?`,
+      nextStep: `Check why "${title}" failed and decide whether to retry`,
+    }
+  }
+  return {
+    summary: `Decision needed for "${title}"`,
+    text: cleanDetail
+      ? `"${title}" needs a quick decision from you: ${cleanDetail}.`
+      : `"${title}" needs a quick decision from you.`,
+    nextStep: `Waiting for your confirmation on "${title}"`,
+  }
+}
+
+const VALID_KB_TARGETS = new Set<KbSuggestedTarget>([
+  'projects',
+  'decisions',
+  'lessons',
+  'people',
+  'knowledge',
+])
+
+const VALID_DISPATCH_ENGINES = new Set(['dsh', 'codex', 'agy'])
 
 function extractSessionIdFromAgentArg(arg: unknown): string | undefined {
   if (typeof arg === 'string') return arg
@@ -1262,6 +1354,14 @@ export default class DafeiyuService extends Service {
     await this.tasks.reconcileOnOwnerStart()
     if (!this.isCurrentAcquireEpoch(epoch)) return
     const companionMeta = this.m3Store.getCompanionMeta()
+    if (!companionMeta.migratedFromM2At && (await hasLegacyM2State(this.store).catch(() => false))) {
+      await runIdempotentM2ToM3Migration({
+        m2Store: this.store,
+        m3Store: this.m3Store,
+        memoryEngine: this.memory,
+      }).catch(() => {})
+      if (!this.isCurrentAcquireEpoch(epoch)) return
+    }
     if (companionMeta.mode === 'companion' && companionMeta.activeCompanionSegmentId) {
       await this.companion.ensureActiveSession().catch(() => {})
       if (!this.isCurrentAcquireEpoch(epoch)) return
@@ -1327,6 +1427,141 @@ export default class DafeiyuService extends Service {
     const nowIso = new Date().toISOString()
     const text = formatTaskEventNotice(evt)
     const companionActive = this.isCompanionRuntimeActive()
+
+    // Matter-linked execution backflow: update linked MatterItem(s) without auto-closing,
+    // emit at most one optional actionable card, deliver EXACTLY ONE natural backflow notice,
+    // and bypass Task 7's proactivity `task_event` path so a single event never double-delivers.
+    if (
+      companionActive &&
+      (evt.kind === 'task.completed' ||
+        evt.kind === 'task.failed' ||
+        evt.kind === 'attention.opened')
+    ) {
+      const linkedMatters = this.m3Store
+        .table('matters')
+        .list()
+        .filter(
+          (m) =>
+            (evt.matterId !== undefined && m.id === evt.matterId) ||
+            m.linkedTaskCardIds.includes(evt.card.id),
+        )
+      if (linkedMatters.length > 0) {
+        if (!this.isCurrentAcquireEpoch(epoch)) return
+        const settings = this.store.getSettings()
+        const redactor = compileRedactor(settings.redactionPatterns)
+        const notice = formatMatterBackflowNotice(evt, settings.language, (s) =>
+          redactor.redactText(s),
+        )
+
+        for (const matter of linkedMatters) {
+          await this.m3Store
+            .table('matters')
+            .update(matter.id, (cur) => {
+              const keepClosed = cur.state === 'done' || cur.state === 'dropped'
+              // NEVER auto-close parent MatterItem on task.completed; mark blocked on failure/attention.
+              const nextState =
+                evt.kind === 'task.failed' || evt.kind === 'attention.opened'
+                  ? keepClosed
+                    ? cur.state
+                    : 'blocked'
+                  : cur.state
+              return {
+                ...cur,
+                state: nextState,
+                nextStep: notice.nextStep,
+                linkedTaskCardIds: Array.from(new Set([...cur.linkedTaskCardIds, evt.card.id])),
+                lastActivityAt: nowIso,
+                updatedAt: nowIso,
+              }
+            })
+            .catch(() => {})
+        }
+        void this.memory?.buildCachedPromptSnapshot().catch(() => {})
+
+        const activeSeg = this.companion.getActiveSegment()
+        if (activeSeg) {
+          const cardKind =
+            evt.kind === 'attention.opened'
+              ? evt.attention?.kind === 'cwd_allowlist'
+                ? 'workspace_confirm'
+                : evt.attention?.kind === 'approval'
+                  ? evt.permissionLevel === 'L3'
+                    ? 'l3_confirm'
+                    : 'l2_confirm'
+                  : 'task_result'
+              : 'task_result'
+
+          const existingOpen = this.m3Store
+            .table('companion_cards')
+            .list()
+            .find(
+              (c) =>
+                c.status === 'open' &&
+                c.kind === cardKind &&
+                c.taskCardId === evt.card.id &&
+                (evt.run?.id ? c.taskRunId === evt.run.id : true) &&
+                (evt.attention?.id ? c.payload.attentionId === evt.attention.id : true),
+            )
+          if (!existingOpen) {
+            const backflowCard: CompanionCard = {
+              id: createId('card'),
+              kind: cardKind,
+              sessionId: activeSeg.sessionId,
+              title: notice.summary,
+              summary: notice.text,
+              status: 'open',
+              matterId: linkedMatters[0]!.id,
+              taskCardId: evt.card.id,
+              ...(evt.run?.id ? { taskRunId: evt.run.id } : {}),
+              ...(evt.permissionLevel ? { permissionLevel: evt.permissionLevel } : {}),
+              ...(evt.card.cwd ? { targetWorkspace: evt.card.cwd } : {}),
+              payload: {
+                ...(evt.attention?.id ? { attentionId: evt.attention.id } : {}),
+                ...(evt.kind === 'task.completed'
+                  ? { status: 'completed' }
+                  : evt.kind === 'task.failed'
+                    ? { status: 'failed' }
+                    : { status: 'needs_input' }),
+                ...(evt.attention?.payload ? evt.attention.payload : {}),
+              },
+              createdAt: nowIso,
+            }
+            await this.m3Store.table('companion_cards').put(backflowCard.id, backflowCard).catch(() => {})
+          }
+        }
+
+        await this.companion
+          .deliverProactiveNotice({
+            kind: 'dafeiyu-task-result',
+            summary: notice.summary,
+            text: notice.text,
+            incrementUnread: !this.isCompanionOrStewardBusy(),
+          })
+          .catch(() => {})
+
+        await this.sinkDispatcher
+          .dispatch(
+            {
+              id: createId('evt'),
+              kind: evt.kind,
+              timestamp: nowIso,
+              title: evt.attention?.title ?? evt.card.title,
+              summary: text,
+              taskCardId: evt.card.id,
+              ...(evt.attention?.id ? { attentionId: evt.attention.id } : {}),
+              ...(evt.attention?.kind ? { metadata: { kind: evt.attention.kind } } : {}),
+            },
+            {
+              ...(evt.kind === 'task.completed'
+                ? { isUserTaskCompletion: evt.run?.origin === 'user' }
+                : {}),
+              includePanel: false,
+            },
+          )
+          .catch(() => {})
+        return
+      }
+    }
 
     if (evt.kind === 'followup.due') {
       if (companionActive) {
@@ -2455,6 +2690,411 @@ export default class DafeiyuService extends Service {
 
   async ensureStewardFrozenPrompt(sessionId: string): Promise<string | undefined> {
     return this.adapter.ensureStewardFrozenPrompt(sessionId)
+  }
+
+  async listCompanionCards(filter?: {
+    sessionId?: string
+    status?: CompanionCard['status'][]
+  }): Promise<CompanionCard[]> {
+    const allowed = filter?.status ? new Set(filter.status) : null
+    return this.m3Store
+      .table('companion_cards')
+      .list()
+      .filter((c) => {
+        if (filter?.sessionId && c.sessionId !== filter.sessionId) return false
+        if (allowed && !allowed.has(c.status)) return false
+        return true
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+
+  async actOnCompanionCard(
+    cardId: string,
+    body: CompanionCardActInput,
+  ): Promise<CompanionCardActResult> {
+    const card = this.m3Store.table('companion_cards').get(cardId)
+    if (!card) {
+      throw new CardActionError(404, 'not_found', `Companion card "${cardId}" not found`)
+    }
+    if (card.status !== 'open') {
+      throw new CardActionError(
+        409,
+        'card_already_closed',
+        `Companion card "${cardId}" is already ${card.status}`,
+      )
+    }
+
+    const nowIso = new Date().toISOString()
+    const closeCard = async (
+      status: 'resolved' | 'dismissed',
+      resolution: string,
+      extra?: Partial<CompanionCard>,
+    ): Promise<CompanionCard> =>
+      this.m3Store.table('companion_cards').update(card.id, (cur) => ({
+        ...cur,
+        ...extra,
+        status,
+        resolvedAt: nowIso,
+        resolution,
+      }))
+
+    const injectReceipt = async (receiptText: string): Promise<boolean> =>
+      this.companion.injectSilentReceipt(receiptText).catch(() => false)
+
+    switch (body.action) {
+      case 'resolved': {
+        if (card.matterId) {
+          await this.memory.transitionMatterState(card.matterId, 'done')
+          await this.proactivity.recordFeedback(card.matterId, 'resolved')
+        }
+        const updated = await closeCard('resolved', 'resolved')
+        const receiptInjected = await injectReceipt(
+          `[Dafeiyu Receipt] User marked "${card.title}" as resolved.`,
+        )
+        return { ok: true, card: updated, receiptInjected }
+      }
+
+      case 'snooze': {
+        let snoozeUntil = body.snoozeUntil
+        if (snoozeUntil !== undefined) {
+          if (!Number.isFinite(Date.parse(snoozeUntil))) {
+            throw new CardActionError(400, 'invalid_snooze_until', 'Invalid snoozeUntil timestamp')
+          }
+        } else {
+          snoozeUntil = new Date(Date.now() + 2 * 60 * 60_000).toISOString()
+        }
+        if (card.matterId) {
+          await this.memory.transitionMatterState(card.matterId, 'snoozed', { snoozeUntil })
+          await this.proactivity.recordFeedback(card.matterId, 'snoozed', {
+            snoozeUntilIso: snoozeUntil,
+          })
+        }
+        const updated = await closeCard('resolved', 'snooze')
+        const receiptInjected = await injectReceipt(
+          `[Dafeiyu Receipt] User snoozed "${card.title}" until ${snoozeUntil}.`,
+        )
+        return { ok: true, card: updated, receiptInjected }
+      }
+
+      case 'cancel_commitment': {
+        if (card.commitmentId) {
+          await this.memory.transitionCommitmentState(card.commitmentId, 'cancelled')
+        }
+        const updated = await closeCard('resolved', 'cancel_commitment')
+        const receiptInjected = await injectReceipt(
+          `[Dafeiyu Receipt] User cancelled the commitment on "${card.title}".`,
+        )
+        return { ok: true, card: updated, receiptInjected }
+      }
+
+      case 'reject': {
+        if (card.matterId) {
+          await this.proactivity.recordFeedback(card.matterId, 'dismissed')
+        }
+        const updated = await closeCard('dismissed', 'reject')
+        const receiptInjected = await injectReceipt(
+          `[Dafeiyu Receipt] User dismissed "${card.title}".`,
+        )
+        return { ok: true, card: updated, receiptInjected }
+      }
+
+      case 'kb_authorize': {
+        const currentKb = this.m3Store.getCompanionMeta().kbConfig
+        const payloadVaultDir =
+          typeof card.payload.vaultDir === 'string' && card.payload.vaultDir.trim()
+            ? card.payload.vaultDir.trim()
+            : undefined
+        const vaultDir = currentKb.vaultDir?.trim() || payloadVaultDir
+        await this.wikiBridge.configure({
+          enabled: true,
+          mode: 'candidates_write',
+          writeAuthorized: true,
+          ...(vaultDir ? { vaultDir } : {}),
+        })
+
+        let kbResult: unknown
+        const pending = card.payload.pendingCandidate
+        if (pending && typeof pending === 'object') {
+          const rec = pending as Record<string, unknown>
+          if (
+            typeof rec.memoryId === 'string' &&
+            typeof rec.sourceRef === 'string' &&
+            typeof rec.topicKey === 'string' &&
+            typeof rec.suggestedTarget === 'string' &&
+            VALID_KB_TARGETS.has(rec.suggestedTarget as KbSuggestedTarget) &&
+            typeof rec.title === 'string' &&
+            typeof rec.body === 'string'
+          ) {
+            kbResult = await this.wikiBridge.writeCandidate({
+              memoryId: rec.memoryId,
+              sourceRef: rec.sourceRef,
+              topicKey: rec.topicKey,
+              suggestedTarget: rec.suggestedTarget as KbSuggestedTarget,
+              title: rec.title,
+              body: rec.body,
+            })
+          }
+        }
+
+        const updated = await closeCard('resolved', 'kb_authorize')
+        const receiptInjected = await injectReceipt(
+          `[Dafeiyu Receipt] User authorized candidate note writes for external knowledge base.`,
+        )
+        return {
+          ok: true,
+          card: updated,
+          receiptInjected,
+          ...(kbResult !== undefined ? { kb: kbResult } : {}),
+        }
+      }
+
+      case 'kb_standalone': {
+        await this.wikiBridge.configure({ writeAuthorized: false })
+        const updated = await closeCard('dismissed', 'kb_standalone')
+        const receiptInjected = await injectReceipt(
+          `[Dafeiyu Receipt] User chose to keep knowledge storage standalone (local only).`,
+        )
+        return { ok: true, card: updated, receiptInjected }
+      }
+
+      case 'kb_revoke': {
+        const syncRecordId =
+          card.kbSyncId ??
+          (typeof card.payload.syncRecordId === 'string' ? card.payload.syncRecordId : undefined)
+        if (!syncRecordId) {
+          throw new CardActionError(400, 'missing_kb_sync_id', 'Card has no kbSyncId to revoke')
+        }
+        const revokeRes = await this.wikiBridge.revokeCandidate(syncRecordId)
+        if (!revokeRes.revoked) {
+          const statusCode =
+            revokeRes.reason === 'not_found'
+              ? 404
+              : revokeRes.reason === 'path_escape'
+                ? 403
+                : revokeRes.reason === 'unavailable'
+                  ? 503
+                  : revokeRes.reason === 'io_error'
+                    ? 500
+                    : 409
+          throw new CardActionError(
+            statusCode,
+            revokeRes.reason,
+            revokeRes.detail ?? `Unable to revoke candidate (${revokeRes.reason})`,
+          )
+        }
+        const updated = await closeCard('resolved', 'kb_revoke')
+        const receiptInjected = await injectReceipt(
+          `[Dafeiyu Receipt] User revoked candidate note "${syncRecordId}".`,
+        )
+        return { ok: true, card: updated, receiptInjected, kb: revokeRes }
+      }
+
+      case 'pick_workspace': {
+        const targetWorkspace = body.targetWorkspace ?? card.targetWorkspace
+        if (!targetWorkspace || !targetWorkspace.trim()) {
+          throw new CardActionError(
+            400,
+            'missing_target_workspace',
+            'targetWorkspace is required for pick_workspace',
+          )
+        }
+        const cleanWs = targetWorkspace.trim()
+        if (card.matterId && this.m3Store.table('matters').get(card.matterId)) {
+          await this.m3Store.table('matters').update(card.matterId, (cur) => ({
+            ...cur,
+            targetWorkspace: cleanWs,
+            updatedAt: nowIso,
+          }))
+          void this.memory?.buildCachedPromptSnapshot().catch(() => {})
+        }
+
+        let dispatchResult: unknown
+        const pendingDispatch = card.payload.pendingDispatch
+        if (pendingDispatch && typeof pendingDispatch === 'object') {
+          const rec = pendingDispatch as Record<string, unknown>
+          const reqLevel: PermissionLevel =
+            rec.permissionLevel === 'L1' ||
+            rec.permissionLevel === 'L2' ||
+            rec.permissionLevel === 'L3' ||
+            rec.permissionLevel === 'L4'
+              ? rec.permissionLevel
+              : 'L0'
+          const decision = this.sentinel.evaluateTieredExecution({
+            level: reqLevel,
+            turnOrigin: 'user',
+            targetWorkspace: cleanWs,
+            allowlistRoots: this.store.getSettings().allowlistRoots,
+            command: typeof rec.commandPreview === 'string' ? rec.commandPreview : undefined,
+            explicitlyConfirmed: false,
+            env: this.adapter.getSentinelEnv(),
+          })
+          if (decision.action === 'deny') {
+            throw new CardActionError(
+              403,
+              decision.code ?? 'sentinel_denied',
+              decision.reason ?? 'Workspace dispatch denied by security policy',
+            )
+          }
+          if (decision.action === 'allow') {
+            const rawEngine = typeof rec.engine === 'string' ? rec.engine : 'dsh'
+            const engine = VALID_DISPATCH_ENGINES.has(rawEngine) ? rawEngine : 'dsh'
+            const dispatchRes = await this.dispatchTask({
+              taskCardId: card.taskCardId,
+              title: typeof rec.title === 'string' ? rec.title : card.title,
+              description: typeof rec.description === 'string' ? rec.description : card.summary,
+              prompt:
+                body.prompt ??
+                (typeof rec.prompt === 'string' ? rec.prompt : card.summary || card.title),
+              engine,
+              cwd: cleanWs,
+              permissionTier:
+                decision.level === 'L0' || decision.level === 'L1' ? 'readonly' : 'workspace-write',
+              origin: 'user',
+              accessMode: 'workspace-write',
+              matterId: card.matterId,
+              commitmentId: card.commitmentId,
+              permissionLevel: decision.level,
+            })
+            dispatchResult = dispatchRes
+          } else {
+            dispatchResult = {
+              status: 'needs_approval',
+              level: decision.level,
+              code: decision.code,
+              reason: decision.reason,
+            }
+          }
+        }
+
+        const updated = await closeCard('resolved', 'pick_workspace', {
+          targetWorkspace: cleanWs,
+        })
+        const receiptInjected = await injectReceipt(
+          `[Dafeiyu Receipt] User selected workspace "${cleanWs}" for "${card.title}".`,
+        )
+        return {
+          ok: true,
+          card: updated,
+          receiptInjected,
+          ...(dispatchResult !== undefined ? { dispatch: dispatchResult } : {}),
+        }
+      }
+
+      case 'dispatch_readonly':
+      case 'approve_l2':
+      case 'approve_l3': {
+        const targetWorkspace =
+          body.targetWorkspace ??
+          card.targetWorkspace ??
+          (typeof card.payload.targetWorkspace === 'string'
+            ? card.payload.targetWorkspace
+            : undefined)
+        if (!targetWorkspace || !targetWorkspace.trim()) {
+          throw new CardActionError(
+            400,
+            'missing_target_workspace',
+            'targetWorkspace is required to dispatch or approve task execution',
+          )
+        }
+        const cleanWs = targetWorkspace.trim()
+        const command =
+          typeof card.payload.commandPreview === 'string'
+            ? card.payload.commandPreview
+            : typeof card.payload.command === 'string'
+              ? card.payload.command
+              : undefined
+
+        const requestedLevel: PermissionLevel =
+          body.action === 'dispatch_readonly'
+            ? 'L0'
+            : body.action === 'approve_l2'
+              ? 'L2'
+              : 'L3'
+        // Generate one-shot approval token strictly host-side after CSRF + owner-lease verification.
+        const hostOneShotToken = body.action === 'approve_l3' ? createId('apr') : undefined
+
+        const decision = this.sentinel.evaluateTieredExecution({
+          level: requestedLevel,
+          turnOrigin: 'user',
+          targetWorkspace: cleanWs,
+          allowlistRoots: this.store.getSettings().allowlistRoots,
+          command,
+          explicitlyConfirmed: body.action === 'approve_l2' || body.action === 'approve_l3',
+          perActionApprovalToken: hostOneShotToken,
+          isDestructive: card.payload.isDestructive === true,
+          isExternalSend: card.payload.isExternalSend === true,
+          env: this.adapter.getSentinelEnv(),
+        })
+
+        if (decision.action !== 'allow') {
+          throw new CardActionError(
+            403,
+            decision.code ?? 'sentinel_denied',
+            decision.reason ?? `Action "${body.action}" denied at ${decision.level}`,
+            { level: decision.level },
+          )
+        }
+
+        let dispatchResult: unknown
+        let resolvedTaskCardId = card.taskCardId
+        let resolvedTaskRunId = card.taskRunId
+        const attentionId =
+          typeof card.payload.attentionId === 'string' && card.payload.attentionId.trim()
+            ? card.payload.attentionId.trim()
+            : undefined
+        const existingAttention = attentionId
+          ? this.store.table('attention_items').get(attentionId)
+          : undefined
+
+        if (existingAttention && existingAttention.status === 'open') {
+          const item = await this.tasks.resolveAttention(existingAttention.id, {
+            decision: 'allow_once',
+          })
+          dispatchResult = { status: 'attention_resolved', attention: item }
+        } else {
+          const rawEngine = typeof card.payload.engine === 'string' ? card.payload.engine : 'dsh'
+          const engine = VALID_DISPATCH_ENGINES.has(rawEngine) ? rawEngine : 'dsh'
+          const res = await this.dispatchTask({
+            taskCardId: card.taskCardId,
+            title: card.title,
+            description: card.summary,
+            prompt:
+              body.prompt ??
+              (typeof card.payload.prompt === 'string'
+                ? card.payload.prompt
+                : card.summary || card.title),
+            engine,
+            cwd: cleanWs,
+            permissionTier: body.action === 'dispatch_readonly' ? 'readonly' : 'workspace-write',
+            origin: 'user',
+            accessMode: 'workspace-write',
+            matterId: card.matterId,
+            commitmentId: card.commitmentId,
+            permissionLevel: decision.level,
+          })
+          dispatchResult = res
+          resolvedTaskCardId = res.card?.id ?? resolvedTaskCardId
+          resolvedTaskRunId = res.run?.id ?? resolvedTaskRunId
+          if (card.matterId && res.card?.id && this.m3Store.table('matters').get(card.matterId)) {
+            await this.m3Store.table('matters').update(card.matterId, (cur) => ({
+              ...cur,
+              linkedTaskCardIds: Array.from(new Set([...cur.linkedTaskCardIds, res.card.id])),
+              lastActivityAt: nowIso,
+              updatedAt: nowIso,
+            }))
+          }
+        }
+
+        const updated = await closeCard('resolved', body.action, {
+          ...(resolvedTaskCardId ? { taskCardId: resolvedTaskCardId } : {}),
+          ...(resolvedTaskRunId ? { taskRunId: resolvedTaskRunId } : {}),
+        })
+        const receiptInjected = await injectReceipt(
+          `[Dafeiyu Receipt] User approved "${body.action}" for "${card.title}" (${decision.level}).`,
+        )
+        return { ok: true, card: updated, receiptInjected, dispatch: dispatchResult }
+      }
+    }
   }
 
   getCompanionMode(): CompanionMode {

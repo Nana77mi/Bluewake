@@ -21,6 +21,7 @@ import {
   memoryStatusSchema,
   type CommitmentItem,
   type CommitmentState,
+  type CompanionCard,
   type CompanionSegment,
   type KbConfigState,
   type KbSyncRecord,
@@ -115,6 +116,47 @@ export interface DafeiyuWikiBridgeHttpApi {
   listSyncRecords(limit?: number): Promise<KbSyncRecord[]>
 }
 
+export type CompanionCardActionId =
+  | 'resolved'
+  | 'snooze'
+  | 'cancel_commitment'
+  | 'approve_l2'
+  | 'approve_l3'
+  | 'reject'
+  | 'kb_authorize'
+  | 'kb_standalone'
+  | 'kb_revoke'
+  | 'pick_workspace'
+  | 'dispatch_readonly'
+
+export interface CompanionCardActInput {
+  action: CompanionCardActionId
+  snoozeUntil?: string
+  targetWorkspace?: string
+  prompt?: string
+}
+
+export interface CompanionCardActResult {
+  ok: true
+  card: CompanionCard
+  receiptInjected: boolean
+  dispatch?: unknown
+  kb?: unknown
+}
+
+/** Structured error for companion card action routes so HTTP status codes stay exact. */
+export class CardActionError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly extra?: Record<string, unknown>,
+  ) {
+    super(message)
+    this.name = 'CardActionError'
+  }
+}
+
 export interface DafeiyuHttpHost extends DafeiyuServiceApi {
   getBootstrapState(): DafeiyuBootstrapState
   completeOnboarding(patch: Partial<SettingsState>): Promise<{
@@ -126,6 +168,14 @@ export interface DafeiyuHttpHost extends DafeiyuServiceApi {
   readonly companion?: DafeiyuCompanionHttpApi
   readonly memory?: DafeiyuMemoryHttpApi
   readonly wikiBridge?: DafeiyuWikiBridgeHttpApi
+  listCompanionCards?(filter?: {
+    sessionId?: string
+    status?: CompanionCard['status'][]
+  }): Promise<CompanionCard[]>
+  actOnCompanionCard?(
+    cardId: string,
+    body: CompanionCardActInput,
+  ): Promise<CompanionCardActResult>
   updateCompanionConsent?(patch: {
     sources?: Partial<SourceConsentState>
     globalBgProactiveEnabled?: boolean
@@ -345,6 +395,29 @@ const companionKbConfigBodySchema = z
 const companionKbRevokeBodySchema = z
   .object({
     syncRecordId: z.string().trim().min(1).max(200),
+  })
+  .strict()
+
+const companionCardStatusSchema = z.enum(['open', 'resolved', 'dismissed', 'expired'])
+
+const companionCardActBodySchema = z
+  .object({
+    action: z.enum([
+      'resolved',
+      'snooze',
+      'cancel_commitment',
+      'approve_l2',
+      'approve_l3',
+      'reject',
+      'kb_authorize',
+      'kb_standalone',
+      'kb_revoke',
+      'pick_workspace',
+      'dispatch_readonly',
+    ]),
+    snoozeUntil: z.string().trim().min(1).max(80).optional(),
+    targetWorkspace: z.string().trim().min(1).max(1024).optional(),
+    prompt: z.string().trim().min(1).max(16_000).optional(),
   })
   .strict()
 
@@ -756,6 +829,16 @@ function handleCaughtError(res: ServerResponse, err: unknown): void {
       error: err.code,
       code: err.code,
       message: err.message,
+    })
+    return
+  }
+
+  if (err instanceof CardActionError) {
+    sendJson(res, err.status, {
+      error: err.code,
+      code: err.code,
+      message: err.message,
+      ...(err.extra ?? {}),
     })
     return
   }
@@ -1951,6 +2034,66 @@ export function registerDafeiyuHttpRoutes(
           throw new HttpError(404, 'not_found', `Commitment "${commitmentId}" not found`)
         }
         sendJson(res, 200, { ok: true, commitment })
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/companion/cards`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        const sub = url.pathname.slice(`${API_PREFIX}/companion/cards`.length)
+
+        if (sub === '' || sub === '/') {
+          if (req.method !== 'GET') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          const sessionId = url.searchParams.get('sessionId')?.trim() || undefined
+          const rawStatus = url.searchParams.get('status')
+          let statuses: CompanionCard['status'][] | undefined
+          if (rawStatus && rawStatus.trim()) {
+            const parts = rawStatus
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+            statuses = parseWithSchema(z.array(companionCardStatusSchema), parts)
+          }
+          let cards: CompanionCard[]
+          if (service.listCompanionCards) {
+            cards = await service.listCompanionCards({
+              ...(sessionId ? { sessionId } : {}),
+              ...(statuses ? { status: statuses } : {}),
+            })
+          } else if (service.m3Store) {
+            const allowed = statuses ? new Set(statuses) : null
+            cards = service.m3Store
+              .table('companion_cards')
+              .list()
+              .filter((c) => (!sessionId || c.sessionId === sessionId) && (!allowed || allowed.has(c.status)))
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          } else {
+            throw new HttpError(503, 'companion_unavailable', 'Companion store is unavailable')
+          }
+          sendJson(res, 200, { cards })
+          return
+        }
+
+        const actMatch = sub.match(/^\/([^/]+)\/act$/)
+        if (!actMatch) {
+          throw new HttpError(404, 'not_found', 'Unknown companion cards endpoint')
+        }
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.actOnCompanionCard) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion card actions are unavailable')
+        }
+        const cardId = decodeSafeParam(actMatch[1]!, 'cardId')
+        const raw = await readJsonBody(req)
+        const body = parseWithSchema(companionCardActBodySchema, raw)
+        const result = await service.actOnCompanionCard(cardId, body)
+        sendJson(res, 200, result)
       }),
     },
     {
