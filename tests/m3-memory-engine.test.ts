@@ -1067,3 +1067,212 @@ describe('HTTP routes /__dafeiyu/companion/{memories,matters,commitments}', () =
     expect(cPatch.json.commitment.state).toBe('fulfilled')
   })
 })
+
+describe('Task 4 Fix Round 1 regressions', () => {
+  it('never evicts active user or project memories when 60+ fresh episodic records exist', async () => {
+    let nowMs = Date.parse('2026-12-01T00:00:00.000Z')
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store, now: () => nowMs })
+
+    const userPref = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:durable-pref',
+      title: 'Output Language',
+      summary: 'Always respond in crisp Chinese',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_0:t1',
+      confidence: 0.5,
+      userConfirmed: false,
+    })
+    const projFact = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:durable-fact',
+      projectId: 'core-app',
+      title: 'Core App Runtime',
+      summary: 'Targets Node 22 and ESM',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_0:t2',
+      confidence: 0.5,
+      userConfirmed: false,
+    })
+
+    // Add 60 newer episodic records after advancing time so they have strictly higher recency score
+    for (let i = 1; i <= 60; i += 1) {
+      nowMs += 60_000
+      await engine.recordConversationEpisode({
+        title: `Episode ${i}`,
+        summary: `Recent transient chat turn ${i}`,
+        importance: 'normal',
+        sourceRef: `cmp_ep:t${i}`,
+      })
+    }
+
+    const recalled = await engine.recall()
+    expect(recalled.byLayer.user.some((r) => r.id === userPref.record!.id)).toBe(true)
+    expect(recalled.byLayer.project.some((r) => r.id === projFact.record!.id)).toBe(true)
+    expect(recalled.memories.some((r) => r.id === userPref.record!.id)).toBe(true)
+    expect(recalled.memories.some((r) => r.id === projFact.record!.id)).toBe(true)
+
+    const prompt = await engine.buildCachedPromptSnapshot()
+    expect(prompt).toContain('Always respond in crisp Chinese')
+    expect(prompt).toContain('Targets Node 22 and ESM')
+  })
+
+  it('clears the overridden tombstone so subsequent normal writes merge cleanly', async () => {
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store })
+
+    const original = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:editor-theme',
+      title: 'Theme preference',
+      summary: 'Dark theme',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t1',
+    })
+    await engine.forgetMemory(original.record!.id)
+
+    // Explicit user_edit overrides the tombstone and recreates the active record
+    const recreated = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:editor-theme',
+      title: 'Theme preference',
+      summary: 'Light theme',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:recreate',
+      allowOverrideTombstone: true,
+    })
+    expect(recreated.action).toBe('created')
+    expect(m3Store.table('memories').get(original.record!.id)?.tombstone).toBe(false)
+    expect(m3Store.table('memories').get(original.record!.id)?.status).toBe('forgotten')
+
+    // Subsequent normal write/update must merge cleanly rather than returning rejected_tombstone
+    const followUp = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:editor-theme',
+      title: 'Theme preference',
+      summary: 'System-matched theme',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_2:t4',
+    })
+    expect(followUp.action).toBe('merged')
+    expect(followUp.record?.id).toBe(recreated.record!.id)
+    expect(followUp.record?.summary).toBe('System-matched theme')
+  })
+
+  it('rejects correcting superseded or archived memories in MemoryEngine and returns HTTP 409', async () => {
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store })
+
+    const first = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:cache-layer',
+      title: 'Cache layer',
+      summary: 'Uses Redis',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:1',
+    })
+    const { superseded, current } = await engine.correctMemory(first.record!.id, {
+      summary: 'Uses Memcached',
+      sourceRef: 'ui:2',
+    })
+    expect(superseded.status).toBe('superseded')
+
+    await expect(
+      engine.correctMemory(superseded.id, { summary: 'Duplicate branch' }),
+    ).rejects.toThrow(/superseded/i)
+
+    // Still only one active record
+    expect(await engine.listMemories({ layer: 'project' })).toHaveLength(1)
+    expect((await engine.listMemories({ layer: 'project' }))[0]?.id).toBe(current.id)
+
+    // Create and expire an episodic record -> archived
+    let nowMs = Date.parse('2026-12-01T00:00:00.000Z')
+    const epEngine = new MemoryEngine({ m3Store, now: () => nowMs })
+    const ep = await epEngine.recordConversationEpisode({
+      title: 'Old note',
+      summary: 'Will expire',
+      importance: 'low',
+      sourceRef: 'cmp_ep:old',
+    })
+    nowMs += 20 * 86_400_000
+    await epEngine.pruneExpiredEpisodic()
+    expect(m3Store.table('memories').get(ep.record!.id)?.status).toBe('archived')
+
+    await expect(
+      epEngine.correctMemory(ep.record!.id, { summary: 'Revive archived' }),
+    ).rejects.toThrow(/archived/i)
+
+    // HTTP PATCH on superseded & archived records returns 409
+    const routes: DshWebRoute[] = []
+    registerDafeiyuHttpRoutes(
+      {
+        register(route: DshWebRoute) {
+          routes.push(route)
+          return () => {}
+        },
+      } as any,
+      {
+        m3Store,
+        memory: epEngine,
+        lease: { status: () => ({ isOwner: true, current: { pid: 100 } }) },
+      } as unknown as DafeiyuHttpHost,
+    )
+
+    const patchSuperseded = await invokeRoute(
+      routes,
+      'PATCH',
+      `${API_PREFIX}/companion/memories/${superseded.id}`,
+      { headers: { 'x-dafeiyu-csrf': '1' }, body: { summary: 'Nope' } },
+    )
+    expect(patchSuperseded.status).toBe(409)
+
+    const patchArchived = await invokeRoute(
+      routes,
+      'PATCH',
+      `${API_PREFIX}/companion/memories/${ep.record!.id}`,
+      { headers: { 'x-dafeiyu-csrf': '1' }, body: { summary: 'Nope' } },
+    )
+    expect(patchArchived.status).toBe(409)
+  })
+
+  it('applies dynamic custom redaction patterns from settings getter across writes and updates', async () => {
+    const m3Store = createTestM3Store()
+    let customPatterns: string[] = ['INTERNAL-[0-9]{6}']
+    const engine = new MemoryEngine({
+      m3Store,
+      getCustomRedactionPatterns: () => customPatterns,
+    })
+
+    const mem1 = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:secret-id-1',
+      title: 'Ref INTERNAL-123456',
+      summary: 'Contains INTERNAL-654321 code',
+      content: 'Body INTERNAL-000111',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:1',
+    })
+    expect(mem1.record?.title).toBe('Ref [REDACTED]')
+    expect(mem1.record?.summary).toBe('Contains [REDACTED] code')
+    expect(mem1.record?.content).toBe('Body [REDACTED]')
+
+    // Simulate settings.redactionPatterns update dynamically after construction
+    customPatterns = ['CORP_TOK_[A-Z0-9]{8}']
+    const matter = await engine.upsertMatter({
+      title: 'Rotate CORP_TOK_ABCD1234',
+      summary: 'Found CORP_TOK_EFGH5678 in log',
+    })
+    expect(matter.title).toBe('Rotate [REDACTED]')
+    expect(matter.summary).toBe('Found [REDACTED] in log')
+
+    const commitment = await engine.upsertCommitment({
+      actor: 'user_asked',
+      statement: 'Watch for CORP_TOK_WXYZ9999 leaks',
+      kind: 'watch_condition',
+      triggerSpec: { conditionSummary: 'Pattern CORP_TOK_LMNO1122 matched' },
+    })
+    expect(commitment.statement).toBe('Watch for [REDACTED] leaks')
+    expect(commitment.triggerSpec.conditionSummary).toBe('Pattern [REDACTED] matched')
+  })
+})

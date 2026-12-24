@@ -48,7 +48,18 @@ export interface MemoryEngineOptions {
   getLanguage?: () => 'zh' | 'en'
   getTimezone?: () => string
   customRedactionPatterns?: readonly string[]
+  getCustomRedactionPatterns?: () => readonly string[] | undefined
   now?: () => number
+}
+
+/** Raised when an operation requires an `active` memory record but encounters another status. */
+export class MemoryConflictError extends Error {
+  readonly code = 'memory_not_active'
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'MemoryConflictError'
+  }
 }
 
 export interface WriteMemoryInput {
@@ -157,8 +168,15 @@ export interface ListCommitmentsFilter {
 
 const EPISODIC_HIGH_DECAY_DAYS = 90
 const MS_PER_DAY = 86_400_000
-const DEFAULT_RECALL_LIMIT = 50
 const DEFAULT_WIKI_LIMIT = 3
+const DEFAULT_PER_LAYER_LIMITS: Record<MemoryLayer, number> = {
+  user: 30,
+  project: 30,
+  matter: 20,
+  commitment: 20,
+  episodic: 20,
+}
+const PROMPT_LAYERS: MemoryLayer[] = ['user', 'project', 'episodic']
 const ACTIVE_MATTER_STATES = new Set<MatterState>(['active', 'waiting_external', 'blocked', 'snoozed'])
 const ACTIVE_COMMITMENT_STATES = new Set<CommitmentState>(['active', 'paused'])
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//
@@ -386,7 +404,10 @@ export class MemoryEngine {
   private readonly getLanguage: () => 'zh' | 'en'
   private readonly getTimezone: () => string
   private readonly now: () => number
-  private readonly redactor: { redactText(input: string): string }
+  private readonly staticCustomRedactionPatterns?: readonly string[]
+  private readonly getCustomRedactionPatterns?: () => readonly string[] | undefined
+  private cachedPatternsKey: string | null = null
+  private redactor: { redactText(input: string): string }
   private cachedWikiSnippets: WikiSnippet[] = []
   private cachedPromptSnapshot: string | null = null
   private cachedMetaSignature: string | null = null
@@ -397,12 +418,25 @@ export class MemoryEngine {
     this.getLanguage = opts.getLanguage ?? (() => 'zh')
     this.getTimezone = opts.getTimezone ?? (() => 'UTC')
     this.now = opts.now ?? (() => Date.now())
+    this.staticCustomRedactionPatterns = opts.customRedactionPatterns
+    this.getCustomRedactionPatterns = opts.getCustomRedactionPatterns
     this.redactor = compileRedactor(opts.customRedactionPatterns)
+  }
+
+  private getRedactor(): { redactText(input: string): string } {
+    const patterns =
+      this.getCustomRedactionPatterns?.() ?? this.staticCustomRedactionPatterns ?? []
+    const key = JSON.stringify(patterns)
+    if (key !== this.cachedPatternsKey) {
+      this.redactor = compileRedactor(patterns)
+      this.cachedPatternsKey = key
+    }
+    return this.redactor
   }
 
   private redactOptional(value: string | undefined): string | undefined {
     if (value === undefined) return undefined
-    return this.redactor.redactText(value)
+    return this.getRedactor().redactText(value)
   }
 
   private computeMetaSignature(): string {
@@ -423,7 +457,7 @@ export class MemoryEngine {
     const { byLayer, matters, commitments } = this.rankActiveRecords({
       text: opts?.queryText,
       projectId: opts?.projectId,
-      limit: DEFAULT_RECALL_LIMIT,
+      layers: PROMPT_LAYERS,
     })
 
     const prompt = buildCompanionSystemPrompt({
@@ -464,9 +498,10 @@ export class MemoryEngine {
     const nowMs = this.now()
     const nowIso = new Date(nowMs).toISOString()
 
-    const title = this.redactor.redactText(input.title.trim())
-    const summary = this.redactor.redactText(input.summary.trim())
-    const content = this.redactor.redactText((input.content ?? input.summary).trim())
+    const redactor = this.getRedactor()
+    const title = redactor.redactText(input.title.trim())
+    const summary = redactor.redactText(input.summary.trim())
+    const content = redactor.redactText((input.content ?? input.summary).trim())
 
     const canonicalKey = input.canonicalKey
       ? normalizeCanonicalKey(input.canonicalKey)
@@ -476,7 +511,7 @@ export class MemoryEngine {
 
     const allRecords = this.m3Store.table('memories').list()
 
-    const hasTombstone = allRecords.some(
+    const matchingTombstones = allRecords.filter(
       (rec) =>
         rec.status === 'forgotten' &&
         rec.tombstone === true &&
@@ -485,7 +520,7 @@ export class MemoryEngine {
     )
     const canOverrideTombstone =
       input.allowOverrideTombstone === true && input.sourceKind === 'user_edit'
-    if (hasTombstone && !canOverrideTombstone) {
+    if (matchingTombstones.length > 0 && !canOverrideTombstone) {
       return { action: 'rejected_tombstone', record: null }
     }
 
@@ -499,13 +534,24 @@ export class MemoryEngine {
 
     const redactedDecisions = input.keyDecisions?.map((d) => ({
       ...d,
-      summary: this.redactor.redactText(d.summary),
+      summary: redactor.redactText(d.summary),
     }))
     const redactedPitfalls = input.knownPitfalls?.map((p) => ({
       ...p,
-      summary: this.redactor.redactText(p.summary),
+      summary: redactor.redactText(p.summary),
     }))
     const redactedThread = this.redactOptional(input.lastConversationThread)
+
+    const clearOverriddenTombstones = async () => {
+      if (matchingTombstones.length === 0 || !canOverrideTombstone) return
+      for (const tomb of matchingTombstones) {
+        await this.m3Store.table('memories').update(tomb.id, (cur) => ({
+          ...cur,
+          tombstone: false,
+          updatedAt: nowIso,
+        }))
+      }
+    }
 
     const activeSameLayer = allRecords.filter(
       (rec) => rec.status === 'active' && rec.layer === input.layer,
@@ -552,6 +598,7 @@ export class MemoryEngine {
         updatedAt: nowIso,
       }))
 
+      await clearOverriddenTombstones()
       this.refreshPromptCacheSync()
       return { action: 'merged', record: updated }
     }
@@ -580,6 +627,7 @@ export class MemoryEngine {
     }
 
     await this.m3Store.table('memories').put(record.id, record)
+    await clearOverriddenTombstones()
     this.refreshPromptCacheSync()
     return { action: 'created', record }
   }
@@ -599,8 +647,10 @@ export class MemoryEngine {
     if (!old) {
       throw new Error(`Memory "${oldId}" not found`)
     }
-    if (old.status === 'forgotten') {
-      throw new Error(`Cannot correct forgotten memory "${oldId}"`)
+    if (old.status !== 'active') {
+      throw new MemoryConflictError(
+        `Cannot correct ${old.status} memory "${oldId}"; only active records can be corrected`,
+      )
     }
 
     const sourceKind: MemorySourceKind = patch.sourceKind ?? 'user_edit'
@@ -611,9 +661,10 @@ export class MemoryEngine {
     const nowMs = this.now()
     const nowIso = new Date(nowMs).toISOString()
 
-    const nextTitle = this.redactor.redactText((patch.title ?? old.title).trim())
-    const nextSummary = this.redactor.redactText(patch.summary.trim())
-    const nextContent = this.redactor.redactText((patch.content ?? patch.summary).trim())
+    const redactor = this.getRedactor()
+    const nextTitle = redactor.redactText((patch.title ?? old.title).trim())
+    const nextSummary = redactor.redactText(patch.summary.trim())
+    const nextContent = redactor.redactText((patch.content ?? patch.summary).trim())
 
     const superseded = await this.m3Store.table('memories').update(oldId, (cur) => ({
       ...cur,
@@ -782,16 +833,39 @@ export class MemoryEngine {
       })
       .sort((a, b) => b.score - a.score || b.rec.updatedAt.localeCompare(a.rec.updatedAt))
 
-    const limit =
+    const explicitLimit =
       query?.limit !== undefined && Number.isFinite(query.limit) && query.limit > 0
         ? Math.floor(query.limit)
-        : DEFAULT_RECALL_LIMIT
+        : undefined
 
-    const memories = scored.slice(0, limit).map((s) => s.rec)
-    const byLayer = emptyByLayer()
-    for (const rec of memories) {
-      byLayer[rec.layer].push(rec)
+    const byLayerScored = new Map<MemoryLayer, typeof scored>()
+    for (const entry of scored) {
+      const list = byLayerScored.get(entry.rec.layer)
+      if (list) {
+        list.push(entry)
+      } else {
+        byLayerScored.set(entry.rec.layer, [entry])
+      }
     }
+
+    // Select independently per layer first so high-volume episodic notes never evict user/project memories.
+    const byLayer = emptyByLayer()
+    const selectedScored: typeof scored = []
+    for (const layer of Object.keys(DEFAULT_PER_LAYER_LIMITS) as MemoryLayer[]) {
+      const layerEntries = byLayerScored.get(layer) ?? []
+      const layerCap =
+        explicitLimit !== undefined
+          ? Math.min(DEFAULT_PER_LAYER_LIMITS[layer], explicitLimit)
+          : DEFAULT_PER_LAYER_LIMITS[layer]
+      const chosen = layerEntries.slice(0, layerCap)
+      byLayer[layer] = chosen.map((s) => s.rec)
+      selectedScored.push(...chosen)
+    }
+
+    selectedScored.sort((a, b) => b.score - a.score || b.rec.updatedAt.localeCompare(a.rec.updatedAt))
+    const memories = (explicitLimit !== undefined ? selectedScored.slice(0, explicitLimit) : selectedScored).map(
+      (s) => s.rec,
+    )
 
     const matters = this.m3Store
       .table('matters')
@@ -873,8 +947,9 @@ export class MemoryEngine {
   /** Create or update a `MatterItem` and refresh the cached companion prompt. */
   async upsertMatter(input: UpsertMatterInput): Promise<MatterItem> {
     const nowIso = new Date(this.now()).toISOString()
-    const title = this.redactor.redactText(input.title.trim())
-    const summary = this.redactor.redactText(input.summary.trim())
+    const redactor = this.getRedactor()
+    const title = redactor.redactText(input.title.trim())
+    const summary = redactor.redactText(input.summary.trim())
     const waitingOn = this.redactOptional(input.waitingOn)
     const nextStep = this.redactOptional(input.nextStep)
 
@@ -960,13 +1035,14 @@ export class MemoryEngine {
     if (!existing) return null
 
     const nowIso = new Date(this.now()).toISOString()
+    const redactor = this.getRedactor()
     const updated = await this.m3Store.table('matters').update(id, (cur) => {
       const next: MatterItem = {
         ...cur,
         state,
-        ...(patch?.summary !== undefined ? { summary: this.redactor.redactText(patch.summary.trim()) } : {}),
-        ...(patch?.waitingOn !== undefined ? { waitingOn: this.redactor.redactText(patch.waitingOn.trim()) } : {}),
-        ...(patch?.nextStep !== undefined ? { nextStep: this.redactor.redactText(patch.nextStep.trim()) } : {}),
+        ...(patch?.summary !== undefined ? { summary: redactor.redactText(patch.summary.trim()) } : {}),
+        ...(patch?.waitingOn !== undefined ? { waitingOn: redactor.redactText(patch.waitingOn.trim()) } : {}),
+        ...(patch?.nextStep !== undefined ? { nextStep: redactor.redactText(patch.nextStep.trim()) } : {}),
         updatedAt: nowIso,
       }
       if (patch?.snoozeUntil !== undefined) {
@@ -984,10 +1060,11 @@ export class MemoryEngine {
   /** Create or update a `CommitmentItem` and refresh the cached companion prompt. */
   async upsertCommitment(input: UpsertCommitmentInput): Promise<CommitmentItem> {
     const nowIso = new Date(this.now()).toISOString()
-    const statement = this.redactor.redactText(input.statement.trim())
+    const redactor = this.getRedactor()
+    const statement = redactor.redactText(input.statement.trim())
     const triggerSpec: CommitmentTriggerSpec = {
       ...input.triggerSpec,
-      conditionSummary: this.redactor.redactText(input.triggerSpec.conditionSummary.trim()),
+      conditionSummary: redactor.redactText(input.triggerSpec.conditionSummary.trim()),
     }
 
     const existingId = input.id?.trim()

@@ -381,6 +381,7 @@ export default class DafeiyuService extends Service {
       m3Store: this.m3Store,
       getLanguage: () => this.store.getSettings().language,
       getTimezone: () => this.store.getSettings().timezone,
+      getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
     })
 
     this.credentials = new CredentialHelper(() =>

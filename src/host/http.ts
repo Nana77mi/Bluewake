@@ -32,12 +32,13 @@ import type { DshWebRoute, DshWebServerService } from './adapter.js'
 import type { CompanionPublicState, CompanionUnifiedHistoryResult } from './companion-runtime.js'
 import type { LeaseStatus } from './lease.js'
 import type { M3Store } from './m3-storage.js'
-import type {
-  ListCommitmentsFilter,
-  ListMattersFilter,
-  ListMemoriesFilter,
-  WriteMemoryInput,
-  WriteMemoryResult,
+import {
+  MemoryConflictError,
+  type ListCommitmentsFilter,
+  type ListMattersFilter,
+  type ListMemoriesFilter,
+  type WriteMemoryInput,
+  type WriteMemoryResult,
 } from './memory-engine.js'
 import { RecapConflictError } from './recaps.js'
 import type { DafeiyuServiceApi } from './tools.js'
@@ -706,6 +707,15 @@ function handleCaughtError(res: ServerResponse, err: unknown): void {
       code: err.code,
       message: err.message,
       date: err.date,
+    })
+    return
+  }
+
+  if (err instanceof MemoryConflictError) {
+    sendJson(res, 409, {
+      error: err.code,
+      code: err.code,
+      message: err.message,
     })
     return
   }
