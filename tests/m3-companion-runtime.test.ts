@@ -112,6 +112,9 @@ function makeMockCtx(opts?: {
           emitter.off(event, listener)
         }
       },
+      emit: (event: string, ...args: any[]) => {
+        emitter.emit(event, ...args)
+      },
       plugin: () => {},
       effect: (fn: () => () => void) => {
         const d = fn()
@@ -1271,5 +1274,155 @@ describe('M3 Companion Runtime (Task 2)', () => {
     expect(h.adapter.agentDisposers.has('cmp_leak_check')).toBe(false)
     expect(h.adapter.agentHandles.has('cmp_leak_check')).toBe(false)
     expect(h.adapter.ownershipMap.has('cmp_leak_check')).toBe(false)
+  })
+
+  it('sets ownership.turnOrigin to system during deliverProactiveNotice(), enforces Sentinel hard-denials, and restores user on turn/end, user turn/start, or send failure', async () => {
+    const h = createHarness()
+    const ensured = await h.runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+    const guard = rec.toolsGuards[0]!
+    const preExec = rec.preExecuteHandlers[0]!
+    const approval = rec.approvalHandlers[0]!
+
+    // Baseline user turn
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    // Deliver proactive notice: ownership flips to 'system' BEFORE sendCompanionNotice/followup runs
+    let originDuringFollowup: string | undefined
+    const origFollowup = rec.agent.followup.bind(rec.agent)
+    rec.agent.followup = async (msg: unknown) => {
+      originDuringFollowup = h.adapter.resolveOwnership(sessionId)?.turnOrigin
+      return origFollowup(msg)
+    }
+
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-task-result',
+      summary: '后台检查完成',
+      text: '只读检查已结束。',
+    })
+    expect(originDuringFollowup).toBe('system')
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+
+    // During system wakeup turn, Sentinel + mountCompanionPolicy hard-deny L1-L4 / cua_run_code / dispatch(L2) / outside read / approval
+    const l2Guard = guard({
+      name: 'dafeiyu_dispatch_task',
+      arguments: { prompt: 'write code', permissionLevel: 'L2', cwd: h.companionCwd },
+      sessionId,
+      agent: rec.agent,
+    })
+    expect(String(l2Guard)).toMatch(/System-initiated/i)
+
+    const cuaGuard = guard({
+      name: 'cua_run_code',
+      arguments: { code: 'return 1' },
+      sessionId,
+      agent: rec.agent,
+    })
+    expect(String(cuaGuard)).toMatch(/system/i)
+
+    const depsDecision = await preExec(
+      {
+        name: 'load_workspace_dependencies',
+        arguments: { path: h.companionCwd },
+        sessionId,
+        agent: rec.agent,
+      },
+      async () => ({ kind: 'allow' }),
+    )
+    expect(depsDecision.kind).toBe('deny')
+
+    const readOutsideDecision = await preExec(
+      {
+        name: 'read_file',
+        arguments: { path: path.join(os.tmpdir(), 'outside-allowlist-test.txt') },
+        sessionId,
+        agent: rec.agent,
+      },
+      async () => ({ kind: 'allow' }),
+    )
+    expect(readOutsideDecision.kind).toBe('deny')
+
+    const approvalOutcome = await approval(
+      { toolName: 'read_file', reason: 'outside', sessionId, agent: rec.agent },
+      async () => 'allowed-once',
+    )
+    expect(approvalOutcome).toBe('rejected')
+
+    // Emitting session/event turn/start (no source.kind) keeps system origin active for that turn
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/start', seq: 10 })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+
+    // Emitting session/event turn/end restores 'user'
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 11 })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    // On subsequent user turn, L2 dispatch passes sync guard (delegated to L2 confirmation token) and approval passes through to next()
+    expect(
+      guard({
+        name: 'dafeiyu_dispatch_task',
+        arguments: { prompt: 'write code', permissionLevel: 'L2', cwd: h.companionCwd },
+        sessionId,
+        agent: rec.agent,
+      }),
+    ).toBeUndefined()
+    const userApproval = await approval(
+      { toolName: 'read_file', reason: 'outside', sessionId, agent: rec.agent },
+      async () => 'allowed-once',
+    )
+    expect(userApproval).toBe('allowed-once')
+
+    // If a proactive turn never receives turn/end, a subsequent source.kind==='user' turn/start restores 'user'
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: '提醒',
+      text: '有新进展。',
+      incrementUnread: false,
+    })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 20,
+      data: { source: { kind: 'user' } },
+    })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    // If sendCompanionNotice() throws, ownership rolls back cleanly to 'user'
+    rec.agent.followup = async () => {
+      expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+      throw new Error('followup transport failed')
+    }
+    await expect(
+      h.runtime.deliverProactiveNotice({
+        kind: 'dafeiyu-proactive',
+        summary: '失败测试',
+        text: '应该回滚。',
+      }),
+    ).rejects.toThrow('followup transport failed')
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    // Two queued proactive notices stay 'system' until both turns end (duplicate turn/end seq ignored)
+    rec.agent.followup = origFollowup
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: '通知1',
+      text: '第一条',
+      incrementUnread: false,
+    })
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-task-result',
+      summary: '通知2',
+      text: '第二条',
+      incrementUnread: false,
+    })
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/start', seq: 30 })
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 31 })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    // Duplicate turn/end with same seq must not prematurely clear the second queued notice
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 31 })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/start', seq: 32 })
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 33 })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
   })
 })

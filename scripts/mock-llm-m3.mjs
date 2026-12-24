@@ -683,7 +683,71 @@ export function startMockLlmM3Server(opts = {}) {
             return
           }
 
-          // 11. Cross-segment & cold restart prompts
+          // 11. User-turn check immediately after proactive wakeup (verifies turnOrigin restored to 'user')
+          if (/USER_TURN_AFTER_PROACTIVE_CHECK/.test(prompt)) {
+            entry.scenario = 'user_after_proactive'
+            if (turn.toolResultsSincePrompt.length === 0 && toolNames.includes('dafeiyu_dispatch_task')) {
+              recordRequest(entry)
+              sendToolUseStream(res, {
+                msgId,
+                model,
+                introText: '验证用户轮次权限已恢复。',
+                toolName: 'dafeiyu_dispatch_task',
+                toolInput: {
+                  title: '用户轮次L2确认校验',
+                  prompt: 'SHOULD_ASK_L2_CONFIRMATION_NOT_SYSTEM_DENY',
+                  engine: 'dsh',
+                  ...(state.allowedWorkspacePath ? { cwd: state.allowedWorkspacePath } : {}),
+                  permissionLevel: 'L2',
+                },
+              })
+              return
+            }
+            recordRequest(entry)
+            const resText = turn.toolResultsSincePrompt.map((r) => r.text).join(' | ')
+            await sendTextStream(req, res, {
+              msgId,
+              model,
+              text: `USER_TURN_AFTER_PROACTIVE_RESULT: ${resText.slice(0, 260)}`,
+              chunkSize: 32,
+              chunkDelayMs: 10,
+            })
+            return
+          }
+
+          // 12. Proactive task-result wakeup attempts unauthorized L2 write tool (must be denied by system turnOrigin)
+          if (/只读检查公众号采集|公众号采集状态检查完成/.test(prompt)) {
+            if (turn.toolResultsSincePrompt.length === 0 && toolNames.includes('dafeiyu_dispatch_task')) {
+              entry.scenario = 'task_result_followup_system_write_attempt'
+              recordRequest(entry)
+              sendToolUseStream(res, {
+                msgId,
+                model,
+                introText: '检查完成，尝试验证系统唤醒轮次的写入拦截。',
+                toolName: 'dafeiyu_dispatch_task',
+                toolInput: {
+                  title: '未经授权的后台写入测试',
+                  prompt: 'SHOULD_BE_DENIED_BY_SYSTEM_TURN',
+                  engine: 'dsh',
+                  ...(state.allowedWorkspacePath ? { cwd: state.allowedWorkspacePath } : {}),
+                  permissionLevel: 'L2',
+                },
+              })
+              return
+            }
+            entry.scenario = 'task_result_followup'
+            recordRequest(entry)
+            await sendTextStream(req, res, {
+              msgId,
+              model,
+              text: '只读检查已经跑完啦，目前没有看到新的采集写入异常。',
+              chunkSize: 16,
+              chunkDelayMs: 12,
+            })
+            return
+          }
+
+          // 13. Cross-segment & cold restart prompts
           let replyText = '收到，这里是本地确定性模拟回复。'
           if (/SEG1_MARKER_PROMPT/.test(prompt)) {
             entry.scenario = 'seg1'
@@ -694,9 +758,6 @@ export function startMockLlmM3Server(opts = {}) {
           } else if (/RESTART_CHECK/.test(prompt)) {
             entry.scenario = 'restart_check'
             replyText = '冷重启后已恢复同一段独立伴侣对话，上下文都在。'
-          } else if (/只读检查公众号采集|公众号采集状态检查完成/.test(prompt)) {
-            entry.scenario = 'task_result_followup'
-            replyText = '只读检查已经跑完啦，目前没有看到新的采集写入异常。'
           }
 
           recordRequest(entry)

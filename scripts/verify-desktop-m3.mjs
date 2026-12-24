@@ -342,6 +342,41 @@ class CDPClient {
     })
   }
 
+  async hoverAt(x, y) {
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: Math.max(0, x - 8),
+      y,
+      button: 'none',
+    })
+    await sleep(40)
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x,
+      y,
+      button: 'none',
+    })
+  }
+
+  async clickAt(x, y) {
+    await this.hoverAt(x, y)
+    await sleep(40)
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x,
+      y,
+      button: 'left',
+      clickCount: 1,
+    })
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x,
+      y,
+      button: 'left',
+      clickCount: 1,
+    })
+  }
+
   close() {
     try {
       this.ws.close()
@@ -877,63 +912,115 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       await sleep(200)
     }
 
-    let modelSwitchProbe = { attempted: false, rootOptions: [], subOptions: [], switchedTo: null, llmSawModel: null }
+    let modelSwitchProbe = {
+      attempted: false,
+      rootOptions: [],
+      subOptionsAfterHover: [],
+      subOptionsAfterClick: [],
+      subOptions: [],
+      switchedTo: null,
+      llmSawModel: null,
+      submenuNote: '',
+    }
     if (composerControls.modelBtn) {
       modelSwitchProbe.attempted = true
-      await cdp.eval(`(() => {
+      const modelBtnRect = await cdp.eval(`(() => {
         const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
         const btns = Array.from(seat.querySelectorAll('button'));
-        btns[${composerControls.modelBtn.idx}].click();
+        const btn = btns[${composerControls.modelBtn.idx}];
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
       })()`)
+      if (modelBtnRect) {
+        await cdp.clickAt(modelBtnRect.x, modelBtnRect.y)
+      }
       await sleep(400)
-      modelSwitchProbe.rootOptions = await cdp.eval(`Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"], [role="listbox"] button, [role="menu"] button'))
-        .filter(el => el.getBoundingClientRect().width > 0)
-        .map((el, i) => ({ idx: i, text: (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80) }))`)
+      const listMenuItemsExpr = `Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"], [role="listbox"] button, [role="menu"] button'))
+        .filter(el => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        })
+        .map((el, i) => {
+          const r = el.getBoundingClientRect();
+          return {
+            idx: i,
+            text: (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80),
+            role: el.getAttribute('role') || el.tagName.toLowerCase(),
+            ariaHasPopup: el.getAttribute('aria-haspopup') || '',
+            ariaExpanded: el.getAttribute('aria-expanded') || '',
+            x: r.left + r.width / 2,
+            y: r.top + r.height / 2,
+          };
+        })`
+      const rootItems = await cdp.eval(listMenuItemsExpr)
+      modelSwitchProbe.rootOptions = rootItems.map((it) => ({
+        idx: it.idx,
+        text: it.text,
+        ariaHasPopup: it.ariaHasPopup,
+        ariaExpanded: it.ariaExpanded,
+      }))
 
-      // Open the "模型 ..." submenu row (Radix/Base-UI opens submenus on pointermove/ArrowRight)
-      const clickedModelSub = await cdp.eval(`(() => {
-        const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"], [role="menu"] button'))
-          .filter(el => el.getBoundingClientRect().width > 0);
-        const row = items.find(el => /^模型\\b|Model/i.test((el.innerText || '').trim()));
-        if (!row) return false;
-        const r = row.getBoundingClientRect();
-        const cx = r.left + r.width / 2;
-        const cy = r.top + r.height / 2;
-        row.focus();
-        row.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true, clientX: cx, clientY: cy }));
-        row.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: cx, clientY: cy }));
-        row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, clientX: cx, clientY: cy }));
-        row.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: cx, clientY: cy }));
-        row.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true }));
-        row.click();
-        return true;
-      })()`)
-      if (clickedModelSub) {
+      // Open the "模型 ..." submenu row using real CDP mouse hover first, then click fallback
+      const isModelHeaderRow = (text) => /^(?:模型|Model)(?:\s|$)/i.test(text)
+      const modelRow = rootItems.find((it) => isModelHeaderRow(it.text))
+      if (modelRow) {
+        await cdp.hoverAt(modelRow.x, modelRow.y)
         await sleep(350)
-        await cdp.pressKey('ArrowRight', 'ArrowRight', 39)
-        await sleep(350)
-      }
-      modelSwitchProbe.subOptions = await cdp.eval(`Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"], [role="listbox"] button, [role="menu"] button'))
-        .filter(el => el.getBoundingClientRect().width > 0)
-        .map((el, i) => ({ idx: i, text: (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80) }))`)
+        const afterHover = await cdp.eval(listMenuItemsExpr)
+        modelSwitchProbe.subOptionsAfterHover = afterHover.map((it) => it.text)
 
-      const proOption = modelSwitchProbe.subOptions.find(
-        (m) => /V4-Pro|deepseek-v4-pro|Pro/i.test(m.text) && !/^模型\b/.test(m.text),
-      )
-      if (proOption) {
-        await cdp.eval(`(() => {
-          const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"], [role="listbox"] button, [role="menu"] button'))
-            .filter(el => el.getBoundingClientRect().width > 0);
-          const opt = items.find(el => /V4-Pro|deepseek-v4-pro|Pro/i.test(el.innerText || '') && !/^模型\\b/.test((el.innerText || '').trim()));
-          opt?.click();
-        })()`)
-        modelSwitchProbe.switchedTo = proOption.text
-        await sleep(300)
+        const hasSubmenuAfterHover = afterHover.some(
+          (m) =>
+            !modelSwitchProbe.rootOptions.some((r) => r.text === m.text) ||
+            (/V4-Pro|deepseek-v4-pro|Pro/i.test(m.text) && !isModelHeaderRow(m.text)),
+        )
+        let currentItems = afterHover
+        if (!hasSubmenuAfterHover) {
+          await cdp.clickAt(modelRow.x, modelRow.y)
+          await sleep(350)
+          const afterClick = await cdp.eval(listMenuItemsExpr)
+          modelSwitchProbe.subOptionsAfterClick = afterClick.map((it) => it.text)
+          currentItems = afterClick
+        }
+        modelSwitchProbe.subOptions = currentItems.map((it) => ({
+          idx: it.idx,
+          text: it.text,
+          role: it.role,
+        }))
+
+        const rootTextSet = new Set(rootItems.map((it) => it.text))
+        const proOption =
+          currentItems.find(
+            (m) => /V4-Pro|deepseek-v4-pro|\bPro\b/i.test(m.text) && !isModelHeaderRow(m.text),
+          ) ??
+          currentItems.find(
+            (m) =>
+              !rootTextSet.has(m.text) &&
+              !isModelHeaderRow(m.text) &&
+              !/V4\.1-Flash|deepseek-flash/i.test(m.text),
+          )
+
+        if (proOption) {
+          await cdp.clickAt(proOption.x, proOption.y)
+          modelSwitchProbe.switchedTo = proOption.text
+          modelSwitchProbe.submenuNote = `Switched via real CDP mouse click to "${proOption.text}"`
+          await sleep(300)
+        } else {
+          const newItems = currentItems.map((m) => m.text).filter((t) => !rootTextSet.has(t))
+          modelSwitchProbe.submenuNote =
+            newItems.length > 0
+              ? `Submenu opened with items: ${JSON.stringify(newItems)} (no second Pro model available)`
+              : `No second-level model submenu items appeared after real CDP hover/click on "${modelRow.text}" (visible items: ${JSON.stringify(currentItems.map((m) => m.text))})`
+          await cdp.pressKey('Escape', 'Escape', 27)
+          await sleep(150)
+          await cdp.pressKey('Escape', 'Escape', 27)
+        }
       } else {
-        await cdp.pressKey('Escape', 'Escape', 27)
-        await sleep(150)
+        modelSwitchProbe.submenuNote = 'No 模型 row found in model dropdown'
         await cdp.pressKey('Escape', 'Escape', 27)
       }
+
       const reqCountBeforeModel = mockServer.getRequests().length
       await typeAndSendInComposer(cdp, '请做一次 MODEL_CHECK')
       const modelReq = await waitForMockRequest(
@@ -1383,6 +1470,49 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
     report.screenshots.shot_05c_drawer_memory = memoryDrawer.shotPath
     report.screenshots.shot_05d_drawer_settings = settingsDrawer.shotPath
 
+    // Verify proactive wakeup ran with turnOrigin='system' and hard-denied dafeiyu_dispatch_task(L2)
+    const proactiveSysWriteFollowup = await waitForMockRequest(
+      mockServer,
+      (r) => r.scenario === 'task_result_followup' && r.hasToolResult,
+      15_000,
+      'proactive system-turn L2 denial tool result',
+    )
+    const proactiveSysWriteResult = proactiveSysWriteFollowup?.lastToolResults?.[0] ?? null
+    const proactiveSysWriteDenied = Boolean(
+      proactiveSysWriteResult &&
+        proactiveSysWriteResult.isError &&
+        /System-initiated turns cannot dispatch non-readonly tasks/i.test(
+          proactiveSysWriteResult.preview,
+        ),
+    )
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('只读检查已经跑完啦')`,
+      10_000,
+      'proactive reply settled before user turn',
+    )
+    await sleep(400)
+
+    // Verify returning to a user turn restores turnOrigin='user' (L2 dispatch reaches needs_approval, NOT system-turn deny)
+    const reqBeforeUserAfterProactive = mockServer.getRequests().length
+    await typeAndSendInComposer(cdp, '请做一次 USER_TURN_AFTER_PROACTIVE_CHECK')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('USER_TURN_AFTER_PROACTIVE_RESULT:')`,
+      15_000,
+      'user turn after proactive result',
+    )
+    const userAfterProactiveReq = mockServer.getRequests().find(
+      (r) => r.idx >= reqBeforeUserAfterProactive && r.scenario === 'user_after_proactive' && r.hasToolResult,
+    )
+    const userAfterProactiveResult = userAfterProactiveReq?.lastToolResults?.[0] ?? null
+    const userTurnOriginRestored = Boolean(
+      userAfterProactiveResult &&
+        !userAfterProactiveResult.isError &&
+        /needs_approval/i.test(userAfterProactiveResult.preview) &&
+        !/System-initiated/i.test(userAfterProactiveResult.preview),
+    )
+
     const s4Pass =
       (commitmentsRes?.commitments?.length ?? 0) >= 1 &&
       stateAfterCommitment?.globalBgProactiveEnabled === false &&
@@ -1392,6 +1522,8 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       proactiveDom.hasBackflowText &&
       proactiveDom.forbiddenHits.length === 0 &&
       proactiveDom.leakedTriggerNodes.length === 0 &&
+      proactiveSysWriteDenied &&
+      userTurnOriginRestored &&
       mattersDrawer.textSnippet.includes('公众号采集') &&
       mattersDrawer.forbiddenHits.length === 0 &&
       memoryDrawer.textSnippet.includes('汇报先说结论') &&
@@ -1404,6 +1536,12 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       globalBgAfterCommitment: stateAfterCommitment?.globalBgProactiveEnabled,
       awayNav,
       proactiveDom,
+      systemTurnOriginGuard: {
+        denied: proactiveSysWriteDenied,
+        toolResult: proactiveSysWriteResult,
+        userTurnRestored: userTurnOriginRestored,
+        userTurnToolResult: userAfterProactiveResult,
+      },
       mattersDrawer: { forbiddenHits: mattersDrawer.forbiddenHits, hasCommitment: mattersDrawer.textSnippet.includes('公众号采集') },
       memoryDrawer: { forbiddenHits: memoryDrawer.forbiddenHits, hasMemory: memoryDrawer.textSnippet.includes('汇报先说结论') },
       settingsDrawer: { forbiddenHits: settingsDrawer.forbiddenHits },
@@ -1419,6 +1557,10 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       hasBackflowText: proactiveDom.hasBackflowText,
       forbiddenHits: proactiveDom.forbiddenHits,
       leakedTriggerCount: proactiveDom.leakedTriggerNodes.length,
+      proactiveSysWriteDenied,
+      proactiveSysWriteResult,
+      userTurnOriginRestored,
+      userAfterProactiveResult,
       noticeNodes: proactiveDom.noticeNodes,
       mattersOk: mattersDrawer.textSnippet.includes('公众号采集') && mattersDrawer.forbiddenHits.length === 0,
       memoryOk: memoryDrawer.textSnippet.includes('汇报先说结论') && memoryDrawer.forbiddenHits.length === 0,

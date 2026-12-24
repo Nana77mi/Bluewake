@@ -1282,6 +1282,17 @@ export class DshRuntimeAdapter {
     this.ownershipMap.set(sessionId, ownership)
   }
 
+  /** Update only `turnOrigin` for an already-registered session, returning the prior origin. */
+  setTurnOrigin(sessionId: string, origin: TurnOrigin): TurnOrigin | undefined {
+    const current = this.ownershipMap.get(sessionId)
+    if (!current) return undefined
+    const previous = current.turnOrigin
+    if (previous !== origin) {
+      this.ownershipMap.set(sessionId, { ...current, turnOrigin: origin })
+    }
+    return previous
+  }
+
   private resolveStewardWorkspaceTitle(): string {
     const settings = this.store.getSettings()
     const custom = settings.displayName.trim()

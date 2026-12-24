@@ -7,7 +7,7 @@ import type {
   KbConfigState,
   SourceConsentState,
 } from '../shared/m3-schemas.js'
-import type { ModelRef } from '../shared/schemas.js'
+import type { ModelRef, TurnOrigin } from '../shared/schemas.js'
 import { getOptionalService, type DshRuntimeAdapter, type DshSystemPromptService } from './adapter.js'
 import type { M3Store } from './m3-storage.js'
 import { mountCompanionPolicy, type CompanionPolicyHost } from './policy.js'
@@ -246,6 +246,86 @@ async function mountDefaultZeroPresetSupport(agentCtx: Context): Promise<void> {
   }
 }
 
+const MAX_TURN_DEDUP_KEYS = 256
+
+interface TurnDedupState {
+  objects: WeakSet<object>
+  keys: Set<string>
+}
+
+function buildTurnEventDedupKey(sessionId: string, eventObj: unknown): string | null {
+  if (!eventObj || typeof eventObj !== 'object') return null
+  const rec = eventObj as Record<string, unknown>
+  const idPart = rec.eventId ?? rec.id ?? rec.turnId
+  if (typeof idPart === 'string' || typeof idPart === 'number') {
+    return `${sessionId}:id:${String(idPart)}`
+  }
+  if (typeof rec.turn === 'number' || typeof rec.turn === 'string') {
+    return `${sessionId}:turn:${String(rec.turn)}`
+  }
+  if (typeof rec.seq === 'number' || typeof rec.seq === 'string') {
+    return `${sessionId}:seq:${String(rec.seq)}`
+  }
+  return null
+}
+
+function isDuplicateTurnEvent(
+  state: TurnDedupState,
+  sessionId: string,
+  eventObj: unknown,
+): boolean {
+  if (eventObj && typeof eventObj === 'object') {
+    if (state.objects.has(eventObj)) return true
+    state.objects.add(eventObj)
+  }
+  const key = buildTurnEventDedupKey(sessionId, eventObj)
+  if (!key) return false
+  if (state.keys.has(key)) return true
+  if (state.keys.size >= MAX_TURN_DEDUP_KEYS) {
+    const oldest = state.keys.values().next().value
+    if (oldest !== undefined) state.keys.delete(oldest)
+  }
+  state.keys.add(key)
+  return false
+}
+
+function readSourceKind(obj: unknown): string | undefined {
+  if (!obj || typeof obj !== 'object') return undefined
+  const source = (obj as Record<string, unknown>).source
+  if (!source || typeof source !== 'object') return undefined
+  const kind = (source as Record<string, unknown>).kind
+  return typeof kind === 'string' && kind.trim() ? kind.trim() : undefined
+}
+
+function extractTurnSourceKind(eventObj: unknown): string | undefined {
+  if (!eventObj || typeof eventObj !== 'object') return undefined
+  const rec = eventObj as Record<string, unknown>
+  return (
+    readSourceKind(rec) ??
+    readSourceKind(rec.data) ??
+    readSourceKind(rec.trigger) ??
+    readSourceKind(rec.message) ??
+    (rec.data && typeof rec.data === 'object'
+      ? readSourceKind((rec.data as Record<string, unknown>).trigger) ??
+        readSourceKind((rec.data as Record<string, unknown>).message)
+      : undefined)
+  )
+}
+
+function isSystemNoticeSourceKind(kind: string | undefined): boolean {
+  return kind === 'dafeiyu-proactive' || kind === 'dafeiyu-task-result'
+}
+
+function extractEventSessionId(arg0: unknown, fallbackSessionId: string): string {
+  if (typeof arg0 === 'string') return arg0
+  if (arg0 && typeof arg0 === 'object') {
+    const rec = arg0 as Record<string, any>
+    const id = rec.session?.id ?? rec.agent?.session?.id ?? rec.id
+    if (typeof id === 'string' && id) return id
+  }
+  return fallbackSessionId
+}
+
 /**
  * Manages the M3 zero-preset `origin: 'side'` companion session lifecycle, single-flight
  * cold-restart recovery, safe explicit recovery, cross-segment cold history reading, and
@@ -256,9 +336,115 @@ export class CompanionRuntime {
   private ensureInFlight: Promise<CompanionEnsureResult> | null = null
   private transitionChain: Promise<void> = Promise.resolve()
   private resumedFromDisk = false
+  private readonly pendingSystemTurns = new Map<string, number>()
+  private readonly activeSystemTurns = new Set<string>()
+  private readonly turnEpochs = new Map<string, number>()
+  private readonly turnStartDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
+  private readonly turnEndDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
 
   constructor(deps: CompanionRuntimeDeps) {
     this.deps = deps
+  }
+
+  private bumpTurnEpoch(sessionId: string): number {
+    const next = (this.turnEpochs.get(sessionId) ?? 0) + 1
+    this.turnEpochs.set(sessionId, next)
+    return next
+  }
+
+  private clearTurnTracking(sessionId: string): void {
+    this.pendingSystemTurns.delete(sessionId)
+    this.activeSystemTurns.delete(sessionId)
+    this.turnEpochs.delete(sessionId)
+  }
+
+  private beginProactiveTurn(sessionId: string): () => void {
+    const nextPending = (this.pendingSystemTurns.get(sessionId) ?? 0) + 1
+    this.pendingSystemTurns.set(sessionId, nextPending)
+    const startEpoch = this.bumpTurnEpoch(sessionId)
+    this.deps.adapter.setTurnOrigin(sessionId, 'system')
+
+    let rolledBack = false
+    return () => {
+      if (rolledBack) return
+      rolledBack = true
+      if ((this.turnEpochs.get(sessionId) ?? 0) !== startEpoch) {
+        return
+      }
+      this.bumpTurnEpoch(sessionId)
+      const remaining = Math.max(0, (this.pendingSystemTurns.get(sessionId) ?? 0) - 1)
+      if (remaining > 0) {
+        this.pendingSystemTurns.set(sessionId, remaining)
+      } else {
+        this.pendingSystemTurns.delete(sessionId)
+      }
+      if (!this.activeSystemTurns.has(sessionId) && remaining === 0) {
+        this.deps.adapter.setTurnOrigin(sessionId, 'user')
+      }
+    }
+  }
+
+  /** Reconcile companion `turnOrigin` when a `turn/start` event arrives. */
+  handleTurnStart(sessionId: string, eventObj?: unknown): void {
+    if (eventObj !== undefined && isDuplicateTurnEvent(this.turnStartDedup, sessionId, eventObj)) {
+      return
+    }
+    const sourceKind = extractTurnSourceKind(eventObj)
+    if (sourceKind === 'user') {
+      this.activeSystemTurns.delete(sessionId)
+      this.pendingSystemTurns.delete(sessionId)
+      this.bumpTurnEpoch(sessionId)
+      this.deps.adapter.setTurnOrigin(sessionId, 'user')
+      return
+    }
+    if (isSystemNoticeSourceKind(sourceKind)) {
+      const pending = this.pendingSystemTurns.get(sessionId) ?? 0
+      if (pending > 1) {
+        this.pendingSystemTurns.set(sessionId, pending - 1)
+      } else if (pending === 1) {
+        this.pendingSystemTurns.delete(sessionId)
+      }
+      this.activeSystemTurns.add(sessionId)
+      this.bumpTurnEpoch(sessionId)
+      this.deps.adapter.setTurnOrigin(sessionId, 'system')
+      return
+    }
+    const pending = this.pendingSystemTurns.get(sessionId) ?? 0
+    if (pending > 0 && !this.activeSystemTurns.has(sessionId)) {
+      if (pending > 1) {
+        this.pendingSystemTurns.set(sessionId, pending - 1)
+      } else {
+        this.pendingSystemTurns.delete(sessionId)
+      }
+      this.activeSystemTurns.add(sessionId)
+      this.bumpTurnEpoch(sessionId)
+      this.deps.adapter.setTurnOrigin(sessionId, 'system')
+    }
+  }
+
+  /** Restore companion `turnOrigin` to `'user'` once the last proactive `system` turn ends. */
+  handleTurnEnd(sessionId: string, eventObj?: unknown): void {
+    if (eventObj !== undefined && isDuplicateTurnEvent(this.turnEndDedup, sessionId, eventObj)) {
+      return
+    }
+    if (this.activeSystemTurns.delete(sessionId)) {
+      this.bumpTurnEpoch(sessionId)
+      const remaining = this.pendingSystemTurns.get(sessionId) ?? 0
+      this.deps.adapter.setTurnOrigin(sessionId, remaining > 0 ? 'system' : 'user')
+      return
+    }
+    const pending = this.pendingSystemTurns.get(sessionId) ?? 0
+    if (pending > 0) {
+      this.bumpTurnEpoch(sessionId)
+      const remaining = pending - 1
+      if (remaining > 0) {
+        this.pendingSystemTurns.set(sessionId, remaining)
+        this.deps.adapter.setTurnOrigin(sessionId, 'system')
+      } else {
+        this.pendingSystemTurns.delete(sessionId)
+        this.deps.adapter.setTurnOrigin(sessionId, 'user')
+      }
+    }
   }
 
   listSegments(): CompanionSegment[] {
@@ -387,6 +573,42 @@ export class CompanionRuntime {
       }
 
       mountCompanionPolicy(agentCtx, this.buildPolicyHost(), sessionId)
+
+      if (typeof agentCtx.on === 'function') {
+        const onAgentEvent = agentCtx.on.bind(agentCtx) as (
+          eventName: string,
+          listener: (...args: any[]) => any,
+        ) => () => boolean
+        const offSessionEvt = onAgentEvent(
+          'session/event',
+          (session: { id?: string } | undefined, evt: any) => {
+            if ((session?.id ?? sessionId) !== sessionId) return
+            if (evt?.type === 'turn/start') {
+              this.handleTurnStart(sessionId, evt)
+            } else if (evt?.type === 'turn/end') {
+              this.handleTurnEnd(sessionId, evt)
+            }
+          },
+        )
+        const offTurnStart = onAgentEvent('turn/start', (arg0: unknown, arg1: unknown) => {
+          if (extractEventSessionId(arg0, sessionId) !== sessionId) return
+          this.handleTurnStart(sessionId, arg1 ?? arg0)
+        })
+        const offTurnEnd = onAgentEvent('turn/end', (arg0: unknown, arg1: unknown) => {
+          if (extractEventSessionId(arg0, sessionId) !== sessionId) return
+          this.handleTurnEnd(sessionId, arg1 ?? arg0)
+        })
+        this.deps.adapter.trackAgentDisposer(sessionId, () => {
+          this.clearTurnTracking(sessionId)
+          for (const off of [offSessionEvt, offTurnStart, offTurnEnd]) {
+            try {
+              off()
+            } catch {
+              // Best-effort cleanup
+            }
+          }
+        })
+      }
 
       if (this.deps.registerCompanionTools) {
         const disposeTools = this.deps.registerCompanionTools(agentCtx, sessionId)
@@ -677,13 +899,21 @@ export class CompanionRuntime {
       throw new Error(ensured.recoveryError ?? 'No active companion segment available')
     }
 
-    const sent = await this.deps.adapter.sendCompanionNotice(ensured.segment.sessionId, {
-      kind: opts.kind,
-      summary: opts.summary,
-      text: opts.text,
-    })
-    if (!sent) {
-      throw new Error(`Companion session "${ensured.segment.sessionId}" is not live`)
+    const sessionId = ensured.segment.sessionId
+    const rollback = this.beginProactiveTurn(sessionId)
+    try {
+      const sent = await this.deps.adapter.sendCompanionNotice(sessionId, {
+        kind: opts.kind,
+        summary: opts.summary,
+        text: opts.text,
+      })
+      if (!sent) {
+        rollback()
+        throw new Error(`Companion session "${sessionId}" is not live`)
+      }
+    } catch (err) {
+      rollback()
+      throw err
     }
 
     let unreadCount = this.deps.m3Store.getProactivityState().unreadCount
