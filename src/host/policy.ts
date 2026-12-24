@@ -15,7 +15,8 @@ import {
   type DshToolExecution,
   type DshToolsService,
 } from './adapter.js'
-import type { Sentinel } from './sentinel.js'
+import type { CompanionToolGuardOptions, Sentinel, SentinelEnv, SessionOwnership } from './sentinel.js'
+import type { CompanionMode } from '../shared/m3-schemas.js'
 import type { DafeiyuServiceApi } from './tools.js'
 import { registerStewardTools } from './tools.js'
 
@@ -33,6 +34,21 @@ export interface PolicyServiceHost extends DafeiyuServiceApi {
   getStewardFrozenPrompt(sessionId: string): string | undefined
   ensureStewardFrozenPrompt?(sessionId: string): Promise<string | undefined>
   trackAgentDisposer(sessionId: string, disposer: () => void): void
+  getCompanionMode?(): CompanionMode
+}
+
+export interface CompanionPolicyHost {
+  readonly sentinel: Sentinel
+  getSentinelEnv(): SentinelEnv
+  resolveOwnership(sessionId: string, agent?: DshAgent): SessionOwnership | undefined
+  getCompanionGuardOptions?(
+    sessionId: string,
+    exec?: { name: string; args: Record<string, unknown> },
+  ): CompanionToolGuardOptions
+  isLeaseOwner?(): boolean
+  getLeaseOwnerPid?(): number | undefined
+  isActiveCompanionSession?(sessionId: string): boolean
+  trackAgentDisposer?(sessionId: string, disposer: () => void): void
 }
 
 interface TurnDedupState {
@@ -122,6 +138,163 @@ function extractTurnSummary(event: unknown): string | undefined {
   if (typeof rec.summary === 'string' && rec.summary.trim()) return rec.summary.trim()
   if (typeof rec.text === 'string' && rec.text.trim()) return rec.text.trim()
   return undefined
+}
+
+/**
+ * Mount zero-preset M3 companion guards directly inside `setup(agentCtx)`:
+ * - `tools.guard` + `tools/pre-execute` (`{ prepend: true }`) covering ALL tools including
+ *   inherited Host root tools (`cua_run_code`, `load_workspace_dependencies`).
+ * - `approval/request` (`{ prepend: true }`) passing interactive `user` turns through via
+ *   `next()` to DSH native `ui-approval`, while hard-rejecting autonomous `system` turns.
+ */
+export function mountCompanionPolicy(
+  agentCtx: Context,
+  host: CompanionPolicyHost,
+  sessionId: string,
+): () => void {
+  let disposeToolsGuard: (() => void) | null = null
+
+  const mountTools = (toolsSvc: DshToolsService | undefined) => {
+    if (disposeToolsGuard) {
+      disposeToolsGuard()
+      disposeToolsGuard = null
+    }
+    if (!toolsSvc) return
+
+    disposeToolsGuard = toolsSvc.guard((exec: Readonly<DshToolExecution>) => {
+      const execSessionId = resolveExecSessionId(exec, agentCtx)
+      if (!execSessionId || execSessionId !== sessionId) return undefined
+
+      const ownership = host.resolveOwnership(execSessionId, exec.agent)
+      if (!ownership) return undefined
+
+      if (exec.name.startsWith('dafeiyu_')) {
+        if (host.isLeaseOwner && !host.isLeaseOwner()) {
+          return `Passive mode: host PID ${host.getLeaseOwnerPid?.() ?? 'unknown'} holds owner lease`
+        }
+        if (host.isActiveCompanionSession && !host.isActiveCompanionSession(execSessionId)) {
+          return 'Companion tool denied: session is not the active companion segment'
+        }
+      }
+
+      const args = normalizeToolArgs(exec.arguments ?? exec.args)
+      const guardOpts = host.getCompanionGuardOptions?.(execSessionId, { name: exec.name, args })
+      const decision = host.sentinel.evaluateCompanionToolGuard(
+        ownership,
+        exec.name,
+        args,
+        host.getSentinelEnv(),
+        guardOpts,
+      )
+      return decision.action === 'deny'
+        ? (decision.reason ?? 'Blocked by Dafeiyu Companion guard')
+        : undefined
+    })
+  }
+
+  mountTools(getOptionalService<DshToolsService>(agentCtx, 'tools'))
+
+  const offServiceWatch = agentCtx.on('internal/service', (svcName, value) => {
+    if (svcName === 'tools') {
+      mountTools(value as DshToolsService | undefined)
+    }
+  })
+
+  const onEvent = agentCtx.on.bind(agentCtx) as (
+    eventName: string,
+    listener: (...args: any[]) => any,
+    options?: { prepend?: boolean; global?: boolean },
+  ) => () => boolean
+
+  const offPreExec = onEvent(
+    'tools/pre-execute',
+    async (exec: DshToolExecution, next: () => Promise<DshPreToolDecision>): Promise<DshPreToolDecision> => {
+      const execSessionId = resolveExecSessionId(exec, agentCtx)
+      if (!execSessionId || execSessionId !== sessionId) return next()
+
+      const ownership = host.resolveOwnership(execSessionId, exec.agent)
+      if (!ownership) return next()
+
+      const args = normalizeToolArgs(exec.arguments ?? exec.args)
+      const guardOpts = host.getCompanionGuardOptions?.(execSessionId, { name: exec.name, args })
+      const decision = host.sentinel.evaluateCompanionToolGuard(
+        ownership,
+        exec.name,
+        args,
+        host.getSentinelEnv(),
+        guardOpts,
+      )
+
+      if (decision.action === 'allow') {
+        return next()
+      }
+      if (decision.action === 'deny') {
+        return {
+          kind: 'deny',
+          reason: decision.reason ?? 'Denied by Dafeiyu Companion guard',
+        }
+      }
+
+      if (resolveApprovalPolicy(agentCtx, exec.agent) === 'never') {
+        return {
+          kind: 'deny',
+          reason: decision.reason ?? 'Approval required but DSH approval policy is never',
+        }
+      }
+
+      return {
+        kind: 'ask',
+        reason: decision.reason ?? `Approval required for "${exec.name}"`,
+        displayReason: decision.reason,
+      }
+    },
+    { prepend: true },
+  )
+
+  const offApproval = onEvent(
+    'approval/request',
+    async (
+      req: DshApprovalRequest,
+      next: () => Promise<DshApprovalOutcome>,
+    ): Promise<DshApprovalOutcome> => {
+      const execSessionId = resolveExecSessionId(req, agentCtx)
+      if (!execSessionId || execSessionId !== sessionId) return next()
+
+      const ownership = host.resolveOwnership(execSessionId, req.agent)
+      if (!ownership) return next()
+
+      if (ownership.turnOrigin === 'system') {
+        return 'rejected'
+      }
+      if (resolveApprovalPolicy(agentCtx, req.agent) === 'never') {
+        return 'rejected'
+      }
+      return next()
+    },
+    { prepend: true },
+  )
+
+  let cleaned = false
+  const dispose = () => {
+    if (cleaned) return
+    cleaned = true
+    try {
+      disposeToolsGuard?.()
+    } catch {
+      // Best-effort cleanup
+    }
+    disposeToolsGuard = null
+    for (const off of [offServiceWatch, offPreExec, offApproval]) {
+      try {
+        off()
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+  }
+
+  host.trackAgentDisposer?.(sessionId, dispose)
+  return dispose
 }
 
 /**
@@ -334,6 +507,14 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
 
       if (resolveApprovalPolicy(ctx, req.agent) === 'never') {
         return 'rejected'
+      }
+
+      if (
+        config.role === 'steward' &&
+        service.getCompanionMode?.() === 'companion' &&
+        ownership.turnOrigin === 'user'
+      ) {
+        return next()
       }
 
       const approvalId = createId('apr')

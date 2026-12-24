@@ -1,6 +1,8 @@
 export const PLUGIN_ID = 'dsh-dafeiyu'
 export const DOMAIN_NAME = 'dafeiyu_v1'
 export const DOMAIN_VERSION = 1
+export const M3_DOMAIN_NAME = 'dafeiyu_m3_v1'
+export const M3_DOMAIN_VERSION = 1
 export const API_PREFIX = '/__dafeiyu'
 
 export const PRESET_STEWARD = 'dafeiyu-steward'
@@ -13,6 +15,7 @@ export const SLOTS = {
   main: 'main',
   conversationHeader: 'conversation.header',
   conversationView: 'conversation.view',
+  conversationChatTurnTail: 'conversation.chat.turnTail',
   conversationInputDock: 'conversation.input.dock',
   conversationHeroBrandMark: 'conversation.hero.brand.mark',
   conversationHeroHeadline: 'conversation.hero.headline',
@@ -63,4 +66,30 @@ export const M2_DEFAULTS = {
   folderMaxFileBytes: 512 * 1024,
   maxRedactionPatternLen: 200,
   poolSeenKeyLimit: 2000,
+} as const
+
+export const M3_DEFAULTS = {
+  proactiveDailyTokenCap: 300_000,
+  proactiveThinkMaxInputTokens: 8_000,
+  proactiveThinkMaxOutputTokens: 800,
+  proactiveThinkTimeoutMs: 30_000,
+  proactiveSilentCircuitThreshold: 5,
+  proactiveMaxBackoffHours: 6,
+  catchupSleepDriftMs: 3 * 60_000,
+  catchupRestartGapMs: 2 * 60_000,
+  catchupMaxItemsPerSource: 50,
+  catchupFileTailBytes: 128 * 1024,
+  probeFileTailBytes: 64 * 1024,
+  promptBudgets: {
+    userChars: 1200,
+    mattersCommitmentsChars: 2500,
+    projectEpisodicChars: 2500,
+    kbChars: 1800,
+  },
+  jaccardDedupThreshold: 0.72,
+  episodicDecayDays: {
+    low: 14,
+    normal: 45,
+  },
+  doubleEscWindowMs: 400,
 } as const

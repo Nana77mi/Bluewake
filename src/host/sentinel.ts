@@ -1,7 +1,49 @@
 import path from 'node:path'
 import { DEFAULTS } from '../shared/constants.js'
 import { isPathWithinAnyRoot, isPathWithinRoot, isSensitivePath, normalizeFsPath } from '../shared/paths.js'
+import type { PermissionLevel } from '../shared/m3-schemas.js'
 import type { PermissionTier, SentinelDecision, TurnOrigin } from '../shared/schemas.js'
+
+export const HOST_ROOT_CUA_TOOLS = /^(?:cua_run_code|cua_.*|desktop_cua.*)$/i
+export const HOST_ROOT_WORKSPACE_TOOLS: ReadonlySet<string> = new Set(['load_workspace_dependencies'])
+
+export function isHostRootCuaTool(toolName: string): boolean {
+  return HOST_ROOT_CUA_TOOLS.test(toolName.trim())
+}
+
+export function isHostRootWorkspaceTool(toolName: string): boolean {
+  return HOST_ROOT_WORKSPACE_TOOLS.has(toolName.trim().toLowerCase())
+}
+
+export interface TieredExecutionCheck {
+  level: PermissionLevel
+  turnOrigin: TurnOrigin
+  targetWorkspace: string
+  allowlistRoots: readonly string[]
+  targetPaths?: readonly string[]
+  command?: string
+  explicitlyConfirmed?: boolean
+  perActionApprovalToken?: string
+  isDestructive?: boolean
+  isExternalSend?: boolean
+  accessMode?: SessionAccessMode
+  env: SentinelEnv
+}
+
+export interface TieredGuardDecision {
+  action: 'allow' | 'ask' | 'deny'
+  level: PermissionLevel
+  reason?: string
+  code?: string
+}
+
+export interface CompanionToolGuardOptions {
+  allowCua?: boolean
+  allowlistRoots?: readonly string[]
+  targetWorkspace?: string
+  perActionApprovalToken?: string
+  explicitlyConfirmed?: boolean
+}
 
 export type SessionAccessMode = 'readonly' | 'workspace-write' | 'danger-full-access'
 
@@ -1333,7 +1375,10 @@ function extractRawPathsFromArgs(value: unknown, depth = 0): string[] {
 
 function looksLikePathValue(value: string): boolean {
   if (!value || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) return false
+  const lower = value.toLowerCase()
   return (
+    lower === '.env' ||
+    lower.startsWith('.env.') ||
     value.includes('/') ||
     value.includes('\\') ||
     value.startsWith('~') ||
@@ -1342,6 +1387,220 @@ function looksLikePathValue(value: string): boolean {
     /^[a-zA-Z]:/.test(value) ||
     /^(?:\$\{?(?:HOME|DSH_HOME)\}?|%(?:USERPROFILE|DSH_HOME)%|\$env:(?:USERPROFILE|DSH_HOME))/i.test(value)
   )
+}
+
+const PERMISSION_LEVEL_RANK: Record<PermissionLevel, number> = {
+  L0: 0,
+  L1: 1,
+  L2: 2,
+  L3: 3,
+  L4: 4,
+}
+
+function maxPermissionLevel(a: PermissionLevel, b: PermissionLevel): PermissionLevel {
+  return PERMISSION_LEVEL_RANK[a] >= PERMISSION_LEVEL_RANK[b] ? a : b
+}
+
+function hasApprovalToken(token: string | undefined): boolean {
+  return typeof token === 'string' && token.trim().length > 0
+}
+
+const L1_VERIFICATION_VERBS = new Set([
+  'eslint',
+  'mypy',
+  'flake8',
+  'pylint',
+  'tsc',
+])
+
+const L1_PACKAGE_SCRIPTS = new Set(['test', 't', 'typecheck', 'type-check', 'lint', 'build', 'check', 'verify'])
+
+const EXTERNAL_SEND_VERBS = new Set(['sendmail', 'mail', 'mailx', 'send-mailmessage'])
+const DB_CLI_VERBS = new Set(['psql', 'mysql', 'sqlite3', 'sqlcmd', 'mongosh'])
+const DESTRUCTIVE_SQL_RE = /\b(?:drop\s+(?:database|schema|table)|truncate\s+table)\b/i
+
+interface TieredShellClassification {
+  level: PermissionLevel
+  destructive: boolean
+  externalSend: boolean
+}
+
+function classifyTieredShellSegment(seg: ParsedSegment): TieredShellClassification {
+  const unwrapped = unwrapCommandTokens(seg.tokens)
+  if (unwrapped.unparseableWrapper) {
+    return { level: 'L2', destructive: false, externalSend: false }
+  }
+  const tokens = unwrapped.tokens
+  if (tokens.length === 0) {
+    return {
+      level: seg.hasFileRedirection ? 'L2' : 'L0',
+      destructive: false,
+      externalSend: false,
+    }
+  }
+
+  const verb = normalizeVerb(tokens[0])
+  const args = tokens.slice(1)
+  const lowerArgs = args.map((a) => a.toLowerCase())
+
+  // L4 destructive checks
+  if (FORMAT_DISK_BOOT_VERBS.has(verb) || verb.startsWith('mkfs') || verb === 'dropdb') {
+    return { level: 'L4', destructive: true, externalSend: false }
+  }
+  if (verb === 'rm') {
+    const hasRecursive = args.some(
+      (a) => a === '--recursive' || (a.startsWith('-') && !a.startsWith('--') && /[rR]/.test(a)),
+    )
+    if (hasRecursive) return { level: 'L4', destructive: true, externalSend: false }
+  }
+  if (verb === 'remove-item' || verb === 'ri') {
+    if (args.some((a) => /^-(?:r|recurse)$/i.test(a))) {
+      return { level: 'L4', destructive: true, externalSend: false }
+    }
+  }
+  if ((verb === 'rd' || verb === 'rmdir') && args.some((a) => /^\/s$/i.test(a))) {
+    return { level: 'L4', destructive: true, externalSend: false }
+  }
+  if (DB_CLI_VERBS.has(verb) && args.some((a) => DESTRUCTIVE_SQL_RE.test(a))) {
+    return { level: 'L4', destructive: true, externalSend: false }
+  }
+
+  if (verb === 'git') {
+    const git = extractGitSubcommand(tokens)
+    if (git) {
+      const flags = splitBeforeDoubleDash(git.args)
+      if (git.subcommand === 'reset' && flags.includes('--hard')) {
+        return { level: 'L4', destructive: true, externalSend: false }
+      }
+      if (
+        git.subcommand === 'push' &&
+        flags.some(
+          (a) =>
+            a === '--force' ||
+            a === '--force-with-lease' ||
+            /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a),
+        )
+      ) {
+        return { level: 'L4', destructive: true, externalSend: false }
+      }
+      if (
+        git.subcommand === 'clean' &&
+        flags.some((a) => a === '--force' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a))
+      ) {
+        return { level: 'L4', destructive: true, externalSend: false }
+      }
+      if (git.subcommand === 'commit' || git.subcommand === 'push') {
+        return { level: 'L3', destructive: false, externalSend: false }
+      }
+      if (git.subcommand === 'tag' && !isReadonlyGitTag(git.args)) {
+        return { level: 'L3', destructive: false, externalSend: false }
+      }
+    }
+  }
+
+  if (verb === 'gh') {
+    const sub1 = lowerArgs[0]
+    const sub2 = lowerArgs[1]
+    if ((sub1 === 'pr' && (sub2 === 'create' || sub2 === 'merge')) || (sub1 === 'release' && sub2 === 'create')) {
+      return { level: 'L3', destructive: false, externalSend: false }
+    }
+    if ((sub1 === 'pr' || sub1 === 'issue') && (sub2 === 'comment' || sub2 === 'create')) {
+      return { level: 'L4', destructive: false, externalSend: true }
+    }
+    if (sub1 === 'api') {
+      const hasMutMethod = args.some((a, i) => {
+        if ((a === '-X' || a === '--method') && args[i + 1]) {
+          return /^(?:POST|PUT|DELETE|PATCH)$/i.test(args[i + 1]!)
+        }
+        return /^--method=(?:POST|PUT|DELETE|PATCH)$/i.test(a) || /^-X(?:POST|PUT|DELETE|PATCH)$/i.test(a)
+      })
+      if (hasMutMethod) return { level: 'L4', destructive: false, externalSend: true }
+    }
+  }
+
+  // L4 external send checks
+  if (EXTERNAL_SEND_VERBS.has(verb)) {
+    return { level: 'L4', destructive: false, externalSend: true }
+  }
+  if (verb === 'curl' || verb === 'wget') {
+    const isSend = args.some((a, i) => {
+      if ((a === '-X' || a === '--request') && args[i + 1]) {
+        return /^(?:POST|PUT|DELETE|PATCH)$/i.test(args[i + 1]!)
+      }
+      if (/^(?:--request=|-X)(?:POST|PUT|DELETE|PATCH)$/i.test(a)) return true
+      return (
+        a === '-d' ||
+        a === '--data' ||
+        a.startsWith('--data-') ||
+        a.startsWith('--data=') ||
+        a === '-F' ||
+        a === '--form' ||
+        a === '-T' ||
+        a === '--upload-file'
+      )
+    })
+    if (isSend) return { level: 'L4', destructive: false, externalSend: true }
+  }
+
+  // L1 local non-destructive verification
+  if (verb === 'tsc' && args.some((a) => a.toLowerCase() === '--noemit')) {
+    return { level: 'L1', destructive: false, externalSend: false }
+  }
+  if (L1_VERIFICATION_VERBS.has(verb)) {
+    return { level: 'L1', destructive: false, externalSend: false }
+  }
+  if (verb === 'prettier' && lowerArgs.includes('--check')) {
+    return { level: 'L1', destructive: false, externalSend: false }
+  }
+  if ((verb === 'biome' || verb === 'ruff') && lowerArgs[0] === 'check') {
+    return { level: 'L1', destructive: false, externalSend: false }
+  }
+  if (verb === 'npm' || verb === 'pnpm' || verb === 'yarn' || verb === 'bun') {
+    const sub = lowerArgs[0]
+    if (sub && L1_PACKAGE_SCRIPTS.has(sub)) {
+      return { level: 'L1', destructive: false, externalSend: false }
+    }
+    if (sub === 'run' && lowerArgs[1] && L1_PACKAGE_SCRIPTS.has(lowerArgs[1])) {
+      return { level: 'L1', destructive: false, externalSend: false }
+    }
+  }
+
+  const kind = classifySingleSegment(seg)
+  if (kind === 'readonly') return { level: 'L0', destructive: false, externalSend: false }
+  if (kind === 'test') return { level: 'L1', destructive: false, externalSend: false }
+  return { level: 'L2', destructive: false, externalSend: false }
+}
+
+function classifyTieredShellCommand(sentinel: Sentinel, command: string, depth = 0): TieredShellClassification {
+  if (!command.trim()) return { level: 'L0', destructive: false, externalSend: false }
+  if (depth > 8) return { level: 'L2', destructive: false, externalSend: false }
+  if (sentinel.isDeniedShellCommand(command, depth).denied) {
+    return { level: 'L4', destructive: true, externalSend: false }
+  }
+
+  const parsed = scanShellCommand(command)
+  if (parsed.hasParseError || parsed.segments.length === 0) {
+    return { level: 'L2', destructive: false, externalSend: false }
+  }
+
+  let level: PermissionLevel = 'L0'
+  let destructive = false
+  let externalSend = false
+
+  for (const seg of parsed.segments) {
+    const res = classifyTieredShellSegment(seg)
+    level = maxPermissionLevel(level, res.level)
+    destructive = destructive || res.destructive
+    externalSend = externalSend || res.externalSend
+  }
+  for (const inner of parsed.inlineSubcommands) {
+    const res = classifyTieredShellCommand(sentinel, inner, depth + 1)
+    level = maxPermissionLevel(level, res.level)
+    destructive = destructive || res.destructive
+    externalSend = externalSend || res.externalSend
+  }
+
+  return { level, destructive, externalSend }
 }
 
 function extractShellPathTokens(command: string, depth = 0): string[] {
@@ -1653,6 +1912,399 @@ export class Sentinel {
       allowed: false,
       requiresAllowlistPrompt: true,
       reason: `Working directory "${targetCwd}" is outside the configured allowlist`,
+    }
+  }
+
+  /**
+   * Enforce the M3 L0-L4 tiered execution matrix (Spec §7).
+   * Native `danger-full-access` NEVER bypasses non-allowlist boundaries, sensitive paths,
+   * L2 confirmation, L3 git commit/push/PR/tag approval, L4 external/destructive checks,
+   * or `system` turn restrictions.
+   */
+  evaluateTieredExecution(req: TieredExecutionCheck): TieredGuardDecision {
+    const platform = req.env.platform ?? process.platform
+    const normalizedWorkspace = normalizeFsPath(req.targetWorkspace, platform)
+    if (!normalizedWorkspace) {
+      return {
+        action: 'deny',
+        level: req.level,
+        code: 'INVALID_TARGET_WORKSPACE',
+        reason: 'Target workspace is empty or invalid',
+      }
+    }
+
+    if (isSensitivePath(req.targetWorkspace, req.env)) {
+      return {
+        action: 'deny',
+        level: req.level,
+        code: 'DENY_FLOOR_SENSITIVE_PATH',
+        reason: `Target workspace is a sensitive path: ${req.targetWorkspace}`,
+      }
+    }
+
+    // Check explicit target paths against sensitive path rules and targetWorkspace boundary
+    if (req.targetPaths && req.targetPaths.length > 0) {
+      for (const rawPath of req.targetPaths) {
+        const res = resolveToolPath(rawPath, req.targetWorkspace, req.env)
+        if (!res) continue
+        if (res.ambiguousDriveRelative) {
+          return {
+            action: 'deny',
+            level: req.level,
+            code: 'DENY_FLOOR_AMBIGUOUS_DRIVE_PATH',
+            reason: `Cross-drive relative path is denied: ${rawPath}`,
+          }
+        }
+        if (isSensitivePath(res.resolved, req.env)) {
+          return {
+            action: 'deny',
+            level: req.level,
+            code: 'DENY_FLOOR_SENSITIVE_PATH',
+            reason: `Access to sensitive path is denied: ${rawPath}`,
+          }
+        }
+        if (!isPathWithinRoot(res.resolved, req.targetWorkspace, platform)) {
+          return {
+            action: 'deny',
+            level: req.level,
+            code: 'TARGET_WORKSPACE_ESCAPE',
+            reason: `Path escapes target workspace: ${rawPath}`,
+          }
+        }
+      }
+    }
+
+    let effectiveLevel: PermissionLevel = req.level
+    let isDestructive = req.isDestructive === true
+
+    if (req.command && req.command.trim().length > 0) {
+      const shellPaths = extractShellPathTokens(req.command)
+      for (const rawPath of shellPaths) {
+        const res = resolveToolPath(rawPath, req.targetWorkspace, req.env)
+        if (!res) continue
+        if (res.ambiguousDriveRelative) {
+          return {
+            action: 'deny',
+            level: effectiveLevel,
+            code: 'DENY_FLOOR_AMBIGUOUS_DRIVE_PATH',
+            reason: `Cross-drive relative path in command is denied: ${rawPath}`,
+          }
+        }
+        if (isSensitivePath(res.resolved, req.env)) {
+          return {
+            action: 'deny',
+            level: effectiveLevel,
+            code: 'DENY_FLOOR_SENSITIVE_PATH',
+            reason: `Command accesses sensitive path: ${rawPath}`,
+          }
+        }
+        if (!isPathWithinRoot(res.resolved, req.targetWorkspace, platform)) {
+          return {
+            action: 'deny',
+            level: effectiveLevel,
+            code: 'TARGET_WORKSPACE_ESCAPE',
+            reason: `Command path escapes target workspace: ${rawPath}`,
+          }
+        }
+      }
+
+      const detected = classifyTieredShellCommand(this, req.command)
+      effectiveLevel = maxPermissionLevel(effectiveLevel, detected.level)
+      if (detected.destructive) {
+        isDestructive = true
+      }
+    }
+
+    if (isDestructive) {
+      return {
+        action: 'deny',
+        level: 'L4',
+        code: 'DESTRUCTIVE_OP_DENIED',
+        reason: 'Destructive L4 operations are hard-denied',
+      }
+    }
+
+    if (req.isExternalSend) {
+      effectiveLevel = maxPermissionLevel(effectiveLevel, 'L4')
+    }
+
+    const inAllowlist = isPathWithinAnyRoot(req.targetWorkspace, req.allowlistRoots, platform)
+
+    if (req.turnOrigin === 'system') {
+      if (effectiveLevel === 'L0' && inAllowlist) {
+        return { action: 'allow', level: 'L0' }
+      }
+      return {
+        action: 'deny',
+        level: effectiveLevel,
+        code: 'SYSTEM_TURN_TIER_DENIED',
+        reason: `System-initiated turn cannot execute ${effectiveLevel}${inAllowlist ? '' : ' outside allowlist'}`,
+      }
+    }
+
+    // User turn matrix (intentionally ignores danger-full-access bypass)
+    if (effectiveLevel === 'L0' || effectiveLevel === 'L1') {
+      return inAllowlist
+        ? { action: 'allow', level: effectiveLevel }
+        : {
+            action: 'ask',
+            level: effectiveLevel,
+            code: 'ALLOWLIST_REQUIRED',
+            reason: `Target workspace "${req.targetWorkspace}" is outside the configured allowlist`,
+          }
+    }
+
+    if (effectiveLevel === 'L2') {
+      if (!inAllowlist) {
+        return {
+          action: 'ask',
+          level: 'L2',
+          code: 'ALLOWLIST_AND_L2_REQUIRED',
+          reason: `L2 write outside allowlist requires allowlist addition and explicit confirmation`,
+        }
+      }
+      if (req.explicitlyConfirmed === true) {
+        return { action: 'allow', level: 'L2' }
+      }
+      return {
+        action: 'ask',
+        level: 'L2',
+        code: 'L2_CONFIRMATION_REQUIRED',
+        reason: `L2 code modification in "${req.targetWorkspace}" requires explicit confirmation`,
+      }
+    }
+
+    // L3 or non-destructive L4
+    if (!inAllowlist) {
+      return {
+        action: 'deny',
+        level: effectiveLevel,
+        code: effectiveLevel === 'L3' ? 'L3_OUTSIDE_ALLOWLIST_DENIED' : 'L4_OUTSIDE_ALLOWLIST_DENIED',
+        reason: `${effectiveLevel} operation outside allowlist is hard-denied`,
+      }
+    }
+
+    if (hasApprovalToken(req.perActionApprovalToken)) {
+      return { action: 'allow', level: effectiveLevel }
+    }
+
+    return {
+      action: 'ask',
+      level: effectiveLevel,
+      code: effectiveLevel === 'L3' ? 'L3_APPROVAL_REQUIRED' : 'L4_APPROVAL_REQUIRED',
+      reason: `${effectiveLevel} operation in "${req.targetWorkspace}" requires per-action explicit approval`,
+    }
+  }
+
+  /**
+   * Guard all tools on an M3 companion session, including inherited Host root tools
+   * (`cua_run_code`, `cua_*`, `desktop_cua*`, `load_workspace_dependencies`), direct shell/fs writes,
+   * and sensitive paths (`.env`, `.env.*`, credentials) regardless of `danger-full-access`.
+   */
+  evaluateCompanionToolGuard(
+    ownership: SessionOwnership | undefined,
+    toolName: string,
+    args: Record<string, unknown>,
+    env: SentinelEnv,
+    opts?: CompanionToolGuardOptions,
+  ): TieredGuardDecision {
+    if (!ownership) return { action: 'allow', level: 'L0' }
+
+    const platform = env.platform ?? process.platform
+    const allowlistRoots = opts?.allowlistRoots ?? (ownership.cwd ? [ownership.cwd] : [])
+    const baseCwd = opts?.targetWorkspace ?? ownership.cwd
+
+    // 1. Companion tools and ask_user_question (retain existing system-turn restrictions)
+    if (toolName.startsWith('dafeiyu_') || toolName === 'ask_user_question') {
+      if (ownership.turnOrigin === 'system' && toolName.startsWith('dafeiyu_')) {
+        const sync = this.evaluateSyncGuard(ownership, toolName, args, env)
+        if (!sync.allow) {
+          return {
+            action: 'deny',
+            level: 'L2',
+            code: sync.code,
+            reason: sync.reason,
+          }
+        }
+      }
+      return { action: 'allow', level: 'L0' }
+    }
+
+    // 2. Inherited Host root CUA tools
+    if (isHostRootCuaTool(toolName)) {
+      if (ownership.turnOrigin === 'system') {
+        return {
+          action: 'deny',
+          level: 'L4',
+          code: 'COMPANION_CUA_SYSTEM_DENIED',
+          reason: `Host root CUA tool "${toolName}" is hard-denied during system turns`,
+        }
+      }
+      if (opts?.allowCua !== true) {
+        return {
+          action: 'deny',
+          level: 'L4',
+          code: 'COMPANION_CUA_DENIED',
+          reason: `Host root CUA tool "${toolName}" requires explicit authorization`,
+        }
+      }
+      return { action: 'allow', level: 'L2' }
+    }
+
+    // 3. Inherited Host root workspace dependency loader
+    if (isHostRootWorkspaceTool(toolName)) {
+      if (ownership.turnOrigin === 'system') {
+        return {
+          action: 'deny',
+          level: 'L1',
+          code: 'COMPANION_WORKSPACE_DEPS_SYSTEM_DENIED',
+          reason: `Tool "${toolName}" is hard-denied during system turns`,
+        }
+      }
+      const extracted = extractRawPathsFromArgs(args)
+      const candidates = extracted.length > 0 ? extracted : baseCwd ? [baseCwd] : []
+      if (candidates.length === 0) {
+        return {
+          action: 'deny',
+          level: 'L1',
+          code: 'COMPANION_WORKSPACE_DEPS_OUTSIDE_ALLOWLIST',
+          reason: `Tool "${toolName}" requires a target path inside the configured allowlist`,
+        }
+      }
+      const pathCheck = this.checkPathList(candidates, { ...ownership, cwd: baseCwd }, env, true)
+      if (pathCheck.deniedReason) {
+        return {
+          action: 'deny',
+          level: 'L1',
+          code: pathCheck.deniedCode,
+          reason: pathCheck.deniedReason,
+        }
+      }
+      const allAllowed =
+        pathCheck.resolvedPaths.length > 0 &&
+        pathCheck.resolvedPaths.every((p) => isPathWithinAnyRoot(p, allowlistRoots, platform))
+      if (!allAllowed) {
+        return {
+          action: 'deny',
+          level: 'L1',
+          code: 'COMPANION_WORKSPACE_DEPS_OUTSIDE_ALLOWLIST',
+          reason: `Tool "${toolName}" target path is outside the configured allowlist`,
+        }
+      }
+      return { action: 'allow', level: 'L1' }
+    }
+
+    // 4. Direct shell tools are blocked on the companion main session (dispatch via targetWorkspace)
+    const lowerTool = toolName.toLowerCase()
+    if (SHELL_TOOL_NAMES.has(lowerTool)) {
+      const cmd = extractShellCommand(args)
+      const shellPaths = [
+        ...(typeof args.cwd === 'string' && args.cwd.trim() ? [args.cwd.trim()] : []),
+        ...extractShellPathTokens(cmd),
+      ]
+      const pathCheck = this.checkPathList(shellPaths, { ...ownership, cwd: baseCwd }, env, true)
+      if (pathCheck.deniedReason) {
+        return {
+          action: 'deny',
+          level: 'L4',
+          code: pathCheck.deniedCode,
+          reason: pathCheck.deniedReason,
+        }
+      }
+      const detected = classifyTieredShellCommand(this, cmd)
+      if (detected.destructive) {
+        return {
+          action: 'deny',
+          level: 'L4',
+          code: 'DESTRUCTIVE_OP_DENIED',
+          reason: 'Destructive shell command is hard-denied on companion session',
+        }
+      }
+      if (detected.level === 'L3') {
+        return {
+          action: 'deny',
+          level: 'L3',
+          code: ownership.turnOrigin === 'system' ? 'SYSTEM_TURN_TIER_DENIED' : 'COMPANION_L3_SHELL_DENIED',
+          reason: 'L3 git commit/push/PR/tag command is denied on companion main session',
+        }
+      }
+      if (detected.level === 'L4') {
+        return {
+          action: 'deny',
+          level: 'L4',
+          code: ownership.turnOrigin === 'system' ? 'SYSTEM_TURN_TIER_DENIED' : 'COMPANION_L4_SHELL_DENIED',
+          reason: 'L4 shell command is denied on companion main session',
+        }
+      }
+      return {
+        action: 'deny',
+        level: detected.level,
+        code: 'COMPANION_DIRECT_SHELL_DENIED',
+        reason: 'Direct shell execution is denied on companion main session; dispatch via targetWorkspace task',
+      }
+    }
+
+    // 5. Filesystem tools: block all writes/unknowns and sensitive paths; constrain reads to allowlist
+    const fsOp = extractFsOperation(toolName, args)
+    if (fsOp !== null) {
+      const pathCheck = this.checkPathList(
+        extractRawPathsFromArgs(args),
+        { ...ownership, cwd: baseCwd },
+        env,
+        true,
+      )
+      if (pathCheck.deniedReason) {
+        return {
+          action: 'deny',
+          level: fsOp === 'read' ? 'L0' : 'L2',
+          code: pathCheck.deniedCode,
+          reason: pathCheck.deniedReason,
+        }
+      }
+      if (fsOp === 'write' || fsOp === 'unknown') {
+        return {
+          action: 'deny',
+          level: 'L2',
+          code: 'COMPANION_DIRECT_FS_WRITE_DENIED',
+          reason: 'Direct filesystem write is denied on companion main session; dispatch via targetWorkspace task',
+        }
+      }
+      const allAllowed =
+        pathCheck.resolvedPaths.length > 0 &&
+        pathCheck.resolvedPaths.every((p) => isPathWithinAnyRoot(p, allowlistRoots, platform))
+      if (allAllowed) {
+        return { action: 'allow', level: 'L0' }
+      }
+      if (ownership.turnOrigin === 'system') {
+        return {
+          action: 'deny',
+          level: 'L0',
+          code: 'COMPANION_FS_READ_OUTSIDE_ALLOWLIST',
+          reason: 'System-initiated read outside allowlist is hard-denied',
+        }
+      }
+      return {
+        action: 'ask',
+        level: 'L0',
+        code: 'ALLOWLIST_REQUIRED',
+        reason: `Reading outside allowlist requires confirmation`,
+      }
+    }
+
+    // 6. Any other unrecognized tool on companion session
+    if (ownership.turnOrigin === 'system') {
+      return {
+        action: 'deny',
+        level: 'L2',
+        code: 'SYSTEM_TURN_TOOL_DENIED',
+        reason: `System-initiated turn cannot invoke tool "${toolName}"`,
+      }
+    }
+    return {
+      action: 'ask',
+      level: 'L2',
+      code: 'COMPANION_UNKNOWN_TOOL_ASK',
+      reason: `Tool "${toolName}" requires explicit confirmation on companion session`,
     }
   }
 

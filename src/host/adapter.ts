@@ -16,6 +16,8 @@ import { buildHandoffPrompt, buildStewardFrozenPrompt } from './prompts.js'
 import type { SegmentHostBridge, TurnStateSnapshot } from './segments.js'
 import type { SentinelEnv, SessionAccessMode, SessionOwnership } from './sentinel.js'
 import { SubprocessRunner, type DshSubprocessService } from './subprocess.js'
+import type { M3StorageHandle, M3Tables } from './m3-storage.js'
+import { m3DomainSchemas, m3DomainSpec } from './m3-storage.js'
 import {
   dafeiyuDomainSchemas,
   dafeiyuDomainSpec,
@@ -306,16 +308,11 @@ interface DshStorageDomainModule {
 
 const DSH_STORAGE_DOMAIN_PKG = '@deepseek-ai/dsh-storage-domain'
 
-/**
- * Open `dafeiyu_v1` via `@deepseek-ai/dsh-storage-domain`, adapting `KvTable.entries()` to `.list()`.
- * When the host package cannot resolve from a symlinked/non-hoisted plugin root (e.g. `link:`
- * installs), fall back to the exact `DomainSpec` shape returned by `domainTable(schema)`
- * (`{ valueSchema }`) and `defineDomain(spec)` in `@deepseek-ai/dsh-storage-domain` 0.3.x so
- * read-boundary `tableSpec.valueSchema.parse(raw)` succeeds on persisted records.
- */
-export async function openDafeiyuStorageDomain(
+async function openTypedStorageDomain<Tables extends Record<string, unknown>>(
   storageDomain: DshStorageDomainService,
-): Promise<StorageDomainHandle> {
+  spec: { name: string; version: number },
+  schemas: Record<string, unknown>,
+): Promise<{ table<K extends keyof Tables>(name: K): DomainTableHandle<Tables[K]>; close(): Promise<void> }> {
   let mod: Partial<DshStorageDomainModule> | undefined
   try {
     mod = (await import(
@@ -331,13 +328,13 @@ export async function openDafeiyuStorageDomain(
       : (schema: unknown) => ({ valueSchema: schema })
 
   const tables: Record<string, unknown> = {}
-  for (const [tableName, schema] of Object.entries(dafeiyuDomainSchemas)) {
+  for (const [tableName, schema] of Object.entries(schemas)) {
     tables[tableName] = wrapTable(schema)
   }
 
   const rawSpec = {
-    name: dafeiyuDomainSpec.name,
-    version: dafeiyuDomainSpec.version,
+    name: spec.name,
+    version: spec.version,
     invalidRecords: 'backup-and-skip' as const,
     tables,
   }
@@ -347,25 +344,25 @@ export async function openDafeiyuStorageDomain(
   const domain = await storageDomain.open(specToOpen)
 
   return {
-    table<K extends keyof DafeiyuTables>(name: K): DomainTableHandle<DafeiyuTables[K]> {
-      const raw = domain.table<string, DafeiyuTables[K]>(String(name))
+    table<K extends keyof Tables>(name: K): DomainTableHandle<Tables[K]> {
+      const raw = domain.table<string, Tables[K]>(String(name))
       return {
-        get(key: string): DafeiyuTables[K] | undefined {
+        get(key: string): Tables[K] | undefined {
           return raw.get(key)
         },
-        list(): DafeiyuTables[K][] {
+        list(): Tables[K][] {
           if (typeof raw.list === 'function') {
             return raw.list()
           }
           return Array.from(raw.entries(), ([, value]) => value)
         },
-        async put(key: string, value: DafeiyuTables[K]): Promise<void> {
+        async put(key: string, value: Tables[K]): Promise<void> {
           await raw.put(key, value)
         },
         async update(
           key: string,
-          fn: (cur: DafeiyuTables[K]) => DafeiyuTables[K],
-        ): Promise<DafeiyuTables[K]> {
+          fn: (cur: Tables[K]) => Tables[K],
+        ): Promise<Tables[K]> {
           return raw.update(key, fn)
         },
         async delete(key: string): Promise<boolean> {
@@ -377,6 +374,34 @@ export async function openDafeiyuStorageDomain(
       await domain.close()
     },
   }
+}
+
+/**
+ * Open `dafeiyu_v1` via `@deepseek-ai/dsh-storage-domain`, adapting `KvTable.entries()` to `.list()`.
+ * When the host package cannot resolve from a symlinked/non-hoisted plugin root (e.g. `link:`
+ * installs), fall back to the exact `DomainSpec` shape returned by `domainTable(schema)`
+ * (`{ valueSchema }`) and `defineDomain(spec)` in `@deepseek-ai/dsh-storage-domain` 0.3.x so
+ * read-boundary `tableSpec.valueSchema.parse(raw)` succeeds on persisted records.
+ */
+export async function openDafeiyuStorageDomain(
+  storageDomain: DshStorageDomainService,
+): Promise<StorageDomainHandle> {
+  return openTypedStorageDomain<DafeiyuTables>(
+    storageDomain,
+    dafeiyuDomainSpec,
+    dafeiyuDomainSchemas,
+  )
+}
+
+/** Open the isolated M3 companion domain `dafeiyu_m3_v1` via `@deepseek-ai/dsh-storage-domain`. */
+export async function openM3StorageDomain(
+  storageDomain: DshStorageDomainService,
+): Promise<M3StorageHandle> {
+  return openTypedStorageDomain<M3Tables>(
+    storageDomain,
+    m3DomainSpec,
+    m3DomainSchemas,
+  )
 }
 
 /** Resolve `$DSH_HOME` via DSH `homePaths` service or standard env/OS fallback. */

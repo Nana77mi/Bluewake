@@ -87,6 +87,14 @@ export function isSensitivePath(
   const platform = ctx.platform ?? process.platform
   const pathImpl = platform === 'win32' ? path.win32 : path.posix
 
+  const normTarget = normalizeFsPath(target, platform)
+  if (normTarget) {
+    const base = pathImpl.basename(normTarget).toLowerCase()
+    if (base === '.env' || base.startsWith('.env.')) {
+      return true
+    }
+  }
+
   if (ctx.homeDir) {
     for (const entry of SENSITIVE_HOME_ENTRIES) {
       const candidate = pathImpl.join(ctx.homeDir, ...entry.split('/'))
