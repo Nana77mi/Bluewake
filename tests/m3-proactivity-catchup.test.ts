@@ -976,7 +976,9 @@ describe('CatchupManager sleep/restart detection, checkpoint resume, and honesty
       ],
     })
     expect(timedOutRes.outcome).toBe('silent')
-    expect(timedOutRes.reason).toBe('think_silent')
+    expect(timedOutRes.reason).toBe('think_error')
+    expect(m3Store.getProactivityState().consecutiveSilentCount).toBe(0)
+    expect(Object.keys(m3Store.getProactivityState().recentSignalHashes)).toHaveLength(0)
     expect(companion.delivered).toHaveLength(0)
 
     // Fast-path task_event still delivers at budget >= 100% (0 LLM tokens!)
@@ -1493,5 +1495,85 @@ describe('Fix Round 1 regressions', () => {
     } finally {
       await svc.stop()
     }
+  })
+
+  it('Fix Round 2: does not record hashes, commit cursors, or increment silent streak on transient think() errors/timeouts, allowing clean retry', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { ...cur.sourceConsent, dsh: true },
+    }))
+    const companion = makeFakeCompanion(m3Store)
+    const cmt = makeCommitment({
+      id: 'cmt_retry_src',
+      statement: 'Watch dsh updates',
+      triggerSpec: {
+        conditionSummary: 'Summarize non-keyword dsh items',
+        sourceIds: ['dsh'],
+        probe: { kind: 'activity_sources' },
+      },
+    })
+    await m3Store.table('commitments').put(cmt.id, cmt)
+
+    const collectConsentedSources = vi.fn(async () => ({
+      items: [
+        {
+          id: 'act_retry_1',
+          sourceId: 'dsh',
+          sourceRef: 'dsh:retry_1',
+          timestamp: new Date(baseNowMs).toISOString(),
+          title: 'Important refactor ready',
+          summary: 'Needs triage',
+        },
+      ],
+      bySource: {},
+    }))
+
+    let attempt = 0
+    const think = vi.fn(async (): Promise<ThinkOutput> => {
+      attempt += 1
+      if (attempt === 1) {
+        throw new Error('429 rate limited')
+      }
+      return {
+        decision: 'notify',
+        summary: 'Refactored',
+        text: 'Retry succeeded',
+        tokensUsed: 90,
+      }
+    })
+
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => ({ start: '23:00', end: '08:00' }),
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      collectConsentedSources,
+      now: () => baseNowMs,
+      think,
+    })
+
+    const first = await engine.runCycle({ kind: 'heartbeat' })
+    expect(first.outcome).toBe('silent')
+    expect(first.reason).toBe('think_error')
+    expect(first.thinkCalled).toBe(true)
+    expect(m3Store.getProactivityState().consecutiveSilentCount).toBe(0)
+    expect(Object.keys(m3Store.getProactivityState().recentSignalHashes)).toHaveLength(0)
+    expect(m3Store.table('commitments').get(cmt.id)!.lastCheckedAt).toBeUndefined()
+    expect(companion.delivered).toHaveLength(0)
+
+    const retry = await engine.runCycle({ kind: 'heartbeat' })
+    expect(retry.outcome).toBe('notified')
+    expect(retry.thinkCalled).toBe(true)
+    expect(think).toHaveBeenCalledTimes(2)
+    expect(companion.delivered).toHaveLength(1)
+    expect(companion.delivered[0]!.text).toBe('Retry succeeded')
+    expect(m3Store.table('commitments').get(cmt.id)!.lastCheckedAt).toBeDefined()
+    expect(Object.keys(m3Store.getProactivityState().recentSignalHashes)).toHaveLength(1)
   })
 })

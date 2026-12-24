@@ -865,7 +865,12 @@ export class ProactivityEngine {
       .filter((c) => c.state === 'active')
 
     const contextText = buildBoundedThinkContext(budgetCandidates, activeMatters, activeCommitments)
-    const thinkOutput = await this.invokeBoundedThink(contextText, budgetCandidates, activeMatters, activeCommitments)
+    const { output: thinkOutput, failed: thinkFailed } = await this.invokeBoundedThink(
+      contextText,
+      budgetCandidates,
+      activeMatters,
+      activeCommitments,
+    )
     const tokensUsed =
       typeof thinkOutput.tokensUsed === 'number' && Number.isFinite(thinkOutput.tokensUsed) && thinkOutput.tokensUsed > 0
         ? Math.round(thinkOutput.tokensUsed)
@@ -873,6 +878,19 @@ export class ProactivityEngine {
 
     if (tokensUsed > 0) {
       await recordProactiveTokens(this.deps.m3Store, tokensUsed, date)
+    }
+
+    if (thinkFailed) {
+      // Transient think errors/timeouts must NOT record dedup hashes, commit probe cursors,
+      // or increment consecutiveSilentCount so subsequent cycles can retry cleanly.
+      return {
+        outcome: 'silent',
+        reason: 'think_error',
+        thinkCalled: true,
+        tokensUsed,
+        signalsObserved: observed.length,
+        signalsPassedTriage: budgetCandidates.length,
+      }
     }
 
     const primarySignal = budgetCandidates[0]!
@@ -1103,31 +1121,36 @@ export class ProactivityEngine {
     signals: readonly ObservedSignal[],
     matters: readonly MatterItem[],
     commitments: readonly CommitmentItem[],
-  ): Promise<ThinkOutput> {
+  ): Promise<{ output: ThinkOutput; failed: boolean }> {
     const timeoutMs = this.deps.thinkTimeoutMs ?? M3_DEFAULTS.proactiveThinkTimeoutMs
     const ac = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
 
     try {
-      const timeoutPromise = new Promise<ThinkOutput>((resolve) => {
+      const thinkCall = Promise.resolve()
+        .then(() =>
+          this.deps.think!({
+            contextText: contextText.slice(0, THINK_MAX_CONTEXT_CHARS),
+            signals,
+            matters,
+            commitments,
+            signal: ac.signal,
+          }),
+        )
+        .then(
+          (output) => ({ output, failed: false }),
+          () => ({ output: { decision: 'silent' as const, tokensUsed: 0 }, failed: true }),
+        )
+      const timeoutPromise = new Promise<{ output: ThinkOutput; failed: boolean }>((resolve) => {
         timer = setTimeout(() => {
           ac.abort()
-          resolve({ decision: 'silent', tokensUsed: 0 })
+          resolve({ output: { decision: 'silent', tokensUsed: 0 }, failed: true })
         }, timeoutMs)
         timer.unref?.()
       })
-      return await Promise.race([
-        this.deps.think!({
-          contextText: contextText.slice(0, THINK_MAX_CONTEXT_CHARS),
-          signals,
-          matters,
-          commitments,
-          signal: ac.signal,
-        }),
-        timeoutPromise,
-      ])
+      return await Promise.race([thinkCall, timeoutPromise])
     } catch {
-      return { decision: 'silent', tokensUsed: 0 }
+      return { output: { decision: 'silent', tokensUsed: 0 }, failed: true }
     } finally {
       if (timer) clearTimeout(timer)
     }
