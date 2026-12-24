@@ -14,6 +14,7 @@ import {
   type DailyRecap,
   type DeferredNotification,
   type ExecutorAdapter,
+  type ModelRef,
   type SettingsState,
   type SinkAdapter,
   type SinkConnection,
@@ -41,9 +42,11 @@ import {
 } from './adapter.js'
 import { CompanionRuntime, type CompanionPublicState } from './companion-runtime.js'
 import { createCompanionToolsRegistrar, isSourceIdConsented } from './companion-tools.js'
+import { CatchupManager } from './catchup.js'
 import type { CompanionMode, SourceConsentState } from '../shared/m3-schemas.js'
 import { M3Store, type M3StorageHandle } from './m3-storage.js'
 import { MemoryEngine } from './memory-engine.js'
+import { ProactivityEngine, type ThinkDecision, type ThinkOutput } from './proactivity.js'
 import { WikiKnowledgeBridge } from './wiki-bridge.js'
 import { BudgetTracker, formatDateInTimezone } from './budget.js'
 import { CredentialHelper, toSinkCredentialRef, type DshCredentialsService } from './credentials.js'
@@ -320,6 +323,8 @@ export default class DafeiyuService extends Service {
   wikiBridge!: WikiKnowledgeBridge
   memory!: MemoryEngine
   companion!: CompanionRuntime
+  proactivity!: ProactivityEngine
+  catchup!: CatchupManager
   lease!: OwnerLease
   tasks!: TaskManager
   segments!: SegmentManager
@@ -481,6 +486,87 @@ export default class DafeiyuService extends Service {
       }),
       onSegmentRotated: () => {
         void this.memory.buildCachedPromptSnapshot().catch(() => {})
+      },
+    })
+
+    this.proactivity = new ProactivityEngine({
+      m3Store: this.m3Store,
+      memory: this.memory,
+      companion: this.companion,
+      runner: this.adapter.getSubprocessRunner(),
+      isLeaseOwner: () => Boolean(this.lease?.status().isOwner),
+      isUserActive: () => this.isCompanionOrStewardBusy(),
+      getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
+      getQuietHours: () => this.store.getSettings().quietHours,
+      getTimezone: () => this.store.getSettings().timezone,
+      getSentinelEnv: () => this.adapter.getSentinelEnv(),
+      getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
+      collectConsentedSources: (opts) => this.collectConsentedSources(opts),
+      deferNotification: async (notice) => {
+        const id = createId('dfn')
+        await this.store.table('deferred_notifications').put(id, {
+          id,
+          kind: notice.kind,
+          title: notice.title,
+          summary: notice.summary,
+          ...(notice.relatedId ? { relatedId: notice.relatedId } : {}),
+          wakeSteward: notice.wakeSteward ?? true,
+          createdAt: new Date().toISOString(),
+        })
+      },
+      think: (input) => this.callProactiveThink(input.contextText, input.signal),
+    })
+
+    this.catchup = new CatchupManager({
+      m3Store: this.m3Store,
+      companion: this.companion,
+      proactivity: this.proactivity,
+      isLeaseOwner: () => Boolean(this.lease?.status().isOwner),
+      getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
+      getSentinelEnv: () => this.adapter.getSentinelEnv(),
+      collectConsentedSources: (opts) => this.collectConsentedSources(opts),
+      listInterruptedRuns: (windowStartIso) => {
+        const startMs = Date.parse(windowStartIso)
+        return this.store
+          .table('task_runs')
+          .list()
+          .filter((r) => {
+            if (r.status !== 'interrupted') return false
+            const refIso = r.endedAt ?? r.startedAt
+            if (!refIso || !Number.isFinite(startMs)) return true
+            const refMs = Date.parse(refIso)
+            return Number.isFinite(refMs) && refMs >= startMs
+          })
+          .map((r) => {
+            const card = this.tasks?.getCard(r.taskCardId)
+            return {
+              id: r.id,
+              taskCardId: r.taskCardId,
+              ...(card?.title ? { title: card.title } : {}),
+              status: r.status,
+            }
+          })
+      },
+      peekDeferredNotifications: () =>
+        this.store
+          .table('deferred_notifications')
+          .list()
+          .filter((d) => !d.deliveredAt)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+          .map((d) => ({
+            id: d.id,
+            kind: d.kind,
+            title: d.title,
+            summary: d.summary,
+          })),
+      markDeferredDelivered: async (ids) => {
+        const deliveredAt = new Date().toISOString()
+        for (const id of ids) {
+          await this.store
+            .table('deferred_notifications')
+            .update(id, (cur) => (cur.deliveredAt ? cur : { ...cur, deliveredAt }))
+            .catch(() => {})
+        }
       },
     })
 
@@ -721,6 +807,12 @@ export default class DafeiyuService extends Service {
       (arg0: any) => {
         const sessionId = extractSessionIdFromAgentArg(arg0)
         if (sessionId && !this.stopped && this.lease?.status().isOwner) {
+          if (
+            this.companion?.isActiveCompanionSession(sessionId) &&
+            (this.resolveOwnership(sessionId)?.turnOrigin ?? 'user') === 'user'
+          ) {
+            void this.proactivity?.onUserInteractiveTurn().catch(() => {})
+          }
           this.triggers.handleDshSessionEvent(sessionId, 'turn/start')
         }
       },
@@ -833,6 +925,9 @@ export default class DafeiyuService extends Service {
 
   private handleTriggerEvent(evt: TriggerEvent): void {
     if (this.stopped || !this.lease?.status().isOwner) return
+    if (this.getCompanionMode() === 'companion' && this.companion?.getActiveSegment()) {
+      void this.proactivity?.runCycle({ kind: 'event', event: evt }).catch(() => {})
+    }
     const m2 = resolveM2Settings(this.store.getSettings())
     for (const watcher of this.watcherStore.list()) {
       if (watcher.mode === 'off') continue
@@ -992,6 +1087,7 @@ export default class DafeiyuService extends Service {
     this.stopMaintenanceTimer()
     this.scheduler?.stop()
     this.triggers?.stop()
+    this.catchup?.stopMonitor()
     this.watcherRunner?.abortAll()
     this.sentinel.cancelAllPending()
     this.ownerReconcilePromise = null
@@ -1005,6 +1101,7 @@ export default class DafeiyuService extends Service {
       this.stopMaintenanceTimer()
       this.scheduler?.stop()
       this.triggers?.stop()
+      this.catchup?.stopMonitor()
       this.watcherRunner?.abortAll()
       this.sentinel.cancelAllPending()
       await this.tasks.suspendOnLeaseLoss().catch(() => {})
@@ -1098,7 +1195,13 @@ export default class DafeiyuService extends Service {
     if (!this.isCurrentAcquireEpoch(epoch)) {
       this.scheduler.stop()
       this.triggers.stop()
+      this.catchup?.stopMonitor()
       this.watcherRunner.abortAll()
+      return
+    }
+    if (companionMeta.mode === 'companion') {
+      this.catchup?.startMonitor()
+      void this.catchup?.checkRestartGapOnBoot().catch(() => {})
     }
   }
 
@@ -1139,6 +1242,18 @@ export default class DafeiyuService extends Service {
 
     if (evt.kind === 'task.completed') {
       if (!this.isCurrentAcquireEpoch(epoch)) return
+      if (this.getCompanionMode() === 'companion' && this.companion?.getActiveSegment()) {
+        void this.proactivity
+          ?.runCycle({
+            kind: 'task_event',
+            cardId: evt.card.id,
+            ...(evt.run?.id ? { runId: evt.run.id } : {}),
+            status: 'completed',
+            summary: evt.run?.resultSummary ?? text,
+            ...(evt.card.cwd ? { targetWorkspace: evt.card.cwd } : {}),
+          })
+          .catch(() => {})
+      }
       await this.sinkDispatcher
         .dispatch(
           {
@@ -1157,6 +1272,18 @@ export default class DafeiyuService extends Service {
 
     if (evt.kind === 'task.failed') {
       if (!this.isCurrentAcquireEpoch(epoch)) return
+      if (this.getCompanionMode() === 'companion' && this.companion?.getActiveSegment()) {
+        void this.proactivity
+          ?.runCycle({
+            kind: 'task_event',
+            cardId: evt.card.id,
+            ...(evt.run?.id ? { runId: evt.run.id } : {}),
+            status: 'failed',
+            summary: evt.run?.errorRaw ?? evt.attention?.summary ?? text,
+            ...(evt.card.cwd ? { targetWorkspace: evt.card.cwd } : {}),
+          })
+          .catch(() => {})
+      }
       await this.sinkDispatcher
         .dispatch({
           id: createId('evt'),
@@ -2206,6 +2333,74 @@ export default class DafeiyuService extends Service {
     )
   }
 
+  private isCompanionOrStewardBusy(): boolean {
+    if (this.segments?.isBusy()) return true
+    const activeSeg = this.companion?.getActiveSegment()
+    if (!activeSeg) return false
+    const liveAgent = this.adapter.getAgent(activeSeg.sessionId)
+    return Boolean(liveAgent?.status && liveAgent.status !== 'idle' && liveAgent.status !== 'ready')
+  }
+
+  private async callProactiveThink(contextText: string, signal: AbortSignal): Promise<ThinkOutput> {
+    const settings = this.store.getSettings()
+    const model =
+      (settings.models as { proactive?: ModelRef }).proactive ?? this.getCompanionDefaultModel()
+    const res = await this.adapter.callLlm({
+      system:
+        'You are the silent proactive triage engine for Dafeiyu. Reply with strict JSON only: {"decision":"silent"|"verify_readonly"|"notify"|"memory_update_only","summary"?:string,"text"?:string,"urgency"?:"low"|"normal"|"high","targetWorkspace"?:string,"fileGlobs"?:string[],"memoryNote"?:{"title":string,"summary":string}}. Prefer "silent" unless concrete, timely value exists.',
+      prompt: contextText,
+      model,
+      fallbacks: settings.models.fallbacks ?? [],
+      signal,
+    })
+    const tokensUsed = res.usage?.billableEquivalentTokens ?? 0
+    const raw = res.text.trim()
+    const jsonText = raw.startsWith('```')
+      ? raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim()
+      : raw
+    try {
+      const parsed = JSON.parse(jsonText) as Record<string, unknown>
+      const validDecisions = new Set<ThinkDecision>([
+        'silent',
+        'verify_readonly',
+        'notify',
+        'memory_update_only',
+      ])
+      const decision =
+        typeof parsed.decision === 'string' && validDecisions.has(parsed.decision as ThinkDecision)
+          ? (parsed.decision as ThinkDecision)
+          : 'silent'
+      const urgency =
+        parsed.urgency === 'low' || parsed.urgency === 'normal' || parsed.urgency === 'high'
+          ? parsed.urgency
+          : undefined
+      const rawNote =
+        parsed.memoryNote && typeof parsed.memoryNote === 'object'
+          ? (parsed.memoryNote as Record<string, unknown>)
+          : undefined
+      const memoryNote =
+        rawNote && typeof rawNote.title === 'string' && typeof rawNote.summary === 'string'
+          ? { title: rawNote.title, summary: rawNote.summary }
+          : undefined
+      return {
+        decision,
+        ...(typeof parsed.summary === 'string' ? { summary: parsed.summary } : {}),
+        ...(typeof parsed.text === 'string' ? { text: parsed.text } : {}),
+        ...(urgency ? { urgency } : {}),
+        ...(typeof parsed.targetWorkspace === 'string'
+          ? { targetWorkspace: parsed.targetWorkspace }
+          : {}),
+        ...(Array.isArray(parsed.fileGlobs)
+          ? { fileGlobs: parsed.fileGlobs.filter((g): g is string => typeof g === 'string') }
+          : {}),
+        ...(memoryNote ? { memoryNote } : {}),
+        tokensUsed,
+      }
+    } catch {
+      return { decision: 'silent', tokensUsed }
+    }
+  }
+
   private getCompanionDefaultModel() {
     const defaultModelSvc = getOptionalService<DshAgentDefaultModelService>(
       this.ctx,
@@ -2279,6 +2474,7 @@ export default class DafeiyuService extends Service {
     this.stopMaintenanceTimer()
     this.scheduler?.stop()
     this.triggers?.stop()
+    this.catchup?.stopMonitor()
     this.watcherRunner?.abortAll()
     this.sentinel.cancelAllPending()
     this.adapter?.abortInFlightHandoffs('Dafeiyu service stopped')

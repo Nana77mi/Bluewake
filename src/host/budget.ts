@@ -1,5 +1,8 @@
+import { M3_DEFAULTS } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
+import type { ProactivityState } from '../shared/m3-schemas.js'
 import type { AttentionItem, DailyBudget, WatcherInstance } from '../shared/schemas.js'
+import type { M3Store } from './m3-storage.js'
 import type { DafeiyuStore } from './storage.js'
 
 export interface BudgetTrackerOptions {
@@ -221,4 +224,70 @@ export class BudgetTracker {
     )
     return op
   }
+}
+
+export interface ProactiveBudgetStatus {
+  date: string
+  usedTokens: number
+  capTokens: number
+  ratio: number
+  highPriorityOnly: boolean
+  paused: boolean
+}
+
+/**
+ * Evaluate today's dedicated M3 proactive token budget strictly from `dafeiyu_m3_v1.proactivity_state`
+ * without touching `dafeiyu_v1.daily_budgets`.
+ */
+export function getProactiveBudgetStatus(
+  state: ProactivityState,
+  date: string,
+  capTokens: number = M3_DEFAULTS.proactiveDailyTokenCap,
+): ProactiveBudgetStatus {
+  const rawUsed = state.proactiveTokensByDate[date] ?? 0
+  const usedTokens = Number.isFinite(rawUsed) && rawUsed > 0 ? rawUsed : 0
+  const effectiveCap = Number.isFinite(capTokens) && capTokens > 0 ? capTokens : 0
+  if (effectiveCap === 0) {
+    return {
+      date,
+      usedTokens,
+      capTokens: 0,
+      ratio: 0,
+      highPriorityOnly: false,
+      paused: false,
+    }
+  }
+
+  const ratio = usedTokens / effectiveCap
+  return {
+    date,
+    usedTokens,
+    capTokens: effectiveCap,
+    ratio,
+    highPriorityOnly: ratio >= 0.8,
+    paused: ratio >= 1,
+  }
+}
+
+/**
+ * Accumulate M3 proactive Think token consumption in `dafeiyu_m3_v1.proactivity_state.proactiveTokensByDate`
+ * without mutating `dafeiyu_v1.daily_budgets`.
+ */
+export async function recordProactiveTokens(
+  m3Store: M3Store,
+  tokens: number,
+  date: string,
+): Promise<ProactivityState> {
+  const added = Number.isFinite(tokens) && tokens > 0 ? Math.round(tokens) : 0
+  if (added === 0) {
+    return m3Store.getProactivityState()
+  }
+
+  return m3Store.updateProactivityState((cur) => ({
+    ...cur,
+    proactiveTokensByDate: {
+      ...cur.proactiveTokensByDate,
+      [date]: (cur.proactiveTokensByDate[date] ?? 0) + added,
+    },
+  }))
 }
