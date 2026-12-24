@@ -1344,6 +1344,35 @@ export function createSettingsSection(store: DafeiyuClientStore): React.FC {
           t('settings.save'),
         ),
       ),
+
+      snap.companionState
+        ? h(
+            'details',
+            { className: 'dfy-companion-details' },
+            h('summary', null, t('companion.drawers.advancedTitle')),
+            h(
+              'div',
+              { className: 'dfy-companion-details-body' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-sm',
+                  'data-testid': 'dfy-settings-mode-toggle',
+                  onClick: () => {
+                    const nextMode =
+                      snap.companionState?.mode === 'legacy_m2' ? 'companion' : 'legacy_m2'
+                    void store.setCompanionMode(nextMode)
+                  },
+                },
+                snap.companionState.mode === 'legacy_m2'
+                  ? t('companion.drawers.switchToCompanion')
+                  : t('companion.drawers.switchToLegacy'),
+              ),
+              h('p', { className: 'dfy-muted' }, t('companion.drawers.modeHint')),
+            ),
+          )
+        : null,
     )
   }
 }

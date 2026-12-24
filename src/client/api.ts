@@ -22,6 +22,121 @@ import type {
 } from '../shared/schemas.js'
 import type { LeaseStatus } from '../host/lease.js'
 
+export type CompanionMode = 'companion' | 'legacy_m2'
+
+export interface SourceConsentState {
+  dsh: boolean
+  codex: boolean
+  agy: boolean
+  github: boolean
+  folder: boolean
+}
+
+export interface KbConfigState {
+  enabled: boolean
+  vaultDir?: string
+  mode: 'standalone' | 'readonly' | 'candidates_write'
+  writeAuthorized: boolean
+  writeAuthorizedAt?: string
+}
+
+export interface CompanionPublicState {
+  mode: CompanionMode
+  onboarded: boolean
+  activeSegmentId: string | null
+  segmentsCount: number
+  unreadCount: number
+  sourceConsent: SourceConsentState
+  globalBgProactiveEnabled: boolean
+  legacyWorkspace: {
+    workspaceId: string | null
+    hidden: boolean
+    archived: boolean
+  }
+  kbConfig: KbConfigState
+  resumedFromDisk: boolean
+  recoveryError?: string
+  userDisplayName?: string
+}
+
+export interface CompanionHistoryMessage {
+  id: string
+  segmentSeq: number
+  segmentSource: 'm3' | 'm2'
+  role: 'user' | 'assistant' | 'notice'
+  text: string
+  time?: string
+  seq: number
+}
+
+export interface CompanionUnifiedHistoryResult {
+  messages: CompanionHistoryMessage[]
+  hasMore: boolean
+  nextBeforeSegmentSeq?: number
+  nextBeforeSeq?: number
+}
+
+export interface CompanionHistoryCursor {
+  beforeSegmentSeq: number
+  beforeSeq?: number
+}
+
+export interface CompanionConsentPayload {
+  sources?: Partial<SourceConsentState>
+  globalBgProactiveEnabled?: boolean
+  onboarded?: boolean
+  userDisplayName?: string
+}
+
+export interface CompanionLegacyWorkspacePayload {
+  hidden?: boolean
+  archived?: boolean
+}
+
+export type CompanionDrawerId = 'matters' | 'memory' | 'settings'
+
+export type CompanionActionableCardKind =
+  | 'consent'
+  | 'followup'
+  | 'l2_confirm'
+  | 'l3_confirm'
+  | 'workspace_confirm'
+  | 'kb_auth'
+  | 'task_progress'
+  | 'task_result'
+
+export interface CompanionCardAction {
+  id: string
+  label: string
+  variant?: 'primary' | 'default' | 'danger' | 'ghost'
+  disabled?: boolean
+  onClick?: () => void | Promise<void>
+}
+
+export interface CompanionClientCard {
+  id: string
+  kind: CompanionActionableCardKind
+  sessionId: string
+  turn?: number
+  title: string
+  summary: string
+  status?: 'open' | 'resolved' | 'dismissed' | 'expired'
+  targetWorkspace?: string
+  permissionLevel?: 'L0' | 'L1' | 'L2' | 'L3' | 'L4'
+  actions?: CompanionCardAction[]
+}
+
+export function isValidCompanionPublicState(raw: unknown): raw is CompanionPublicState {
+  if (!raw || typeof raw !== 'object') return false
+  const rec = raw as Record<string, unknown>
+  return (
+    (rec.mode === 'companion' || rec.mode === 'legacy_m2') &&
+    typeof rec.onboarded === 'boolean' &&
+    typeof rec.unreadCount === 'number' &&
+    typeof rec.globalBgProactiveEnabled === 'boolean'
+  )
+}
+
 export interface BootstrapState {
   onboarded: boolean
   lease: LeaseStatus
@@ -729,6 +844,64 @@ export class DafeiyuApiClient {
   getBudget(signal?: AbortSignal): Promise<BudgetStatusResponse> {
     return this.request('GET', '/budget', { signal })
   }
+
+  getCompanionState(signal?: AbortSignal): Promise<CompanionPublicState> {
+    return this.request<CompanionPublicState>('GET', '/companion/state', { signal })
+  }
+
+  getCompanionHistory(
+    opts?: { beforeSegmentSeq?: number; beforeSeq?: number; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<CompanionUnifiedHistoryResult> {
+    const params = new URLSearchParams()
+    if (opts?.beforeSegmentSeq !== undefined) {
+      params.set('beforeSegmentSeq', String(opts.beforeSegmentSeq))
+    }
+    if (opts?.beforeSeq !== undefined && opts?.beforeSegmentSeq !== undefined) {
+      params.set('beforeSeq', String(opts.beforeSeq))
+    }
+    if (opts?.limit !== undefined) {
+      params.set('limit', String(opts.limit))
+    }
+    const qs = params.toString()
+    return this.request<CompanionUnifiedHistoryResult>(
+      'GET',
+      qs ? `/companion/history?${qs}` : '/companion/history',
+      { signal },
+    )
+  }
+
+  markCompanionRead(signal?: AbortSignal): Promise<{ ok: boolean; unreadCount: number }> {
+    return this.request('POST', '/companion/mark-read', { signal })
+  }
+
+  updateCompanionConsent(
+    payload: CompanionConsentPayload,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; state: CompanionPublicState }> {
+    return this.request('POST', '/companion/consent', { body: payload, signal })
+  }
+
+  setCompanionMode(
+    mode: CompanionMode,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; state: CompanionPublicState }> {
+    return this.request('POST', '/companion/mode', { body: { mode }, signal })
+  }
+
+  updateLegacyWorkspace(
+    payload: CompanionLegacyWorkspacePayload,
+    signal?: AbortSignal,
+  ): Promise<{
+    ok: boolean
+    legacyWorkspace: { workspaceId: string | null; hidden: boolean; archived: boolean }
+  }> {
+    return this.request('POST', '/companion/legacy-workspace', { body: payload, signal })
+  }
+
+  recoverCompanionSession(signal?: AbortSignal): Promise<{ ok: boolean; segment: unknown }> {
+    return this.request('POST', '/companion/recover', { signal })
+  }
 }
 
 export const FALLBACK_EN: Record<string, string> = {
@@ -1102,6 +1275,77 @@ export const FALLBACK_EN: Record<string, string> = {
   'settings.watcherDailyTokenCap': 'Watcher daily token cap',
   'settings.autonomousMissingUsageRunCap': 'Missing-usage run cap',
   'settings.globalRoutesTitle': 'Global event routing',
+  'companion.title': 'Dafeiyu',
+  'companion.statusListening': 'Here whenever you need me',
+  'companion.statusWatching': 'Keeping an eye on things',
+  'companion.nav.matters': 'Matters',
+  'companion.nav.memory': 'Memory',
+  'companion.nav.settings': 'Settings',
+  'companion.recoveryMessage':
+    'This conversation lost its connection. Reconnect to pick up right where we left off.',
+  'companion.recoveryAction': 'Reconnect conversation',
+  'companion.reconnecting': 'Reconnecting...',
+  'companion.loading': 'Getting things ready...',
+  'companion.welcomeGreetingNamed': 'Hello, {name}.',
+  'companion.welcomeGreetingNeutral': 'Hello there.',
+  'companion.welcomeBody':
+    "I'm Dafeiyu, and I'll be working right alongside you. You can hand things off to me anytime, or ask me to keep an eye on the details that are easy to miss. Want me to get familiar with what you've been working on lately?",
+  'companion.welcomeExplore': 'Look at recent work',
+  'companion.welcomeStartChat': 'Start chatting',
+  'companion.consentTitle': 'Choose what I can look at',
+  'companion.consentHint':
+    'Nothing is selected by default. Pick only the local tools you want me to read.',
+  'companion.consentSourceDsh': 'DSH local conversations',
+  'companion.consentSourceCodex': 'Codex local history',
+  'companion.consentSourceAgy': 'AGY local history',
+  'companion.consentSourceGithub': 'GitHub activity',
+  'companion.consentBgToggle': 'Keep quietly watching these tools in the background',
+  'companion.consentBgNote':
+    'Only runs while DSH is open; pauses when closed or asleep, and catches up when you return.',
+  'companion.consentConfirm': 'Continue with selected tools',
+  'companion.consentSkip': 'Skip for now',
+  'companion.historyLoadMore': 'View earlier messages',
+  'companion.historyLoading': 'Loading earlier messages...',
+  'companion.historyToday': 'Today',
+  'companion.historyYesterday': 'Yesterday',
+  'companion.historyTwoDaysAgo': 'Two days ago',
+  'companion.historyNoticeLabel': 'Gentle note',
+  'companion.unreadBadge': '{count} unread updates',
+  'companion.drawers.close': 'Close',
+  'companion.drawers.mattersTitle': 'Matters & promises',
+  'companion.drawers.mattersPromised': 'What I promised to watch',
+  'companion.drawers.mattersActive': 'In progress & waiting',
+  'companion.drawers.mattersDone': 'Recently completed',
+  'companion.drawers.mattersEmpty':
+    'Nothing here yet. You can ask me in chat anytime to keep track of something.',
+  'companion.drawers.memoryTitle': 'What Dafeiyu remembers',
+  'companion.drawers.memoryPreferences': 'Your preferences',
+  'companion.drawers.memoryProjects': 'Projects & context',
+  'companion.drawers.memoryMatters': 'Things we are following',
+  'companion.drawers.memoryPromises': 'Promises',
+  'companion.drawers.memoryRecent': 'Where we left off',
+  'companion.drawers.memoryEmpty': 'No notes saved yet.',
+  'companion.drawers.memoryKbTitle': 'Optional external knowledge base',
+  'companion.drawers.memoryKbStandalone':
+    'No external knowledge base connected. Everything stays saved locally.',
+  'companion.drawers.memoryKbConnected': 'Connected in read-only mode.',
+  'companion.drawers.memoryKbCandidates': 'Connected with candidate notes enabled.',
+  'companion.drawers.settingsTitle': 'Dafeiyu settings',
+  'companion.drawers.displayNameLabel': 'What should I call you?',
+  'companion.drawers.displayNamePlaceholder': 'Optional name',
+  'companion.drawers.sourcesTitle': 'Readable tool sources',
+  'companion.drawers.bgWatchTitle': 'Background attention',
+  'companion.drawers.saveButton': 'Save',
+  'companion.drawers.saving': 'Saving...',
+  'companion.drawers.saved': 'Saved',
+  'companion.drawers.advancedTitle': 'Advanced & legacy compatibility',
+  'companion.drawers.legacyWorkspaceShow': 'Show legacy workspace in sidebar',
+  'companion.drawers.legacyWorkspaceHide': 'Hide legacy workspace from sidebar',
+  'companion.drawers.legacyWorkspaceArchive': 'Archive legacy workspace',
+  'companion.drawers.legacyWorkspaceArchived': 'Legacy workspace archived',
+  'companion.drawers.switchToLegacy': 'Switch to legacy task workspace',
+  'companion.drawers.switchToCompanion': 'Switch back to companion view',
+  'companion.drawers.modeHint': 'Switching keeps all existing conversations and records intact.',
   'common.save': 'Save',
   'common.cancel': 'Cancel',
   'common.close': 'Close',
@@ -1473,6 +1717,72 @@ export const FALLBACK_ZH: Record<string, string> = {
   'settings.watcherDailyTokenCap': '单个分身每日 Token 上限',
   'settings.autonomousMissingUsageRunCap': '缺失用量运行次数上限',
   'settings.globalRoutesTitle': '全局事件路由',
+  'companion.title': '大肥鱼',
+  'companion.statusListening': '在听，有事随时叫我',
+  'companion.statusWatching': '正在帮你留意',
+  'companion.nav.matters': '事项',
+  'companion.nav.memory': '记忆',
+  'companion.nav.settings': '设置',
+  'companion.recoveryMessage': '刚才的对话连接有点波动，点一下就能接着聊。',
+  'companion.recoveryAction': '重新连接对话',
+  'companion.reconnecting': '正在重新连接...',
+  'companion.loading': '正在准备对话...',
+  'companion.welcomeGreetingNamed': '你好，{name}。',
+  'companion.welcomeGreetingNeutral': '你好。',
+  'companion.welcomeBody':
+    '我是大肥鱼，以后就和你一起工作啦。你可以随时把事情交给我，也可以让我帮你留意那些忙起来容易忘记的事。要不要先认识一下你最近在做的事情？',
+  'companion.welcomeExplore': '看看最近的工作',
+  'companion.welcomeStartChat': '直接开始聊',
+  'companion.consentTitle': '选择允许我查看的内容',
+  'companion.consentHint': '所有来源默认都不勾选，你可以只打开想让我了解的本地工具记录。',
+  'companion.consentSourceDsh': 'DSH 本地对话',
+  'companion.consentSourceCodex': 'Codex 本地记录',
+  'companion.consentSourceAgy': 'AGY 本地记录',
+  'companion.consentSourceGithub': 'GitHub 动态',
+  'companion.consentBgToggle': '平时帮我持续留意这些工具的新进展',
+  'companion.consentBgNote': '仅在应用运行期间生效；退出或电脑休眠时暂停，重新打开后会自动补查。',
+  'companion.consentConfirm': '确认并继续',
+  'companion.consentSkip': '先不开启，直接聊',
+  'companion.historyLoadMore': '查看更早的对话',
+  'companion.historyLoading': '正在加载更早的对话...',
+  'companion.historyToday': '今天',
+  'companion.historyYesterday': '昨天',
+  'companion.historyTwoDaysAgo': '前天',
+  'companion.historyNoticeLabel': '顺便提醒',
+  'companion.unreadBadge': '{count} 条新消息',
+  'companion.drawers.close': '关闭',
+  'companion.drawers.mattersTitle': '事项与答应你的事',
+  'companion.drawers.mattersPromised': '答应你盯着的事',
+  'companion.drawers.mattersActive': '正在推进 / 等待外部',
+  'companion.drawers.mattersDone': '近期完成',
+  'companion.drawers.mattersEmpty': '暂时还没有记录。随时可以在对话里告诉我需要帮你记着的事。',
+  'companion.drawers.memoryTitle': '大肥鱼记住了什么',
+  'companion.drawers.memoryPreferences': '你的偏好',
+  'companion.drawers.memoryProjects': '项目与背景',
+  'companion.drawers.memoryMatters': '正在跟的事',
+  'companion.drawers.memoryPromises': '答应你的事',
+  'companion.drawers.memoryRecent': '最近聊到哪',
+  'companion.drawers.memoryEmpty': '还没有记下内容。',
+  'companion.drawers.memoryKbTitle': '可选外部知识库',
+  'companion.drawers.memoryKbStandalone': '未连接外部知识库，当前独立保存。',
+  'companion.drawers.memoryKbConnected': '已连接（仅只读查阅）。',
+  'companion.drawers.memoryKbCandidates': '已连接（经确认后可写入候选笔记）。',
+  'companion.drawers.settingsTitle': '大肥鱼设置',
+  'companion.drawers.displayNameLabel': '希望我怎么称呼你？',
+  'companion.drawers.displayNamePlaceholder': '可选昵称',
+  'companion.drawers.sourcesTitle': '允许查看的工具记录',
+  'companion.drawers.bgWatchTitle': '后台持续留意',
+  'companion.drawers.saveButton': '保存',
+  'companion.drawers.saving': '保存中...',
+  'companion.drawers.saved': '已保存',
+  'companion.drawers.advancedTitle': '高级与旧版数据兼容',
+  'companion.drawers.legacyWorkspaceShow': '在侧边栏显示旧版工作区',
+  'companion.drawers.legacyWorkspaceHide': '在侧边栏隐藏旧版工作区',
+  'companion.drawers.legacyWorkspaceArchive': '归档旧版工作区',
+  'companion.drawers.legacyWorkspaceArchived': '旧版工作区已归档',
+  'companion.drawers.switchToLegacy': '切换到旧版任务工作台',
+  'companion.drawers.switchToCompanion': '切换回伴侣对话',
+  'companion.drawers.modeHint': '切换模式不会删除任何已有对话和记录。',
   'common.save': '保存',
   'common.cancel': '取消',
   'common.close': '关闭',
@@ -1560,6 +1870,15 @@ export interface DafeiyuStoreSnapshot {
   loading: boolean
   error: string | null
   activeSessionId: string | null
+  companionState: CompanionPublicState | null
+  companionUnavailable: boolean
+  companionHistory: CompanionHistoryMessage[]
+  companionHistoryHasMore: boolean
+  companionHistoryCursor: CompanionHistoryCursor | null
+  companionHistoryExpanded: boolean
+  companionHistoryLoading: boolean
+  companionCards: CompanionClientCard[]
+  activeDrawer: CompanionDrawerId | null
   revision: number
 }
 
@@ -1572,9 +1891,25 @@ export interface DafeiyuClientStore {
   readonly api: DafeiyuApiClient
   readonly t: TranslateFn
   getSnapshot(): DafeiyuStoreSnapshot
+  getEffectiveMode(): CompanionMode
   subscribe(listener: () => void): () => void
   refresh(signalOrOptions?: AbortSignal | RefreshOptions): Promise<BootstrapState | null>
   applyBootstrap(next: BootstrapState): void
+  refreshCompanionState(signal?: AbortSignal): Promise<CompanionPublicState | null>
+  applyCompanionState(next: CompanionPublicState): void
+  loadCompanionHistory(opts?: {
+    reset?: boolean
+    expand?: boolean
+    limit?: number
+  }): Promise<CompanionUnifiedHistoryResult | null>
+  setCompanionHistoryExpanded(expanded: boolean): void
+  markCompanionRead(): Promise<void>
+  updateCompanionConsent(payload: CompanionConsentPayload): Promise<CompanionPublicState | null>
+  setCompanionMode(mode: CompanionMode): Promise<CompanionPublicState | null>
+  updateLegacyWorkspace(payload: CompanionLegacyWorkspacePayload): Promise<void>
+  recoverCompanionSession(): Promise<boolean>
+  setCompanionCards(cards: CompanionClientCard[]): void
+  setActiveDrawer(drawer: CompanionDrawerId | null): void
   setActiveSessionId(sessionId: string | null): void
   openStewardSession(sessionId: string): void
   dispose(): void
@@ -1634,13 +1969,27 @@ export function createDafeiyuClientStore(opts: {
     loading: true,
     error: null,
     activeSessionId: opts.initialSessionId ?? null,
+    companionState: null,
+    companionUnavailable: false,
+    companionHistory: [],
+    companionHistoryHasMore: false,
+    companionHistoryCursor: null,
+    companionHistoryExpanded: false,
+    companionHistoryLoading: false,
+    companionCards: [],
+    activeDrawer: null,
     revision: 0,
   }
 
   const listeners = new Set<() => void>()
   let disposed = false
   let refreshGeneration = 0
+  let companionGeneration = 0
+  let historyGeneration = 0
+  let historyLoadedForSegmentId: string | null = null
+  let markReadInFlight: Promise<void> | null = null
   let inFlightRefresh: { gen: number; promise: Promise<BootstrapState | null> } | null = null
+  let inFlightCompanionRefresh: { gen: number; promise: Promise<CompanionPublicState | null> } | null = null
   const activeFetchControllers = new Set<AbortController>()
 
   const t = createTranslator(opts.locale, () => snapshot.bootstrap?.settings?.language)
@@ -1679,12 +2028,143 @@ export function createDafeiyuClientStore(opts: {
     emit()
   }
 
+  function getEffectiveMode(): CompanionMode {
+    if (snapshot.companionState) return snapshot.companionState.mode
+    if (snapshot.companionUnavailable) return 'legacy_m2'
+    return 'companion'
+  }
+
+  function toHistoryCursor(res: CompanionUnifiedHistoryResult): CompanionHistoryCursor | null {
+    if (!res.hasMore || res.nextBeforeSegmentSeq === undefined) return null
+    return {
+      beforeSegmentSeq: res.nextBeforeSegmentSeq,
+      ...(res.nextBeforeSeq !== undefined ? { beforeSeq: res.nextBeforeSeq } : {}),
+    }
+  }
+
+  function mergeHistoryChronological(
+    older: CompanionHistoryMessage[],
+    existing: CompanionHistoryMessage[],
+  ): CompanionHistoryMessage[] {
+    const byId = new Map<string, CompanionHistoryMessage>()
+    for (const msg of older) byId.set(msg.id, msg)
+    for (const msg of existing) byId.set(msg.id, msg)
+    return Array.from(byId.values()).sort((a, b) => a.segmentSeq - b.segmentSeq || a.seq - b.seq)
+  }
+
+  async function loadCompanionHistoryInternal(loadOpts?: {
+    reset?: boolean
+    expand?: boolean
+    limit?: number
+  }): Promise<CompanionUnifiedHistoryResult | null> {
+    if (disposed || typeof opts.api.getCompanionHistory !== 'function') return null
+    const reset = Boolean(loadOpts?.reset)
+    const cursor = reset ? null : snapshot.companionHistoryCursor
+    if (!reset && snapshot.companionHistoryLoading) return null
+    if (!reset && !cursor && snapshot.companionHistory.length > 0 && !snapshot.companionHistoryHasMore) {
+      return null
+    }
+
+    const gen = ++historyGeneration
+    update({
+      companionHistoryLoading: true,
+      ...(loadOpts?.expand ? { companionHistoryExpanded: true } : {}),
+    })
+
+    try {
+      const res = await opts.api.getCompanionHistory({
+        ...(cursor ? { beforeSegmentSeq: cursor.beforeSegmentSeq } : {}),
+        ...(cursor && cursor.beforeSeq !== undefined ? { beforeSeq: cursor.beforeSeq } : {}),
+        limit: loadOpts?.limit ?? 20,
+      })
+      if (disposed || gen !== historyGeneration) return null
+      const incoming = Array.isArray(res?.messages) ? res.messages : []
+      const nextMessages = reset
+        ? incoming
+        : mergeHistoryChronological(incoming, snapshot.companionHistory)
+      update({
+        companionHistory: nextMessages,
+        companionHistoryHasMore: Boolean(res?.hasMore),
+        companionHistoryCursor: toHistoryCursor(res),
+        companionHistoryLoading: false,
+        ...(loadOpts?.expand ? { companionHistoryExpanded: true } : {}),
+      })
+      return res
+    } catch {
+      if (disposed || gen !== historyGeneration) return null
+      update({ companionHistoryLoading: false })
+      return null
+    }
+  }
+
+  function maybeLoadInitialHistory(next: CompanionPublicState): void {
+    if (next.mode !== 'companion') return
+    const segKey = next.activeSegmentId ?? '__none__'
+    const shouldFetch =
+      next.segmentsCount > 1 || (snapshot.bootstrap?.segments?.length ?? 0) > 0
+    if (!shouldFetch) return
+    if (historyLoadedForSegmentId === segKey) return
+    historyLoadedForSegmentId = segKey
+    void loadCompanionHistoryInternal({ reset: true, limit: 20 })
+  }
+
+  function commitCompanionState(next: CompanionPublicState): void {
+    update({
+      companionState: next,
+      companionUnavailable: false,
+    })
+    maybeLoadInitialHistory(next)
+  }
+
+  async function refreshCompanionStateInternal(
+    signal?: AbortSignal,
+    expectedGen?: number,
+  ): Promise<CompanionPublicState | null> {
+    if (disposed || signal?.aborted) return null
+    if (typeof opts.api.getCompanionState !== 'function') {
+      if (expectedGen === undefined || expectedGen === companionGeneration) {
+        update({ companionState: null, companionUnavailable: true })
+      }
+      return null
+    }
+    if (expectedGen === undefined && inFlightCompanionRefresh) {
+      return inFlightCompanionRefresh.promise
+    }
+
+    const gen = expectedGen ?? ++companionGeneration
+    const op = (async (): Promise<CompanionPublicState | null> => {
+      try {
+        const data = await opts.api.getCompanionState(signal)
+        if (disposed || gen !== companionGeneration) return null
+        if (!isValidCompanionPublicState(data)) {
+          update({ companionState: null, companionUnavailable: true })
+          return null
+        }
+        commitCompanionState(data)
+        return data
+      } catch (err) {
+        if (disposed || gen !== companionGeneration) return null
+        if ((err as Error)?.name === 'AbortError') return null
+        update({ companionState: null, companionUnavailable: true })
+        return null
+      } finally {
+        if (inFlightCompanionRefresh?.gen === gen) {
+          inFlightCompanionRefresh = null
+        }
+      }
+    })()
+
+    inFlightCompanionRefresh = { gen, promise: op }
+    return op
+  }
+
   return {
     api: opts.api,
     t,
     getSnapshot() {
       return snapshot
     },
+    getEffectiveMode,
     subscribe(listener) {
       listeners.add(listener)
       return () => {
@@ -1719,6 +2199,11 @@ export function createDafeiyuClientStore(opts: {
             loading: false,
             error: null,
           })
+          // Kick off companion state refresh after getState resolves so legacy callers
+          // never see concurrent second requests before bootstrap settles.
+          if (!inFlightCompanionRefresh) {
+            void refreshCompanionStateInternal(storeAc.signal)
+          }
           return data
         } catch (err) {
           if (disposed || gen !== refreshGeneration) {
@@ -1726,6 +2211,9 @@ export function createDafeiyuClientStore(opts: {
           }
           if ((err as Error)?.name === 'AbortError') {
             return null
+          }
+          if (!inFlightCompanionRefresh) {
+            void refreshCompanionStateInternal(storeAc.signal)
           }
           update({
             loading: false,
@@ -1756,6 +2244,105 @@ export function createDafeiyuClientStore(opts: {
         error: null,
       })
     },
+    refreshCompanionState(signal) {
+      return refreshCompanionStateInternal(signal)
+    },
+    applyCompanionState(next) {
+      if (disposed) return
+      companionGeneration += 1
+      inFlightCompanionRefresh = null
+      commitCompanionState(next)
+    },
+    loadCompanionHistory(loadOpts) {
+      return loadCompanionHistoryInternal(loadOpts)
+    },
+    setCompanionHistoryExpanded(expanded) {
+      if (snapshot.companionHistoryExpanded === expanded) return
+      update({ companionHistoryExpanded: expanded })
+    },
+    async markCompanionRead() {
+      if (disposed || typeof opts.api.markCompanionRead !== 'function') return
+      if (markReadInFlight) return markReadInFlight
+      const op = (async () => {
+        try {
+          const res = await opts.api.markCompanionRead()
+          if (disposed) return
+          if (snapshot.companionState) {
+            companionGeneration += 1
+            inFlightCompanionRefresh = null
+            update({
+              companionState: {
+                ...snapshot.companionState,
+                unreadCount: typeof res?.unreadCount === 'number' ? res.unreadCount : 0,
+              },
+            })
+          }
+        } catch {
+          // Non-fatal; next poll reconciles unread state
+        } finally {
+          markReadInFlight = null
+        }
+      })()
+      markReadInFlight = op
+      return op
+    },
+    async updateCompanionConsent(payload) {
+      if (disposed || typeof opts.api.updateCompanionConsent !== 'function') return null
+      companionGeneration += 1
+      inFlightCompanionRefresh = null
+      const res = await opts.api.updateCompanionConsent(payload)
+      if (disposed) return null
+      if (isValidCompanionPublicState(res?.state)) {
+        commitCompanionState(res.state)
+        return res.state
+      }
+      return refreshCompanionStateInternal()
+    },
+    async setCompanionMode(mode) {
+      if (disposed || typeof opts.api.setCompanionMode !== 'function') return null
+      companionGeneration += 1
+      inFlightCompanionRefresh = null
+      const res = await opts.api.setCompanionMode(mode)
+      if (disposed) return null
+      if (isValidCompanionPublicState(res?.state)) {
+        commitCompanionState(res.state)
+        return res.state
+      }
+      return refreshCompanionStateInternal()
+    },
+    async updateLegacyWorkspace(payload) {
+      if (disposed || typeof opts.api.updateLegacyWorkspace !== 'function') return
+      companionGeneration += 1
+      inFlightCompanionRefresh = null
+      const res = await opts.api.updateLegacyWorkspace(payload)
+      if (disposed) return
+      if (snapshot.companionState && res?.legacyWorkspace) {
+        update({
+          companionState: {
+            ...snapshot.companionState,
+            legacyWorkspace: res.legacyWorkspace,
+          },
+        })
+      }
+    },
+    async recoverCompanionSession() {
+      if (disposed || typeof opts.api.recoverCompanionSession !== 'function') return false
+      companionGeneration += 1
+      inFlightCompanionRefresh = null
+      await opts.api.recoverCompanionSession()
+      if (disposed) return false
+      historyLoadedForSegmentId = null
+      const refreshed = await refreshCompanionStateInternal()
+      return Boolean(refreshed && !refreshed.recoveryError)
+    },
+    setCompanionCards(cards) {
+      if (disposed) return
+      update({ companionCards: cards })
+    },
+    setActiveDrawer(drawer) {
+      if (snapshot.activeDrawer === drawer) return
+      update({ activeDrawer: drawer })
+    },
     setActiveSessionId(sessionId) {
       if (snapshot.activeSessionId === sessionId) return
       update({ activeSessionId: sessionId })
@@ -1778,7 +2365,10 @@ export function createDafeiyuClientStore(opts: {
         localeUnsub = null
       }
       refreshGeneration += 1
+      companionGeneration += 1
+      historyGeneration += 1
       inFlightRefresh = null
+      inFlightCompanionRefresh = null
       for (const ac of Array.from(activeFetchControllers)) {
         ac.abort()
       }

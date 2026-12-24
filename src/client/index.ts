@@ -9,18 +9,24 @@ import {
   type DafeiyuClientStore,
   type LocaleLike,
 } from './api.js'
+import { createCompanionTurnTail } from './companion-cards.js'
+import {
+  COMPANION_CONVERSATION_SLOT,
+  createCompanionConversationSlot,
+  createCompanionMain,
+} from './companion-main.js'
 import {
   WhaleBrandIcon,
   WhaleSidebarIcon,
   type WhaleBrandIconProps,
   type WhaleIconProps,
 } from './icons.js'
-import { createMainDafeiyuView } from './onboarding.js'
+import { OnboardingView, createMainDafeiyuView } from './onboarding.js'
 import { createPanelSection } from './panel-section.js'
 import { createRecapsView } from './recaps-view.js'
 import { createSegmentBar } from './segment-bar.js'
 import { createSettingsSection } from './settings-section.js'
-import { mountDafeiyuStyles } from './styles.js'
+import { mountDafeiyuStyles, syncLegacyWorkspaceHideStyle } from './styles.js'
 import { createTasksView } from './tasks-view.js'
 import { createWatchersView } from './watchers-view.js'
 
@@ -61,6 +67,12 @@ interface SessionPanelActivityLike {
 
 const EMPTY_ACTIVITY_ITEMS: readonly SessionPanelActivityItemLike[] = Object.freeze([])
 
+export interface ClientSlotChildDeclaration {
+  kind: 'single' | 'list' | 'factory'
+  scope?: 'root' | 'session'
+  inject?: Record<string, unknown>
+}
+
 export interface ClientSlotDeclaration {
   name: string
   id?: string
@@ -69,6 +81,7 @@ export interface ClientSlotDeclaration {
   priority?: number
   label?: string | (() => string)
   locale?: string
+  children?: Record<string, ClientSlotChildDeclaration>
 }
 
 export interface DafeiyuClientContext {
@@ -231,18 +244,19 @@ function readActiveSessionFromCtx(ctx: DafeiyuClientContext): string | null | un
 
 export function renderTrailingBadgeContent(
   store: DafeiyuClientStore,
-  openAttention: number,
+  count: number,
+  labelKey = 'sidebar.attentionBadge',
 ): React.ReactElement | null {
-  if (openAttention <= 0) {
+  if (count <= 0) {
     return null
   }
-  const text = openAttention > 99 ? '99+' : String(openAttention)
+  const text = count > 99 ? '99+' : String(count)
   return h(
     'span',
     {
       className: 'dfy-badge',
-      title: store.t('sidebar.attentionBadge', { count: openAttention }),
-      'aria-label': store.t('sidebar.attentionBadge', { count: openAttention }),
+      title: store.t(labelKey, { count }),
+      'aria-label': store.t(labelKey, { count }),
     },
     text,
   )
@@ -251,8 +265,12 @@ export function renderTrailingBadgeContent(
 function createSidebarTrailingBadge(store: DafeiyuClientStore): React.FC {
   return function SidebarTrailingBadge(): React.ReactElement | null {
     const snap = useDafeiyuStore(store)
+    if (store.getEffectiveMode() === 'companion') {
+      const unread = snap.companionState?.unreadCount ?? 0
+      return renderTrailingBadgeContent(store, unread, 'companion.unreadBadge')
+    }
     const openAttention = snap.bootstrap?.counts?.openAttention ?? 0
-    return renderTrailingBadgeContent(store, openAttention)
+    return renderTrailingBadgeContent(store, openAttention, 'sidebar.attentionBadge')
   }
 }
 
@@ -283,7 +301,25 @@ export function apply(ctx: DafeiyuClientContext): void {
     },
   })
 
+  const optionalCtx = {
+    getOptionalService: <T,>(name: string): T | undefined => getOptionalService<T>(ctx, name),
+  }
+
+  const openWorkspace = (target?: string): void => {
+    const ws =
+      ctx.uiWorkspace ??
+      getOptionalService<NonNullable<DafeiyuClientContext['uiWorkspace']>>(ctx, 'uiWorkspace')
+    if (target && typeof ws?.openSession === 'function') {
+      ws.openSession(target)
+      return
+    }
+    ctx.layout.selectPanel(null)
+  }
+
   const MainDafeiyuView = createMainDafeiyuView(store)
+  const CompanionMainPanel = createCompanionMain(store, optionalCtx)
+  const CompanionConversationSlot = createCompanionConversationSlot(store, optionalCtx)
+  const CompanionTurnTail = createCompanionTurnTail(store)
   const SidebarTrailingBadge = createSidebarTrailingBadge(store)
   const SegmentBar = createSegmentBar(store)
   const TasksView = createTasksView(store)
@@ -292,6 +328,17 @@ export function apply(ctx: DafeiyuClientContext): void {
   const PanelSection = createPanelSection(store)
   const SettingsSection = createSettingsSection(store)
   const HeroHeadline = createHeroHeadline(store)
+
+  function MainSlotComponent(props: Record<string, unknown> = {}): React.ReactElement {
+    const snap = useDafeiyuStore(store)
+    if (store.getEffectiveMode() === 'companion') {
+      return h(CompanionMainPanel, props)
+    }
+    if (snap.bootstrap && !snap.bootstrap.onboarded) {
+      return h(OnboardingView, { store, bootstrap: snap.bootstrap })
+    }
+    return h(MainDafeiyuView, props)
+  }
 
   function SidebarIcon(props: { size?: number } = {}): React.ReactElement {
     return h(WhaleSidebarIcon as React.FC<WhaleIconProps>, {
@@ -350,6 +397,11 @@ export function apply(ctx: DafeiyuClientContext): void {
         let cachedItems: readonly SessionPanelActivityItemLike[] = EMPTY_ACTIVITY_ITEMS
         return {
           getSnapshot: () => {
+            if (store.getEffectiveMode() === 'companion') {
+              cachedKey = ''
+              cachedItems = EMPTY_ACTIVITY_ITEMS
+              return EMPTY_ACTIVITY_ITEMS
+            }
             const snap = store.getSnapshot()
             const isSteward = Boolean(
               snap.bootstrap?.segments.some((s) => s.sessionId === sessionId),
@@ -384,13 +436,26 @@ export function apply(ctx: DafeiyuClientContext): void {
     }
   }
 
-  function syncDynamicSlots(): void {
+  function syncLegacyWorkspaceCss(): void {
     if (disposed) return
     const snap = store.getSnapshot()
+    const ws = snap.companionState?.legacyWorkspace
+    const enabled =
+      store.getEffectiveMode() === 'companion' && Boolean(ws?.workspaceId) && ws?.hidden === true
+    syncLegacyWorkspaceHideStyle({
+      enabled,
+      workspaceId: ws?.workspaceId ?? null,
+    })
+  }
+
+  function syncDynamicSlots(): void {
+    if (disposed) return
+    syncLegacyWorkspaceCss()
+    const snap = store.getSnapshot()
     const activeId = snap.activeSessionId
-    const isSteward = Boolean(
-      activeId && snap.bootstrap?.segments.some((s) => s.sessionId === activeId),
-    )
+    const isSteward =
+      store.getEffectiveMode() === 'legacy_m2' &&
+      Boolean(activeId && snap.bootstrap?.segments.some((s) => s.sessionId === activeId))
 
     if (isSteward && !mountedForSteward) {
       mountedForSteward = true
@@ -517,8 +582,35 @@ export function apply(ctx: DafeiyuClientContext): void {
         {
           name: SLOTS.main,
           key: 'dafeiyu',
+          children: {
+            [COMPANION_CONVERSATION_SLOT]: {
+              kind: 'single',
+              scope: 'session',
+              inject: { openWorkspace },
+            },
+          },
         },
-        MainDafeiyuView,
+        MainSlotComponent,
+      ),
+    )
+
+    cleanups.push(
+      registerSlot(
+        {
+          name: COMPANION_CONVERSATION_SLOT,
+        },
+        CompanionConversationSlot,
+      ),
+    )
+
+    cleanups.push(
+      registerSlot(
+        {
+          name: SLOTS.conversationChatTurnTail,
+          id: 'dafeiyu-companion-cards',
+          order: 20,
+        },
+        CompanionTurnTail,
       ),
     )
 
@@ -634,10 +726,12 @@ export function apply(ctx: DafeiyuClientContext): void {
 
     const initAbort = new AbortController()
     void store.refresh(initAbort.signal)
+    void store.refreshCompanionState(initAbort.signal)
 
     const pollTimer = globalThis.setInterval(() => {
       if (!disposed) {
         void store.refresh()
+        void store.refreshCompanionState()
       }
     }, REFRESH_INTERVAL_MS)
     ;(pollTimer as { unref?: () => void }).unref?.()
@@ -656,6 +750,7 @@ export function apply(ctx: DafeiyuClientContext): void {
         retainUnsub = null
       }
       disposeDynamicSlots()
+      syncLegacyWorkspaceHideStyle({ enabled: false, workspaceId: null })
       while (cleanups.length > 0) {
         const fn = cleanups.pop()!
         try {

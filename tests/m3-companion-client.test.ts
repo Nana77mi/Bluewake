@@ -1,0 +1,1176 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+function createMiniReactRuntime() {
+  interface HookCell {
+    state?: unknown
+    ref?: { current: unknown }
+    memo?: { value: unknown; deps: unknown[] | undefined }
+    effect?: { deps: unknown[] | undefined; cleanup?: (() => void) | void }
+  }
+
+  interface InstanceRecord {
+    fn: (props: any) => any
+    hooks: HookCell[]
+  }
+
+  const instances = new Map<string, InstanceRecord>()
+  let activeHooks: HookCell[] = []
+  let hookIdx = 0
+  let pendingEffects: Array<{ cell: HookCell; fn: () => (() => void) | void; deps?: unknown[] }> = []
+  let currentComponent: ((props: any) => any) | null = null
+  let currentProps: any = {}
+  let latestTree: any = null
+  let isRendering = false
+  let needsRerender = false
+
+  function depsChanged(prev: unknown[] | undefined, next: unknown[] | undefined): boolean {
+    if (!prev || !next) return true
+    if (prev.length !== next.length) return true
+    return next.some((v, i) => !Object.is(v, prev[i]))
+  }
+
+  function cleanupHooks(hooks: HookCell[]): void {
+    for (const cell of hooks) {
+      cell?.effect?.cleanup?.()
+    }
+  }
+
+  function scheduleRender(): void {
+    if (isRendering) {
+      needsRerender = true
+      return
+    }
+    render()
+  }
+
+  const react = {
+    Fragment: Symbol('Fragment'),
+    isValidElement(node: unknown): boolean {
+      return Boolean(
+        node && typeof node === 'object' && 'type' in (node as any) && 'props' in (node as any),
+      )
+    },
+    createElement(type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) {
+      const flatChildren = children
+        .flat(Infinity)
+        .filter((c) => c !== null && c !== undefined && c !== false)
+      return {
+        type,
+        props: {
+          ...(props ?? {}),
+          children:
+            flatChildren.length === 0
+              ? undefined
+              : flatChildren.length === 1
+                ? flatChildren[0]
+                : flatChildren,
+        },
+      }
+    },
+    useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+      const hooksRef = activeHooks
+      const idx = hookIdx++
+      if (!hooksRef[idx]) {
+        hooksRef[idx] = {
+          state: typeof initial === 'function' ? (initial as () => T)() : initial,
+        }
+      }
+      const cell = hooksRef[idx]!
+      const setState = (next: T | ((prev: T) => T)) => {
+        const nextVal = typeof next === 'function' ? (next as (prev: T) => T)(cell.state as T) : next
+        if (!Object.is(nextVal, cell.state)) {
+          cell.state = nextVal
+          scheduleRender()
+        }
+      }
+      return [cell.state as T, setState]
+    },
+    useRef<T>(initial: T): { current: T } {
+      const hooksRef = activeHooks
+      const idx = hookIdx++
+      if (!hooksRef[idx]) {
+        hooksRef[idx] = { ref: { current: initial } }
+      }
+      return hooksRef[idx]!.ref as { current: T }
+    },
+    useMemo<T>(factory: () => T, deps?: unknown[]): T {
+      const hooksRef = activeHooks
+      const idx = hookIdx++
+      const cell = (hooksRef[idx] ??= {})
+      if (!cell.memo || depsChanged(cell.memo.deps, deps)) {
+        cell.memo = { value: factory(), deps }
+      }
+      return cell.memo.value as T
+    },
+    useEffect(fn: () => (() => void) | void, deps?: unknown[]): void {
+      const hooksRef = activeHooks
+      const idx = hookIdx++
+      const cell = (hooksRef[idx] ??= {})
+      if (!cell.effect || depsChanged(cell.effect.deps, deps)) {
+        pendingEffects.push({ cell, fn, deps })
+      }
+    },
+  }
+
+  function renderNode(node: any, nodePath: string, activePaths: Set<string>): any {
+    if (node === null || node === undefined || typeof node !== 'object') return node
+    if (Array.isArray(node)) {
+      return node.map((child, idx) => renderNode(child, `${nodePath}[${idx}]`, activePaths))
+    }
+    if (node.type === react.Fragment) {
+      return {
+        type: react.Fragment,
+        props: {
+          children: renderNode(node.props?.children, `${nodePath}/F`, activePaths),
+        },
+      }
+    }
+    if (typeof node.type === 'function') {
+      const fn = node.type as (props: any) => any
+      const key =
+        node.props?.key !== undefined
+          ? `${nodePath}#${String(node.props.key)}`
+          : `${nodePath}:${fn.name || 'anon'}`
+      let inst = instances.get(key)
+      if (!inst || inst.fn !== fn) {
+        if (inst) cleanupHooks(inst.hooks)
+        inst = { fn, hooks: [] }
+        instances.set(key, inst)
+      }
+      activePaths.add(key)
+      const prevHooks = activeHooks
+      const prevIdx = hookIdx
+      activeHooks = inst.hooks
+      hookIdx = 0
+      let rendered: any
+      try {
+        rendered = fn(node.props ?? {})
+      } finally {
+        activeHooks = prevHooks
+        hookIdx = prevIdx
+      }
+      return renderNode(rendered, key, activePaths)
+    }
+    const nextChildren = renderNode(node.props?.children, `${nodePath}/${String(node.type)}`, activePaths)
+    return {
+      type: node.type,
+      props: {
+        ...(node.props ?? {}),
+        children: nextChildren,
+      },
+    }
+  }
+
+  function render() {
+    if (!currentComponent) return null
+    let passes = 0
+    do {
+      needsRerender = false
+      isRendering = true
+      pendingEffects = []
+      const activePaths = new Set<string>()
+      try {
+        latestTree = renderNode(
+          react.createElement(currentComponent, currentProps),
+          'root',
+          activePaths,
+        )
+        for (const [key, inst] of Array.from(instances.entries())) {
+          if (!activePaths.has(key)) {
+            cleanupHooks(inst.hooks)
+            instances.delete(key)
+          }
+        }
+        const toRun = [...pendingEffects]
+        pendingEffects = []
+        for (const item of toRun) {
+          item.cell.effect?.cleanup?.()
+          const cleanup = item.fn()
+          item.cell.effect = { deps: item.deps, cleanup }
+        }
+      } finally {
+        isRendering = false
+      }
+      passes += 1
+    } while (needsRerender && passes < 10)
+    return latestTree
+  }
+
+  function mount(component: (props: any) => any, props: any = {}) {
+    if (currentComponent && currentComponent !== component) {
+      unmount()
+    }
+    currentComponent = component
+    currentProps = props
+    return render()
+  }
+
+  function unmount() {
+    for (const inst of Array.from(instances.values())) {
+      cleanupHooks(inst.hooks)
+    }
+    instances.clear()
+    activeHooks = []
+    hookIdx = 0
+    pendingEffects = []
+    currentComponent = null
+    latestTree = null
+    isRendering = false
+    needsRerender = false
+  }
+
+  function findAll(predicate: (node: any) => boolean, node: any = latestTree, out: any[] = []): any[] {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const child of node) findAll(predicate, child, out)
+      return out
+    }
+    if (predicate(node)) out.push(node)
+    const children = node.props?.children
+    if (children !== undefined) {
+      findAll(predicate, children, out)
+    }
+    return out
+  }
+
+  function textOf(node: any): string {
+    if (node === null || node === undefined || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object') {
+      return textOf(node.props?.children)
+    }
+    return ''
+  }
+
+  return {
+    react,
+    mount,
+    render,
+    unmount,
+    findAll,
+    textOf,
+    getTree: () => latestTree,
+  }
+}
+
+const miniHost = createMiniReactRuntime()
+vi.mock('react', () => miniHost.react)
+
+const FORBIDDEN_JARGON = [
+  '分段',
+  '收到执行请求',
+  '已自动恢复',
+  '五层记忆',
+  '0 Token',
+  'M2 经典模式',
+  'Watcher',
+]
+
+function createCompanionStateResponse(overrides?: Record<string, unknown>) {
+  return {
+    mode: 'companion' as 'companion' | 'legacy_m2',
+    onboarded: false,
+    activeSegmentId: 'cmp_1',
+    segmentsCount: 1,
+    unreadCount: 0,
+    sourceConsent: {
+      dsh: false,
+      codex: false,
+      agy: false,
+      github: false,
+      folder: false,
+    },
+    globalBgProactiveEnabled: false,
+    legacyWorkspace: {
+      workspaceId: 'ws_legacy_1',
+      hidden: true,
+      archived: false,
+    },
+    kbConfig: {
+      enabled: false,
+      mode: 'standalone',
+      writeAuthorized: false,
+    },
+    resumedFromDisk: false,
+    ...overrides,
+  }
+}
+
+function createLegacyBootstrap(overrides?: Record<string, unknown>) {
+  const seg = {
+    id: 's1',
+    seq: 1,
+    sessionId: 'sess_dfy_legacy_1',
+    status: 'active',
+    createdAt: '2026-12-16T00:00:00Z',
+    compactionCount: 0,
+    turnCount: 0,
+  }
+  return {
+    onboarded: true,
+    activeSegment: seg,
+    segments: [seg],
+    counts: {
+      totalTasks: 1,
+      activeTasks: 1,
+      runningTasks: 0,
+      candidateTasks: 0,
+      waitingHumanTasks: 0,
+      openAttention: 5,
+      byStatus: {},
+    },
+    lease: {
+      isOwner: true,
+      instanceId: 'inst_1',
+      current: {
+        instanceId: 'inst_1',
+        pid: 2024,
+        hostKind: 'desktop',
+        acquiredAt: 0,
+        expiresAt: 30_000,
+      },
+    },
+    settings: {
+      displayName: 'Dafeiyu',
+      language: 'zh' as 'zh' | 'en',
+      timezone: 'Asia/Shanghai',
+      allowlistRoots: ['/workspace/demo'],
+      compactThresholdRatio: 0.65,
+      compactCooldownTurns: 2,
+      rotateAfterCompactRatio: 0.55,
+      maxCompactionsPerSegment: 3,
+      minTurnsForDailyRotate: 6,
+      quietHours: { start: '23:00', end: '08:00' },
+      approvalTimeoutMs: 1_800_000,
+      autonomousDailyTokenCap: 2_000_000,
+      watcherDailyTokenCap: 500_000,
+      autonomousMissingUsageRunCap: 20,
+      retentionDays: { activity: 30, taskSessions: 30, segments: 90, rejectCooldown: 14 },
+      models: { fallbacks: [] },
+      enabledSources: {},
+      stewardFallbackEnabled: true,
+      enginePaths: {},
+      onboarded: true,
+    },
+    ...overrides,
+  }
+}
+
+function createFakeDom() {
+  const elements: any[] = []
+  const doc = {
+    documentElement: { lang: 'zh-CN' },
+    getElementById(id: string) {
+      return elements.find((el) => el.id === id) ?? null
+    },
+    createElement(tag: string) {
+      return {
+        tagName: tag.toUpperCase(),
+        id: '',
+        textContent: '',
+        remove() {
+          const idx = elements.indexOf(this)
+          if (idx !== -1) elements.splice(idx, 1)
+        },
+      }
+    },
+    head: {
+      appendChild(el: any) {
+        elements.push(el)
+      },
+    },
+  }
+  return { doc, elements }
+}
+
+function createFakeClientContext(opts?: {
+  locale?: string
+  declaredInject?: readonly string[]
+  sessionHandle?: any
+  accountUi?: any
+}) {
+  const registrations: Array<{ decl: any; component: any; disposed: boolean }> = []
+  const disposers: Array<() => void> = []
+  const declaredInject = new Set(
+    opts?.declaredInject ?? ['slots', 'layout', 'locale', 'uiWorkspace'],
+  )
+  const activeLocale = opts?.locale ?? 'zh'
+  const localeDicts = new Map<string, Record<string, Record<string, string>>>()
+  const retainedCalls: Array<{ id: string; opts: unknown }> = []
+  const releasedIds: string[] = []
+  const openedSessions: string[] = []
+  const selectedPanels: Array<string | null> = []
+
+  const sessionsService = {
+    retain(id: string, retainOpts?: unknown) {
+      retainedCalls.push({ id, opts: retainOpts })
+      const handle =
+        opts?.sessionHandle ?? {
+          id,
+          isRunning: false,
+          cancel: vi.fn(),
+          release: () => {
+            releasedIds.push(id)
+          },
+        }
+      return handle
+    },
+  }
+
+  const serviceMap: Record<string, unknown> = {
+    sessions: sessionsService,
+    ...(opts?.accountUi ? { accountUi: opts.accountUi } : {}),
+  }
+
+  const rawCtx: Record<string, unknown> = {
+    slots: {
+      inject(_name: string, factory: () => () => void) {
+        return factory()
+      },
+      register(decl: any, component: any) {
+        const entry = { decl, component, disposed: false }
+        registrations.push(entry)
+        return () => {
+          entry.disposed = true
+        }
+      },
+    },
+    layout: {
+      selectPanel(id: string | null) {
+        selectedPanels.push(id)
+      },
+    },
+    locale: {
+      current: activeLocale,
+      getSnapshot: () => ({ active: activeLocale, revision: 0 }),
+      subscribe: () => () => {},
+      register(ns: string, dicts: Record<string, Record<string, string>>) {
+        localeDicts.set(ns, dicts)
+        return () => {
+          localeDicts.delete(ns)
+        }
+      },
+      bind(ns: string) {
+        return (key: string, params?: Record<string, unknown>) => {
+          const nsDict = localeDicts.get(ns)
+          const base = activeLocale.split('-')[0] ?? activeLocale
+          const table = nsDict?.[activeLocale] ?? nsDict?.[base] ?? nsDict?.en
+          const template = table?.[key] ?? key
+          if (!params) return template
+          return template.replace(/\{(\w+)\}/g, (m, name) =>
+            name in params ? String(params[name]) : m,
+          )
+        }
+      },
+    },
+    uiWorkspace: {
+      openSession(target: string) {
+        openedSessions.push(target)
+      },
+    },
+    get(name: string) {
+      return serviceMap[name]
+    },
+    on() {
+      return () => {}
+    },
+    effect(fn: () => (() => void) | void) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') disposers.push(cleanup)
+    },
+  }
+
+  const CORDIS_CORE = new Set(['get', 'on', 'effect', 'root', 'scope', 'uid', 'then'])
+  const ctx: any = new Proxy(rawCtx, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'symbol') return Reflect.get(target, prop, receiver)
+      if (!CORDIS_CORE.has(prop) && !declaredInject.has(prop)) {
+        throw new Error(`cannot get property "${prop}" without inject`)
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+
+  return {
+    ctx,
+    registrations,
+    retainedCalls,
+    releasedIds,
+    openedSessions,
+    selectedPanels,
+    active(slotName?: string, id?: string) {
+      return registrations.filter(
+        (r) =>
+          !r.disposed &&
+          (slotName === undefined || r.decl.name === slotName) &&
+          (id === undefined || r.decl.id === id),
+      )
+    },
+    disposeAll() {
+      while (disposers.length > 0) disposers.pop()!()
+    },
+  }
+}
+
+async function flushAsync(ticks = 16): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) await Promise.resolve()
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  for (let i = 0; i < ticks; i += 1) await Promise.resolve()
+}
+
+function assertNoForbiddenJargon(text: string, label: string): void {
+  for (const term of FORBIDDEN_JARGON) {
+    expect(text, `Forbidden jargon "${term}" leaked in ${label}`).not.toContain(term)
+  }
+}
+
+beforeEach(() => {
+  miniHost.unmount()
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  miniHost.unmount()
+  vi.restoreAllMocks()
+  delete (globalThis as any).fetch
+  delete (globalThis as any).document
+})
+
+describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & jargon suppression', () => {
+  it('declares required client inject packages in package.json and keeps src/client free of @deepseek-ai imports and dangerouslySetInnerHTML', async () => {
+    const root = process.cwd()
+    const pkg = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8')) as {
+      dsh?: { client?: { inject?: string[] } }
+    }
+    expect(pkg.dsh?.client?.inject).toEqual(
+      expect.arrayContaining([
+        '@deepseek-ai/dsh-api-session-controller',
+        '@deepseek-ai/dsh-client-ui-chat',
+        '@deepseek-ai/dsh-client-ui-approval',
+      ]),
+    )
+
+    const clientDir = path.join(root, 'src/client')
+    const entries = await fs.readdir(clientDir)
+    for (const file of entries) {
+      if (!file.endsWith('.ts')) continue
+      const content = await fs.readFile(path.join(clientDir, file), 'utf8')
+      expect(content, `${file} must not import @deepseek-ai/*`).not.toContain('@deepseek-ai/')
+      expect(content, `${file} must not use dangerouslySetInnerHTML`).not.toContain(
+        'dangerouslySetInnerHTML',
+      )
+    }
+  })
+
+  it('mounts SLOTS.main key=dafeiyu with dafeiyu.companion.conversation child slot and passes exact { variant: "embedded", phase: "active", hero: false }', async () => {
+    const { apply, inject } = await import('../src/client/index.js')
+    const fakeDom = createFakeDom()
+    ;(globalThis as any).document = fakeDom.doc
+
+    const companionState = createCompanionStateResponse({ unreadCount: 0, segmentsCount: 1 })
+    ;(globalThis as any).fetch = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(companionState), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const fake = createFakeClientContext({ declaredInject: inject, locale: 'zh' })
+    apply(fake.ctx)
+    await flushAsync()
+
+    // SLOTS.main key='dafeiyu' with declared child slot
+    const mainReg = fake.active('main').find((r) => r.decl.key === 'dafeiyu')
+    expect(mainReg).toBeDefined()
+    expect(mainReg!.decl.children?.['dafeiyu.companion.conversation']).toMatchObject({
+      kind: 'single',
+      scope: 'session',
+    })
+    expect(typeof mainReg!.decl.children?.['dafeiyu.companion.conversation']?.inject?.openWorkspace).toBe(
+      'function',
+    )
+
+    // M2 SegmentBar must NOT be mounted in companion mode
+    expect(fake.active('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(0)
+
+    // CompanionMainPanel retains active session and wraps child slot inside SessionProvider
+    const SessionProviderStub = (p: any) =>
+      miniHost.react.createElement('div', { 'data-session-provider': p.session?.id }, p.children)
+    const renderSlotSpy = vi.fn((slotName: string) =>
+      miniHost.react.createElement('div', { 'data-slot': slotName }),
+    )
+
+    miniHost.mount(mainReg!.component, {
+      SessionProvider: SessionProviderStub,
+      renderSlot: renderSlotSpy,
+    })
+    await flushAsync()
+
+    expect(fake.retainedCalls).toEqual([
+      {
+        id: 'cmp_1',
+        opts: { source: 'dafeiyuCompanion', facets: { conversation: true } },
+      },
+    ])
+    expect(renderSlotSpy).toHaveBeenCalledWith('dafeiyu.companion.conversation', {})
+
+    // CompanionConversationSlot invokes renderFactorySlot with exact M3.1 verified embedded contract
+    const childReg = fake.active('dafeiyu.companion.conversation')[0]
+    expect(childReg).toBeDefined()
+    const openWorkspaceSpy = vi.fn()
+    const renderFactorySpy = vi.fn(() => miniHost.react.createElement('div', { 'data-factory': 'ok' }))
+
+    const childTree = childReg!.component({
+      openWorkspace: openWorkspaceSpy,
+      renderFactorySlot: renderFactorySpy,
+    })
+    expect(childTree).toBeTruthy()
+    expect(renderFactorySpy).toHaveBeenCalledTimes(1)
+    const [factoryName, factoryProps, factoryOpts] = renderFactorySpy.mock.calls[0]! as any[]
+    expect(factoryName).toBe('conversation.content')
+    expect(factoryProps).toMatchObject({
+      variant: 'embedded',
+      phase: 'active',
+      hero: false,
+      onWorkspaceSelected: openWorkspaceSpy,
+    })
+    expect(typeof factoryOpts?.slots?.views).toBe('function')
+
+    miniHost.unmount()
+    expect(fake.releasedIds).toContain('cmp_1')
+    fake.disposeAll()
+  })
+
+  it('renders first-meeting warm welcome & transparent consent card with all 4 sources unchecked, disabled confirm until >=1 checked, and default-OFF global background', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionViews } = await import('../src/client/companion-views.js')
+
+    const consentCalls: any[] = []
+    let currentState = createCompanionStateResponse({ onboarded: false })
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(currentState), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/consent') && init.method === 'POST') {
+        const body = JSON.parse(String(init.body))
+        consentCalls.push(body)
+        currentState = createCompanionStateResponse({
+          onboarded: Boolean(body.onboarded ?? currentState.onboarded),
+          sourceConsent: { ...currentState.sourceConsent, ...(body.sources ?? {}) },
+          globalBgProactiveEnabled:
+            body.globalBgProactiveEnabled ?? currentState.globalBgProactiveEnabled,
+        })
+        return new Response(JSON.stringify({ ok: true, state: currentState }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const Views = createCompanionViews(store, {
+      getOptionalService: (<T,>(name: string): T | undefined =>
+        (name === 'accountUi'
+          ? { details: { profile: { displayName: '小鲸' } } }
+          : undefined) as T | undefined),
+    })
+
+    // 1. First-meeting hero uses accountUi display name & contains zero forbidden jargon
+    miniHost.mount(Views, {
+      renderSlot: () => miniHost.react.createElement('div', { 'data-chat': 'native' }),
+    })
+    const heroText = miniHost.textOf(miniHost.getTree())
+    expect(heroText).toContain('小鲸')
+    expect(heroText).toContain('我是大肥鱼')
+    expect(heroText).toContain('看看最近的工作')
+    expect(heroText).toContain('直接开始聊')
+    assertNoForbiddenJargon(heroText, 'welcome hero')
+
+    // 2. Clicking [看看最近的工作] reveals transparent consent card with all 4 sources unchecked
+    const exploreBtn = miniHost.findAll(
+      (n) => n.type === 'button' && miniHost.textOf(n).includes('看看最近的工作'),
+    )[0]!
+    exploreBtn.props.onClick()
+
+    const checkboxes = miniHost.findAll((n) => n.type === 'input' && n.props?.type === 'checkbox')
+    expect(checkboxes).toHaveLength(5) // 4 sources + 1 separate globalBgProactiveEnabled
+    for (const cb of checkboxes) {
+      expect(cb.props.checked).toBe(false)
+    }
+
+    const consentText = miniHost.textOf(miniHost.getTree())
+    expect(consentText).toContain('休眠')
+    assertNoForbiddenJargon(consentText, 'consent card')
+
+    const confirmBtn = () =>
+      miniHost.findAll(
+        (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-consent-confirm',
+      )[0]!
+    expect(confirmBtn().props.disabled).toBe(true)
+
+    // Checking only 1 source enables confirm button while globalBgProactiveEnabled stays false
+    const dshCb = miniHost.findAll(
+      (n) => n.type === 'input' && n.props?.['data-source-id'] === 'dsh',
+    )[0]!
+    dshCb.props.onChange({ target: { checked: true } })
+    expect(confirmBtn().props.disabled).toBe(false)
+
+    await confirmBtn().props.onClick()
+    await flushAsync()
+    expect(consentCalls[0]).toEqual({
+      sources: { dsh: true, codex: false, agy: false, github: false },
+      globalBgProactiveEnabled: false,
+      onboarded: true,
+    })
+    miniHost.unmount()
+
+    // 3. Clicking [直接开始聊] completes onboarding with all sources false and global background OFF
+    currentState = createCompanionStateResponse({ onboarded: false })
+    consentCalls.length = 0
+    await store.refresh({ force: true })
+    await store.refreshCompanionState()
+    miniHost.mount(Views, {
+      renderSlot: () => miniHost.react.createElement('div', { 'data-chat': 'native' }),
+    })
+    const directBtn = miniHost.findAll(
+      (n) => n.type === 'button' && miniHost.textOf(n).includes('直接开始聊'),
+    )[0]!
+    await directBtn.props.onClick()
+    await flushAsync()
+    expect(consentCalls[0]).toEqual({
+      sources: { dsh: false, codex: false, agy: false, github: false },
+      globalBgProactiveEnabled: false,
+      onboarded: true,
+    })
+
+    // Once onboarded, welcome hero disappears cleanly
+    expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-companion-welcome')).toHaveLength(
+      0,
+    )
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('shows unreadCount on sidebar trailing badge in companion mode and posts mark-read on mount', async () => {
+    const { apply, inject } = await import('../src/client/index.js')
+    let unread = 3
+    let markReadCalls = 0
+
+    ;(globalThis as any).fetch = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse({ unreadCount: unread })), {
+          status: 200,
+        })
+      }
+      if (url.endsWith('/__dafeiyu/companion/mark-read') && init.method === 'POST') {
+        markReadCalls += 1
+        unread = 0
+        return new Response(JSON.stringify({ ok: true, unreadCount: 0 }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const fake = createFakeClientContext({ declaredInject: inject, locale: 'zh' })
+    apply(fake.ctx)
+    await flushAsync()
+
+    const badgeComp = fake.active('sidebar.panellist.trailing', 'dafeiyu')[0]!.component
+    const badgeTree = badgeComp({})
+    expect(badgeTree?.props?.children).toBe('3')
+
+    // Opening companion panel clears unread via POST /__dafeiyu/companion/mark-read
+    const mainComp = fake.active('main').find((r) => r.decl.key === 'dafeiyu')!.component
+    miniHost.mount(mainComp, {})
+    await flushAsync()
+
+    expect(markReadCalls).toBe(1)
+    expect(badgeComp({})).toBeNull()
+
+    miniHost.unmount()
+    fake.disposeAll()
+  })
+
+  it('injects reversible legacy workspace hide CSS in companion mode and removes it on legacy_m2 or hidden=false', async () => {
+    const { apply, inject } = await import('../src/client/index.js')
+    const fakeDom = createFakeDom()
+    ;(globalThis as any).document = fakeDom.doc
+
+    let state = createCompanionStateResponse({
+      mode: 'companion',
+      legacyWorkspace: { workspaceId: 'ws_legacy_42', hidden: true, archived: false },
+    })
+
+    ;(globalThis as any).fetch = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(state), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/mode') && init.method === 'POST') {
+        const body = JSON.parse(String(init.body))
+        state = { ...state, mode: body.mode }
+        return new Response(JSON.stringify({ ok: true, state }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/legacy-workspace') && init.method === 'POST') {
+        const body = JSON.parse(String(init.body))
+        state = { ...state, legacyWorkspace: { ...state.legacyWorkspace, ...body } }
+        return new Response(JSON.stringify({ ok: true, legacyWorkspace: state.legacyWorkspace }), {
+          status: 200,
+        })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const fake = createFakeClientContext({ declaredInject: inject, locale: 'zh' })
+    apply(fake.ctx)
+    await flushAsync()
+
+    let styleEl = fakeDom.doc.getElementById('dfy-legacy-ws-hide')
+    expect(styleEl).not.toBeNull()
+    expect(styleEl.textContent).toContain('[data-row-key="workspace:ws_legacy_42"]')
+    expect(styleEl.textContent).toContain('display: none !important')
+
+    // Open companion settings drawer -> toggle legacy workspace visible -> style removed
+    const mainComp = fake.active('main').find((r) => r.decl.key === 'dafeiyu')!.component
+    miniHost.mount(mainComp, {})
+    await flushAsync()
+
+    const settingsBtn = miniHost.findAll(
+      (n) => n.type === 'button' && miniHost.textOf(n) === '设置',
+    )[0]!
+    settingsBtn.props.onClick()
+
+    const toggleWsBtn = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-legacy-ws-toggle',
+    )[0]!
+    await toggleWsBtn.props.onClick()
+    await flushAsync()
+    expect(fakeDom.doc.getElementById('dfy-legacy-ws-hide')).toBeNull()
+
+    // Re-hide -> style re-injected
+    const reToggleWsBtn = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-legacy-ws-toggle',
+    )[0]!
+    await reToggleWsBtn.props.onClick()
+    await flushAsync()
+    expect(fakeDom.doc.getElementById('dfy-legacy-ws-hide')).not.toBeNull()
+
+    // Switch to legacy_m2 -> style removed immediately
+    const switchModeBtn = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-switch-legacy-mode',
+    )[0]!
+    await switchModeBtn.props.onClick()
+    await flushAsync()
+    expect(fakeDom.doc.getElementById('dfy-legacy-ws-hide')).toBeNull()
+
+    miniHost.unmount()
+    fake.disposeAll()
+  })
+
+  it('cancels an active running companion session only on double-Esc within 400ms', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const cancelSpy = vi.fn()
+    const sessionHandle = {
+      id: 'cmp_1',
+      isRunning: true,
+      cancel: cancelSpy,
+      release: vi.fn(),
+    }
+
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse({ onboarded: true })), {
+          status: 200,
+        })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const Main = createCompanionMain(store, {
+      getOptionalService: (<T,>(name: string): T | undefined =>
+        (name === 'sessions' ? { retain: () => sessionHandle } : undefined) as T | undefined),
+    })
+
+    miniHost.mount(Main, {})
+    await flushAsync()
+
+    const root = miniHost.findAll((n) => n.props?.['data-dfy-companion-main'] === 'true')[0]!
+    expect(root).toBeDefined()
+
+    let now = 1000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+
+    const fireEsc = () =>
+      root.props.onKeyDown({
+        key: 'Escape',
+        defaultPrevented: false,
+        repeat: false,
+        target: null,
+        preventDefault: vi.fn(),
+      })
+
+    // Single Esc -> no cancel
+    fireEsc()
+    expect(cancelSpy).toHaveBeenCalledTimes(0)
+
+    // Second Esc after > 400ms -> still no cancel
+    now = 1450
+    fireEsc()
+    expect(cancelSpy).toHaveBeenCalledTimes(0)
+
+    // Fast double Esc within 400ms -> cancels once
+    now = 1700
+    fireEsc()
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+
+    // When idle, fast double Esc does NOT cancel
+    sessionHandle.isRunning = false
+    now = 2500
+    fireEsc()
+    now = 2600
+    fireEsc()
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('renders SLOTS.conversationChatTurnTail cards ONLY for active companion session with open actionable cards', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionTurnTail } = await import('../src/client/companion-cards.js')
+
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(
+          JSON.stringify(createCompanionStateResponse({ onboarded: true, activeSegmentId: 'cmp_1' })),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const TurnTail = createCompanionTurnTail(store)
+
+    // No pending cards -> null
+    expect(TurnTail({ sessionId: 'cmp_1', turn: 2 })).toBeNull()
+
+    const actionSpy = vi.fn()
+    store.setCompanionCards([
+      {
+        id: 'card_1',
+        kind: 'l2_confirm',
+        sessionId: 'cmp_1',
+        turn: 2,
+        title: '修改 cmcc-crawler 代码',
+        summary: '将在目标目录生成补丁',
+        status: 'open',
+        permissionLevel: 'L2',
+        targetWorkspace: '/workspace/cmcc-crawler',
+        actions: [{ id: 'confirm', label: '确认修改', variant: 'primary', onClick: actionSpy }],
+      },
+      {
+        id: 'card_resolved',
+        kind: 'followup',
+        sessionId: 'cmp_1',
+        turn: 2,
+        title: '已处理事项',
+        summary: '不应渲染',
+        status: 'resolved',
+      },
+    ])
+
+    // Different session -> null
+    expect(TurnTail({ sessionId: 'sess_ordinary', turn: 2 })).toBeNull()
+
+    // Different turn -> null
+    expect(TurnTail({ sessionId: 'cmp_1', turn: 1 })).toBeNull()
+
+    // Matching active companion session & turn -> renders ONLY open actionable card
+    const tree = TurnTail({ sessionId: 'cmp_1', turn: 2 })
+    expect(tree).not.toBeNull()
+    const text = miniHost.textOf(tree)
+    expect(text).toContain('修改 cmcc-crawler 代码')
+    expect(text).not.toContain('已处理事项')
+    assertNoForbiddenJargon(text, 'turnTail card')
+
+    const btn = miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === '确认修改', tree)[0]!
+    btn.props.onClick()
+    expect(actionSpy).toHaveBeenCalledTimes(1)
+
+    store.dispose()
+  })
+
+  it('suppresses technical jargon across header, history ledger, recovery banner, matters drawer, and memory drawer', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+    const { createCompanionViews } = await import('../src/client/companion-views.js')
+
+    const historyCalls: string[] = []
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(
+          JSON.stringify(
+            createCompanionStateResponse({
+              onboarded: true,
+              segmentsCount: 2,
+              resumedFromDisk: true,
+              recoveryError: 'Corrupt zstd frame at offset 128',
+            }),
+          ),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/__dafeiyu/companion/history')) {
+        historyCalls.push(url)
+        if (url.includes('beforeSegmentSeq=2')) {
+          return new Response(
+            JSON.stringify({
+              messages: [
+                {
+                  id: 'm_older',
+                  segmentSeq: 1,
+                  segmentSource: 'm2',
+                  role: 'user',
+                  text: '早前的消息',
+                  time: '2026-12-20T09:00:00Z',
+                  seq: 1,
+                },
+              ],
+              hasMore: false,
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            messages: [
+              {
+                id: 'm_1',
+                segmentSeq: 2,
+                segmentSource: 'm3',
+                role: 'assistant',
+                text: '好，我记下来了。',
+                time: '2026-12-23T10:00:00Z',
+                seq: 5,
+              },
+            ],
+            hasMore: true,
+            nextBeforeSegmentSeq: 2,
+            nextBeforeSeq: 5,
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/recover')) {
+        return new Response(JSON.stringify({ ok: true, segment: { id: 'cmp_2' } }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    await flushAsync()
+
+    // Check header & calm recovery banner (no raw error trace!)
+    const Main = createCompanionMain(store, { getOptionalService: () => undefined })
+    miniHost.mount(Main, {})
+    const mainText = miniHost.textOf(miniHost.getTree())
+    assertNoForbiddenJargon(mainText, 'companion header & recovery')
+    expect(mainText).not.toContain('Corrupt zstd frame')
+    expect(mainText).toContain('重新连接对话')
+
+    // Matters drawer
+    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === '事项')[0]!.props.onClick()
+    const mattersText = miniHost.textOf(
+      miniHost.findAll((n) => n.props?.className === 'dfy-companion-drawer')[0],
+    )
+    expect(mattersText).toContain('事项与答应你的事')
+    assertNoForbiddenJargon(mattersText, 'matters drawer')
+
+    // Memory drawer
+    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === '记忆')[0]!.props.onClick()
+    const memoryText = miniHost.textOf(
+      miniHost.findAll((n) => n.props?.className === 'dfy-companion-drawer')[0],
+    )
+    expect(memoryText).toContain('大肥鱼记住了什么')
+    assertNoForbiddenJargon(memoryText, 'memory drawer')
+    miniHost.unmount()
+
+    // History ledger & cursor pagination (beforeSegmentSeq + beforeSeq)
+    const Views = createCompanionViews(store)
+    miniHost.mount(Views, {
+      renderSlot: () => miniHost.react.createElement('div', { 'data-chat': 'native' }),
+    })
+    const ledgerText = miniHost.textOf(miniHost.getTree())
+    expect(ledgerText).toContain('好，我记下来了。')
+    expect(ledgerText).toContain('查看更早的对话')
+    assertNoForbiddenJargon(ledgerText, 'history ledger')
+
+    const loadMoreBtn = miniHost.findAll(
+      (n) => n.type === 'button' && miniHost.textOf(n).includes('查看更早的对话'),
+    )[0]!
+    await loadMoreBtn.props.onClick()
+    await flushAsync()
+
+    expect(historyCalls.some((u) => u.includes('beforeSegmentSeq=2') && u.includes('beforeSeq=5'))).toBe(
+      true,
+    )
+    expect(miniHost.textOf(miniHost.getTree())).toContain('早前的消息')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+})
