@@ -865,37 +865,68 @@ function prepareIsolatedProfile({
     fs.copyFileSync(iconSrc, path.join(destPlugin, 'icon.png'))
   }
 
-  fs.writeFileSync(
-    path.join(profileDir, 'package.json'),
-    `${JSON.stringify(
-      {
-        name: 'dsh-profile-desktop',
-        private: true,
-        dependencies: {
-          'dsh-dafeiyu': '0.1.0',
-        },
-        dsh: {
-          profile: {
-            bundles: [
+  const pkgPath = path.join(profileDir, 'package.json')
+  let pkgObj = {
+    name: 'dsh-profile-desktop',
+    private: true,
+    dependencies: {
+      'dsh-dafeiyu': '0.1.0',
+    },
+    dsh: {
+      profile: {
+        bundles: [
+          '@deepseek-ai/dsh-base',
+          '@deepseek-ai/dsh-web-app',
+          '@deepseek-ai/dsh-desktop-host',
+          'dsh-dafeiyu',
+        ],
+      },
+    },
+  }
+  if (reuseLogin && fs.existsSync(pkgPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+      if (existing && typeof existing === 'object') {
+        const deps = { ...(existing.dependencies || {}), 'dsh-dafeiyu': '0.1.0' }
+        const existingBundles = Array.isArray(existing.dsh?.profile?.bundles)
+          ? [...existing.dsh.profile.bundles]
+          : [
               '@deepseek-ai/dsh-base',
               '@deepseek-ai/dsh-web-app',
               '@deepseek-ai/dsh-desktop-host',
-              'dsh-dafeiyu',
-            ],
+            ]
+        if (!existingBundles.includes('dsh-dafeiyu')) {
+          existingBundles.push('dsh-dafeiyu')
+        }
+        pkgObj = {
+          ...existing,
+          dependencies: deps,
+          dsh: {
+            ...(existing.dsh || {}),
+            profile: {
+              ...(existing.dsh?.profile || {}),
+              bundles: existingBundles,
+            },
           },
-        },
-      },
-      null,
-      2,
-    )}\n`,
-    'utf8',
-  )
-  fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), '[]\n', 'utf8')
-  fs.writeFileSync(
-    path.join(profileDir, 'pnpm-workspace.yaml'),
-    'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n',
-    'utf8',
-  )
+        }
+      }
+    } catch {
+      // Fall back to default package.json if existing file is corrupted.
+    }
+  }
+  fs.writeFileSync(pkgPath, `${JSON.stringify(pkgObj, null, 2)}\n`, 'utf8')
+  const cordisPatchPath = path.join(profileDir, 'cordis.patch.yml')
+  if (!reuseLogin || !fs.existsSync(cordisPatchPath)) {
+    fs.writeFileSync(cordisPatchPath, '[]\n', 'utf8')
+  }
+  const pnpmWorkspacePath = path.join(profileDir, 'pnpm-workspace.yaml')
+  if (!reuseLogin || !fs.existsSync(pnpmWorkspacePath)) {
+    fs.writeFileSync(
+      pnpmWorkspacePath,
+      'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n',
+      'utf8',
+    )
+  }
   if (mockLogPath) {
     fs.mkdirSync(path.dirname(mockLogPath), { recursive: true })
     fs.writeFileSync(mockLogPath, '', 'utf8')
@@ -1059,7 +1090,17 @@ async function launchIsolatedDesktop({
   envOverrides,
   waitForReadyMs = 60_000,
   interactiveLogin = false,
+  detach = false,
 }) {
+  let stderrBuf = ''
+  let stderrLogPath = null
+  let stderrFd = null
+  if (detach) {
+    stderrLogPath = path.join(path.dirname(shotsDir), `desktop-stderr-${cdpPort}.log`)
+    fs.mkdirSync(path.dirname(stderrLogPath), { recursive: true })
+    stderrFd = fs.openSync(stderrLogPath, 'w')
+  }
+
   const proc = spawn(
     desktopExe,
     [`--user-data-dir=${userDataDir}`, `--remote-debugging-port=${cdpPort}`],
@@ -1070,14 +1111,33 @@ async function launchIsolatedDesktop({
         DSH_DESKTOP_OPEN_DEVTOOLS: '0',
         ...envOverrides,
       },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: detach,
+      stdio: detach ? ['ignore', 'ignore', stderrFd] : ['ignore', 'pipe', 'pipe'],
     },
   )
 
-  let stderrBuf = ''
-  proc.stderr.on('data', (d) => {
-    stderrBuf = (stderrBuf + d.toString()).slice(-16000)
-  })
+  if (stderrFd !== null) {
+    try {
+      fs.closeSync(stderrFd)
+    } catch {
+      // Ignore close error.
+    }
+  } else if (proc.stderr) {
+    proc.stderr.on('data', (d) => {
+      stderrBuf = (stderrBuf + d.toString()).slice(-16000)
+    })
+  }
+
+  const getStderr = () => {
+    if (stderrLogPath && fs.existsSync(stderrLogPath)) {
+      try {
+        return fs.readFileSync(stderrLogPath, 'utf8').slice(-16000)
+      } catch {
+        return ''
+      }
+    }
+    return stderrBuf
+  }
 
   let target = null
   let loggedInteractiveHint = false
@@ -1132,7 +1192,7 @@ async function launchIsolatedDesktop({
 
   if (!target) {
     killPidTree(proc.pid)
-    throw new Error(`Timed out waiting for isolated Desktop CDP page.\nStderr:\n${stderrBuf.slice(-2000)}`)
+    throw new Error(`Timed out waiting for isolated Desktop CDP page.\nStderr:\n${getStderr().slice(-2000)}`)
   }
 
   const cdp = new CDPClient(target.webSocketDebuggerUrl, shotsDir)
@@ -1140,7 +1200,7 @@ async function launchIsolatedDesktop({
   await cdp.send('Runtime.enable')
   await cdp.send('Page.bringToFront').catch(() => {})
   await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {})
-  return { proc, cdp, getStderr: () => stderrBuf }
+  return { proc, cdp, getStderr }
 }
 
 async function apiGet(cdp, urlPath) {
@@ -2651,23 +2711,29 @@ async function waitForInteractiveModelReady(cdp, timeoutMs = 600_000) {
   while (Date.now() - start < timeoutMs) {
     const modelInfo = await cdp
       .eval(`(() => {
+        const welcomeOpen = Array.from(document.querySelectorAll('button')).some(
+          b => b.getBoundingClientRect().width > 0 && /开始设置|Get started/i.test((b.innerText || '').trim())
+        );
         const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]') || document.querySelector('[data-composer-seat]');
         const btns = Array.from(seat ? seat.querySelectorAll('button') : [])
           .map(b => (b.innerText || b.getAttribute('aria-label') || '').trim())
           .filter(Boolean);
         const needsModel = btns.some(t => /请选择模型|Select model/i.test(t));
         const selectedModel = btns.find(t => /DeepSeek|Claude|GPT|V\d|Flash|Pro/i.test(t)) || null;
-        return { btns, needsModel, selectedModel };
+        return { welcomeOpen, btns, needsModel, selectedModel };
       })()`)
-      .catch(() => ({ btns: [], needsModel: true, selectedModel: null }))
-    if (!modelInfo.needsModel && modelInfo.selectedModel) {
+      .catch(() => ({ welcomeOpen: false, btns: [], needsModel: true, selectedModel: null }))
+    if (!modelInfo.welcomeOpen && !modelInfo.needsModel && modelInfo.selectedModel) {
       console.log(`[MODEL_AUTH_READY] Active model: ${modelInfo.selectedModel.replace(/\s+/g, ' ')}`)
       return modelInfo.selectedModel
     }
     if (!announced) {
       announced = true
+      const detail = modelInfo.welcomeOpen
+        ? 'Welcome setup overlay ("开始设置") is shown'
+        : 'Model selector still shows "请选择模型"'
       console.log(
-        '[WAITING_FOR_MODEL_AUTH] Please complete sign-in / select a DeepSeek model in the isolated Desktop window (do not close it). Waiting up to 10 minutes...',
+        `[WAITING_FOR_MODEL_AUTH] ${detail}. Please complete setup / select a DeepSeek model in the isolated Desktop window (do not close it). Waiting up to ${Math.round(timeoutMs / 60_000)} minutes...`,
       )
     }
     await sleep(1000)
@@ -3144,6 +3210,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       envOverrides: auth.envOverrides,
       interactiveLogin: false,
       waitForReadyMs: 60_000,
+      detach: args.keepOpen === true,
     })
     const cdp2 = boot2.cdp
     await waitForCompanionReady(cdp2, 25_000)
@@ -3160,6 +3227,9 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       25_000,
       'companion composer after real cold restart',
     )
+    if (isInteractiveLogin) {
+      await waitForInteractiveModelReady(cdp2, 30_000)
+    }
     // Allow async cold-restart catch-up check to finish before asking the user follow-up.
     await waitForCondition(
       cdp2,
@@ -3271,17 +3341,16 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
   } finally {
     if (boot1) {
       boot1.cdp.close()
-      if (args.keepOpen) {
-        console.log(
-          `[KEEP_OPEN] Leaving isolated Desktop window running (PID=${boot1.proc.pid}, workDir=${workDir}).`,
-        )
-      } else {
-        killPidTree(boot1.proc.pid)
-      }
+      killPidTree(boot1.proc.pid)
     }
     if (boot2) {
       boot2.cdp.close()
-      if (args.keepOpen) {
+      if (args.keepOpen && report.overallPass) {
+        try {
+          boot2.proc.unref()
+        } catch {
+          // Ignore unref errors.
+        }
         console.log(
           `[KEEP_OPEN] Leaving isolated Desktop window running (PID=${boot2.proc.pid}, workDir=${workDir}).`,
         )
@@ -3318,8 +3387,12 @@ const isEntrypoint =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
 
 if (isEntrypoint) {
-  run().catch((err) => {
-    console.error('[verify-desktop-m3] FAILED:', err)
-    process.exitCode = 1
-  })
+  run()
+    .then(() => {
+      process.exit(process.exitCode || 0)
+    })
+    .catch((err) => {
+      console.error('[verify-desktop-m3] FAILED:', err)
+      process.exit(1)
+    })
 }
