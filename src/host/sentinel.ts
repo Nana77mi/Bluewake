@@ -1711,6 +1711,7 @@ function classifyTieredShellSegment(seg: ParsedSegment): TieredShellClassificati
     !lowerArgs.some(
       (a) =>
         a === '-r' ||
+        /^-r.+/.test(a) ||
         a === '--require' ||
         a.startsWith('--require=') ||
         a === '--import' ||

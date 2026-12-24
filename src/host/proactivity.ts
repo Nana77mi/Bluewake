@@ -546,7 +546,7 @@ export function matchProbeErrorLines(text: string, keywords?: readonly string[])
   return hits
 }
 
-function pruneRecentHashes(
+export function pruneRecentHashes(
   recent: Record<string, string>,
   nowMs: number,
 ): Record<string, string> {

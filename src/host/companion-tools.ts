@@ -1086,12 +1086,69 @@ function buildCompanionToolDefinitions(
         }
 
         if (decision.action === 'ask') {
+          let cardId: string | undefined
+          if (
+            caller.turnOrigin === 'user' &&
+            caller.sessionId &&
+            (decision.code === 'L2_CONFIRMATION_REQUIRED' ||
+              decision.code === 'L3_APPROVAL_REQUIRED')
+          ) {
+            const cardKind: CompanionCardKind =
+              decision.level === 'L3' ? 'l3_confirm' : 'l2_confirm'
+            const platform = sentinelEnv.platform ?? process.platform
+            const normalizedWs = normalizeFsPath(targetWorkspace, platform)
+            const existing = host.m3Store
+              .table('companion_cards')
+              .list()
+              .find(
+                (c) =>
+                  c.status === 'open' &&
+                  c.kind === cardKind &&
+                  c.sessionId === caller.sessionId &&
+                  (c.targetWorkspace
+                    ? normalizeFsPath(c.targetWorkspace, platform) === normalizedWs
+                    : false),
+              )
+            if (existing) {
+              cardId = existing.id
+            } else {
+              const title =
+                args.title ??
+                (decision.level === 'L3'
+                  ? '需要批准执行 L3 操作'
+                  : '需要确认执行 L2 修改')
+              const summary =
+                decision.reason ??
+                `${decision.level} operation requires explicit approval`
+              const card = await persistCompanionCard(host, caller.sessionId, {
+                kind: cardKind,
+                title,
+                summary,
+                matterId: args.matterId,
+                commitmentId: args.commitmentId,
+                permissionLevel: decision.level,
+                targetWorkspace,
+                payload: {
+                  prompt: args.prompt,
+                  ...(args.title !== undefined ? { title: args.title } : {}),
+                  ...(args.description !== undefined ? { description: args.description } : {}),
+                  engine: args.engine ?? 'dsh',
+                  targetWorkspace,
+                  ...(args.commandPreview !== undefined
+                    ? { commandPreview: args.commandPreview }
+                    : {}),
+                },
+              })
+              cardId = card.id
+            }
+          }
           return {
             status: 'needs_approval',
             level: decision.level,
             reason: decision.reason ?? `${decision.level} operation requires explicit approval`,
             targetWorkspace,
             ...(decision.code ? { code: decision.code } : {}),
+            ...(cardId ? { cardId } : {}),
           }
         }
 

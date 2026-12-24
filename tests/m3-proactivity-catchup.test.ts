@@ -787,6 +787,15 @@ describe('CatchupManager sleep/restart detection, checkpoint resume, and honesty
     const companion = makeFakeCompanion(m3Store)
     const nowMs = Date.parse('2026-12-24T04:00:00.000Z')
 
+    await m3Store.updateProactivityState((cur) => ({
+      ...cur,
+      lastProactiveAt: undefined,
+      recentSignalHashes: {
+        stale_hash: new Date(nowMs - 25 * 60 * 60_000).toISOString(),
+        fresh_hash: new Date(nowMs - 60_000).toISOString(),
+      },
+    }))
+
     const manager = new CatchupManager({
       m3Store,
       companion,
@@ -802,7 +811,18 @@ describe('CatchupManager sleep/restart detection, checkpoint resume, and honesty
         if (item.key === 'fail_2') {
           throw new Error('disk timeout')
         }
-        return { findings: [], cursor: { ok: true } }
+        return {
+          findings: [
+            {
+              key: 'finding_err_1',
+              kind: 'commitment_probe',
+              label: '日志检查',
+              summary: 'ERROR [ERR-TEST-B2] summary_text overflow',
+              urgency: 'high',
+            },
+          ],
+          cursor: { ok: true },
+        }
       },
     })
 
@@ -815,6 +835,13 @@ describe('CatchupManager sleep/restart detection, checkpoint resume, and honesty
     expect(res.noticeText!).toContain('DSH 源扫描')
     expect(res.noticeText!).toContain('disk timeout')
     expect(companion.delivered).toHaveLength(1)
+
+    // Catch-up records lastProactiveAt and finding dedup hashes while pruning >24h entries
+    const proStateAfter = m3Store.getProactivityState()
+    expect(proStateAfter.lastProactiveAt).toBe(res.checkpoint!.updatedAt)
+    expect(proStateAfter.recentSignalHashes.stale_hash).toBeUndefined()
+    expect(proStateAfter.recentSignalHashes.fresh_hash).toBeDefined()
+    expect(Object.keys(proStateAfter.recentSignalHashes).length).toBe(2)
 
     const skippedCp: CatchupCheckpoint = {
       runId: 'cp_skip',

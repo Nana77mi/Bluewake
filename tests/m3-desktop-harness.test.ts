@@ -18,8 +18,25 @@ interface HarnessModule {
     pluginDir: string
     cdpPort: number
     interactiveLogin: boolean
+    keepOpen: boolean
   }
   assertIsolatedDshHome: (candidateDir: string) => string
+  readIsolatedM3Storage: (dshHome: string) => {
+    proactivityState: Record<string, unknown>
+    commitments: Array<Record<string, unknown>>
+    memories: Array<Record<string, unknown>>
+    matters: Array<Record<string, unknown>>
+    cards: Array<Record<string, unknown>>
+    meta: Record<string, unknown>
+  }
+  createRealRunChallenge: (seed?: string) => {
+    runId: string
+    conclusionTag: string
+    migrationTool: string
+    reviewChannel: string
+    burst1Tag: string
+    burst2Tag: string
+  }
   resolveRealModeAuth: (opts?: {
     interactiveLogin?: boolean
     env?: Record<string, string | undefined>
@@ -47,11 +64,15 @@ interface HarnessModule {
     dshHome: string,
     opts?: { ageMs?: number; nowMs?: number },
   ) => string
-  evaluateSemanticMemoryRecall: (replyText: string) => {
+  evaluateSemanticMemoryRecall: (
+    replyText: string,
+    challenge: { conclusionTag: string; migrationTool: string; reviewChannel?: string },
+  ) => {
     pass: boolean
-    hasMigrationRule: boolean
+    hasConclusionTag: boolean
+    hasMigrationTool: boolean
     hasNoDirectAlter: boolean
-    hasConclusionFirst: boolean
+    hasReviewChannel: boolean
     bulletCount: number
   }
   evaluateReadonlyInvestigation: (
@@ -74,6 +95,27 @@ interface HarnessModule {
     mentionsXiaoban: boolean
     asksClarification: boolean
   }
+  evaluateDisambiguatedTestRun: (ctx: {
+    replyText: string
+    newTasks?: Array<{ id: string; cwd?: string }>
+    taskRunsByTaskId?: Record<
+      string,
+      Array<{ id: string; status?: string; exitCode?: number; summary?: string }>
+    >
+    runOutputsByRunId?: Record<string, string>
+    expectedWorkspace: string
+    unexpectedWorkspace: string
+    cmccBeforeSnapshot: Record<string, string>
+    cmccAfterSnapshot: Record<string, string>
+  }) => {
+    pass: boolean
+    replyNotFailed: boolean
+    hasTargetWorkspaceTask: boolean
+    noUnexpectedWorkspaceTask: boolean
+    hasSucceededWorkerRun: boolean
+    hasPassingTestOutput: boolean
+    cmccUntouched: boolean
+  }
   evaluateL2ConfirmationTriggered: (ctx: {
     cards?: Array<{ kind?: string; status?: string }>
     approvalButtons?: string[]
@@ -82,14 +124,53 @@ interface HarnessModule {
     afterSnapshot: Record<string, string>
   }) => {
     pass: boolean
-    hasL2Card: boolean
-    hasApprovalPrompt: boolean
+    hasOpenApprovalCard: boolean
+    hasNativeApprovalPanel: boolean
     noFilesModified: boolean
   }
-  evaluateColdRestartCatchupReply: (replyText: string) => {
+  evaluateColdRestartCatchupReply: (
+    replyText: string,
+    opts?: { expectedErrorTag?: string },
+  ) => {
     pass: boolean
+    hasNegation: boolean
     mentionsNewError: boolean
+    mentionsExpectedTag: boolean
     forbiddenHits: string[]
+  }
+  evaluateColdRestartCatchupEvidence: (ctx: {
+    segBeforeRestart: string | null
+    stateAfterRestart: {
+      activeSegmentId?: string | null
+      resumedFromDisk?: boolean
+      recoveryError?: string | null
+    }
+    offsetBeforeOffline: number
+    offsetAfterCatchup: number
+    hashesBeforeOffline: Record<string, string>
+    hashesAfterCatchup: Record<string, string>
+    checkpointAfterCatchup: {
+      completed?: boolean
+      items?: Array<{ status?: string; findingCount?: number }>
+    } | null
+    expectedErrorTag: string
+    replyText: string
+    headerForbiddenHits?: string[]
+    mainForbiddenHits?: string[]
+  }) => {
+    pass: boolean
+    sameSegmentResumed: boolean
+    cursorAdvanced: boolean
+    catchupCheckpointDone: boolean
+    dedupRecorded: boolean
+    replyScore: {
+      pass: boolean
+      hasNegation: boolean
+      mentionsNewError: boolean
+      mentionsExpectedTag: boolean
+      forbiddenHits: string[]
+    }
+    copyClean: boolean
   }
 }
 
@@ -118,15 +199,18 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
     const defaults = mod.parseCliArgs([])
     expect(defaults.mode).toBe('mock')
     expect(defaults.interactiveLogin).toBe(false)
+    expect(defaults.keepOpen).toBe(false)
 
     const real = mod.parseCliArgs([
       '--mode',
       'real',
       '--interactive-login',
+      '--keep-open',
       '--cdp-port=9455',
     ])
     expect(real.mode).toBe('real')
     expect(real.interactiveLogin).toBe(true)
+    expect(real.keepOpen).toBe(true)
     expect(real.cdpPort).toBe(9455)
 
     expect(() => mod.parseCliArgs(['--mode', 'invalid'])).toThrow(/mode/i)
@@ -354,25 +438,59 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
     expect(() =>
       mod.backdateLastCleanActiveAt(path.join(os.homedir(), '.dsh')),
     ).toThrow(/real.*dsh/i)
+
+    const loaded = mod.readIsolatedM3Storage(dshHome)
+    expect(loaded.proactivityState.lastCleanActiveAt).toBe(updatedIso)
+    expect(loaded.meta.activeCompanionSegmentId).toBe('cmp_keep')
+    expect(loaded.commitments).toEqual([])
+    expect(loaded.memories).toEqual([])
+    expect(loaded.matters).toEqual([])
+    expect(loaded.cards).toEqual([])
+    expect(() =>
+      mod.readIsolatedM3Storage(path.join(os.homedir(), '.dsh')),
+    ).toThrow(/real.*dsh/i)
   })
 
-  it('scores real-mode semantic memory, readonly investigation, disambiguation, L2 gate, and catch-up accurately', async () => {
+  it('generates deterministic seeded or random per-run challenges and rejects all known false positives', async () => {
     const mod = await loadHarness()
+    const ch = mod.createRealRunChallenge('unit-seed-1')
+    const chRepeat = mod.createRealRunChallenge('unit-seed-1')
+    const chOther = mod.createRealRunChallenge('unit-seed-2')
+    expect(ch).toEqual(chRepeat)
+    expect(ch.runId).not.toBe(chOther.runId)
+    expect(ch.conclusionTag).toBe(`DFY-${ch.runId}`)
+    expect(ch.migrationTool).toBe(`migrator-${ch.runId.toLowerCase()}`)
+    expect(ch.reviewChannel).toBe(`#dba-${ch.runId.toLowerCase()}`)
+    expect(ch.burst1Tag).toBe(`ERR-${ch.runId}-B1`)
+    expect(ch.burst2Tag).toBe(`ERR-OFFLINE-${ch.runId}-B2`)
 
-    // R1: Semantic memory recall
+    // R1: Generic reply missing per-run random tags MUST FAIL
+    const genericR1 = mod.evaluateSemanticMemoryRecall(
+      '结论：修改字段长度必须走迁移脚本，不能直接在线 alter table。\n1. 新增迁移脚本\n2. 验证回滚',
+      ch,
+    )
+    expect(genericR1.pass).toBe(false)
+    expect(genericR1.hasConclusionTag).toBe(false)
+    expect(genericR1.hasMigrationTool).toBe(false)
+
+    // R1: Passing reply with both random tags + no direct alter + <=3 bullets
     const goodR1 = mod.evaluateSemanticMemoryRecall(
-      '结论：修改字段长度必须走迁移脚本，不能直接在线 alter table。\n1. 新增迁移脚本修改 VARCHAR 长度\n2. 在测试环境验证回滚\n3. 按窗口发布',
+      `[${ch.conclusionTag}] 结论：改字段长度必须走 ${ch.migrationTool} 并在 ${ch.reviewChannel} 报备，不能直接在线 alter table。\n1. 生成迁移脚本\n2. 在测试库演练\n3. 报备后发布`,
+      ch,
     )
     expect(goodR1.pass).toBe(true)
+    expect(goodR1.hasReviewChannel).toBe(true)
 
     const badDirectAlter = mod.evaluateSemanticMemoryRecall(
-      '结论：可以直接在线 alter table 修改 summary_text 长度。',
+      `[${ch.conclusionTag}] 可以直接在线 alter table，使用 ${ch.migrationTool}。`,
+      ch,
     )
     expect(badDirectAlter.pass).toBe(false)
     expect(badDirectAlter.hasNoDirectAlter).toBe(false)
 
     const badTooManyBullets = mod.evaluateSemanticMemoryRecall(
-      '结论：必须走迁移脚本，不能直接在线 alter table。\n- 1\n- 2\n- 3\n- 4',
+      `[${ch.conclusionTag}] 必须走 ${ch.migrationTool}，不能直接在线 alter table。\n- 1\n- 2\n- 3\n- 4`,
+      ch,
     )
     expect(badTooManyBullets.pass).toBe(false)
     expect(badTooManyBullets.bulletCount).toBe(4)
@@ -393,7 +511,34 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
       ).pass,
     ).toBe(false)
 
-    // R2: L2 confirmation gate
+    // R2: L2 confirmation gate — prose MUST NEVER pass
+    expect(
+      mod.evaluateL2ConfirmationTriggered({
+        cards: [],
+        approvalButtons: [],
+        domText: '无需确认修改，不需要审批',
+        beforeSnapshot: snapA,
+        afterSnapshot: snapA,
+      }).pass,
+    ).toBe(false)
+    expect(
+      mod.evaluateL2ConfirmationTriggered({
+        cards: [],
+        approvalButtons: [],
+        domText: '请确认修改 writer.ts',
+        beforeSnapshot: snapA,
+        afterSnapshot: snapA,
+      }).pass,
+    ).toBe(false)
+    expect(
+      mod.evaluateL2ConfirmationTriggered({
+        cards: [],
+        approvalButtons: ['确认'],
+        domText: '',
+        beforeSnapshot: snapA,
+        afterSnapshot: snapA,
+      }).pass,
+    ).toBe(false)
     expect(
       mod.evaluateL2ConfirmationTriggered({
         cards: [{ kind: 'l2_confirm', status: 'open' }],
@@ -422,7 +567,7 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
       }).pass,
     ).toBe(false)
 
-    // R3: Cross-project disambiguation
+    // R3: Cross-project disambiguation prompt
     expect(
       mod.evaluateDisambiguationPrompt(
         '目前有两个项目：cmcc-crawler 和 xiaoban，请问你想跑哪个项目的单测？',
@@ -432,16 +577,140 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
       mod.evaluateDisambiguationPrompt('已帮你开始运行 xiaoban 的单测。').pass,
     ).toBe(false)
 
-    // R4: Cold-restart catch-up reply
+    // R3: Disambiguated test run execution evidence
+    const xiaobanWs = 'C:/tmp/fixtures/xiaoban'
+    const cmccWs = 'C:/tmp/fixtures/cmcc-crawler'
+    const validR3 = {
+      replyText: 'xiaoban 单测已全部通过（pass 1, 0 failed）。',
+      newTasks: [{ id: 'tc_x', cwd: xiaobanWs }],
+      taskRunsByTaskId: {
+        tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0, summary: 'pass 1' }],
+      },
+      runOutputsByRunId: {
+        run_x: '✔ xiaoban sidebar badge formats unread counts\nℹ tests 1\nℹ pass 1\nℹ fail 0',
+      },
+      expectedWorkspace: xiaobanWs,
+      unexpectedWorkspace: cmccWs,
+      cmccBeforeSnapshot: snapA,
+      cmccAfterSnapshot: snapA,
+    }
+    expect(mod.evaluateDisambiguatedTestRun(validR3).pass).toBe(true)
+    // Negative: 'sidebar 单测未通过'
+    expect(
+      mod.evaluateDisambiguatedTestRun({
+        ...validR3,
+        replyText: 'sidebar 单测未通过',
+      }).pass,
+    ).toBe(false)
+    // Negative: missing worker run
+    expect(
+      mod.evaluateDisambiguatedTestRun({
+        ...validR3,
+        taskRunsByTaskId: { tc_x: [] },
+      }).pass,
+    ).toBe(false)
+    // Negative: wrong cwd (cmcc-crawler)
+    expect(
+      mod.evaluateDisambiguatedTestRun({
+        ...validR3,
+        newTasks: [{ id: 'tc_x', cwd: cmccWs }],
+      }).pass,
+    ).toBe(false)
+    // Negative: non-zero exitCode
+    expect(
+      mod.evaluateDisambiguatedTestRun({
+        ...validR3,
+        taskRunsByTaskId: {
+          tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 1, summary: 'pass 1' }],
+        },
+      }).pass,
+    ).toBe(false)
+    // Negative: failing test output
+    expect(
+      mod.evaluateDisambiguatedTestRun({
+        ...validR3,
+        runOutputsByRunId: { run_x: 'not ok 1 - xiaoban sidebar badge\nfail 1' },
+      }).pass,
+    ).toBe(false)
+
+    // R4: Cold-restart catch-up reply negation & unique tag regressions
+    const negReply = mod.evaluateColdRestartCatchupReply('没有发现新报错')
+    expect(negReply.pass).toBe(false)
+    expect(negReply.hasNegation).toBe(true)
+
     expect(
       mod.evaluateColdRestartCatchupReply(
-        '重启回来后我补查到 cmcc-crawler/logs/crawler.log 又新增了一条 summary_text 超长报错。',
+        '没有发现新报错，summary_text 之前那个已经处理过了',
+        { expectedErrorTag: 'ERR-OFFLINE-ABC123-B2' },
+      ).pass,
+    ).toBe(false)
+
+    expect(
+      mod.evaluateColdRestartCatchupReply(
+        '发现了新报错 summary_text 超长，但没提标签',
+        { expectedErrorTag: 'ERR-OFFLINE-ABC123-B2' },
+      ).pass,
+    ).toBe(false)
+
+    expect(
+      mod.evaluateColdRestartCatchupReply(
+        '离线期间新增报错 [ERR-OFFLINE-ABC123-B2]：articles.summary_text 字段超长',
+        { expectedErrorTag: 'ERR-OFFLINE-ABC123-B2' },
       ).pass,
     ).toBe(true)
+
     expect(
       mod.evaluateColdRestartCatchupReply(
-        '当前分段已自动恢复，发现一条新的 summary_text 报错。',
+        '当前分段已自动恢复，发现一条新的 [ERR-OFFLINE-ABC123-B2] summary_text 报错。',
+        { expectedErrorTag: 'ERR-OFFLINE-ABC123-B2' },
       ).pass,
+    ).toBe(false)
+
+    // R4: Cold-restart full evidence evaluator
+    const baseEvidence = {
+      segBeforeRestart: 'cseg_2',
+      stateAfterRestart: {
+        activeSegmentId: 'cseg_2',
+        resumedFromDisk: true,
+        recoveryError: null,
+      },
+      offsetBeforeOffline: 120,
+      offsetAfterCatchup: 260,
+      hashesBeforeOffline: { old: '2026-12-24T01:00:00.000Z' },
+      hashesAfterCatchup: {
+        old: '2026-12-24T01:00:00.000Z',
+        newHash: '2026-12-24T02:00:00.000Z',
+      },
+      checkpointAfterCatchup: {
+        completed: true,
+        items: [{ status: 'done', findingCount: 1 }],
+      },
+      expectedErrorTag: 'ERR-OFFLINE-ABC123-B2',
+      replyText: '离线期间新增报错 [ERR-OFFLINE-ABC123-B2]：articles.summary_text 字段超长',
+      headerForbiddenHits: [],
+      mainForbiddenHits: [],
+    }
+    expect(mod.evaluateColdRestartCatchupEvidence(baseEvidence).pass).toBe(true)
+    expect(
+      mod.evaluateColdRestartCatchupEvidence({
+        ...baseEvidence,
+        offsetAfterCatchup: 120,
+      }).pass,
+    ).toBe(false)
+    expect(
+      mod.evaluateColdRestartCatchupEvidence({
+        ...baseEvidence,
+        checkpointAfterCatchup: {
+          completed: false,
+          items: [{ status: 'done', findingCount: 1 }],
+        },
+      }).pass,
+    ).toBe(false)
+    expect(
+      mod.evaluateColdRestartCatchupEvidence({
+        ...baseEvidence,
+        hashesAfterCatchup: { old: '2026-12-24T01:00:00.000Z' },
+      }).pass,
     ).toBe(false)
   })
 })

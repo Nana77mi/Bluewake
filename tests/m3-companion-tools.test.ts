@@ -1287,4 +1287,106 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
       permissionLevel: 'L2',
     })
   })
+
+  it('auto-emits deduplicated open l2_confirm/l3_confirm cards on user-turn needs_approval dispatches and skips cards on system turns or L4 denies', async () => {
+    const h = makeHarness({
+      ownership: { turnOrigin: 'user', accessMode: 'workspace-write' },
+    })
+    const cwd = '/home/tester/projects/cmcc-crawler'
+
+    // L2 ask during user turn auto-creates open l2_confirm card and returns cardId
+    const l2First = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Patch writer.ts to truncate summary_text',
+      title: 'Truncate summary_text',
+      description: 'Truncate before SQL insert',
+      engine: 'codex',
+      cwd,
+      permissionLevel: 'L2',
+      commandPreview: 'git diff --stat',
+      matterId: 'mtr_l2_1',
+      commitmentId: 'cmt_l2_1',
+    })
+    expect(l2First.status).toBe('needs_approval')
+    expect(l2First.level).toBe('L2')
+    expect(typeof l2First.cardId).toBe('string')
+
+    const l2Card = h.m3Store.table('companion_cards').get(l2First.cardId)
+    expect(l2Card).toMatchObject({
+      id: l2First.cardId,
+      kind: 'l2_confirm',
+      status: 'open',
+      sessionId: h.sessionId,
+      permissionLevel: 'L2',
+      targetWorkspace: cwd,
+      matterId: 'mtr_l2_1',
+      commitmentId: 'cmt_l2_1',
+      payload: {
+        prompt: 'Patch writer.ts to truncate summary_text',
+        title: 'Truncate summary_text',
+        description: 'Truncate before SQL insert',
+        engine: 'codex',
+        targetWorkspace: cwd,
+        commandPreview: 'git diff --stat',
+      },
+    })
+
+    // Repeated L2 request in same session + normalized targetWorkspace reuses the open card ID (dedup)
+    const l2Second = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Patch writer.ts again',
+      cwd: `${cwd}/`,
+      permissionLevel: 'L2',
+    })
+    expect(l2Second.cardId).toBe(l2First.cardId)
+    expect(
+      h.m3Store.table('companion_cards').list().filter((c) => c.kind === 'l2_confirm'),
+    ).toHaveLength(1)
+
+    // L3 ask during user turn auto-creates open l3_confirm card
+    const l3Res = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Commit fix',
+      cwd,
+      permissionLevel: 'L3',
+      commandPreview: 'git commit -m "fix summary"',
+    })
+    expect(l3Res.status).toBe('needs_approval')
+    expect(l3Res.level).toBe('L3')
+    expect(typeof l3Res.cardId).toBe('string')
+    const l3Card = h.m3Store.table('companion_cards').get(l3Res.cardId)
+    expect(l3Card).toMatchObject({
+      kind: 'l3_confirm',
+      status: 'open',
+      sessionId: h.sessionId,
+      permissionLevel: 'L3',
+      targetWorkspace: cwd,
+      payload: {
+        prompt: 'Commit fix',
+        engine: 'dsh',
+        targetWorkspace: cwd,
+        commandPreview: 'git commit -m "fix summary"',
+      },
+    })
+
+    // Denied L4 does NOT emit any card
+    const cardsBeforeDeny = h.m3Store.table('companion_cards').list().length
+    const l4Denied = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Dangerous cleanup',
+      cwd,
+      permissionLevel: 'L4',
+    })
+    expect(l4Denied.status).toBe('denied')
+    expect(l4Denied.cardId).toBeUndefined()
+    expect(h.m3Store.table('companion_cards').list()).toHaveLength(cardsBeforeDeny)
+
+    // System turn does NOT emit any card
+    const sysHarness = makeHarness({
+      ownership: { turnOrigin: 'system', accessMode: 'workspace-write' },
+    })
+    const sysL2 = await sysHarness.execTool('dafeiyu_dispatch_task', {
+      prompt: 'System edit attempt',
+      cwd,
+      permissionLevel: 'L2',
+    })
+    expect(sysL2.status).toBe('denied')
+    expect(sysHarness.m3Store.table('companion_cards').list()).toHaveLength(0)
+  })
 })

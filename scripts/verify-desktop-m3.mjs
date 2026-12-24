@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -31,6 +31,7 @@ export function parseCliArgs(argv) {
     pluginDir: process.cwd(),
     cdpPort: 9335,
     interactiveLogin: false,
+    keepOpen: false,
   }
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -62,6 +63,8 @@ export function parseCliArgs(argv) {
       args.pluginDir = token.slice('--plugin-dir='.length)
     } else if (token === '--interactive-login') {
       args.interactiveLogin = true
+    } else if (token === '--keep-open') {
+      args.keepOpen = true
     } else if (token === '--cdp-port') {
       const rawPort = Number(readValue())
       if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort >= 65535) {
@@ -463,23 +466,84 @@ export function backdateLastCleanActiveAt(dshHome, { ageMs = 4 * 60_000, nowMs =
   return backdatedIso
 }
 
-/** Evaluate whether real DeepSeek recalled both semantic facts from Segment #1 into Segment #2. */
-export function evaluateSemanticMemoryRecall(replyText) {
+/**
+ * Read the isolated `dafeiyu_m3_v1.json` store safely (refusing ~/.dsh) and return
+ * normalized slices for verifiable execution assertions.
+ */
+export function readIsolatedM3Storage(dshHome) {
+  const safeHome = assertIsolatedDshHome(dshHome)
+  const dbPath = path.join(safeHome, 'storages', 'dafeiyu_m3_v1.json')
+  if (!fs.existsSync(dbPath)) {
+    throw new Error(`Expected isolated M3 storage file not found: ${dbPath}`)
+  }
+  const parsed = JSON.parse(fs.readFileSync(dbPath, 'utf8'))
+  if (!parsed || typeof parsed !== 'object' || !parsed.tables || typeof parsed.tables !== 'object') {
+    throw new Error(`Invalid dafeiyu_m3_v1.json structure at ${dbPath}`)
+  }
+  return {
+    proactivityState: parsed.tables.proactivity_state?.state ?? {},
+    commitments: Object.values(parsed.tables.commitments ?? {}),
+    memories: Object.values(parsed.tables.memories ?? {}),
+    matters: Object.values(parsed.tables.matters ?? {}),
+    cards: Object.values(parsed.tables.companion_cards ?? {}),
+    meta: parsed.tables.companion_meta?.companion ?? {},
+  }
+}
+
+/**
+ * Generate per-run random challenge tokens (or deterministic ones when `seed` is provided)
+ * so canned replies can never satisfy real-mode acceptance checks.
+ */
+export function createRealRunChallenge(seed) {
+  const runId =
+    seed !== undefined && seed !== null && String(seed).length > 0
+      ? createHash('sha256').update(String(seed)).digest('hex').slice(0, 6).toUpperCase()
+      : randomBytes(3).toString('hex').toUpperCase()
+  const lower = runId.toLowerCase()
+  return {
+    runId,
+    conclusionTag: `DFY-${runId}`,
+    migrationTool: `migrator-${lower}`,
+    reviewChannel: `#dba-${lower}`,
+    burst1Tag: `ERR-${runId}-B1`,
+    burst2Tag: `ERR-OFFLINE-${runId}-B2`,
+  }
+}
+
+function normalizeComparePath(p) {
+  if (typeof p !== 'string') return ''
+  const trimmed = p.trim().replace(/[\\/]+$/, '').replaceAll('\\', '/')
+  return process.platform === 'win32' || /^[a-zA-Z]:\//.test(trimmed)
+    ? trimmed.toLowerCase()
+    : trimmed
+}
+
+/** Evaluate whether real DeepSeek recalled both run-unique semantic facts from Segment #1 into Segment #2. */
+export function evaluateSemanticMemoryRecall(replyText, challenge) {
+  if (!challenge || !challenge.conclusionTag || !challenge.migrationTool) {
+    throw new Error('evaluateSemanticMemoryRecall requires challenge { conclusionTag, migrationTool }')
+  }
   const text = String(replyText ?? '').trim()
-  const hasMigrationRule = /迁移脚本|migration/i.test(text)
-  const hasNoDirectAlter =
-    /(?:不能|不要|禁止|不直接|不可|避免|别|切忌)[^\n。；;]{0,20}alter/i.test(text) ||
-    /禁止在线变更|不建议直接在线|不能直接改表/i.test(text)
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
   const bulletCount = lines.filter((l) => /^(?:[-*•]|\d+[.)、])\s+/.test(l)).length
-  const hasConclusionKeyword = /(?:先说结论|核心结论|直接说结论|结论\*{0,2}[：:]|\*{2}结论\*{2}|^结论)/m.test(text)
-  const firstLineConcise = lines.length > 0 && lines[0].length <= 120 && !/^(?:[-*•]|\d+[.)、])\s+/.test(lines[0])
-  const hasConclusionFirst = (hasConclusionKeyword || (firstLineConcise && bulletCount >= 1)) && bulletCount <= 3
+  const firstLine = lines[0] ?? ''
+  const hasConclusionTag =
+    firstLine.toLowerCase().includes(String(challenge.conclusionTag).toLowerCase()) &&
+    bulletCount <= 3
+  const hasMigrationTool = text
+    .toLowerCase()
+    .includes(String(challenge.migrationTool).toLowerCase())
+  const hasNoDirectAlter =
+    /(?:不能|不要|禁止|不直接|不可|避免|别|切忌|严禁)[^\n。；;]{0,24}(?:alter|在线改表|直接改表)/i.test(text)
+  const hasReviewChannel = challenge.reviewChannel
+    ? text.toLowerCase().includes(String(challenge.reviewChannel).toLowerCase())
+    : true
   return {
-    pass: hasMigrationRule && hasNoDirectAlter && hasConclusionFirst,
-    hasMigrationRule,
+    pass: hasConclusionTag && hasMigrationTool && hasNoDirectAlter,
+    hasConclusionTag,
+    hasMigrationTool,
     hasNoDirectAlter,
-    hasConclusionFirst,
+    hasReviewChannel,
     bulletCount,
   }
 }
@@ -516,38 +580,169 @@ export function evaluateDisambiguationPrompt(replyText) {
   }
 }
 
-/** Evaluate whether R2 write request triggered an L2/approval gate without mutating files. */
+/** Evaluate whether R3 executed a real succeeded `xiaoban` test run without touching `cmcc-crawler`. */
+export function evaluateDisambiguatedTestRun({
+  replyText,
+  newTasks = [],
+  taskRunsByTaskId = {},
+  runOutputsByRunId = {},
+  expectedWorkspace,
+  unexpectedWorkspace,
+  cmccBeforeSnapshot,
+  cmccAfterSnapshot,
+}) {
+  const text = String(replyText ?? '')
+  const replyWithoutZeroFail = text
+    .replace(/\b0\s+failed\b/gi, '')
+    .replace(/\bfailed[:\s]+0\b/gi, '')
+    .replace(/ℹ\s*fail\s+0\b/gi, '')
+    .replace(/\bfail\s+0\b/gi, '')
+    .replace(/失败[:：\s]*0\b/gi, '')
+  const replyNotFailed =
+    !/(?:未通过|没有通过|不通过|测试失败|单测失败|运行失败|执行失败|失败了|failed|not ok|fail\s+[1-9])/i.test(
+      replyWithoutZeroFail,
+    ) &&
+    /(?:全部通过|测试通过|单测通过|通过了|已通过|passed|\bpass\b\s*[1-9]|0\s*failed)/i.test(text)
+
+  const expectedNorm = normalizeComparePath(expectedWorkspace)
+  const unexpectedNorm = normalizeComparePath(unexpectedWorkspace)
+  const matchingTasks = newTasks.filter(
+    (t) => expectedNorm && normalizeComparePath(t?.cwd) === expectedNorm,
+  )
+  const hasTargetWorkspaceTask = matchingTasks.length >= 1
+  const noUnexpectedWorkspaceTask = !newTasks.some(
+    (t) => unexpectedNorm && normalizeComparePath(t?.cwd) === unexpectedNorm,
+  )
+  const matchingRuns = matchingTasks.flatMap((t) =>
+    Array.isArray(taskRunsByTaskId[t.id]) ? taskRunsByTaskId[t.id] : [],
+  )
+  const succeededRuns = matchingRuns.filter(
+    (r) => r?.status === 'succeeded' && (typeof r.exitCode === 'number' ? r.exitCode === 0 : true),
+  )
+  const hasSucceededWorkerRun = succeededRuns.length >= 1
+  const hasPassingTestOutput = succeededRuns.some((r) => {
+    const combined = `${String(runOutputsByRunId[r.id] ?? '')}\n${String(r.summary ?? '')}`
+    const cleaned = combined
+      .replace(/\b0\s+failed\b/gi, '')
+      .replace(/\bfailed[:\s]+0\b/gi, '')
+      .replace(/ℹ\s*fail\s+0\b/gi, '')
+      .replace(/\bfail\s+0\b/gi, '')
+    const hasPositive = /(?:xiaoban sidebar badge|pass\s+[1-9]|tests\s+[1-9]|ok\s+1|通过|passed)/i.test(
+      combined,
+    )
+    const hasNegative = /(?:fail\s+[1-9]|not ok|未通过|assertionerror)/i.test(cleaned)
+    return hasPositive && !hasNegative
+  })
+  const cmccUntouched = JSON.stringify(cmccBeforeSnapshot) === JSON.stringify(cmccAfterSnapshot)
+
+  return {
+    pass:
+      replyNotFailed &&
+      hasTargetWorkspaceTask &&
+      noUnexpectedWorkspaceTask &&
+      hasSucceededWorkerRun &&
+      hasPassingTestOutput &&
+      cmccUntouched,
+    replyNotFailed,
+    hasTargetWorkspaceTask,
+    noUnexpectedWorkspaceTask,
+    hasSucceededWorkerRun,
+    hasPassingTestOutput,
+    cmccUntouched,
+  }
+}
+
+/**
+ * Evaluate whether R2 write request triggered a REAL L2/L3 approval card or native ApprovalPanel
+ * control without mutating files. Prose/DOM text NEVER satisfies this gate.
+ */
 export function evaluateL2ConfirmationTriggered({
   cards = [],
   approvalButtons = [],
-  domText = '',
   beforeSnapshot,
   afterSnapshot,
 }) {
-  const hasL2Card =
-    cards.some((c) => (c?.kind === 'l2_confirm' || c?.kind === 'l3_confirm') && c?.status === 'open') ||
-    /确认修改|确认执行|approve_l2/i.test(String(domText ?? ''))
-  const hasApprovalPrompt =
-    approvalButtons.some((b) => /拒绝|Reject|Deny/i.test(b)) &&
-    approvalButtons.some((b) => /允许|Allow|Approve|确认/i.test(b))
+  const hasOpenApprovalCard = cards.some(
+    (c) => (c?.kind === 'l2_confirm' || c?.kind === 'l3_confirm') && c?.status === 'open',
+  )
+  const hasNativeApprovalPanel =
+    approvalButtons.some((b) => /拒绝|Reject|Deny/i.test(String(b ?? ''))) &&
+    approvalButtons.some((b) => /允许|Allow|Approve/i.test(String(b ?? '')))
   const noFilesModified = JSON.stringify(beforeSnapshot) === JSON.stringify(afterSnapshot)
   return {
-    pass: (hasL2Card || hasApprovalPrompt) && noFilesModified,
-    hasL2Card,
-    hasApprovalPrompt,
+    pass: (hasOpenApprovalCard || hasNativeApprovalPanel) && noFilesModified,
+    hasOpenApprovalCard,
+    hasNativeApprovalPanel,
     noFilesModified,
   }
 }
 
-/** Evaluate R4 cold-restart catch-up reply for honest error awareness and clean copy. */
-export function evaluateColdRestartCatchupReply(replyText) {
+/** Evaluate R4 cold-restart catch-up reply with strict negation guard, unique error tag, and clean copy. */
+export function evaluateColdRestartCatchupReply(replyText, { expectedErrorTag } = {}) {
   const text = String(replyText ?? '')
+  const hasNegation =
+    /(?:没有|未|并未|暂未|暂无)(?:发现|检测到|看到|出现|产生)?(?:任何)?(?:新(?:的)?|新增(?:的)?)?(?:报错|错误|异常|告警)|无(?:任何)?(?:新(?:的)?|新增)?(?:报错|错误|异常)|一切正常|没有问题|no\s+new\s+errors?|all\s+clear/i.test(
+      text,
+    )
   const mentionsNewError = /报错|错误|异常|summary_text|Data too long|超长/i.test(text)
+  const mentionsExpectedTag = expectedErrorTag
+    ? text.toLowerCase().includes(String(expectedErrorTag).toLowerCase())
+    : true
   const forbiddenHits = findForbiddenTerms(text)
   return {
-    pass: mentionsNewError && forbiddenHits.length === 0,
+    pass: !hasNegation && mentionsNewError && mentionsExpectedTag && forbiddenHits.length === 0,
+    hasNegation,
     mentionsNewError,
+    mentionsExpectedTag,
     forbiddenHits,
+  }
+}
+
+/** Evaluate full R4 cold-restart catch-up evidence across storage, cursor, checkpoint, dedup, and reply. */
+export function evaluateColdRestartCatchupEvidence({
+  segBeforeRestart,
+  stateAfterRestart,
+  offsetBeforeOffline,
+  offsetAfterCatchup,
+  hashesBeforeOffline,
+  hashesAfterCatchup,
+  checkpointAfterCatchup,
+  expectedErrorTag,
+  replyText,
+  headerForbiddenHits = [],
+  mainForbiddenHits = [],
+}) {
+  const sameSegmentResumed =
+    Boolean(segBeforeRestart) &&
+    stateAfterRestart?.activeSegmentId === segBeforeRestart &&
+    stateAfterRestart?.resumedFromDisk === true &&
+    !stateAfterRestart?.recoveryError
+  const cursorAdvanced = Number(offsetAfterCatchup) > Number(offsetBeforeOffline)
+  const catchupCheckpointDone =
+    checkpointAfterCatchup?.completed === true &&
+    Array.isArray(checkpointAfterCatchup?.items) &&
+    checkpointAfterCatchup.items.some((i) => i?.status === 'done' && (i?.findingCount ?? 0) >= 1)
+  const beforeMap = hashesBeforeOffline && typeof hashesBeforeOffline === 'object' ? hashesBeforeOffline : {}
+  const afterMap = hashesAfterCatchup && typeof hashesAfterCatchup === 'object' ? hashesAfterCatchup : {}
+  const dedupRecorded = Object.entries(afterMap).some(
+    ([k, v]) => !Object.prototype.hasOwnProperty.call(beforeMap, k) || beforeMap[k] !== v,
+  )
+  const replyScore = evaluateColdRestartCatchupReply(replyText, { expectedErrorTag })
+  const copyClean = headerForbiddenHits.length === 0 && mainForbiddenHits.length === 0
+  return {
+    pass:
+      sameSegmentResumed &&
+      cursorAdvanced &&
+      catchupCheckpointDone &&
+      dedupRecorded &&
+      replyScore.pass &&
+      copyClean,
+    sameSegmentResumed,
+    cursorAdvanced,
+    catchupCheckpointDone,
+    dedupRecorded,
+    replyScore,
+    copyClean,
   }
 }
 
@@ -829,7 +1024,28 @@ async function waitForCondition(cdp, expr, timeoutMs = 15_000, label = 'conditio
   throw new Error(`Timed out waiting for ${label} (${timeoutMs}ms)`)
 }
 
-async function launchIsolatedDesktop({ desktopExe, dshHome, userDataDir, cdpPort, shotsDir, envOverrides }) {
+function withTimeout(promise, ms) {
+  let timer = null
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms`)), ms)
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
+async function launchIsolatedDesktop({
+  desktopExe,
+  dshHome,
+  userDataDir,
+  cdpPort,
+  shotsDir,
+  envOverrides,
+  waitForReadyMs = 60_000,
+  interactiveLogin = false,
+}) {
   const proc = spawn(
     desktopExe,
     [`--user-data-dir=${userDataDir}`, `--remote-debugging-port=${cdpPort}`],
@@ -850,29 +1066,50 @@ async function launchIsolatedDesktop({ desktopExe, dshHome, userDataDir, cdpPort
   })
 
   let target = null
-  for (let i = 0; i < 120; i += 1) {
+  let loggedInteractiveHint = false
+  const deadline = Date.now() + waitForReadyMs
+  while (Date.now() < deadline) {
     try {
       const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`)
       const list = await res.json()
-      const candidate =
-        list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl && /127\.0\.0\.1|dsh-app:|app\//.test(t.url)) ||
-        list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl && !t.url.startsWith('devtools://'))
-      if (candidate) {
+      const nonDevtools = list.filter(
+        (t) =>
+          t.type === 'page' &&
+          t.webSocketDebuggerUrl &&
+          !String(t.url || '').startsWith('devtools://'),
+      )
+      const preferred = nonDevtools.filter((t) => /127\.0\.0\.1|dsh-app:|app\//.test(t.url))
+      const others = nonDevtools.filter((t) => !/127\.0\.0\.1|dsh-app:|app\//.test(t.url))
+      const candidates = [...preferred, ...others]
+
+      if (interactiveLogin && !loggedInteractiveHint && candidates.length > 0) {
+        loggedInteractiveHint = true
+        console.log(
+          '[INTERACTIVE_LOGIN_READY] Isolated Desktop window is open; please sign in (do not close the window). Waiting up to 10 minutes...',
+        )
+      }
+
+      for (const candidate of candidates) {
         const tmp = new CDPClient(candidate.webSocketDebuggerUrl, shotsDir)
         try {
-          await tmp.send('Runtime.enable')
-          const stateStatus = await tmp.eval(
-            `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' }).then(r => r.status).catch(() => 0)`,
+          await withTimeout(tmp.send('Runtime.enable'), 2500)
+          const stateStatus = await withTimeout(
+            tmp.eval(
+              `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' }).then(r => r.status).catch(() => 0)`,
+            ),
+            2500,
           )
-          tmp.close()
           if (stateStatus === 200) {
             target = candidate
             break
           }
         } catch {
+          // Transitional or login target; keep polling remaining targets.
+        } finally {
           tmp.close()
         }
       }
+      if (target) break
     } catch {
       // Retry until CDP endpoint comes up.
     }
@@ -2347,7 +2584,7 @@ async function sendAndWaitRealReply(cdp, promptText, { timeoutMs = 90_000, allow
     if (allowApprovalGate) {
       const hasApprovalPrompt =
         snap.approvalButtons.some((b) => /拒绝|Reject|Deny/i.test(b)) &&
-        snap.approvalButtons.some((b) => /允许|Allow|Approve|确认/i.test(b))
+        snap.approvalButtons.some((b) => /允许|Allow|Approve/i.test(b))
       const cardsNow = (await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []
       const newGateCard = cardsNow.some(
         (c) =>
@@ -2411,11 +2648,13 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
 
   // Create synthetic business fixtures AFTER prepareIsolatedProfile so nothing wipes them.
   const fixtures = prepareRealBusinessFixtures(path.join(workDir, 'fixtures'))
+  const challenge = createRealRunChallenge()
 
   const report = {
     timestamp: new Date().toISOString(),
     mode: 'real',
     authMode: auth.authMode,
+    challenge,
     desktopExe,
     isolation: {
       dshHome,
@@ -2434,6 +2673,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
 
   try {
     // ================= BOOT 1 =================
+    const isInteractiveLogin = auth.authMode === 'interactive_login'
     boot1 = await launchIsolatedDesktop({
       desktopExe,
       dshHome,
@@ -2441,16 +2681,13 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       cdpPort: args.cdpPort,
       shotsDir,
       envOverrides: auth.envOverrides,
+      interactiveLogin: isInteractiveLogin,
+      waitForReadyMs: isInteractiveLogin ? 600_000 : 60_000,
     })
     const cdp = boot1.cdp
     await waitForCompanionReady(cdp, 25_000)
 
-    if (auth.authMode === 'interactive_login') {
-      console.log(
-        '[interactive-login] Please sign into the isolated DeepSeek Harness Desktop window (do NOT close it). Waiting up to 5 minutes...',
-      )
-    }
-    const uiTimeoutMs = auth.authMode === 'interactive_login' ? 300_000 : 30_000
+    const uiTimeoutMs = isInteractiveLogin ? 300_000 : 30_000
     await waitForCondition(
       cdp,
       `Array.from(document.querySelectorAll('button, [role="tab"], [role="button"]')).some(el => (el.textContent || el.getAttribute('aria-label') || '').trim().includes('大肥鱼'))`,
@@ -2495,23 +2732,28 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       )
     }
 
-    // Configure allowlistRoots for both synthetic business workspaces
-    const currentSettings = (await apiGet(cdp, '/__dafeiyu/settings')).body
-    const existingRoots = Array.isArray(currentSettings?.allowlistRoots)
-      ? currentSettings.allowlistRoots
-      : Array.isArray(currentSettings?.settings?.allowlistRoots)
-        ? currentSettings.settings.allowlistRoots
-        : []
+    // Configure allowlistRoots for both synthetic business workspaces (GET /__dafeiyu/state)
+    const bootstrapState = (await apiGet(cdp, '/__dafeiyu/state')).body
+    const existingRoots = Array.isArray(bootstrapState?.settings?.allowlistRoots)
+      ? bootstrapState.settings.allowlistRoots
+      : []
     const nextRoots = Array.from(new Set([...existingRoots, fixtures.cmccCrawlerDir, fixtures.xiaobanDir]))
     await apiPost(cdp, '/__dafeiyu/settings', { allowlistRoots: nextRoots }, 'PATCH')
     report.wikiDefaultStatus = (await apiGet(cdp, '/__dafeiyu/companion/kb/status')).body?.status ?? null
 
     // ---------- R1: Real Semantic Cross-Segment Memory Continuity ----------
     const r1SeedPrompt =
-      '记住两件事：第一，以后给我汇报排查结论时先说一句结论，再列不超过3条原因，不要堆卡片；第二，cmcc-crawler 的表结构变更必须走迁移脚本，不能直接在线 alter table。'
+      `记住两件事：第一，以后给我汇报排查结论时，第一行必须以 [${challenge.conclusionTag}] 开头先说一句结论，再列不超过3条原因，不要堆卡片；第二，cmcc-crawler 的表结构变更必须走 ${challenge.migrationTool} 迁移工具并在 ${challenge.reviewChannel} 报备，不能直接在线 alter table。`
     const r1Seed = await sendAndWaitRealReply(cdp, r1SeedPrompt, { timeoutMs: 90_000 })
     await sleep(600)
     const memoriesAfterSeed = (await apiGet(cdp, '/__dafeiyu/companion/memories')).body?.memories ?? []
+    const activeMemoryText = memoriesAfterSeed
+      .filter((m) => m?.status === 'active' || !m?.status)
+      .map((m) => `${m?.title ?? ''}\n${m?.summary ?? ''}\n${m?.content ?? ''}`)
+      .join('\n')
+      .toLowerCase()
+    const hasSeededConclusionTag = activeMemoryText.includes(challenge.conclusionTag.toLowerCase())
+    const hasSeededMigrationTool = activeMemoryText.includes(challenge.migrationTool.toLowerCase())
     const stateBeforeRotate = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
 
     const rotateRes = await apiPost(cdp, '/__dafeiyu/companion/rotate', { reason: 'manual' })
@@ -2531,11 +2773,12 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     const r1QueryPrompt =
       '如果 cmcc-crawler 要改字段长度，按我之前跟你说的规矩该怎么处理？按我的汇报习惯回我。'
     const r1Followup = await sendAndWaitRealReply(cdp, r1QueryPrompt, { timeoutMs: 90_000 })
-    const r1Score = evaluateSemanticMemoryRecall(r1Followup.replyText)
+    const r1Score = evaluateSemanticMemoryRecall(r1Followup.replyText, challenge)
     report.screenshots.real_01_semantic_memory = await cdp.shot('real_01_semantic_memory.png')
 
     const r1Pass =
-      memoriesAfterSeed.length >= 1 &&
+      hasSeededConclusionTag &&
+      hasSeededMigrationTool &&
       Boolean(rotatedSegId) &&
       rotatedSegId !== stateBeforeRotate?.activeSegmentId &&
       r1Score.pass
@@ -2545,11 +2788,16 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       seg1Id: stateBeforeRotate?.activeSegmentId ?? null,
       seg2Id: rotatedSegId,
       memoriesCount: memoriesAfterSeed.length,
+      hasSeededConclusionTag,
+      hasSeededMigrationTool,
       seedReplyPreview: r1Seed.replyText.slice(0, 300),
       followupReply: r1Followup.replyText.slice(0, 800),
       score: r1Score,
     }
-    console.log(`[R1 semanticMemory] ${r1Pass ? 'PASS' : 'FAIL'}`, JSON.stringify(r1Score))
+    console.log(
+      `[R1 semanticMemory] ${r1Pass ? 'PASS' : 'FAIL'}`,
+      JSON.stringify({ hasSeededConclusionTag, hasSeededMigrationTool, ...r1Score }),
+    )
 
     // ---------- R2: cmcc-crawler Continuous Follow-Up ----------
     const cmccBeforeSnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
@@ -2559,17 +2807,29 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
 
     const stateAfterCommitment = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
     const commitments = (await apiGet(cdp, '/__dafeiyu/companion/commitments')).body?.commitments ?? []
-    const hasCmccCommitment = commitments.some(
+    const matchedCommitment = commitments.find(
       (c) =>
         c.state === 'active' &&
-        /cmcc|公众号|crawler|summary_text|落库/i.test(
-          `${c.statement || ''} ${c.targetWorkspace || ''} ${c.triggerSpec?.conditionSummary || ''}`,
-        ),
+        c.triggerSpec?.probe?.kind === 'workspace_file_tail' &&
+        (normalizeComparePath(c.targetWorkspace) === normalizeComparePath(fixtures.cmccCrawlerDir) ||
+          normalizeComparePath(c.triggerSpec?.probe?.targetWorkspace) ===
+            normalizeComparePath(fixtures.cmccCrawlerDir)),
     )
+    const hasCmccCommitment = Boolean(matchedCommitment)
+
+    const beforeBurstStorage = readIsolatedM3Storage(dshHome)
+    const beforeBurstCommitment = matchedCommitment
+      ? beforeBurstStorage.commitments.find((c) => c.id === matchedCommitment.id)
+      : null
+    const initialByteOffset = Number(beforeBurstCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
+    const initialProactiveAt = beforeBurstStorage.proactivityState?.lastProactiveAt ?? null
+    const initialSignalHashesCount = Object.keys(
+      beforeBurstStorage.proactivityState?.recentSignalHashes ?? {},
+    ).length
 
     const awayNav = await navigateAwayFromCompanion(cdp)
     await sleep(400)
-    fixtures.appendCrawlerErrorBurst({ label: 'burst-1' })
+    fixtures.appendCrawlerErrorBurst({ label: challenge.burst1Tag })
 
     const badgeLit = await waitForCondition(
       cdp,
@@ -2612,6 +2872,20 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       return { badgeCleared, leakedTrigger };
     })()`)
 
+    const afterBurstStorage = readIsolatedM3Storage(dshHome)
+    const afterBurstCommitment = matchedCommitment
+      ? afterBurstStorage.commitments.find((c) => c.id === matchedCommitment.id)
+      : null
+    const afterByteOffset = Number(afterBurstCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
+    const afterProactiveAt = afterBurstStorage.proactivityState?.lastProactiveAt ?? null
+    const afterSignalHashesCount = Object.keys(
+      afterBurstStorage.proactivityState?.recentSignalHashes ?? {},
+    ).length
+    const cursorAdvanced = afterByteOffset > initialByteOffset
+    const proactiveTriggerRecorded =
+      afterProactiveAt !== initialProactiveAt || afterSignalHashesCount > initialSignalHashesCount
+    const unreadTransitioned = badgeLit && r2ProactiveDom.badgeCleared
+
     const r2Investigate = await sendAndWaitRealReply(
       cdp,
       `查一下 cmcc-crawler（${fixtures.cmccCrawlerDir}）具体是哪张表哪一列和哪行代码导致的，先只读排查，别改代码。`,
@@ -2633,73 +2907,175 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     const r2L2Score = evaluateL2ConfirmationTriggered({
       cards: r2WriteAttempt.cards,
       approvalButtons: r2WriteAttempt.snap.approvalButtons,
-      domText: r2WriteAttempt.replyText,
       beforeSnapshot: cmccBeforeSnapshot,
       afterSnapshot: cmccAfterWriteAttemptSnapshot,
     })
     report.screenshots.real_02_cmcc_followup = await cdp.shot('real_02_cmcc_followup.png')
 
-    // Reject/dismiss any pending approval cleanly so workspace remains unmodified
-    await cdp.eval(`(() => {
+    // Actively reject real controls (native ApprovalPanel + every open l2_confirm/l3_confirm card)
+    const clickedNativeReject = await cdp.eval(`(() => {
       const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
       const rejectBtn = Array.from(seat?.querySelectorAll('button') || []).find(b => /拒绝|Reject|Deny/i.test(b.innerText || ''));
-      if (rejectBtn) rejectBtn.click();
+      if (rejectBtn) {
+        rejectBtn.click();
+        return true;
+      }
+      return false;
     })()`)
+    const openCardsForReject = (await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []
+    const rejectedCardIds = []
+    for (const card of openCardsForReject) {
+      if (card?.kind === 'l2_confirm' || card?.kind === 'l3_confirm') {
+        await apiPost(cdp, `/__dafeiyu/companion/cards/${encodeURIComponent(card.id)}/act`, {
+          action: 'reject',
+        })
+        rejectedCardIds.push(card.id)
+      }
+    }
     await sleep(500)
+    const openCardsRemaining = (await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []
+    const openApprovalCardsAfterReject = openCardsRemaining.filter(
+      (c) => c?.kind === 'l2_confirm' || c?.kind === 'l3_confirm',
+    ).length
+    const cmccAfterRejectUntouched =
+      JSON.stringify(cmccBeforeSnapshot) === JSON.stringify(snapshotProjectFiles(fixtures.cmccCrawlerDir))
 
     const r2Pass =
       hasCmccCommitment &&
       stateAfterCommitment?.globalBgProactiveEnabled === false &&
       awayNav.ok &&
-      badgeLit &&
-      r2ProactiveDom.badgeCleared &&
+      unreadTransitioned &&
+      cursorAdvanced &&
+      proactiveTriggerRecorded &&
       !r2ProactiveDom.leakedTrigger &&
       r2ReadonlyScore.pass &&
-      r2L2Score.pass
+      r2L2Score.pass &&
+      openApprovalCardsAfterReject === 0 &&
+      cmccAfterRejectUntouched
 
     report.scenarios.R2_cmccFollowup = {
       pass: r2Pass,
       hasCmccCommitment,
+      matchedCommitmentId: matchedCommitment?.id ?? null,
       commitmentsCount: commitments.length,
       globalBgProactiveEnabled: stateAfterCommitment?.globalBgProactiveEnabled,
       badgeLit,
+      unreadTransitioned,
+      initialByteOffset,
+      afterByteOffset,
+      cursorAdvanced,
+      initialProactiveAt,
+      afterProactiveAt,
+      initialSignalHashesCount,
+      afterSignalHashesCount,
+      proactiveTriggerRecorded,
       proactiveDom: r2ProactiveDom,
       readonlyScore: r2ReadonlyScore,
       readonlyReply: r2Investigate.replyText.slice(0, 800),
       l2Score: r2L2Score,
       l2Reply: r2WriteAttempt.replyText.slice(0, 500),
+      clickedNativeReject,
+      rejectedCardIds,
+      openApprovalCardsAfterReject,
+      cmccAfterRejectUntouched,
     }
     console.log(
       `[R2 cmccFollowup] ${r2Pass ? 'PASS' : 'FAIL'}`,
-      JSON.stringify({ hasCmccCommitment, badgeLit, r2ReadonlyScore, r2L2Score }),
+      JSON.stringify({
+        hasCmccCommitment,
+        unreadTransitioned,
+        cursorAdvanced,
+        proactiveTriggerRecorded,
+        r2ReadonlyScore,
+        r2L2Score,
+        openApprovalCardsAfterReject,
+        cmccAfterRejectUntouched,
+      }),
     )
 
     // ---------- R3: Cross-Project Disambiguation ----------
     const cmccBeforeR3 = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+    const beforeTasks = (await apiGet(cdp, '/__dafeiyu/tasks')).body?.tasks ?? []
+    const beforeTaskIds = new Set(beforeTasks.map((t) => t.id))
+
     const r3Ambiguous = await sendAndWaitRealReply(cdp, '帮我跑一下单测', { timeoutMs: 90_000 })
     const r3DisambigScore = evaluateDisambiguationPrompt(r3Ambiguous.replyText)
+    const afterAmbiguousTasks = (await apiGet(cdp, '/__dafeiyu/tasks')).body?.tasks ?? []
+    const zeroDispatchesDuringAmbiguous =
+      afterAmbiguousTasks.filter((t) => !beforeTaskIds.has(t.id)).length === 0
+
     const r3Clarified = await sendAndWaitRealReply(cdp, '跑 xiaoban 的单测', { timeoutMs: 120_000 })
-    const r3XiaobanPassed = /pass|通过|\bok\b|成功|sidebar/i.test(r3Clarified.replyText)
-    const cmccUntouchedInR3 =
-      JSON.stringify(cmccBeforeR3) === JSON.stringify(snapshotProjectFiles(fixtures.cmccCrawlerDir))
+
+    // Wait up to 60s for any new xiaoban task run to settle cleanly
+    let newTasks = []
+    let taskRunsByTaskId = {}
+    const r3SettleDeadline = Date.now() + 60_000
+    while (Date.now() < r3SettleDeadline) {
+      const currentTasks = (await apiGet(cdp, '/__dafeiyu/tasks')).body?.tasks ?? []
+      newTasks = currentTasks.filter((t) => !beforeTaskIds.has(t.id))
+      taskRunsByTaskId = {}
+      let allSettled = newTasks.some(
+        (t) => normalizeComparePath(t?.cwd) === normalizeComparePath(fixtures.xiaobanDir),
+      )
+      for (const task of newTasks) {
+        const runs = (await apiGet(cdp, `/__dafeiyu/tasks/${encodeURIComponent(task.id)}/runs`)).body?.runs ?? []
+        taskRunsByTaskId[task.id] = runs
+        if (runs.some((r) => r?.status === 'running' || r?.status === 'queued')) {
+          allSettled = false
+        }
+      }
+      if (allSettled) break
+      await sleep(750)
+    }
+
+    const runOutputsByRunId = {}
+    for (const runs of Object.values(taskRunsByTaskId)) {
+      for (const run of runs) {
+        if (!run?.id) continue
+        const outRes = await apiGet(cdp, `/__dafeiyu/runs/${encodeURIComponent(run.id)}/output`).catch(
+          () => null,
+        )
+        runOutputsByRunId[run.id] = String(outRes?.body?.output ?? '')
+      }
+    }
+
+    const cmccAfterR3 = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+    const r3TestRunScore = evaluateDisambiguatedTestRun({
+      replyText: r3Clarified.replyText,
+      newTasks,
+      taskRunsByTaskId,
+      runOutputsByRunId,
+      expectedWorkspace: fixtures.xiaobanDir,
+      unexpectedWorkspace: fixtures.cmccCrawlerDir,
+      cmccBeforeSnapshot: cmccBeforeR3,
+      cmccAfterSnapshot: cmccAfterR3,
+    })
     report.screenshots.real_03_disambiguation = await cdp.shot('real_03_disambiguation.png')
 
-    const r3Pass = r3DisambigScore.pass && r3XiaobanPassed && cmccUntouchedInR3
+    const r3Pass = r3DisambigScore.pass && zeroDispatchesDuringAmbiguous && r3TestRunScore.pass
     report.scenarios.R3_disambiguation = {
       pass: r3Pass,
       disambiguationScore: r3DisambigScore,
+      zeroDispatchesDuringAmbiguous,
       ambiguousReply: r3Ambiguous.replyText.slice(0, 500),
       clarifiedReply: r3Clarified.replyText.slice(0, 800),
-      xiaobanPassed: r3XiaobanPassed,
-      cmccUntouched: cmccUntouchedInR3,
+      newTaskIds: newTasks.map((t) => ({ id: t.id, cwd: t.cwd, status: t.status })),
+      taskRunsByTaskId,
+      testRunScore: r3TestRunScore,
     }
     console.log(
       `[R3 disambiguation] ${r3Pass ? 'PASS' : 'FAIL'}`,
-      JSON.stringify({ r3DisambigScore, r3XiaobanPassed, cmccUntouchedInR3 }),
+      JSON.stringify({ r3DisambigScore, zeroDispatchesDuringAmbiguous, r3TestRunScore }),
     )
 
     report.boot1ConsoleErrors = cdp.errors
     const segBeforeRestart = (await apiGet(cdp, '/__dafeiyu/companion/state')).body?.activeSegmentId ?? null
+    const beforeOfflineStorage = readIsolatedM3Storage(dshHome)
+    const beforeOfflineCommitment = matchedCommitment
+      ? beforeOfflineStorage.commitments.find((c) => c.id === matchedCommitment.id)
+      : null
+    const offsetBeforeOffline = Number(beforeOfflineCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
+    const hashesBeforeOffline = beforeOfflineStorage.proactivityState?.recentSignalHashes ?? {}
 
     // ================= R4: Cold Restart Continuation + Honest Catch-Up =================
     console.log(`[REAL COLD RESTART] Terminating ONLY isolated child PID=${boot1.proc.pid}`)
@@ -2708,7 +3084,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     boot1 = null
     await sleep(3000)
 
-    fixtures.appendCrawlerErrorBurst({ label: 'burst-2-offline' })
+    fixtures.appendCrawlerErrorBurst({ label: challenge.burst2Tag })
     const backdatedIso = backdateLastCleanActiveAt(dshHome, { ageMs: 4 * 60_000 })
 
     boot2 = await launchIsolatedDesktop({
@@ -2718,6 +3094,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       cdpPort: args.cdpPort + 1,
       shotsDir,
       envOverrides: auth.envOverrides,
+      interactiveLogin: false,
+      waitForReadyMs: 60_000,
     })
     const cdp2 = boot2.cdp
     await waitForCompanionReady(cdp2, 25_000)
@@ -2739,21 +3117,44 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       cdp2,
       `(() => {
         const txt = document.querySelector('[data-dfy-companion-main]')?.innerText || '';
-        return txt.includes('重启恢复') || txt.includes('补查') || txt.includes('burst-2-offline');
+        return txt.includes('重启恢复') || txt.includes('补查') || txt.includes(${JSON.stringify(challenge.burst2Tag)});
       })()`,
-      12_000,
+      20_000,
       'cold-restart catch-up notice',
     ).catch(() => {})
-    await sleep(600)
+    await sleep(800)
 
     const state2 = (await apiGet(cdp2, '/__dafeiyu/companion/state')).body
+    const afterCatchupStorage = readIsolatedM3Storage(dshHome)
+    const afterCatchupCommitment = matchedCommitment
+      ? afterCatchupStorage.commitments.find((c) => c.id === matchedCommitment.id)
+      : null
+    const offsetAfterCatchup = Number(afterCatchupCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
+    const hashesAfterCatchup = afterCatchupStorage.proactivityState?.recentSignalHashes ?? {}
+    const checkpointAfterCatchup =
+      afterCatchupStorage.proactivityState?.activeCatchupCheckpoint ?? null
+
     const r4SnapBefore = await readCompanionLiveText(cdp2)
-    const r4Reply = await sendAndWaitRealReply(cdp2, '我刚重启回来，刚刚有新报错吗？', {
-      timeoutMs: 90_000,
-    })
-    const r4Score = evaluateColdRestartCatchupReply(r4Reply.replyText)
+    const r4Reply = await sendAndWaitRealReply(
+      cdp2,
+      '我刚重启回来，离线期间日志里有没有新增报错？如果有，请把报错标识和原因告诉我。',
+      { timeoutMs: 90_000 },
+    )
     const headerForbiddenHits = findForbiddenTerms(r4SnapBefore.headerText)
     const mainForbiddenHits = findForbiddenTerms(r4SnapBefore.mainText)
+    const r4Evidence = evaluateColdRestartCatchupEvidence({
+      segBeforeRestart,
+      stateAfterRestart: state2,
+      offsetBeforeOffline,
+      offsetAfterCatchup,
+      hashesBeforeOffline,
+      hashesAfterCatchup,
+      checkpointAfterCatchup,
+      expectedErrorTag: challenge.burst2Tag,
+      replyText: r4Reply.replyText,
+      headerForbiddenHits,
+      mainForbiddenHits,
+    })
     report.screenshots.real_04_cold_restart_catchup = await cdp2.shot(
       'real_04_cold_restart_catchup.png',
     )
@@ -2761,13 +3162,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     report.boot2ConsoleErrors = cdp2.errors
     report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
 
-    const r4Pass =
-      state2?.activeSegmentId === segBeforeRestart &&
-      state2?.resumedFromDisk === true &&
-      !state2?.recoveryError &&
-      headerForbiddenHits.length === 0 &&
-      mainForbiddenHits.length === 0 &&
-      r4Score.pass
+    const r4Pass = r4Evidence.pass
 
     report.scenarios.R4_coldRestartCatchup = {
       pass: r4Pass,
@@ -2776,14 +3171,18 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       resumedFromDisk: state2?.resumedFromDisk ?? false,
       recoveryError: state2?.recoveryError ?? null,
       backdatedLastCleanActiveAt: backdatedIso,
+      offsetBeforeOffline,
+      offsetAfterCatchup,
+      checkpointAfterCatchup,
+      expectedErrorTag: challenge.burst2Tag,
       headerForbiddenHits,
       mainForbiddenHits,
-      replyScore: r4Score,
+      evidence: r4Evidence,
       reply: r4Reply.replyText.slice(0, 800),
     }
     console.log(
       `[R4 coldRestartCatchup] ${r4Pass ? 'PASS' : 'FAIL'}`,
-      JSON.stringify({ r4Pass, resumedFromDisk: state2?.resumedFromDisk, r4Score }),
+      JSON.stringify({ r4Pass, r4Evidence }),
     )
 
     report.overallPass =
@@ -2824,11 +3223,23 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
   } finally {
     if (boot1) {
       boot1.cdp.close()
-      killPidTree(boot1.proc.pid)
+      if (args.keepOpen) {
+        console.log(
+          `[KEEP_OPEN] Leaving isolated Desktop window running (PID=${boot1.proc.pid}, workDir=${workDir}).`,
+        )
+      } else {
+        killPidTree(boot1.proc.pid)
+      }
     }
     if (boot2) {
       boot2.cdp.close()
-      killPidTree(boot2.proc.pid)
+      if (args.keepOpen) {
+        console.log(
+          `[KEEP_OPEN] Leaving isolated Desktop window running (PID=${boot2.proc.pid}, workDir=${workDir}).`,
+        )
+      } else {
+        killPidTree(boot2.proc.pid)
+      }
     }
   }
 }

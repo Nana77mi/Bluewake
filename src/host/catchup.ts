@@ -5,6 +5,8 @@ import type { CollectSourcesResult } from './activity-pool.js'
 import { isSourceIdConsented } from './companion-tools.js'
 import type { M3Store } from './m3-storage.js'
 import {
+  hashSignal,
+  pruneRecentHashes,
   type CompanionNoticeSink,
   type ProactivityEngine,
 } from './proactivity.js'
@@ -495,11 +497,20 @@ export class CatchupManager {
 
     checkpoint.completed = true
     checkpoint.updatedAt = new Date(this.now()).toISOString()
-    await this.deps.m3Store.updateProactivityState((cur) => ({
-      ...cur,
-      activeCatchupCheckpoint: checkpoint,
-      lastCleanActiveAt: checkpoint.updatedAt,
-    }))
+    const updatedMs = Date.parse(checkpoint.updatedAt)
+    await this.deps.m3Store.updateProactivityState((cur) => {
+      const nextHashes = pruneRecentHashes(cur.recentSignalHashes, updatedMs)
+      for (const finding of findings) {
+        nextHashes[hashSignal(`catchup:${finding.key}:${finding.summary}`)] = checkpoint.updatedAt
+      }
+      return {
+        ...cur,
+        activeCatchupCheckpoint: checkpoint,
+        lastCleanActiveAt: checkpoint.updatedAt,
+        lastProactiveAt: checkpoint.updatedAt,
+        recentSignalHashes: nextHashes,
+      }
+    })
 
     return {
       status: 'completed_notified',

@@ -1531,6 +1531,8 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
       'git commit -m "nope"',
       'echo hi > out.txt',
       'node --require ./evil.js --test',
+      'node -r./evil.js --test',
+      'node -r/abs/evil.js --test',
       'node -e "console.log(1)" --test',
     ]) {
       expect(
@@ -1683,5 +1685,36 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
         env: posixEnv,
       }),
     ).toMatchObject({ action: 'allow', level: 'L1' })
+
+    // Attached short-flag preloads (-r./evil.js, -r<abs-in-ws>/evil.js) must NEVER classify as L1 (must be L2)
+    for (const command of [
+      'node -r./evil.js --test',
+      `node -r${targetPosix}/evil.js --test`,
+    ]) {
+      expect(
+        sentinel.evaluateTieredExecution({
+          level: 'L0',
+          turnOrigin: 'user',
+          targetWorkspace: targetPosix,
+          allowlistRoots: allowlistPosix,
+          command,
+          accessMode: 'danger-full-access',
+          env: posixEnv,
+        }),
+        `expected L2 ask for ${command}`,
+      ).toMatchObject({ action: 'ask', level: 'L2' })
+    }
+    // Out-of-workspace attached absolute preload is hard-denied by TARGET_WORKSPACE_ESCAPE
+    expect(
+      sentinel.evaluateTieredExecution({
+        level: 'L0',
+        turnOrigin: 'user',
+        targetWorkspace: targetPosix,
+        allowlistRoots: allowlistPosix,
+        command: 'node -r/abs/evil.js --test',
+        accessMode: 'danger-full-access',
+        env: posixEnv,
+      }),
+    ).toMatchObject({ action: 'deny', code: 'TARGET_WORKSPACE_ESCAPE' })
   })
 })
