@@ -534,7 +534,10 @@ export function createDshUserMessage(text: string, origin?: TurnOrigin): DshUser
     id: createId('msg'),
     role: 'user',
     content: [{ type: 'text', text }],
-    source: { kind: 'user' },
+    source:
+      origin === 'system'
+        ? { kind: 'dafeiyu-system', form: 'notice' }
+        : { kind: 'user' },
     ...(origin ? { metadata: { origin } } : {}),
   }
 }

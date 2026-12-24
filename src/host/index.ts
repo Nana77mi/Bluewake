@@ -895,11 +895,11 @@ export default class DafeiyuService extends Service {
       (session: { id?: string } | undefined, evt: any) => {
         if (!session?.id || !evt) return
         if (evt.type === 'turn/start' && this.companion?.isActiveCompanionSession(session.id)) {
-          this.companion.handleTurnStart(session.id, evt)
+          this.companion.handleTurnStart(session.id, evt, 'session/event')
         }
         if (evt.type === 'turn/end') {
           if (this.companion?.isActiveCompanionSession(session.id)) {
-            this.companion.handleTurnEnd(session.id, evt)
+            this.companion.handleTurnEnd(session.id, evt, 'session/event')
           }
           this.recordInteractiveUsageIfApplicable(session.id, evt)
           this.adapter.notifyTurnEnd(session.id, evt)
@@ -917,9 +917,6 @@ export default class DafeiyuService extends Service {
         const sessionId = extractSessionIdFromAgentArg(arg0)
         if (sessionId) {
           const eventObj = arg1 ?? arg0
-          if (this.companion?.isActiveCompanionSession(sessionId)) {
-            this.companion.handleTurnEnd(sessionId, eventObj)
-          }
           this.recordInteractiveUsageIfApplicable(sessionId, eventObj)
           this.adapter.notifyTurnEnd(sessionId, eventObj)
           if (!this.stopped && this.lease?.status().isOwner) {
@@ -932,14 +929,14 @@ export default class DafeiyuService extends Service {
 
     onEvent(
       'turn/start',
-      (arg0: any, arg1: any) => {
+      (arg0: any) => {
         const sessionId = extractSessionIdFromAgentArg(arg0)
         if (sessionId && !this.stopped && this.lease?.status().isOwner) {
-          if (this.companion?.isActiveCompanionSession(sessionId)) {
-            this.companion.handleTurnStart(sessionId, arg1 ?? arg0)
-            if ((this.resolveOwnership(sessionId)?.turnOrigin ?? 'user') === 'user') {
-              void this.proactivity?.onUserInteractiveTurn().catch(() => {})
-            }
+          if (
+            this.companion?.isActiveCompanionSession(sessionId) &&
+            (this.resolveOwnership(sessionId)?.turnOrigin ?? 'user') === 'user'
+          ) {
+            void this.proactivity?.onUserInteractiveTurn().catch(() => {})
           }
           this.triggers.handleDshSessionEvent(sessionId, 'turn/start')
         }

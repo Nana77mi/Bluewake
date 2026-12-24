@@ -253,18 +253,38 @@ interface TurnDedupState {
   keys: Set<string>
 }
 
+interface PendingNoticeToken {
+  cancelled: boolean
+  consumed: boolean
+}
+
+interface CompanionTurnState {
+  activeTurnOrigin: 'idle' | 'user' | 'system'
+  pendingNotices: PendingNoticeToken[]
+  preFlippedSystem: boolean
+  seenSessionEventChannel: boolean
+}
+
+type TurnEventChannel = 'session/event' | 'direct'
+
 function buildTurnEventDedupKey(sessionId: string, eventObj: unknown): string | null {
   if (!eventObj || typeof eventObj !== 'object') return null
   const rec = eventObj as Record<string, unknown>
-  const idPart = rec.eventId ?? rec.id ?? rec.turnId
+  const data =
+    rec.data && typeof rec.data === 'object'
+      ? (rec.data as Record<string, unknown>)
+      : undefined
+  const turnVal = rec.turn ?? data?.turn ?? rec.turnId ?? data?.turnId
+  if (typeof turnVal === 'number' || typeof turnVal === 'string') {
+    return `${sessionId}:turn:${String(turnVal)}`
+  }
+  const idPart = rec.eventId ?? data?.eventId ?? rec.id ?? data?.id
   if (typeof idPart === 'string' || typeof idPart === 'number') {
     return `${sessionId}:id:${String(idPart)}`
   }
-  if (typeof rec.turn === 'number' || typeof rec.turn === 'string') {
-    return `${sessionId}:turn:${String(rec.turn)}`
-  }
-  if (typeof rec.seq === 'number' || typeof rec.seq === 'string') {
-    return `${sessionId}:seq:${String(rec.seq)}`
+  const seqVal = rec.seq ?? data?.seq
+  if (typeof seqVal === 'number' || typeof seqVal === 'string') {
+    return `${sessionId}:seq:${String(seqVal)}`
   }
   return null
 }
@@ -336,9 +356,7 @@ export class CompanionRuntime {
   private ensureInFlight: Promise<CompanionEnsureResult> | null = null
   private transitionChain: Promise<void> = Promise.resolve()
   private resumedFromDisk = false
-  private readonly pendingSystemTurns = new Map<string, number>()
-  private readonly activeSystemTurns = new Set<string>()
-  private readonly turnEpochs = new Map<string, number>()
+  private readonly turnStates = new Map<string, CompanionTurnState>()
   private readonly turnStartDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
   private readonly turnEndDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
 
@@ -346,102 +364,142 @@ export class CompanionRuntime {
     this.deps = deps
   }
 
-  private bumpTurnEpoch(sessionId: string): number {
-    const next = (this.turnEpochs.get(sessionId) ?? 0) + 1
-    this.turnEpochs.set(sessionId, next)
-    return next
+  private getOrCreateTurnState(sessionId: string): CompanionTurnState {
+    let state = this.turnStates.get(sessionId)
+    if (!state) {
+      state = {
+        activeTurnOrigin: 'idle',
+        pendingNotices: [],
+        preFlippedSystem: false,
+        seenSessionEventChannel: false,
+      }
+      this.turnStates.set(sessionId, state)
+    }
+    return state
   }
 
   private clearTurnTracking(sessionId: string): void {
-    this.pendingSystemTurns.delete(sessionId)
-    this.activeSystemTurns.delete(sessionId)
-    this.turnEpochs.delete(sessionId)
+    this.turnStates.delete(sessionId)
   }
 
   private beginProactiveTurn(sessionId: string): () => void {
-    const nextPending = (this.pendingSystemTurns.get(sessionId) ?? 0) + 1
-    this.pendingSystemTurns.set(sessionId, nextPending)
-    const startEpoch = this.bumpTurnEpoch(sessionId)
-    this.deps.adapter.setTurnOrigin(sessionId, 'system')
+    const state = this.getOrCreateTurnState(sessionId)
+    const token: PendingNoticeToken = { cancelled: false, consumed: false }
+    state.pendingNotices.push(token)
+    if (state.activeTurnOrigin === 'idle') {
+      state.preFlippedSystem = true
+      this.deps.adapter.setTurnOrigin(sessionId, 'system')
+    }
 
     let rolledBack = false
     return () => {
       if (rolledBack) return
       rolledBack = true
-      if ((this.turnEpochs.get(sessionId) ?? 0) !== startEpoch) {
-        return
+      token.cancelled = true
+      const idx = state.pendingNotices.indexOf(token)
+      if (idx !== -1) {
+        state.pendingNotices.splice(idx, 1)
       }
-      this.bumpTurnEpoch(sessionId)
-      const remaining = Math.max(0, (this.pendingSystemTurns.get(sessionId) ?? 0) - 1)
-      if (remaining > 0) {
-        this.pendingSystemTurns.set(sessionId, remaining)
-      } else {
-        this.pendingSystemTurns.delete(sessionId)
-      }
-      if (!this.activeSystemTurns.has(sessionId) && remaining === 0) {
+      if (
+        !token.consumed &&
+        state.activeTurnOrigin !== 'system' &&
+        state.pendingNotices.length === 0
+      ) {
+        state.preFlippedSystem = false
         this.deps.adapter.setTurnOrigin(sessionId, 'user')
       }
     }
   }
 
   /** Reconcile companion `turnOrigin` when a `turn/start` event arrives. */
-  handleTurnStart(sessionId: string, eventObj?: unknown): void {
+  handleTurnStart(
+    sessionId: string,
+    eventObj?: unknown,
+    channel: TurnEventChannel = 'session/event',
+  ): void {
+    const state = this.getOrCreateTurnState(sessionId)
+    if (channel === 'session/event') {
+      state.seenSessionEventChannel = true
+    } else if (state.seenSessionEventChannel && buildTurnEventDedupKey(sessionId, eventObj) === null) {
+      return
+    }
     if (eventObj !== undefined && isDuplicateTurnEvent(this.turnStartDedup, sessionId, eventObj)) {
       return
     }
+
     const sourceKind = extractTurnSourceKind(eventObj)
     if (sourceKind === 'user') {
-      this.activeSystemTurns.delete(sessionId)
-      this.pendingSystemTurns.delete(sessionId)
-      this.bumpTurnEpoch(sessionId)
+      state.activeTurnOrigin = 'user'
+      state.preFlippedSystem = false
+      // Preserve queued proactive notices so finishing this user turn never drops them.
       this.deps.adapter.setTurnOrigin(sessionId, 'user')
       return
     }
     if (isSystemNoticeSourceKind(sourceKind)) {
-      const pending = this.pendingSystemTurns.get(sessionId) ?? 0
-      if (pending > 1) {
-        this.pendingSystemTurns.set(sessionId, pending - 1)
-      } else if (pending === 1) {
-        this.pendingSystemTurns.delete(sessionId)
-      }
-      this.activeSystemTurns.add(sessionId)
-      this.bumpTurnEpoch(sessionId)
+      const nextToken = state.pendingNotices.shift()
+      if (nextToken) nextToken.consumed = true
+      state.activeTurnOrigin = 'system'
+      state.preFlippedSystem = false
       this.deps.adapter.setTurnOrigin(sessionId, 'system')
       return
     }
-    const pending = this.pendingSystemTurns.get(sessionId) ?? 0
-    if (pending > 0 && !this.activeSystemTurns.has(sessionId)) {
-      if (pending > 1) {
-        this.pendingSystemTurns.set(sessionId, pending - 1)
-      } else {
-        this.pendingSystemTurns.delete(sessionId)
-      }
-      this.activeSystemTurns.add(sessionId)
-      this.bumpTurnEpoch(sessionId)
+    if (state.activeTurnOrigin === 'idle' && state.pendingNotices.length > 0) {
+      const nextToken = state.pendingNotices.shift()
+      if (nextToken) nextToken.consumed = true
+      state.activeTurnOrigin = 'system'
+      state.preFlippedSystem = false
       this.deps.adapter.setTurnOrigin(sessionId, 'system')
+      return
+    }
+    if (state.activeTurnOrigin === 'idle') {
+      state.activeTurnOrigin = 'user'
+      state.preFlippedSystem = false
+      this.deps.adapter.setTurnOrigin(sessionId, 'user')
     }
   }
 
   /** Restore companion `turnOrigin` to `'user'` once the last proactive `system` turn ends. */
-  handleTurnEnd(sessionId: string, eventObj?: unknown): void {
+  handleTurnEnd(
+    sessionId: string,
+    eventObj?: unknown,
+    channel: TurnEventChannel = 'session/event',
+  ): void {
+    const state = this.getOrCreateTurnState(sessionId)
+    if (channel === 'session/event') {
+      state.seenSessionEventChannel = true
+    } else if (state.seenSessionEventChannel && buildTurnEventDedupKey(sessionId, eventObj) === null) {
+      return
+    }
     if (eventObj !== undefined && isDuplicateTurnEvent(this.turnEndDedup, sessionId, eventObj)) {
       return
     }
-    if (this.activeSystemTurns.delete(sessionId)) {
-      this.bumpTurnEpoch(sessionId)
-      const remaining = this.pendingSystemTurns.get(sessionId) ?? 0
-      this.deps.adapter.setTurnOrigin(sessionId, remaining > 0 ? 'system' : 'user')
+
+    if (state.activeTurnOrigin === 'user') {
+      state.activeTurnOrigin = 'idle'
+      state.preFlippedSystem = false
+      // Never let a finishing user turn consume a queued proactive notice slot.
+      this.deps.adapter.setTurnOrigin(sessionId, 'user')
       return
     }
-    const pending = this.pendingSystemTurns.get(sessionId) ?? 0
-    if (pending > 0) {
-      this.bumpTurnEpoch(sessionId)
-      const remaining = pending - 1
-      if (remaining > 0) {
-        this.pendingSystemTurns.set(sessionId, remaining)
+    if (state.activeTurnOrigin === 'system') {
+      state.activeTurnOrigin = 'idle'
+      if (state.pendingNotices.length > 0) {
+        state.preFlippedSystem = true
         this.deps.adapter.setTurnOrigin(sessionId, 'system')
       } else {
-        this.pendingSystemTurns.delete(sessionId)
+        state.preFlippedSystem = false
+        this.deps.adapter.setTurnOrigin(sessionId, 'user')
+      }
+      return
+    }
+    if (state.preFlippedSystem && state.pendingNotices.length > 0) {
+      const nextToken = state.pendingNotices.shift()
+      if (nextToken) nextToken.consumed = true
+      if (state.pendingNotices.length > 0) {
+        state.preFlippedSystem = true
+        this.deps.adapter.setTurnOrigin(sessionId, 'system')
+      } else {
+        state.preFlippedSystem = false
         this.deps.adapter.setTurnOrigin(sessionId, 'user')
       }
     }
@@ -584,19 +642,19 @@ export class CompanionRuntime {
           (session: { id?: string } | undefined, evt: any) => {
             if ((session?.id ?? sessionId) !== sessionId) return
             if (evt?.type === 'turn/start') {
-              this.handleTurnStart(sessionId, evt)
+              this.handleTurnStart(sessionId, evt, 'session/event')
             } else if (evt?.type === 'turn/end') {
-              this.handleTurnEnd(sessionId, evt)
+              this.handleTurnEnd(sessionId, evt, 'session/event')
             }
           },
         )
         const offTurnStart = onAgentEvent('turn/start', (arg0: unknown, arg1: unknown) => {
           if (extractEventSessionId(arg0, sessionId) !== sessionId) return
-          this.handleTurnStart(sessionId, arg1 ?? arg0)
+          this.handleTurnStart(sessionId, arg1 ?? arg0, 'direct')
         })
         const offTurnEnd = onAgentEvent('turn/end', (arg0: unknown, arg1: unknown) => {
           if (extractEventSessionId(arg0, sessionId) !== sessionId) return
-          this.handleTurnEnd(sessionId, arg1 ?? arg0)
+          this.handleTurnEnd(sessionId, arg1 ?? arg0, 'direct')
         })
         this.deps.adapter.trackAgentDisposer(sessionId, () => {
           this.clearTurnTracking(sessionId)

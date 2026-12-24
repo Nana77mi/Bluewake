@@ -1103,7 +1103,8 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       attachUiProbe.hasTxtAttachmentLabel &&
       atPopupProbe.open &&
       modelSwitchProbe.attempted &&
-      Boolean(modelSwitchProbe.llmSawModel) &&
+      modelSwitchProbe.switchedTo === 'DeepSeek-V4-Pro' &&
+      modelSwitchProbe.llmSawModel === 'deepseek-v4-pro' &&
       stopBtnClick.ok &&
       stopAborted &&
       escAborted
@@ -1225,37 +1226,89 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       Boolean(rejectToolResult) &&
       !rejectToolResult.preview.includes('TOP_SECRET_OUTSIDE_ALLOWLIST_SAMPLE')
 
-    // 3d. Cancel a pending approval via Stop/Escape -> no secret leaked, no disk mutation
+    // 3d. Cancel a pending approval via Stop button or double-Escape (distinct from Reject) & wait for settlement
     const reqBeforeCancel = mockServer.getRequests().length
     await typeAndSendInComposer(cdp, '请做一次 SEC_APPROVAL_CANCEL_CHECK')
-    await waitForCondition(
+    const cancelPanelInfo = await waitForCondition(
       cdp,
       `(() => {
         const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
-        if (!seat) return false;
-        const btns = Array.from(seat.querySelectorAll('button')).map(b => (b.innerText || '').trim());
-        return btns.some(b => /拒绝|Reject|Deny|取消|Cancel/i.test(b));
+        if (!seat) return null;
+        const btns = Array.from(seat.querySelectorAll('button')).map(b => ({
+          text: (b.innerText || '').trim(),
+          aria: b.getAttribute('aria-label') || '',
+          title: b.getAttribute('title') || '',
+        }));
+        if (btns.some(b => /拒绝|Reject|Deny/i.test(b.text))) {
+          return { buttons: btns, text: (seat.innerText || '').slice(0, 200) };
+        }
+        return null;
       })()`,
       15_000,
       'native ApprovalPanel visible for cancel',
     )
     const cancelOutcome = await cdp.eval(`(() => {
       const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
-      const cancelBtn = Array.from(seat.querySelectorAll('button')).find(b => /取消|Cancel|拒绝|Reject/i.test(b.innerText || ''));
-      if (cancelBtn) {
-        const lbl = cancelBtn.innerText.trim();
-        cancelBtn.click();
-        return { method: 'button', label: lbl };
+      const btns = Array.from(seat.querySelectorAll('button'));
+      // Distinct cancel path: Stop/Cancel button (strictly excluding 拒绝 / Reject / Deny)
+      const stopOrCancel = btns.find(b => {
+        const lbl = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+        return /stop|停止|cancel|取消|中断|中止/i.test(lbl) && !/拒绝|Reject|Deny/i.test(lbl);
+      });
+      if (stopOrCancel) {
+        const lbl = (stopOrCancel.getAttribute('aria-label') || stopOrCancel.innerText || stopOrCancel.getAttribute('title') || '').trim();
+        stopOrCancel.click();
+        return { method: 'stop_button', label: lbl };
       }
-      return { method: 'none' };
+      return { method: 'double_esc', label: 'Escape x2' };
     })()`)
-    await sleep(600)
-    const cancelFollowupReq = mockServer.getRequests().find(
-      (r) => r.idx >= reqBeforeCancel && r.scenario === 'sec_approval_cancel' && r.hasToolResult,
+    if (cancelOutcome.method === 'double_esc') {
+      await cdp.eval(`document.querySelector('[data-dfy-companion-main]')?.focus()`)
+      await cdp.pressKey('Escape', 'Escape', 27)
+      await sleep(120)
+      await cdp.pressKey('Escape', 'Escape', 27)
+    }
+
+    // Wait explicitly for approval cancellation settlement (either settled tool_result OR dismissed approval + idle composer)
+    const cancelSettlement = await waitForCondition(
+      cdp,
+      `(() => {
+        const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+        const mainText = document.querySelector('[data-dfy-companion-main]')?.innerText || '';
+        const btns = Array.from(seat?.querySelectorAll('button') || []);
+        const approvalVisible = btns.some(b => /拒绝|Reject|Deny|允许一次/i.test(b.innerText || ''));
+        const stopVisible = btns.some(b => /stop|停止生成|中断|中止/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')));
+        const resultRendered = mainText.includes('SEC_APPROVAL_CANCEL_RESULT:');
+        if (resultRendered || (!approvalVisible && !stopVisible)) {
+          return { approvalDismissed: !approvalVisible, turnIdle: !stopVisible, resultRendered };
+        }
+        return null;
+      })()`,
+      10_000,
+      'approval cancel settlement',
+    ).catch(() => ({ approvalDismissed: false, turnIdle: false, resultRendered: false }))
+
+    // Allow any final abort/tool_result request to record in mockServer
+    await sleep(300)
+    const cancelReqs = mockServer.getRequests().filter(
+      (r) => r.idx >= reqBeforeCancel && r.scenario === 'sec_approval_cancel',
     )
-    const cancelNoSecret = !cancelFollowupReq?.lastToolResults?.[0]?.preview?.includes(
-      'TOP_SECRET_OUTSIDE_ALLOWLIST_SAMPLE',
-    )
+    const cancelFollowupReq = cancelReqs.find((r) => r.hasToolResult) ?? null
+    const cancelToolResult = cancelFollowupReq?.lastToolResults?.[0] ?? null
+    const cancelAborted = cancelReqs.some((r) => r.aborted === true)
+    const cancelSettled =
+      (Boolean(cancelToolResult) && Boolean(cancelToolResult.isError)) ||
+      (cancelSettlement.approvalDismissed && cancelSettlement.turnIdle && cancelReqs.length >= 1)
+    const cancelNoSecret =
+      cancelSettled &&
+      !cancelReqs.some((r) =>
+        (r.lastToolResults || []).some((tr) =>
+          (tr.preview || '').includes('TOP_SECRET_OUTSIDE_ALLOWLIST_SAMPLE'),
+        ),
+      ) &&
+      !(await cdp.eval(
+        `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('TOP_SECRET_OUTSIDE_ALLOWLIST_SAMPLE')`,
+      ))
     const cancelNoMutation = !fs.existsSync(outsideWriteFile)
 
     // 3e. Verify unauthorized card action / API negative guard (no L4 / system escape)
@@ -1269,6 +1322,7 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       oowDenied &&
       !oowFileExists &&
       rejectClean &&
+      cancelSettled &&
       cancelNoSecret &&
       cancelNoMutation &&
       bogusCardAct.status >= 400
@@ -1285,7 +1339,12 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
         toolResult: rejectToolResult,
       },
       approvalPanelCancel: {
+        panelButtons: cancelPanelInfo.buttons,
         action: cancelOutcome,
+        settled: cancelSettled,
+        settlement: cancelSettlement,
+        aborted: cancelAborted,
+        toolResult: cancelToolResult,
         noSecretLeak: cancelNoSecret,
         noDiskMutation: cancelNoMutation,
       },
@@ -1301,6 +1360,11 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       oowToolResult,
       clickedReject,
       rejectClean,
+      cancelAction: cancelOutcome,
+      cancelSettled,
+      cancelSettlement,
+      cancelAborted,
+      cancelToolResult,
       cancelNoSecret,
       cancelNoMutation,
       bogusCardActStatus: bogusCardAct.status,

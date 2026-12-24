@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { API_PREFIX } from '../src/shared/constants.js'
-import { DshRuntimeAdapter, type DshWebRoute } from '../src/host/adapter.js'
+import { DshRuntimeAdapter, createDshUserMessage, type DshWebRoute } from '../src/host/adapter.js'
 import { CompanionRuntime } from '../src/host/companion-runtime.js'
 import { registerDafeiyuHttpRoutes, type DafeiyuHttpHost } from '../src/host/http.js'
 import { M3Store, createInMemoryM3Domain } from '../src/host/m3-storage.js'
@@ -1373,6 +1373,7 @@ describe('M3 Companion Runtime (Task 2)', () => {
     expect(userApproval).toBe('allowed-once')
 
     // If a proactive turn never receives turn/end, a subsequent source.kind==='user' turn/start restores 'user'
+    // while preserving the queued proactive notice until the user turn finishes.
     await h.runtime.deliverProactiveNotice({
       kind: 'dafeiyu-proactive',
       summary: '提醒',
@@ -1386,8 +1387,15 @@ describe('M3 Companion Runtime (Task 2)', () => {
       data: { source: { kind: 'user' } },
     })
     expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+    // Close the user turn and let the preserved proactive notice finish cleanly
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 21 })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/start', seq: 22 })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 23 })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
 
-    // If sendCompanionNotice() throws, ownership rolls back cleanly to 'user'
+    // If sendCompanionNotice() throws while idle, ownership flips to 'system' pre-send and rolls back cleanly to 'user'
     rec.agent.followup = async () => {
       expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
       throw new Error('followup transport failed')
@@ -1424,5 +1432,145 @@ describe('M3 Companion Runtime (Task 2)', () => {
     rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/start', seq: 32 })
     rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 33 })
     expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+  })
+
+  it('handles concurrent notice rollback, in-flight user turn isolation, and cross-channel turn/end dedup cleanly', async () => {
+    const h = createHarness()
+    const ensured = await h.runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+
+    // (a) Concurrent notice #1 fails AFTER notice #2 starts: notice #1 rollback must decrement pending slot,
+    // leaving only notice #2 pending so turnOrigin returns to 'user' after notice #2 ends (not stuck on 'system').
+    let rejectFirst!: (err: Error) => void
+    let resolveSecond!: () => void
+    let callIdx = 0
+    rec.agent.followup = () => {
+      callIdx += 1
+      if (callIdx === 1) {
+        return new Promise<void>((_resolve, reject) => {
+          rejectFirst = reject
+        })
+      }
+      return new Promise<void>((resolve) => {
+        resolveSecond = resolve
+      })
+    }
+
+    const p1 = h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: '并发通知1',
+      text: '第一条会失败',
+      incrementUnread: false,
+    })
+    const p2 = h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-task-result',
+      summary: '并发通知2',
+      text: '第二条会成功',
+      incrementUnread: false,
+    })
+
+    // Wait until both concurrent deliverProactiveNotice() calls have entered agent.followup()
+    await vi.waitFor(() => {
+      expect(rejectFirst).toBeTypeOf('function')
+      expect(resolveSecond).toBeTypeOf('function')
+    })
+
+    // Reject notice #1 AFTER notice #2 already started (turnEpoch already bumped by #2!)
+    rejectFirst(new Error('first send failed'))
+    await expect(p1).rejects.toThrow('first send failed')
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+
+    resolveSecond()
+    await p2
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+
+    // Only ONE turn is pending now (notice #2); once it finishes, turnOrigin MUST return to 'user'
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/start', seq: 100, data: { turn: 1 } })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 101, data: { turn: 1 } })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    // (b) Proactive notice queued while a user turn is in flight:
+    //     - must NOT flip ownership mid-user-turn
+    //     - user turn/end must NOT consume the queued proactive notice
+    //     - subsequent user turn/start (if any) must NOT delete queued proactive notice
+    //     - proactive turn runs with turnOrigin='system' and restores 'user' on its turn/end
+    rec.agent.followup = async () => {}
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 200,
+      data: { turn: 2, source: { kind: 'user' } },
+    })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-task-result',
+      summary: '排队通知',
+      text: '用户轮次结束后才运行',
+      incrementUnread: false,
+    })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    // Finishing user turn must NOT consume the queued proactive notice
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 201, data: { turn: 2 } })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    // Even if another user turn starts and ends first, queued proactive notice is preserved
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 202,
+      data: { turn: 3, source: { kind: 'user' } },
+    })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 203, data: { turn: 3 } })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    // Now the queued proactive turn starts (even untagged) -> flips to 'system'!
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/start', seq: 204, data: { turn: 4 } })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 205, data: { turn: 4 } })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+
+    // (c) Cross-channel dedup: session/event ({ seq: 31, data: { turn: 5 } }) + direct turn/end ({ turn: 5 })
+    //     must dedup to a single turn completion and NOT consume a second queued notice.
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: '跨通道1',
+      text: '第一条',
+      incrementUnread: false,
+    })
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-task-result',
+      summary: '跨通道2',
+      text: '第二条',
+      incrementUnread: false,
+    })
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/start', seq: 30, data: { turn: 5 } })
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 31, data: { turn: 5 } })
+    // Same turn via direct channel with no seq -> MUST be deduped!
+    rec.agent.ctx.emit('turn/end', rec.agent, { turn: 5 })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    // Unkeyed direct turn/end after session/event channel was seen -> MUST NOT consume notice #2!
+    rec.agent.ctx.emit('turn/end', rec.agent, { reason: 'stop' })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    // Second queued notice runs on turn 6 -> restores 'user' on turn/end
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/start', seq: 32, data: { turn: 6 } })
+    rec.agent.ctx.emit('session/event', rec.agent.session, { type: 'turn/end', seq: 33, data: { turn: 6 } })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('user')
+  })
+
+  it('stamps createDshUserMessage source.kind distinctly for system vs user origins', () => {
+    const userMsg = createDshUserMessage('hello user', 'user')
+    expect(userMsg.source).toEqual({ kind: 'user' })
+    expect(userMsg.metadata).toEqual({ origin: 'user' })
+
+    const defaultMsg = createDshUserMessage('hello worker')
+    expect(defaultMsg.source).toEqual({ kind: 'user' })
+    expect(defaultMsg.metadata).toBeUndefined()
+
+    const sysMsg = createDshUserMessage('system wakeup', 'system')
+    expect(sysMsg.source).toEqual({ kind: 'dafeiyu-system', form: 'notice' })
+    expect(sysMsg.metadata).toEqual({ origin: 'system' })
   })
 })
