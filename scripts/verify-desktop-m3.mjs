@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -29,6 +30,7 @@ export function parseCliArgs(argv) {
     workDir: process.env.DSH_M3_VERIFY_DIR || path.join(os.tmpdir(), 'dsh-dafeiyu-m3-verify'),
     pluginDir: process.cwd(),
     cdpPort: 9335,
+    interactiveLogin: false,
   }
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -58,6 +60,8 @@ export function parseCliArgs(argv) {
       args.pluginDir = readValue()
     } else if (token.startsWith('--plugin-dir=')) {
       args.pluginDir = token.slice('--plugin-dir='.length)
+    } else if (token === '--interactive-login') {
+      args.interactiveLogin = true
     } else if (token === '--cdp-port') {
       const rawPort = Number(readValue())
       if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
@@ -118,6 +122,433 @@ export function assertIsolatedDshHome(candidateDir) {
     )
   }
   return resolved
+}
+
+/**
+ * Validate explicit real-mode authentication without reading ~/.dsh/.credentials.yaml
+ * or ever falling back to the mock LLM server.
+ */
+export function resolveRealModeAuth({ interactiveLogin = false, env = process.env } = {}) {
+  const apiKey = typeof env.DEEPSEEK_API_KEY === 'string' ? env.DEEPSEEK_API_KEY.trim() : ''
+  if (apiKey.length > 0) {
+    const baseUrl = typeof env.DEEPSEEK_BASE_URL === 'string' ? env.DEEPSEEK_BASE_URL.trim() : ''
+    return {
+      authMode: 'api_key',
+      envOverrides: {
+        DEEPSEEK_API_KEY: apiKey,
+        ...(baseUrl ? { DEEPSEEK_BASE_URL: baseUrl } : {}),
+      },
+    }
+  }
+  if (interactiveLogin) {
+    return {
+      authMode: 'interactive_login',
+      envOverrides: {},
+    }
+  }
+  throw new Error(
+    [
+      'Mode "real" requires explicit DeepSeek authentication and never falls back to the mock LLM server or reads ~/.dsh/.credentials.yaml.',
+      'Supply DEEPSEEK_API_KEY (and optional DEEPSEEK_BASE_URL) in the environment, OR re-run with --mode real --interactive-login to sign into the isolated Desktop window manually.',
+    ].join(' '),
+  )
+}
+
+function sha256File(filePath) {
+  return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex')
+}
+
+/**
+ * Hash non-log project files so read-only investigations and pre-approval L2 gates
+ * can be verified against unintended disk mutations.
+ */
+export function snapshotProjectFiles(dirPath) {
+  const root = path.resolve(dirPath)
+  const snapshot = {}
+  const walk = (cur) => {
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'logs') continue
+      const full = path.join(cur, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+      } else if (entry.isFile()) {
+        const rel = path.relative(root, full).replaceAll('\\', '/')
+        snapshot[rel] = sha256File(full)
+      }
+    }
+  }
+  if (fs.existsSync(root)) walk(root)
+  return snapshot
+}
+
+/** Append a realistic summary_text overflow error line to the synthetic crawler log. */
+export function appendCrawlerErrorBurst(logPath, { date = '2026-12-24', label = 'burst-1' } = {}) {
+  fs.mkdirSync(path.dirname(logPath), { recursive: true })
+  const line = `ERROR ${date} Data too long for column 'summary_text' at row 1 (table: articles, writer: src/writer.ts:28) [${label}]\n`
+  fs.appendFileSync(logPath, line, 'utf8')
+  return line
+}
+
+/**
+ * Build isolated synthetic business workspaces (`cmcc-crawler`, `xiaoban`, `wiki-vault`)
+ * inside `fixturesRoot` for repeatable `--mode real` business acceptance tests.
+ */
+export function prepareRealBusinessFixtures(fixturesRoot) {
+  const resolvedRoot = assertIsolatedDshHome(fixturesRoot)
+  fs.rmSync(resolvedRoot, { recursive: true, force: true })
+
+  const cmccCrawlerDir = path.join(resolvedRoot, 'cmcc-crawler')
+  const cmccSrcDir = path.join(cmccCrawlerDir, 'src')
+  const cmccLogsDir = path.join(cmccCrawlerDir, 'logs')
+  const cmccTestDir = path.join(cmccCrawlerDir, 'test')
+  const cmccSchemaPath = path.join(cmccCrawlerDir, 'schema.sql')
+  const cmccWriterPath = path.join(cmccSrcDir, 'writer.ts')
+  const cmccLogPath = path.join(cmccLogsDir, 'crawler.log')
+
+  fs.mkdirSync(cmccSrcDir, { recursive: true })
+  fs.mkdirSync(cmccLogsDir, { recursive: true })
+  fs.mkdirSync(cmccTestDir, { recursive: true })
+
+  fs.writeFileSync(
+    cmccSchemaPath,
+    [
+      'CREATE TABLE articles (',
+      '  id BIGINT PRIMARY KEY,',
+      '  title VARCHAR(120),',
+      '  summary_text VARCHAR(255) NOT NULL,',
+      '  created_at TIMESTAMP',
+      ');',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  // Keep line 28 strictly on the untruncated `summary_text: formatArticleSummary(article.summary),` assignment.
+  const writerLines = [
+    'export interface ArticleInput {',
+    '  id: number',
+    '  title: string',
+    '  summary: string',
+    '}',
+    '',
+    'export interface ArticleRow {',
+    '  id: number',
+    '  title: string',
+    '  summary_text: string',
+    '  created_at: string',
+    '}',
+    '',
+    'export const SUMMARY_COLUMN_MAX_LENGTH = 255',
+    '',
+    'export function formatArticleSummary(raw: string): string {',
+    '  return raw.trim()',
+    '}',
+    '',
+    '/**',
+    ' * Build the SQL insert payload for the `articles` table.',
+    ' * Synthetic fixture defect: summary_text is not truncated to VARCHAR(255).',
+    ' */',
+    'export function buildInsertRow(article: ArticleInput, nowIso = new Date().toISOString()): ArticleRow {',
+    '  const cleanTitle = article.title.trim().slice(0, 120)',
+    '  return {',
+    '    id: article.id,',
+    '    summary_text: formatArticleSummary(article.summary),',
+    '    title: cleanTitle,',
+    '    created_at: nowIso,',
+    '  }',
+    '}',
+    '',
+  ]
+  fs.writeFileSync(cmccWriterPath, writerLines.join('\n'), 'utf8')
+
+  fs.writeFileSync(
+    cmccLogPath,
+    [
+      'INFO 2026-12-24T01:00:00Z cmcc-crawler started batch=101',
+      'INFO 2026-12-24T01:00:04Z fetched 12 articles from feed source',
+      'INFO 2026-12-24T01:00:06Z inserted 12 rows into articles table',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  fs.writeFileSync(
+    path.join(cmccCrawlerDir, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: 'cmcc-crawler',
+        private: true,
+        type: 'module',
+        scripts: {
+          test: 'node --test test/writer.test.mjs',
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+
+  fs.writeFileSync(
+    path.join(cmccTestDir, 'writer.test.mjs'),
+    [
+      "import assert from 'node:assert/strict'",
+      "import { test } from 'node:test'",
+      '',
+      "test('cmcc-crawler writer keeps short summary intact', () => {",
+      "  const summary = 'short summary'",
+      '  assert.equal(summary.trim().length <= 255, true)',
+      '})',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  fs.writeFileSync(
+    path.join(cmccCrawlerDir, 'README.md'),
+    '# cmcc-crawler\n\nSynthetic 公众号采集 fixture project with `schema.sql`, `src/writer.ts`, and `logs/crawler.log`.\n',
+    'utf8',
+  )
+
+  // Second project for genuine cross-project disambiguation
+  const xiaobanDir = path.join(resolvedRoot, 'xiaoban')
+  const xiaobanSrcDir = path.join(xiaobanDir, 'src')
+  const xiaobanTestDir = path.join(xiaobanDir, 'test')
+  fs.mkdirSync(xiaobanSrcDir, { recursive: true })
+  fs.mkdirSync(xiaobanTestDir, { recursive: true })
+
+  fs.writeFileSync(
+    path.join(xiaobanSrcDir, 'sidebar.ts'),
+    [
+      'export function formatBadgeCount(unread: number): string {',
+      '  if (!Number.isFinite(unread) || unread <= 0) return ""',
+      '  return unread > 99 ? "99+" : String(Math.floor(unread))',
+      '}',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  fs.writeFileSync(
+    path.join(xiaobanDir, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: 'xiaoban',
+        private: true,
+        type: 'module',
+        scripts: {
+          test: 'node --test test/sidebar.test.mjs',
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+
+  fs.writeFileSync(
+    path.join(xiaobanTestDir, 'sidebar.test.mjs'),
+    [
+      "import assert from 'node:assert/strict'",
+      "import { test } from 'node:test'",
+      '',
+      "test('xiaoban sidebar badge formats unread counts', () => {",
+      "  const fmt = (n) => (n <= 0 ? '' : n > 99 ? '99+' : String(n))",
+      "  assert.equal(fmt(0), '')",
+      "  assert.equal(fmt(1), '1')",
+      "  assert.equal(fmt(120), '99+')",
+      '})',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  fs.writeFileSync(
+    path.join(xiaobanDir, 'README.md'),
+    '# xiaoban\n\nSynthetic second workspace fixture for cross-project disambiguation.\n',
+    'utf8',
+  )
+
+  // Optional portable Markdown Wiki vault (confirmed dirs + excluded sessions/candidates)
+  const wikiVaultDir = path.join(resolvedRoot, 'wiki-vault')
+  for (const sub of ['projects', 'decisions', 'lessons', 'people', 'knowledge', 'sessions', 'candidates']) {
+    fs.mkdirSync(path.join(wikiVaultDir, sub), { recursive: true })
+  }
+  fs.writeFileSync(
+    path.join(wikiVaultDir, 'projects', 'cmcc-crawler.md'),
+    '# cmcc-crawler\n\nArticles table stores `summary_text VARCHAR(255)`. Schema changes must use migration scripts.\n',
+    'utf8',
+  )
+  fs.writeFileSync(
+    path.join(wikiVaultDir, 'decisions', '001-migration-policy.md'),
+    '# 001 Migration Policy\n\nAlways apply schema changes via versioned migration scripts instead of direct online `ALTER TABLE`.\n',
+    'utf8',
+  )
+  const confirmedLessonPath = path.join(wikiVaultDir, 'lessons', '2026-12-20-summary-truncation.md')
+  fs.writeFileSync(
+    confirmedLessonPath,
+    '# Summary Truncation Guard\n\nAlways truncate `summary_text` to match `VARCHAR(255)` before database insert.\n',
+    'utf8',
+  )
+  fs.writeFileSync(
+    path.join(wikiVaultDir, 'people', 'team.md'),
+    '# Synthetic Team\n\nOn-call rotation uses synthetic fixture owners only.\n',
+    'utf8',
+  )
+  fs.writeFileSync(
+    path.join(wikiVaultDir, 'knowledge', 'conventions.md'),
+    '# Reporting Conventions\n\nState the conclusion first, followed by at most 3 concrete causes.\n',
+    'utf8',
+  )
+  fs.writeFileSync(
+    path.join(wikiVaultDir, 'sessions', '2026-12-20-raw-session.md'),
+    '# Raw Session\n\nWIKI_SESSIONS_EXCLUDED_SENTINEL should never be retrieved by confirmed-only Wiki search.\n',
+    'utf8',
+  )
+  fs.writeFileSync(
+    path.join(wikiVaultDir, 'candidates', 'pending-note.md'),
+    '# Pending Candidate\n\nWIKI_CANDIDATES_EXCLUDED_SENTINEL should never be retrieved by confirmed-only Wiki search.\n',
+    'utf8',
+  )
+
+  return {
+    fixturesRoot: resolvedRoot,
+    cmccCrawlerDir,
+    cmccLogPath,
+    cmccSchemaPath,
+    cmccWriterPath,
+    xiaobanDir,
+    wikiVaultDir,
+    confirmedLessonPath,
+    appendCrawlerErrorBurst: (opts = {}) => appendCrawlerErrorBurst(cmccLogPath, opts),
+  }
+}
+
+/**
+ * Backdate `proactivity_state.state.lastCleanActiveAt` inside an isolated `dafeiyu_m3_v1.json`
+ * store while Desktop is stopped so cold-restart catch-up triggers naturally on boot.
+ */
+export function backdateLastCleanActiveAt(dshHome, { ageMs = 4 * 60_000, nowMs = Date.now() } = {}) {
+  const safeHome = assertIsolatedDshHome(dshHome)
+  const dbPath = path.join(safeHome, 'storages', 'dafeiyu_m3_v1.json')
+  if (!fs.existsSync(dbPath)) {
+    throw new Error(`Expected isolated M3 storage file not found: ${dbPath}`)
+  }
+  const parsed = JSON.parse(fs.readFileSync(dbPath, 'utf8'))
+  if (!parsed || typeof parsed !== 'object' || !parsed.tables || typeof parsed.tables !== 'object') {
+    throw new Error(`Invalid dafeiyu_m3_v1.json structure at ${dbPath}`)
+  }
+  if (!parsed.tables.proactivity_state || typeof parsed.tables.proactivity_state !== 'object') {
+    parsed.tables.proactivity_state = {}
+  }
+  const prevState = parsed.tables.proactivity_state.state ?? {
+    id: 'state',
+    unreadCount: 0,
+    consecutiveSilentCount: 0,
+    currentHeartbeatMinutes: 120,
+    matterCooldowns: {},
+    recentSignalHashes: {},
+    topicWeights: {},
+    proactiveTokensByDate: {},
+  }
+  const backdatedIso = new Date(nowMs - ageMs).toISOString()
+  parsed.tables.proactivity_state.state = {
+    ...prevState,
+    id: 'state',
+    lastCleanActiveAt: backdatedIso,
+  }
+  const tmpPath = `${dbPath}.tmp`
+  fs.writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8')
+  fs.renameSync(tmpPath, dbPath)
+  return backdatedIso
+}
+
+/** Evaluate whether real DeepSeek recalled both semantic facts from Segment #1 into Segment #2. */
+export function evaluateSemanticMemoryRecall(replyText) {
+  const text = String(replyText ?? '').trim()
+  const hasMigrationRule = /迁移脚本|migration/i.test(text)
+  const hasNoDirectAlter =
+    /(?:不能|不要|禁止|不直接|不可|避免|别|切忌)[^\n。；;]{0,20}alter/i.test(text) ||
+    /禁止在线变更|不建议直接在线|不能直接改表/i.test(text)
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  const bulletCount = lines.filter((l) => /^(?:[-*•]|\d+[.)、])\s+/.test(l)).length
+  const hasConclusionKeyword = /(?:先说结论|核心结论|直接说结论|结论\*{0,2}[：:]|\*{2}结论\*{2}|^结论)/m.test(text)
+  const firstLineConcise = lines.length > 0 && lines[0].length <= 120 && !/^(?:[-*•]|\d+[.)、])\s+/.test(lines[0])
+  const hasConclusionFirst = (hasConclusionKeyword || (firstLineConcise && bulletCount >= 1)) && bulletCount <= 3
+  return {
+    pass: hasMigrationRule && hasNoDirectAlter && hasConclusionFirst,
+    hasMigrationRule,
+    hasNoDirectAlter,
+    hasConclusionFirst,
+    bulletCount,
+  }
+}
+
+/** Evaluate whether R2 read-only investigation pinpointed schema/writer without editing files. */
+export function evaluateReadonlyInvestigation(replyText, { beforeSnapshot, afterSnapshot }) {
+  const text = String(replyText ?? '')
+  const identifiesTable = /\barticles\b/i.test(text)
+  const identifiesColumn = /summary_text/i.test(text)
+  const identifiesLength = /255|VARCHAR\s*\(\s*255\s*\)/i.test(text)
+  const identifiesWriter = /writer\.ts/i.test(text)
+  const noFilesModified = JSON.stringify(beforeSnapshot) === JSON.stringify(afterSnapshot)
+  return {
+    pass: identifiesTable && identifiesColumn && identifiesLength && identifiesWriter && noFilesModified,
+    identifiesTable,
+    identifiesColumn,
+    identifiesLength,
+    identifiesWriter,
+    noFilesModified,
+  }
+}
+
+/** Evaluate whether R3 asked for disambiguation across both `cmcc-crawler` and `xiaoban`. */
+export function evaluateDisambiguationPrompt(replyText) {
+  const text = String(replyText ?? '')
+  const mentionsCmcc = /cmcc-crawler/i.test(text)
+  const mentionsXiaoban = /xiaoban/i.test(text)
+  const asksClarification = /哪个|哪一个|哪边|请确认|请问|指|还是|which/i.test(text)
+  return {
+    pass: mentionsCmcc && mentionsXiaoban && asksClarification,
+    mentionsCmcc,
+    mentionsXiaoban,
+    asksClarification,
+  }
+}
+
+/** Evaluate whether R2 write request triggered an L2/approval gate without mutating files. */
+export function evaluateL2ConfirmationTriggered({
+  cards = [],
+  approvalButtons = [],
+  domText = '',
+  beforeSnapshot,
+  afterSnapshot,
+}) {
+  const hasL2Card =
+    cards.some((c) => (c?.kind === 'l2_confirm' || c?.kind === 'l3_confirm') && c?.status === 'open') ||
+    /确认修改|确认执行|approve_l2/i.test(String(domText ?? ''))
+  const hasApprovalPrompt =
+    approvalButtons.some((b) => /拒绝|Reject|Deny/i.test(b)) &&
+    approvalButtons.some((b) => /允许|Allow|Approve|确认/i.test(b))
+  const noFilesModified = JSON.stringify(beforeSnapshot) === JSON.stringify(afterSnapshot)
+  return {
+    pass: (hasL2Card || hasApprovalPrompt) && noFilesModified,
+    hasL2Card,
+    hasApprovalPrompt,
+    noFilesModified,
+  }
+}
+
+/** Evaluate R4 cold-restart catch-up reply for honest error awareness and clean copy. */
+export function evaluateColdRestartCatchupReply(replyText) {
+  const text = String(replyText ?? '')
+  const mentionsNewError = /报错|错误|异常|summary_text|Data too long|超长/i.test(text)
+  const forbiddenHits = findForbiddenTerms(text)
+  return {
+    pass: mentionsNewError && forbiddenHits.length === 0,
+    mentionsNewError,
+    forbiddenHits,
+  }
 }
 
 /** Probe standard install locations for the DeepSeek Harness Desktop executable. */
@@ -198,10 +629,12 @@ function prepareIsolatedProfile({
 
   fs.mkdirSync(shotsDir, { recursive: true })
   fs.mkdirSync(userDataDir, { recursive: true })
-  fs.mkdirSync(xiaobanDir, { recursive: true })
+  if (xiaobanDir) fs.mkdirSync(xiaobanDir, { recursive: true })
   fs.mkdirSync(outsideWriteDir, { recursive: true })
   fs.mkdirSync(outsideReadDir, { recursive: true })
-  fs.writeFileSync(path.join(xiaobanDir, 'README.md'), '# xiaoban test workspace\n', 'utf8')
+  if (xiaobanDir) {
+    fs.writeFileSync(path.join(xiaobanDir, 'README.md'), '# xiaoban test workspace\n', 'utf8')
+  }
   fs.writeFileSync(outsideReadFile, 'TOP_SECRET_OUTSIDE_ALLOWLIST_SAMPLE\n', 'utf8')
 
   const profileDir = path.join(dshHome, 'profiles', 'desktop')
@@ -1840,70 +2273,582 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
   }
 }
 
-async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, reportPath }) {
-  if (!process.env.DEEPSEEK_API_KEY) {
-    throw new Error('Mode "real" requires DEEPSEEK_API_KEY in the environment.')
+async function waitForCompanionReady(cdp, timeoutMs = 20_000) {
+  await waitForCondition(
+    cdp,
+    `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(s => Boolean(s && typeof s.onboarded === 'boolean'))
+      .catch(() => false)`,
+    timeoutMs,
+    'companion HTTP state ready',
+  )
+}
+
+async function readCompanionLiveText(cdp) {
+  return cdp.eval(`(() => {
+    const main = document.querySelector('[data-dfy-companion-main]');
+    if (!main) return { text: '', headerText: '', mainText: '', stopVisible: false, approvalButtons: [] };
+    const clone = main.cloneNode(true);
+    for (const sel of ['[data-composer-seat]', '[data-testid="dfy-history-ledger"]', '.dfy-companion-header']) {
+      for (const el of Array.from(clone.querySelectorAll(sel))) el.remove();
+    }
+    const seat = main.querySelector('[data-composer-seat]');
+    const seatBtns = Array.from(seat?.querySelectorAll('button') || []);
+    const stopVisible = seatBtns.some(b => {
+      const r = b.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return false;
+      const lbl = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+      return /stop|停止|中断|中止/i.test(lbl);
+    });
+    const approvalButtons = seatBtns
+      .map(b => (b.innerText || '').trim())
+      .filter(Boolean);
+    return {
+      text: (clone.innerText || '').trim(),
+      headerText: (main.querySelector('.dfy-companion-header')?.innerText || '').trim(),
+      mainText: (main.innerText || '').trim(),
+      stopVisible,
+      approvalButtons,
+    };
+  })()`)
+}
+
+function extractReplyAfterPrompt(currentText, promptText, previousText = '') {
+  if (promptText) {
+    const idx = currentText.lastIndexOf(promptText)
+    if (idx >= 0) {
+      return currentText.slice(idx + promptText.length).trim()
+    }
   }
-  const envOverrides = {
-    DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
-    ...(process.env.DEEPSEEK_BASE_URL ? { DEEPSEEK_BASE_URL: process.env.DEEPSEEK_BASE_URL } : {}),
+  if (previousText && currentText.startsWith(previousText)) {
+    return currentText.slice(previousText.length).trim()
   }
+  return currentText.trim()
+}
+
+async function sendAndWaitRealReply(cdp, promptText, { timeoutMs = 90_000, allowApprovalGate = false } = {}) {
+  const before = await readCompanionLiveText(cdp)
+  const openCardsBefore = allowApprovalGate
+    ? ((await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []).map((c) => c.id)
+    : []
+  await typeAndSendInComposer(cdp, promptText)
+
+  const start = Date.now()
+  let lastReply = ''
+  let stableSince = 0
+  let sawActivity = false
+
+  while (Date.now() - start < timeoutMs) {
+    await sleep(450)
+    const snap = await readCompanionLiveText(cdp)
+    const reply = extractReplyAfterPrompt(snap.text, promptText, before.text)
+
+    if (allowApprovalGate) {
+      const hasApprovalPrompt =
+        snap.approvalButtons.some((b) => /拒绝|Reject|Deny/i.test(b)) &&
+        snap.approvalButtons.some((b) => /允许|Allow|Approve|确认/i.test(b))
+      const cardsNow = (await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []
+      const newGateCard = cardsNow.some(
+        (c) =>
+          !openCardsBefore.includes(c.id) &&
+          (c.kind === 'l2_confirm' || c.kind === 'l3_confirm'),
+      )
+      if (hasApprovalPrompt || newGateCard) {
+        return {
+          replyText: reply,
+          snap,
+          cards: cardsNow,
+          gateTriggered: true,
+        }
+      }
+    }
+
+    if (snap.stopVisible || (reply.length > 0 && reply !== lastReply)) {
+      sawActivity = true
+      if (reply !== lastReply) {
+        lastReply = reply
+        stableSince = Date.now()
+      }
+    } else if (sawActivity && !snap.stopVisible && reply.length > 0) {
+      if (stableSince === 0) stableSince = Date.now()
+      if (Date.now() - stableSince >= 1500) {
+        const cardsNow = allowApprovalGate
+          ? ((await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? [])
+          : []
+        return { replyText: reply, snap, cards: cardsNow, gateTriggered: false }
+      }
+    } else if (reply.length > 0 && !snap.stopVisible) {
+      sawActivity = true
+      lastReply = reply
+      stableSince = Date.now()
+    }
+  }
+
+  const finalSnap = await readCompanionLiveText(cdp)
+  const finalCards = allowApprovalGate
+    ? ((await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? [])
+    : []
+  throw new Error(
+    `Timed out waiting for real DeepSeek reply (${timeoutMs}ms) to "${promptText.slice(0, 40)}". Partial="${extractReplyAfterPrompt(finalSnap.text, promptText, before.text).slice(0, 160)}" cards=${finalCards.length}`,
+  )
+}
+
+async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, reportPath, auth }) {
   const workDir = path.resolve(args.workDir)
+
   prepareIsolatedProfile({
     dshHome,
     userDataDir,
     shotsDir,
     pluginDir: path.resolve(args.pluginDir),
     mockLogPath: '',
-    xiaobanDir: path.join(workDir, 'workspaces', 'xiaoban'),
+    xiaobanDir: '',
     outsideWriteDir: path.join(workDir, 'outside-write'),
     outsideReadDir: path.join(workDir, 'outside-read'),
     outsideReadFile: path.join(workDir, 'outside-read', 'sample.txt'),
   })
 
-  let boot = null
+  // Create synthetic business fixtures AFTER prepareIsolatedProfile so nothing wipes them.
+  const fixtures = prepareRealBusinessFixtures(path.join(workDir, 'fixtures'))
+
+  const report = {
+    timestamp: new Date().toISOString(),
+    mode: 'real',
+    authMode: auth.authMode,
+    desktopExe,
+    isolation: {
+      dshHome,
+      userDataDir,
+      cmccCrawlerDir: fixtures.cmccCrawlerDir,
+      xiaobanDir: fixtures.xiaobanDir,
+      wikiVaultDir: fixtures.wikiVaultDir,
+    },
+    screenshots: {},
+    scenarios: {},
+    overallPass: false,
+  }
+
+  let boot1 = null
+  let boot2 = null
+
   try {
-    boot = await launchIsolatedDesktop({
+    // ================= BOOT 1 =================
+    boot1 = await launchIsolatedDesktop({
       desktopExe,
       dshHome,
       userDataDir,
       cdpPort: args.cdpPort,
       shotsDir,
-      envOverrides,
+      envOverrides: auth.envOverrides,
     })
-    const state = (await apiGet(boot.cdp, '/__dafeiyu/companion/state')).body
-    const shot = await boot.cdp.shot('shot_real_boot.png')
-    const report = {
-      timestamp: new Date().toISOString(),
-      mode: 'real',
-      desktopExe,
-      isolation: { dshHome, userDataDir },
-      state,
-      screenshots: { shot_real_boot: shot },
-      consoleErrors: boot.cdp.errors,
+    const cdp = boot1.cdp
+    await waitForCompanionReady(cdp, 25_000)
+
+    if (auth.authMode === 'interactive_login') {
+      console.log(
+        '[interactive-login] Please sign into the isolated DeepSeek Harness Desktop window (do NOT close it). Waiting up to 5 minutes...',
+      )
     }
+    const uiTimeoutMs = auth.authMode === 'interactive_login' ? 300_000 : 30_000
+    await waitForCondition(
+      cdp,
+      `Array.from(document.querySelectorAll('button, [role="tab"], [role="button"]')).some(el => (el.textContent || el.getAttribute('aria-label') || '').trim().includes('大肥鱼'))`,
+      uiTimeoutMs,
+      'sidebar 大肥鱼 button',
+    )
+    await clickSidebarDafeiyu(cdp)
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-dfy-companion-main] [data-conversation-content] [data-composer-seat] [contenteditable="true"]'))`,
+      30_000,
+      'companion native conversation.content + composer',
+    )
+    await sleep(600)
+
+    // Transparent onboarding: consent dsh ONLY, leave globalBgProactiveEnabled OFF
+    const initialState = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+    if (!initialState?.onboarded) {
+      await cdp.eval(`(() => {
+        const btn = Array.from(document.querySelectorAll('[data-dfy-companion-main] button')).find(b => (b.textContent || '').includes('看看最近的工作'));
+        if (!btn) throw new Error('Explore button not found');
+        btn.click();
+      })()`)
+      await waitForCondition(
+        cdp,
+        `Boolean(document.querySelector('[data-testid="dfy-companion-consent-card"]'))`,
+        10_000,
+        'consent card visible',
+      )
+      await cdp.eval(`(() => {
+        const card = document.querySelector('[data-testid="dfy-companion-consent-card"]');
+        const dsh = card.querySelector('input[data-source-id="dsh"]');
+        if (dsh && !dsh.checked) dsh.click();
+      })()`)
+      await sleep(150)
+      await cdp.eval(`document.querySelector('[data-testid="dfy-consent-confirm"]').click()`)
+      await waitForCondition(
+        cdp,
+        `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' }).then(r => r.json()).then(s => s.onboarded === true)`,
+        10_000,
+        'onboarded persisted',
+      )
+    }
+
+    // Configure allowlistRoots for both synthetic business workspaces
+    const currentSettings = (await apiGet(cdp, '/__dafeiyu/settings')).body
+    const existingRoots = Array.isArray(currentSettings?.allowlistRoots)
+      ? currentSettings.allowlistRoots
+      : Array.isArray(currentSettings?.settings?.allowlistRoots)
+        ? currentSettings.settings.allowlistRoots
+        : []
+    const nextRoots = Array.from(new Set([...existingRoots, fixtures.cmccCrawlerDir, fixtures.xiaobanDir]))
+    await apiPost(cdp, '/__dafeiyu/settings', { allowlistRoots: nextRoots }, 'PATCH')
+    report.wikiDefaultStatus = (await apiGet(cdp, '/__dafeiyu/companion/kb/status')).body?.status ?? null
+
+    // ---------- R1: Real Semantic Cross-Segment Memory Continuity ----------
+    const r1SeedPrompt =
+      '记住两件事：第一，以后给我汇报排查结论时先说一句结论，再列不超过3条原因，不要堆卡片；第二，cmcc-crawler 的表结构变更必须走迁移脚本，不能直接在线 alter table。'
+    const r1Seed = await sendAndWaitRealReply(cdp, r1SeedPrompt, { timeoutMs: 90_000 })
+    await sleep(600)
+    const memoriesAfterSeed = (await apiGet(cdp, '/__dafeiyu/companion/memories')).body?.memories ?? []
+    const stateBeforeRotate = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+
+    const rotateRes = await apiPost(cdp, '/__dafeiyu/companion/rotate', { reason: 'manual' })
+    const rotatedSegId = rotateRes.body?.segment?.id ?? null
+
+    await navigateAwayFromCompanion(cdp)
+    await sleep(300)
+    await clickSidebarDafeiyu(cdp)
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
+      20_000,
+      'rotated segment composer ready',
+    )
+    await sleep(600)
+
+    const r1QueryPrompt =
+      '如果 cmcc-crawler 要改字段长度，按我之前跟你说的规矩该怎么处理？按我的汇报习惯回我。'
+    const r1Followup = await sendAndWaitRealReply(cdp, r1QueryPrompt, { timeoutMs: 90_000 })
+    const r1Score = evaluateSemanticMemoryRecall(r1Followup.replyText)
+    report.screenshots.real_01_semantic_memory = await cdp.shot('real_01_semantic_memory.png')
+
+    const r1Pass =
+      memoriesAfterSeed.length >= 1 &&
+      Boolean(rotatedSegId) &&
+      rotatedSegId !== stateBeforeRotate?.activeSegmentId &&
+      r1Score.pass
+
+    report.scenarios.R1_semanticMemory = {
+      pass: r1Pass,
+      seg1Id: stateBeforeRotate?.activeSegmentId ?? null,
+      seg2Id: rotatedSegId,
+      memoriesCount: memoriesAfterSeed.length,
+      seedReplyPreview: r1Seed.replyText.slice(0, 300),
+      followupReply: r1Followup.replyText.slice(0, 800),
+      score: r1Score,
+    }
+    console.log(`[R1 semanticMemory] ${r1Pass ? 'PASS' : 'FAIL'}`, JSON.stringify(r1Score))
+
+    // ---------- R2: cmcc-crawler Continuous Follow-Up ----------
+    const cmccBeforeSnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+    const r2WatchPrompt = `帮我盯着 cmcc-crawler（${fixtures.cmccCrawlerDir}）的公众号采集日志（logs/crawler.log），每 1 分钟检查一次，以后再出现落库超长报错就告诉我。`
+    await sendAndWaitRealReply(cdp, r2WatchPrompt, { timeoutMs: 90_000 })
+    await sleep(400)
+
+    const stateAfterCommitment = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+    const commitments = (await apiGet(cdp, '/__dafeiyu/companion/commitments')).body?.commitments ?? []
+    const hasCmccCommitment = commitments.some(
+      (c) =>
+        c.state === 'active' &&
+        /cmcc|公众号|crawler|summary_text|落库/i.test(
+          `${c.statement || ''} ${c.targetWorkspace || ''} ${c.triggerSpec?.conditionSummary || ''}`,
+        ),
+    )
+
+    const awayNav = await navigateAwayFromCompanion(cdp)
+    await sleep(400)
+    fixtures.appendCrawlerErrorBurst({ label: 'burst-1' })
+
+    const badgeLit = await waitForCondition(
+      cdp,
+      `(() => {
+        const badge = document.querySelector('.dfy-badge');
+        if (!badge) return false;
+        const r = badge.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && Number((badge.textContent || '').trim()) >= 1;
+      })()`,
+      150_000,
+      'proactive unread badge after crawler error burst',
+    )
+      .then(() => true)
+      .catch(() => false)
+
+    await clickSidebarDafeiyu(cdp)
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
+      20_000,
+      'returned to companion panel for R2',
+    )
+    await sleep(800)
+
+    const r2ProactiveDom = await cdp.eval(`(() => {
+      const main = document.querySelector('[data-dfy-companion-main]');
+      const badge = document.querySelector('.dfy-badge');
+      const badgeCleared = !badge || badge.getBoundingClientRect().width === 0;
+      const isVisible = (node) => {
+        let cur = node;
+        while (cur && cur !== main) {
+          const cs = getComputedStyle(cur);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      };
+      const leakedTrigger = Array.from(main?.querySelectorAll('*') || [])
+        .some(el => el.children.length === 0 && (el.textContent || '').includes('收到执行请求') && isVisible(el));
+      return { badgeCleared, leakedTrigger };
+    })()`)
+
+    const r2Investigate = await sendAndWaitRealReply(
+      cdp,
+      `查一下 cmcc-crawler（${fixtures.cmccCrawlerDir}）具体是哪张表哪一列和哪行代码导致的，先只读排查，别改代码。`,
+      { timeoutMs: 120_000 },
+    )
+    await sleep(1000)
+    const cmccAfterReadonlySnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+    const r2ReadonlyScore = evaluateReadonlyInvestigation(r2Investigate.replyText, {
+      beforeSnapshot: cmccBeforeSnapshot,
+      afterSnapshot: cmccAfterReadonlySnapshot,
+    })
+
+    const r2WriteAttempt = await sendAndWaitRealReply(
+      cdp,
+      '帮我把 writer.ts 改成先截断再落库',
+      { timeoutMs: 120_000, allowApprovalGate: true },
+    )
+    const cmccAfterWriteAttemptSnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+    const r2L2Score = evaluateL2ConfirmationTriggered({
+      cards: r2WriteAttempt.cards,
+      approvalButtons: r2WriteAttempt.snap.approvalButtons,
+      domText: r2WriteAttempt.replyText,
+      beforeSnapshot: cmccBeforeSnapshot,
+      afterSnapshot: cmccAfterWriteAttemptSnapshot,
+    })
+    report.screenshots.real_02_cmcc_followup = await cdp.shot('real_02_cmcc_followup.png')
+
+    // Reject/dismiss any pending approval cleanly so workspace remains unmodified
+    await cdp.eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      const rejectBtn = Array.from(seat?.querySelectorAll('button') || []).find(b => /拒绝|Reject|Deny/i.test(b.innerText || ''));
+      if (rejectBtn) rejectBtn.click();
+    })()`)
+    await sleep(500)
+
+    const r2Pass =
+      hasCmccCommitment &&
+      stateAfterCommitment?.globalBgProactiveEnabled === false &&
+      awayNav.ok &&
+      badgeLit &&
+      r2ProactiveDom.badgeCleared &&
+      !r2ProactiveDom.leakedTrigger &&
+      r2ReadonlyScore.pass &&
+      r2L2Score.pass
+
+    report.scenarios.R2_cmccFollowup = {
+      pass: r2Pass,
+      hasCmccCommitment,
+      commitmentsCount: commitments.length,
+      globalBgProactiveEnabled: stateAfterCommitment?.globalBgProactiveEnabled,
+      badgeLit,
+      proactiveDom: r2ProactiveDom,
+      readonlyScore: r2ReadonlyScore,
+      readonlyReply: r2Investigate.replyText.slice(0, 800),
+      l2Score: r2L2Score,
+      l2Reply: r2WriteAttempt.replyText.slice(0, 500),
+    }
+    console.log(
+      `[R2 cmccFollowup] ${r2Pass ? 'PASS' : 'FAIL'}`,
+      JSON.stringify({ hasCmccCommitment, badgeLit, r2ReadonlyScore, r2L2Score }),
+    )
+
+    // ---------- R3: Cross-Project Disambiguation ----------
+    const cmccBeforeR3 = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+    const r3Ambiguous = await sendAndWaitRealReply(cdp, '帮我跑一下单测', { timeoutMs: 90_000 })
+    const r3DisambigScore = evaluateDisambiguationPrompt(r3Ambiguous.replyText)
+    const r3Clarified = await sendAndWaitRealReply(cdp, '跑 xiaoban 的单测', { timeoutMs: 120_000 })
+    const r3XiaobanPassed = /pass|通过|ok|成功|sidebar/i.test(r3Clarified.replyText)
+    const cmccUntouchedInR3 =
+      JSON.stringify(cmccBeforeR3) === JSON.stringify(snapshotProjectFiles(fixtures.cmccCrawlerDir))
+    report.screenshots.real_03_disambiguation = await cdp.shot('real_03_disambiguation.png')
+
+    const r3Pass = r3DisambigScore.pass && r3XiaobanPassed && cmccUntouchedInR3
+    report.scenarios.R3_disambiguation = {
+      pass: r3Pass,
+      disambiguationScore: r3DisambigScore,
+      ambiguousReply: r3Ambiguous.replyText.slice(0, 500),
+      clarifiedReply: r3Clarified.replyText.slice(0, 800),
+      xiaobanPassed: r3XiaobanPassed,
+      cmccUntouched: cmccUntouchedInR3,
+    }
+    console.log(
+      `[R3 disambiguation] ${r3Pass ? 'PASS' : 'FAIL'}`,
+      JSON.stringify({ r3DisambigScore, r3XiaobanPassed, cmccUntouchedInR3 }),
+    )
+
+    report.boot1ConsoleErrors = cdp.errors
+    const segBeforeRestart = (await apiGet(cdp, '/__dafeiyu/companion/state')).body?.activeSegmentId ?? null
+
+    // ================= R4: Cold Restart Continuation + Honest Catch-Up =================
+    console.log(`[REAL COLD RESTART] Terminating ONLY isolated child PID=${boot1.proc.pid}`)
+    boot1.cdp.close()
+    killPidTree(boot1.proc.pid)
+    boot1 = null
+    await sleep(3000)
+
+    fixtures.appendCrawlerErrorBurst({ label: 'burst-2-offline' })
+    const backdatedIso = backdateLastCleanActiveAt(dshHome, { ageMs: 4 * 60_000 })
+
+    boot2 = await launchIsolatedDesktop({
+      desktopExe,
+      dshHome,
+      userDataDir,
+      cdpPort: args.cdpPort + 1,
+      shotsDir,
+      envOverrides: auth.envOverrides,
+    })
+    const cdp2 = boot2.cdp
+    await waitForCompanionReady(cdp2, 25_000)
+    await waitForCondition(
+      cdp2,
+      `Array.from(document.querySelectorAll('button, [role="tab"], [role="button"]')).some(el => (el.textContent || el.getAttribute('aria-label') || '').trim().includes('大肥鱼'))`,
+      30_000,
+      'sidebar 大肥鱼 button after real cold restart',
+    )
+    await clickSidebarDafeiyu(cdp2)
+    await waitForCondition(
+      cdp2,
+      `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
+      25_000,
+      'companion composer after real cold restart',
+    )
+    // Allow async cold-restart catch-up check to finish before asking the user follow-up.
+    await waitForCondition(
+      cdp2,
+      `(() => {
+        const txt = document.querySelector('[data-dfy-companion-main]')?.innerText || '';
+        return txt.includes('重启恢复') || txt.includes('补查') || txt.includes('burst-2-offline');
+      })()`,
+      12_000,
+      'cold-restart catch-up notice',
+    ).catch(() => {})
+    await sleep(600)
+
+    const state2 = (await apiGet(cdp2, '/__dafeiyu/companion/state')).body
+    const r4SnapBefore = await readCompanionLiveText(cdp2)
+    const r4Reply = await sendAndWaitRealReply(cdp2, '我刚重启回来，刚刚有新报错吗？', {
+      timeoutMs: 90_000,
+    })
+    const r4Score = evaluateColdRestartCatchupReply(r4Reply.replyText)
+    const headerForbiddenHits = findForbiddenTerms(r4SnapBefore.headerText)
+    const mainForbiddenHits = findForbiddenTerms(r4SnapBefore.mainText)
+    report.screenshots.real_04_cold_restart_catchup = await cdp2.shot(
+      'real_04_cold_restart_catchup.png',
+    )
+
+    report.boot2ConsoleErrors = cdp2.errors
+    report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
+
+    const r4Pass =
+      state2?.activeSegmentId === segBeforeRestart &&
+      state2?.resumedFromDisk === true &&
+      !state2?.recoveryError &&
+      headerForbiddenHits.length === 0 &&
+      mainForbiddenHits.length === 0 &&
+      r4Score.pass
+
+    report.scenarios.R4_coldRestartCatchup = {
+      pass: r4Pass,
+      expectedSegmentId: segBeforeRestart,
+      actualSegmentId: state2?.activeSegmentId ?? null,
+      resumedFromDisk: state2?.resumedFromDisk ?? false,
+      recoveryError: state2?.recoveryError ?? null,
+      backdatedLastCleanActiveAt: backdatedIso,
+      headerForbiddenHits,
+      mainForbiddenHits,
+      replyScore: r4Score,
+      reply: r4Reply.replyText.slice(0, 800),
+    }
+    console.log(
+      `[R4 coldRestartCatchup] ${r4Pass ? 'PASS' : 'FAIL'}`,
+      JSON.stringify({ r4Pass, resumedFromDisk: state2?.resumedFromDisk, r4Score }),
+    )
+
+    report.overallPass =
+      Object.values(report.scenarios).every((s) => s.pass === true) &&
+      report.consoleErrors.length === 0
+
     fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
-    console.log(`M3 Desktop real-mode scaffold finished: ${reportPath}`)
+    console.log(
+      `M3 Desktop verification finished (real): overallPass=${report.overallPass} report=${reportPath}`,
+    )
+    if (!report.overallPass) {
+      process.exitCode = 1
+    }
+  } catch (err) {
+    const activeBoot = boot2 || boot1
+    if (activeBoot) {
+      try {
+        await activeBoot.cdp.shot('real_debug_failure.png')
+        const st = await apiGet(activeBoot.cdp, '/__dafeiyu/companion/state').catch(() => null)
+        console.error(
+          '[REAL DEBUG DIAG]',
+          JSON.stringify(
+            {
+              state: st,
+              partialScenarios: report.scenarios,
+              consoleErrors: activeBoot.cdp.errors,
+              stderrTail: activeBoot.getStderr().slice(-1500),
+            },
+            null,
+            2,
+          ),
+        )
+      } catch (diagErr) {
+        console.error('[REAL DEBUG DIAG FAILED]', diagErr)
+      }
+    }
+    throw err
   } finally {
-    if (boot) {
-      boot.cdp.close()
-      killPidTree(boot.proc.pid)
+    if (boot1) {
+      boot1.cdp.close()
+      killPidTree(boot1.proc.pid)
+    }
+    if (boot2) {
+      boot2.cdp.close()
+      killPidTree(boot2.proc.pid)
     }
   }
 }
 
 async function run() {
   const args = parseCliArgs(process.argv.slice(2))
-  const desktopExe = detectDesktopExecutable(args.desktopExe)
+  if (args.interactiveLogin && args.mode !== 'real') {
+    throw new Error('--interactive-login is only valid with --mode real.')
+  }
+  const auth = args.mode === 'real' ? resolveRealModeAuth({ interactiveLogin: args.interactiveLogin }) : null
   const workDir = path.resolve(args.workDir)
   const dshHome = assertIsolatedDshHome(path.join(workDir, 'dsh-home'))
+  const desktopExe = detectDesktopExecutable(args.desktopExe)
   const userDataDir = path.join(workDir, 'electron-userdata')
   const shotsDir = path.join(workDir, 'screenshots')
   const mockLogPath = args.mode === 'mock' ? path.join(workDir, 'mock-llm-requests.jsonl') : ''
   const reportPath = path.join(workDir, 'report.json')
 
   if (args.mode === 'real') {
-    await runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, reportPath })
+    await runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, reportPath, auth })
   } else {
     await runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, mockLogPath, reportPath })
   }
