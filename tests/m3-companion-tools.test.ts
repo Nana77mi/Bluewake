@@ -1337,6 +1337,21 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
       permissionLevel: 'L2',
     })
     expect(l2Second.cardId).toBe(l2First.cardId)
+    expect(l2Second.approvalCardAlreadyShown).toBe(true)
+    expect(
+      h.m3Store.table('companion_cards').list().filter((c) => c.kind === 'l2_confirm'),
+    ).toHaveLength(1)
+
+    // Calling dafeiyu_emit_card for an already-emitted l2_confirm deduplicates instead of creating a second card
+    const dupEmit = await h.execTool('dafeiyu_emit_card', {
+      kind: 'l2_confirm',
+      title: 'Duplicate L2 card',
+      summary: 'Should deduplicate against auto-emitted card',
+      targetWorkspace: cwd,
+      payload: { cardId: l2First.cardId },
+    })
+    expect(dupEmit.deduplicated).toBe(true)
+    expect(dupEmit.card.id).toBe(l2First.cardId)
     expect(
       h.m3Store.table('companion_cards').list().filter((c) => c.kind === 'l2_confirm'),
     ).toHaveLength(1)

@@ -577,52 +577,87 @@ function extractTextFromAssistantPayload(payload: unknown): string {
   if (typeof payload === 'string') return payload
   if (!payload || typeof payload !== 'object') return ''
   const rec = payload as Record<string, unknown>
-  if (typeof rec.text === 'string') return rec.text
-  if (typeof rec.outputText === 'string') return rec.outputText
-  if (typeof rec.finalText === 'string') return rec.finalText
+  if (typeof rec.text === 'string' && rec.text.length > 0) return rec.text
+  if (typeof rec.outputText === 'string' && rec.outputText.length > 0) return rec.outputText
+  if (typeof rec.finalText === 'string' && rec.finalText.length > 0) return rec.finalText
   if (Array.isArray(rec.content)) {
-    return rec.content
+    const joined = rec.content
       .map((block) => {
         if (typeof block === 'string') return block
-        if (block && typeof block === 'object' && typeof (block as Record<string, unknown>).text === 'string') {
-          return (block as Record<string, unknown>).text as string
-        }
-        return ''
+        if (!block || typeof block !== 'object') return ''
+        const b = block as Record<string, unknown>
+        const bType = b.type ?? b.kind
+        if (bType !== undefined && bType !== 'text') return ''
+        return typeof b.text === 'string' ? b.text : ''
       })
       .filter(Boolean)
       .join('\n')
+    if (joined) return joined
+  }
+  if (rec.message && typeof rec.message === 'object') {
+    const nested = extractTextFromAssistantPayload(rec.message)
+    if (nested) return nested
+  }
+  if (rec.data && typeof rec.data === 'object') {
+    const nested = extractTextFromAssistantPayload(rec.data)
+    if (nested) return nested
+  }
+  if (rec.output && typeof rec.output === 'object') {
+    const nested = extractTextFromAssistantPayload(rec.output)
+    if (nested) return nested
   }
   return ''
 }
 
-function extractLastAssistantTextFromSession(session: DshSession): string {
-  const events = session.getEvents?.() ?? session.events
+function extractLastAssistantTextFromEvents(events: unknown): string {
   if (!Array.isArray(events)) return ''
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const evt = events[i]
     if (!evt || typeof evt !== 'object') continue
     const rec = evt as Record<string, unknown>
     if (rec.type === 'assistant/message' || rec.role === 'assistant') {
-      const text = extractTextFromAssistantPayload(rec.message ?? rec)
+      const text = extractTextFromAssistantPayload(rec)
       if (text) return text
     }
   }
   return ''
 }
 
-function extractUsageFromSession(session: DshSession): TaskRun['usage'] {
+function extractLastAssistantTextFromSession(session: DshSession): string {
   const events = session.getEvents?.() ?? session.events
+  return extractLastAssistantTextFromEvents(events)
+}
+
+function extractUsageFromEvent(rec: Record<string, unknown>): TaskRun['usage'] {
+  const data = rec.data && typeof rec.data === 'object' ? (rec.data as Record<string, unknown>) : undefined
+  const dataMsg =
+    data?.message && typeof data.message === 'object'
+      ? (data.message as Record<string, unknown>)
+      : undefined
+  const msg =
+    rec.message && typeof rec.message === 'object' ? (rec.message as Record<string, unknown>) : undefined
+  return (
+    normalizeUsage(rec.usage) ??
+    normalizeUsage(data?.usage) ??
+    normalizeUsage(dataMsg?.usage) ??
+    normalizeUsage(msg?.usage)
+  )
+}
+
+function extractUsageFromEvents(events: unknown): TaskRun['usage'] {
   if (!Array.isArray(events)) return null
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const evt = events[i]
     if (!evt || typeof evt !== 'object') continue
-    const rec = evt as Record<string, unknown>
-    if (rec.usage) {
-      const u = normalizeUsage(rec.usage)
-      if (u) return u
-    }
+    const u = extractUsageFromEvent(evt as Record<string, unknown>)
+    if (u) return u
   }
   return null
+}
+
+function extractUsageFromSession(session: DshSession): TaskRun['usage'] {
+  const events = session.getEvents?.() ?? session.events
+  return extractUsageFromEvents(events)
 }
 
 const HANDOFF_TIMEOUT_MS = 30_000
@@ -1981,6 +2016,10 @@ export class DshRuntimeAdapter {
               maxSteps: DEFAULTS.taskMaxSteps,
             },
             setup: async (agentCtx, agent) => {
+              const presets = getOptionalService<DshAgentPresetsService>(this.ctx, 'agentPresets')
+              if (presets?.mount) {
+                await presets.mount(agentCtx, presetId)
+              }
               let stepCount = 0
               const stopStepWatch = agentCtx.on('session/event' as never, ((
                 sess: { id?: string } | undefined,
@@ -2022,6 +2061,28 @@ export class DshRuntimeAdapter {
         }
 
         let cleanupWaiter!: () => void
+        let lastLiveAssistantText = ''
+        let lastLiveUsage: TaskRun['usage'] = null
+        const offLiveEvent =
+          typeof this.ctx.on === 'function'
+            ? this.ctx.on('session/event' as never, ((
+                sess: { id?: string } | undefined,
+                evt: Record<string, unknown> | undefined,
+              ) => {
+                if (!evt || typeof evt !== 'object') return
+                const evtSessId =
+                  sess?.id ??
+                  (typeof evt.sessionId === 'string' ? evt.sessionId : undefined)
+                if (evtSessId !== sessionId) return
+                if (evt.type === 'assistant/message') {
+                  const t = extractTextFromAssistantPayload(evt)
+                  if (t) lastLiveAssistantText = t
+                  const u = extractUsageFromEvent(evt)
+                  if (u) lastLiveUsage = u
+                }
+              }) as never)
+            : undefined
+
         const resultPromise = new Promise<{
           text: string
           usage: TaskRun['usage']
@@ -2030,6 +2091,7 @@ export class DshRuntimeAdapter {
           let settled = false
           const cleanup = () => {
             setListener?.delete(onTurnEnd)
+            offLiveEvent?.()
             signal.removeEventListener('abort', onAbort)
           }
           cleanupWaiter = () => {
@@ -2053,11 +2115,27 @@ export class DshRuntimeAdapter {
               reject(new Error(failureMsg))
               return
             }
-            const text =
+            const syncText =
               extractTextFromAssistantPayload(rec.message ?? rec.output ?? rec) ||
+              lastLiveAssistantText ||
               extractLastAssistantTextFromSession(agent.session)
-            const usage = normalizeUsage(rec.usage) ?? extractUsageFromSession(agent.session)
-            resolve({ text, usage, sessionId })
+            const syncUsage =
+              extractUsageFromEvent(rec) ??
+              lastLiveUsage ??
+              extractUsageFromSession(agent.session)
+            if (syncText) {
+              resolve({ text: syncText, usage: syncUsage, sessionId })
+              return
+            }
+            void this.readSessionHistoryEvents(sessionId)
+              .then((events) => {
+                const persistedText = extractLastAssistantTextFromEvents(events)
+                const persistedUsage = syncUsage ?? extractUsageFromEvents(events)
+                resolve({ text: persistedText, usage: persistedUsage, sessionId })
+              })
+              .catch(() => {
+                resolve({ text: '', usage: syncUsage, sessionId })
+              })
           }
 
           setListener.add(onTurnEnd)

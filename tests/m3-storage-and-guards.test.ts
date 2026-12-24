@@ -1717,4 +1717,61 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
       }),
     ).toMatchObject({ action: 'deny', code: 'TARGET_WORKSPACE_ESCAPE' })
   })
+
+  it('recognizes real DSH 0.3.0-rc.4 tool names (read/write/edit/apply_patch/glob/grep), blocks CUA on all workers, and allows cwd-default read tools', () => {
+    const sentinel = new Sentinel()
+    const readonlyWorker: SessionOwnership = {
+      role: 'worker',
+      turnOrigin: 'user',
+      accessMode: 'readonly',
+      permissionTier: 'readonly',
+      cwd: targetPosix,
+    }
+    const writeWorker: SessionOwnership = {
+      role: 'worker',
+      turnOrigin: 'user',
+      accessMode: 'workspace-write',
+      permissionTier: 'workspace-write',
+      cwd: targetPosix,
+    }
+    const verifyWorker: SessionOwnership = {
+      role: 'worker',
+      turnOrigin: 'user',
+      accessMode: 'readonly',
+      permissionTier: 'readonly',
+      verificationOnly: true,
+      cwd: targetPosix,
+    }
+
+    // DSH 0.3.0-rc.4 `read` inside cwd & `glob`/`grep` defaulting to cwd pass without stalling for approval
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'read', { file_path: `${targetPosix}/src/writer.ts` }, posixEnv),
+    ).toMatchObject({ action: 'allow' })
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'glob', { pattern: '**/*.ts' }, posixEnv),
+    ).toMatchObject({ action: 'allow' })
+    expect(
+      sentinel.evaluatePreExecute(readonlyWorker, 'grep', { pattern: 'summary_text' }, posixEnv),
+    ).toMatchObject({ action: 'allow' })
+    expect(
+      sentinel.evaluatePreExecute(verifyWorker, 'job_output', { id: 'j1' }, posixEnv),
+    ).toMatchObject({ action: 'allow' })
+
+    // DSH 0.3.0-rc.4 `write`/`edit`/`apply_patch` are blocked on readonly and verificationOnly workers
+    for (const tool of ['write', 'edit', 'apply_patch']) {
+      expect(
+        sentinel.evaluateSyncGuard(readonlyWorker, tool, { file_path: `${targetPosix}/a.ts` }, posixEnv).allow,
+      ).toBe(false)
+      expect(
+        sentinel.evaluateSyncGuard(verifyWorker, tool, { file_path: `${targetPosix}/a.ts` }, posixEnv).allow,
+      ).toBe(false)
+    }
+
+    // Host root CUA tools are hard-denied on ALL background workers (readonly, verificationOnly, and write)
+    for (const ownership of [readonlyWorker, verifyWorker, writeWorker]) {
+      expect(
+        sentinel.evaluateSyncGuard(ownership, 'cua_run_code', { code: '1+1' }, posixEnv),
+      ).toMatchObject({ allow: false })
+    }
+  })
 })

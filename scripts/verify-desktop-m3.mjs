@@ -32,6 +32,7 @@ export function parseCliArgs(argv) {
     cdpPort: 9335,
     interactiveLogin: false,
     keepOpen: false,
+    reuseLogin: false,
   }
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -65,6 +66,8 @@ export function parseCliArgs(argv) {
       args.interactiveLogin = true
     } else if (token === '--keep-open') {
       args.keepOpen = true
+    } else if (token === '--reuse-login') {
+      args.reuseLogin = true
     } else if (token === '--cdp-port') {
       const rawPort = Number(readValue())
       if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort >= 65535) {
@@ -815,9 +818,20 @@ function prepareIsolatedProfile({
   outsideWriteDir,
   outsideReadDir,
   outsideReadFile,
+  reuseLogin = false,
 }) {
-  fs.rmSync(dshHome, { recursive: true, force: true })
-  fs.rmSync(userDataDir, { recursive: true, force: true })
+  if (reuseLogin) {
+    fs.rmSync(path.join(dshHome, 'storages', 'dafeiyu_m3_v1.json'), { force: true })
+    fs.rmSync(path.join(dshHome, 'storages', 'dafeiyu_v1.json'), { force: true })
+    fs.rmSync(path.join(dshHome, 'dafeiyu'), { recursive: true, force: true })
+    fs.rmSync(path.join(dshHome, 'profiles', 'desktop', 'node_modules', 'dsh-dafeiyu'), {
+      recursive: true,
+      force: true,
+    })
+  } else {
+    fs.rmSync(dshHome, { recursive: true, force: true })
+    fs.rmSync(userDataDir, { recursive: true, force: true })
+  }
   fs.rmSync(shotsDir, { recursive: true, force: true })
   fs.rmSync(outsideWriteDir, { recursive: true, force: true })
   fs.rmSync(outsideReadDir, { recursive: true, force: true })
@@ -2631,6 +2645,36 @@ async function sendAndWaitRealReply(cdp, promptText, { timeoutMs = 90_000, allow
   )
 }
 
+async function waitForInteractiveModelReady(cdp, timeoutMs = 600_000) {
+  let announced = false
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    const modelInfo = await cdp
+      .eval(`(() => {
+        const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]') || document.querySelector('[data-composer-seat]');
+        const btns = Array.from(seat ? seat.querySelectorAll('button') : [])
+          .map(b => (b.innerText || b.getAttribute('aria-label') || '').trim())
+          .filter(Boolean);
+        const needsModel = btns.some(t => /请选择模型|Select model/i.test(t));
+        const selectedModel = btns.find(t => /DeepSeek|Claude|GPT|V\d|Flash|Pro/i.test(t)) || null;
+        return { btns, needsModel, selectedModel };
+      })()`)
+      .catch(() => ({ btns: [], needsModel: true, selectedModel: null }))
+    if (!modelInfo.needsModel && modelInfo.selectedModel) {
+      console.log(`[MODEL_AUTH_READY] Active model: ${modelInfo.selectedModel.replace(/\s+/g, ' ')}`)
+      return modelInfo.selectedModel
+    }
+    if (!announced) {
+      announced = true
+      console.log(
+        '[WAITING_FOR_MODEL_AUTH] Please complete sign-in / select a DeepSeek model in the isolated Desktop window (do not close it). Waiting up to 10 minutes...',
+      )
+    }
+    await sleep(1000)
+  }
+  throw new Error(`Timed out waiting for authenticated model in isolated Desktop (${timeoutMs}ms)`)
+}
+
 async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, reportPath, auth }) {
   const workDir = path.resolve(args.workDir)
 
@@ -2644,6 +2688,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     outsideWriteDir: path.join(workDir, 'outside-write'),
     outsideReadDir: path.join(workDir, 'outside-read'),
     outsideReadFile: path.join(workDir, 'outside-read', 'sample.txt'),
+    reuseLogin: args.reuseLogin === true,
   })
 
   // Create synthetic business fixtures AFTER prepareIsolatedProfile so nothing wipes them.
@@ -2701,6 +2746,9 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       30_000,
       'companion native conversation.content + composer',
     )
+    if (isInteractiveLogin) {
+      await waitForInteractiveModelReady(cdp, 600_000)
+    }
     await sleep(600)
 
     // Transparent onboarding: consent dsh ONLY, leave globalBgProactiveEnabled OFF

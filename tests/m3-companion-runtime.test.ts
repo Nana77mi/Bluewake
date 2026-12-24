@@ -1629,4 +1629,56 @@ describe('M3 Companion Runtime (Task 2)', () => {
     expect(await hWithRemove.adapter.tryRemoveWorkspaceFromRegistry('ws_2')).toBe(true)
     expect(removed).toEqual(['ws_2'])
   })
+
+  it('mounts agentPresets in createWorkerSession and extracts DSH 0.3.0-rc.4 data.message text without reasoning blocks', async () => {
+    const h = createHarness()
+    const mountedPresets: string[] = []
+    const origGet = h.ctx.get.bind(h.ctx)
+    ;(h.ctx as any).get = (name: string) => {
+      if (name === 'agentPresets') {
+        return {
+          mount: async (_agentCtx: unknown, presetId: string) => {
+            mountedPresets.push(presetId)
+          },
+        }
+      }
+      return origGet(name)
+    }
+
+    const runner = h.adapter.createDshSessionRunner()
+    const { sessionId } = await runner.createWorkerSession({
+      presetId: 'dafeiyu-worker-readonly',
+      cwd: path.join(os.tmpdir(), 'dfy-worker-preset-test'),
+      title: 'Worker preset test',
+    })
+    expect(mountedPresets).toEqual(['dafeiyu-worker-readonly'])
+
+    const rec = h.agentsMap.get(sessionId)!
+    rec.agent.followup = async () => {
+      // Simulate real DSH 0.3.0-rc.4 session/event payloads (nested data.message with reasoning + text blocks)
+      const assistantEvt = {
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'reasoning', text: 'internal thought should not leak' },
+              { type: 'text', text: 'TABLE=articles COLUMN=summary_text VARCHAR(255) writer.ts:28' },
+            ],
+            usage: { input_tokens: 120, output_tokens: 30 },
+          },
+        },
+      }
+      rec.agent.session.events.push(assistantEvt)
+      h.adapter.notifyTurnEnd(sessionId, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    }
+
+    const res = await runner.sendAndWait(sessionId, 'inspect', new AbortController().signal)
+    expect(res.text).toBe('TABLE=articles COLUMN=summary_text VARCHAR(255) writer.ts:28')
+    expect(res.text).not.toContain('internal thought')
+    expect(res.usage?.inputTokens).toBe(120)
+    expect(res.usage?.outputTokens).toBe(30)
+  })
 })

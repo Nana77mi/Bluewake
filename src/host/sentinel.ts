@@ -125,11 +125,19 @@ const FS_READ_TOOL_NAMES = new Set([
   'tool-fs-grep',
   'tool-fs-search',
   'tool-read',
+  'read',
+  'read_image',
   'read_file',
   'list_dir',
+  'list_files',
   'grep',
+  'grep_search',
   'glob',
+  'glob_files',
+  'search_files',
+  'find_files',
   'find_by_name',
+  'stat_file',
 ])
 
 const FS_WRITE_TOOL_NAMES = new Set([
@@ -143,10 +151,15 @@ const FS_WRITE_TOOL_NAMES = new Set([
   'tool-fs-copy',
   'tool-write',
   'tool-edit',
+  'write',
+  'edit',
+  'apply_patch',
   'write_file',
   'edit_file',
   'replace_file_content',
 ])
+
+const WORKER_READONLY_JOB_TOOLS = new Set(['job_output', 'job_list'])
 
 const FS_READ_OPS = new Set([
   'read',
@@ -1944,11 +1957,13 @@ export class Sentinel {
     }
 
     const verificationOnly = ownership.verificationOnly === true
-    if (verificationOnly && isHostRootCuaTool(toolName)) {
+    if ((verificationOnly || ownership.role === 'worker') && isHostRootCuaTool(toolName)) {
       return {
         allow: false,
-        code: 'VERIFICATION_CUA_DENIED',
-        reason: `Verification-only worker cannot invoke "${toolName}"`,
+        code: verificationOnly ? 'VERIFICATION_CUA_DENIED' : 'WORKER_CUA_DENIED',
+        reason: verificationOnly
+          ? `Verification-only worker cannot invoke "${toolName}"`
+          : `Background worker cannot invoke Host root CUA tool "${toolName}"`,
       }
     }
 
@@ -2069,12 +2084,15 @@ export class Sentinel {
 
     const fsOp = extractFsOperation(toolName, args)
     if (fsOp !== null) {
-      const pathCheck = this.checkPathList(extractRawPathsFromArgs(args), ownership, env, false)
+      const rawPaths = extractRawPathsFromArgs(args)
+      const pathCheck = this.checkPathList(rawPaths, ownership, env, false)
       const resolvedPaths = pathCheck.resolvedPaths
       const allInCwd =
-        Boolean(ownership.cwd) &&
-        resolvedPaths.length > 0 &&
-        resolvedPaths.every((p) => isPathWithinRoot(p, ownership.cwd!, platform))
+        rawPaths.length === 0
+          ? Boolean(ownership.cwd)
+          : Boolean(ownership.cwd) &&
+            resolvedPaths.length === rawPaths.length &&
+            resolvedPaths.every((p) => isPathWithinRoot(p, ownership.cwd!, platform))
 
       if (fsOp === 'read') {
         return allInCwd
@@ -2087,6 +2105,10 @@ export class Sentinel {
       return allInCwd
         ? finalize('checkpoint')
         : finalize('ask', 'Writing outside worker cwd requires approval')
+    }
+
+    if (ownership.role === 'worker' && WORKER_READONLY_JOB_TOOLS.has(toolName.toLowerCase())) {
+      return finalize('allow')
     }
 
     const webOp = extractWebOperation(toolName, args)

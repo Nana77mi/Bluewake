@@ -667,7 +667,7 @@ function buildCompanionToolDefinitions(
     {
       name: 'dafeiyu_manage_commitment',
       description:
-        'Create, list, pause, resume, cancel, or fulfill scoped user commitments and watch conditions. Never enables global background proactive monitoring.',
+        'Create, list, pause, resume, cancel, or fulfill scoped user commitments and watch conditions. When watching project log files, set probe={ kind: "workspace_file_tail", targetWorkspace, fileGlobs } and checkIntervalMinutes. Never enables global background proactive monitoring.',
       parameters: {
         type: 'object',
         properties: {
@@ -973,7 +973,7 @@ function buildCompanionToolDefinitions(
     {
       name: 'dafeiyu_dispatch_task',
       description:
-        'Dispatch a background worker task (dsh/codex/agy) bound to an unambiguous targetWorkspace and gated by Sentinel L0-L4 permissions.',
+        'Dispatch a background worker task (dsh/codex/agy) bound to an unambiguous targetWorkspace and gated by Sentinel L0-L4 permissions. Use permissionLevel="L0" for read-only inspection, "L1" for running local tests/typecheck/lint, "L2" for editing code files (triggers user approval card), "L3" for git commit/push/PR; omit cwd when user did not specify which project so disambiguation can ask.',
       parameters: {
         type: 'object',
         properties: {
@@ -1148,7 +1148,13 @@ function buildCompanionToolDefinitions(
             reason: decision.reason ?? `${decision.level} operation requires explicit approval`,
             targetWorkspace,
             ...(decision.code ? { code: decision.code } : {}),
-            ...(cardId ? { cardId } : {}),
+            ...(cardId
+              ? {
+                  cardId,
+                  approvalCardAlreadyShown: true,
+                  note: `An open approval card (${cardId}) has already been shown to the user; do not call dafeiyu_emit_card again for this request.`,
+                }
+              : {}),
           }
         }
 
@@ -1234,6 +1240,35 @@ function buildCompanionToolDefinitions(
       execute: async (rawArgs, exec) => {
         const caller = assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
         const args = emitCardArgsSchema.parse(rawArgs)
+        if (args.kind === 'l2_confirm' || args.kind === 'l3_confirm') {
+          const refCardId =
+            typeof args.payload?.cardId === 'string' ? args.payload.cardId.trim() : undefined
+          if (refCardId) {
+            const existingById = host.m3Store.table('companion_cards').get(refCardId)
+            if (existingById) {
+              return { card: existingById, deduplicated: true }
+            }
+          }
+          const platform = host.getSentinelEnv().platform ?? process.platform
+          const normalizedWs = args.targetWorkspace
+            ? normalizeFsPath(args.targetWorkspace, platform)
+            : undefined
+          const existingOpen = host.m3Store
+            .table('companion_cards')
+            .list()
+            .find(
+              (c) =>
+                c.status === 'open' &&
+                c.kind === args.kind &&
+                c.sessionId === caller.sessionId &&
+                (!normalizedWs ||
+                  (c.targetWorkspace &&
+                    normalizeFsPath(c.targetWorkspace, platform) === normalizedWs)),
+            )
+          if (existingOpen) {
+            return { card: existingOpen, deduplicated: true }
+          }
+        }
         const card = await persistCompanionCard(host, caller.sessionId, args)
         return { card }
       },
