@@ -1,5 +1,7 @@
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import type { Context } from '@deepseek-ai/cordis'
 import { DEFAULTS, PRESET_STEWARD } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
@@ -573,13 +575,82 @@ function normalizeUsage(raw: unknown): TaskRun['usage'] {
   }
 }
 
-function extractTextFromAssistantPayload(payload: unknown): string {
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+function splitZstdFrames(buf: Buffer): Buffer[] {
+  const offsets: number[] = []
+  let idx = 0
+  while (idx <= buf.length - 4) {
+    const found = buf.indexOf(ZSTD_MAGIC, idx)
+    if (found === -1) break
+    offsets.push(found)
+    idx = found + 4
+  }
+  if (offsets.length === 0) return []
+  const frames: Buffer[] = []
+  for (let i = 0; i < offsets.length; i += 1) {
+    const start = offsets[i]!
+    const end = i + 1 < offsets.length ? offsets[i + 1]! : buf.length
+    frames.push(buf.subarray(start, end))
+  }
+  return frames
+}
+
+/**
+ * Fallback reader for DSH 0.3.x multi-frame `session.v4.jsonl.zstd` logs on disk.
+ * Strictly validates `sessionId` against path traversal and fails closed to `[]`.
+ */
+export function readZstdSessionEventsFromDisk(dshHome: string, sessionId: string): unknown[] {
+  if (
+    !dshHome ||
+    !sessionId ||
+    sessionId.includes('/') ||
+    sessionId.includes('\\') ||
+    sessionId.includes('..')
+  ) {
+    return []
+  }
+  const zstdDecompress = (zlib as unknown as { zstdDecompressSync?: (b: Buffer) => Buffer })
+    .zstdDecompressSync
+  if (typeof zstdDecompress !== 'function') return []
+
+  const zstdPath = path.join(dshHome, 'sessions', sessionId, 'session.v4.jsonl.zstd')
+  if (!fs.existsSync(zstdPath)) return []
+  try {
+    const raw = fs.readFileSync(zstdPath)
+    const frames = splitZstdFrames(raw)
+    const events: unknown[] = []
+    for (const frame of frames) {
+      let text: string
+      try {
+        text = zstdDecompress(frame).toString('utf8')
+      } catch {
+        continue
+      }
+      for (const line of text.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        try {
+          events.push(JSON.parse(trimmed))
+        } catch {
+          // Ignore malformed/partial JSONL lines.
+        }
+      }
+    }
+    return events
+  } catch {
+    return []
+  }
+}
+
+export function extractTextFromAssistantPayload(payload: unknown): string {
   if (typeof payload === 'string') return payload
   if (!payload || typeof payload !== 'object') return ''
   const rec = payload as Record<string, unknown>
   if (typeof rec.text === 'string' && rec.text.length > 0) return rec.text
   if (typeof rec.outputText === 'string' && rec.outputText.length > 0) return rec.outputText
   if (typeof rec.finalText === 'string' && rec.finalText.length > 0) return rec.finalText
+  if (typeof rec.content === 'string' && rec.content.length > 0) return rec.content
   if (Array.isArray(rec.content)) {
     const joined = rec.content
       .map((block) => {
@@ -609,7 +680,7 @@ function extractTextFromAssistantPayload(payload: unknown): string {
   return ''
 }
 
-function extractLastAssistantTextFromEvents(events: unknown): string {
+export function extractLastAssistantTextFromEvents(events: unknown): string {
   if (!Array.isArray(events)) return ''
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const evt = events[i]
@@ -625,7 +696,10 @@ function extractLastAssistantTextFromEvents(events: unknown): string {
 
 function extractLastAssistantTextFromSession(session: DshSession): string {
   const events = session.getEvents?.() ?? session.events
-  return extractLastAssistantTextFromEvents(events)
+  const fromEvents = extractLastAssistantTextFromEvents(events)
+  if (fromEvents) return fromEvents
+  const messages = (session as unknown as { messages?: unknown[] }).messages
+  return extractLastAssistantTextFromEvents(messages)
 }
 
 function extractUsageFromEvent(rec: Record<string, unknown>): TaskRun['usage'] {
@@ -996,6 +1070,8 @@ export class DshRuntimeAdapter {
   readonly inFlightExternalRunIds = new Set<string>()
 
   private readonly turnEndListeners = new Map<string, Set<(event: unknown) => void>>()
+  private readonly liveWorkerLastText = new Map<string, string>()
+  private readonly liveWorkerLastUsage = new Map<string, TaskRun['usage']>()
   private readonly activeSendSessions = new Set<string>()
   private readonly handoffAbortControllers = new Set<AbortController>()
   private readonly externalRunRefCounts = new Map<string, number>()
@@ -1493,40 +1569,45 @@ export class DshRuntimeAdapter {
     }
   }
 
-  /** Read live session events or open cold persisted `session.v4.jsonl.zstd` via `sessionData`. */
+  /** Read live session events or open cold persisted `session.v4.jsonl.zstd` via `sessionData` / disk fallback. */
   async readSessionHistoryEvents(sessionId: string): Promise<unknown[]> {
     const liveSessions = getOptionalService<DshSessionsService>(this.ctx, 'sessions')
     const live = liveSessions?.get?.(sessionId) ?? this.getAgent(sessionId)?.session
     if (live) {
       if (typeof live.getEvents === 'function') {
         const events = live.getEvents()
-        if (Array.isArray(events)) return events
+        if (Array.isArray(events) && events.length > 0) return events
       }
-      if (Array.isArray(live.events)) {
+      if (Array.isArray(live.events) && live.events.length > 0) {
         return live.events
       }
     }
 
     const sessionData = getOptionalService<DshSessionDataService>(this.ctx, 'sessionData')
-    if (!sessionData?.open) return []
-
-    const handle = await sessionData.open(sessionId, { mode: 'read' })
-    try {
-      if (typeof handle.readEvents === 'function') {
-        const events = await handle.readEvents()
-        return Array.isArray(events) ? events : []
+    if (sessionData?.open) {
+      try {
+        const handle = await sessionData.open(sessionId, { mode: 'read' })
+        try {
+          if (typeof handle.readEvents === 'function') {
+            const events = await handle.readEvents()
+            if (Array.isArray(events) && events.length > 0) return events
+          }
+          if (typeof handle.load === 'function') {
+            const loaded = await handle.load()
+            if (Array.isArray(loaded?.events) && loaded.events.length > 0) return loaded.events
+          }
+          if (Array.isArray(handle.events) && handle.events.length > 0) {
+            return handle.events
+          }
+        } finally {
+          await handle.close?.().catch(() => {})
+        }
+      } catch {
+        // Fall through to direct disk zstd fallback.
       }
-      if (typeof handle.load === 'function') {
-        const loaded = await handle.load()
-        return Array.isArray(loaded?.events) ? loaded.events : []
-      }
-      if (Array.isArray(handle.events)) {
-        return handle.events
-      }
-      return []
-    } finally {
-      await handle.close?.().catch(() => {})
     }
+
+    return readZstdSessionEventsFromDisk(this.store.paths.dshHome, sessionId)
   }
 
   /** Send a proactive or task-result notice to a live companion session via `agent.followup()`. */
@@ -1711,6 +1792,8 @@ export class DshRuntimeAdapter {
   async disposeWorkerSession(sessionId: string): Promise<void> {
     this.cleanupAgent(sessionId)
     this.activeSendSessions.delete(sessionId)
+    this.liveWorkerLastText.delete(sessionId)
+    this.liveWorkerLastUsage.delete(sessionId)
     const handle = this.agentHandles.get(sessionId)
     this.agentHandles.delete(sessionId)
     if (handle) {
@@ -1721,6 +1804,8 @@ export class DshRuntimeAdapter {
   handleAgentDisposed(sessionId: string): void {
     this.cleanupAgent(sessionId)
     this.activeSendSessions.delete(sessionId)
+    this.liveWorkerLastText.delete(sessionId)
+    this.liveWorkerLastUsage.delete(sessionId)
     this.agentHandles.delete(sessionId)
     this.frozenPrompts.delete(sessionId)
     const owned = this.ownershipMap.get(sessionId)
@@ -2023,11 +2108,18 @@ export class DshRuntimeAdapter {
               let stepCount = 0
               const stopStepWatch = agentCtx.on('session/event' as never, ((
                 sess: { id?: string } | undefined,
-                evt: { type?: string } | undefined,
+                evt: Record<string, unknown> | undefined,
               ) => {
-                if (evt?.type !== 'step/end') return
+                if (!evt || typeof evt !== 'object') return
                 const evtSessId = sess?.id ?? agent.session?.id
                 if (evtSessId !== sessionId) return
+                if (evt.type === 'assistant/message') {
+                  const text = extractTextFromAssistantPayload(evt)
+                  if (text) this.liveWorkerLastText.set(sessionId, text)
+                  const usage = extractUsageFromEvent(evt)
+                  if (usage) this.liveWorkerLastUsage.set(sessionId, usage)
+                }
+                if (evt.type !== 'step/end') return
                 stepCount += 1
                 if (stepCount >= DEFAULTS.taskMaxSteps) {
                   void agent.cancel?.()
@@ -2063,24 +2155,37 @@ export class DshRuntimeAdapter {
         let cleanupWaiter!: () => void
         let lastLiveAssistantText = ''
         let lastLiveUsage: TaskRun['usage'] = null
+        this.liveWorkerLastText.delete(sessionId)
+        this.liveWorkerLastUsage.delete(sessionId)
+
+        const onGlobalSessionEvent = (
+          sess: { id?: string } | undefined,
+          evt: Record<string, unknown> | undefined,
+        ) => {
+          if (!evt || typeof evt !== 'object') return
+          const evtSessId =
+            sess?.id ??
+            (typeof evt.sessionId === 'string' ? evt.sessionId : undefined)
+          if (evtSessId !== sessionId) return
+          if (evt.type === 'assistant/message') {
+            const t = extractTextFromAssistantPayload(evt)
+            if (t) {
+              lastLiveAssistantText = t
+              this.liveWorkerLastText.set(sessionId, t)
+            }
+            const u = extractUsageFromEvent(evt)
+            if (u) {
+              lastLiveUsage = u
+              this.liveWorkerLastUsage.set(sessionId, u)
+            }
+          }
+        }
+        const ctxOn = this.ctx.on as unknown as
+          | ((name: string, fn: (...args: any[]) => void, opts?: { global?: boolean }) => () => void)
+          | undefined
         const offLiveEvent =
-          typeof this.ctx.on === 'function'
-            ? this.ctx.on('session/event' as never, ((
-                sess: { id?: string } | undefined,
-                evt: Record<string, unknown> | undefined,
-              ) => {
-                if (!evt || typeof evt !== 'object') return
-                const evtSessId =
-                  sess?.id ??
-                  (typeof evt.sessionId === 'string' ? evt.sessionId : undefined)
-                if (evtSessId !== sessionId) return
-                if (evt.type === 'assistant/message') {
-                  const t = extractTextFromAssistantPayload(evt)
-                  if (t) lastLiveAssistantText = t
-                  const u = extractUsageFromEvent(evt)
-                  if (u) lastLiveUsage = u
-                }
-              }) as never)
+          typeof ctxOn === 'function'
+            ? ctxOn.call(this.ctx, 'session/event', onGlobalSessionEvent, { global: true })
             : undefined
 
         const resultPromise = new Promise<{
@@ -2118,10 +2223,12 @@ export class DshRuntimeAdapter {
             const syncText =
               extractTextFromAssistantPayload(rec.message ?? rec.output ?? rec) ||
               lastLiveAssistantText ||
+              this.liveWorkerLastText.get(sessionId) ||
               extractLastAssistantTextFromSession(agent.session)
             const syncUsage =
               extractUsageFromEvent(rec) ??
               lastLiveUsage ??
+              this.liveWorkerLastUsage.get(sessionId) ??
               extractUsageFromSession(agent.session)
             if (syncText) {
               resolve({ text: syncText, usage: syncUsage, sessionId })
@@ -2229,6 +2336,8 @@ export class DshRuntimeAdapter {
     this.frozenPrompts.clear()
     this.ownershipMap.clear()
     this.turnEndListeners.clear()
+    this.liveWorkerLastText.clear()
+    this.liveWorkerLastUsage.clear()
     this.deferredDisposals.clear()
     this.activeSubagentCounts.clear()
     this.externalRunRefCounts.clear()

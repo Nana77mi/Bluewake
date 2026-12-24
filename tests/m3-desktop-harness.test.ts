@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import zlib from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 
 const execFileAsync = promisify(execFile)
@@ -138,6 +139,11 @@ interface HarnessModule {
     mentionsExpectedTag: boolean
     forbiddenHits: string[]
   }
+  readZstdSessionEvents: (dshHome: string, sessionId: string) => unknown[]
+  extractFinalAssistantTextFromEvents: (
+    events: unknown[],
+    opts?: { afterIndex?: number },
+  ) => string
   evaluateColdRestartCatchupEvidence: (ctx: {
     segBeforeRestart: string | null
     stateAfterRestart: {
@@ -712,5 +718,90 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
         hashesAfterCatchup: { old: '2026-12-24T01:00:00.000Z' },
       }).pass,
     ).toBe(false)
+  })
+
+  it('extracts ONLY final assistant text blocks (ignoring collapsed reasoning) and reads multi-frame zstd session logs', async () => {
+    const mod = await loadHarness()
+    const events = [
+      {
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: 'older turn' }] },
+      },
+      {
+        type: 'assistant/message',
+        data: {
+          message: {
+            content: [{ type: 'text', text: '没有发现新报错' }],
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '我刚重启回来，离线期间日志里有没有新增报错？' }] },
+      },
+      {
+        type: 'assistant/message',
+        data: {
+          message: {
+            content: [
+              {
+                type: 'reasoning',
+                text: '用户问有没有新增报错，先确认不是没有发现新报错，也不是一切正常，而是补查到了 ERR-OFFLINE-798EC7-B2。',
+              },
+              {
+                type: 'text',
+                text: '[DFY-798EC7] 有，离线期间补查到 1 条落库超长报错，报错标识是 `ERR-OFFLINE-798EC7-B2`，原因为 articles.summary_text 字段超长。',
+              },
+            ],
+          },
+        },
+      },
+    ]
+
+    const extracted = mod.extractFinalAssistantTextFromEvents(events, { afterIndex: 2 })
+    expect(extracted).toContain('ERR-OFFLINE-798EC7-B2')
+    expect(extracted).not.toContain('用户问有没有新增报错')
+    expect(
+      mod.evaluateColdRestartCatchupReply(extracted, {
+        expectedErrorTag: 'ERR-OFFLINE-798EC7-B2',
+      }).pass,
+    ).toBe(true)
+
+    // If the final assistant text block itself says "没有发现新报错", it STILL fails
+    const negEvents = [
+      {
+        type: 'assistant/message',
+        data: {
+          message: {
+            content: [
+              { type: 'reasoning', text: 'checking ERR-OFFLINE-798EC7-B2' },
+              { type: 'text', text: '没有发现新报错。' },
+            ],
+          },
+        },
+      },
+    ]
+    const negExtracted = mod.extractFinalAssistantTextFromEvents(negEvents, { afterIndex: 0 })
+    expect(
+      mod.evaluateColdRestartCatchupReply(negExtracted, {
+        expectedErrorTag: 'ERR-OFFLINE-798EC7-B2',
+      }).pass,
+    ).toBe(false)
+
+    // Verify multi-frame zstd decoding on isolated dshHome
+    const zstdCompress = (zlib as unknown as { zstdCompressSync?: (b: Buffer) => Buffer })
+      .zstdCompressSync
+    if (typeof zstdCompress === 'function') {
+      const isoHome = makeTempDir('dfy-zstd-test-')
+      const sessDir = path.join(isoHome, 'sessions', 'cmp_zstd_1')
+      fs.mkdirSync(sessDir, { recursive: true })
+      const frame1 = zstdCompress(Buffer.from(`${JSON.stringify(events[0])}\n${JSON.stringify(events[1])}\n`, 'utf8'))
+      const frame2 = zstdCompress(Buffer.from(`${JSON.stringify(events[2])}\n${JSON.stringify(events[3])}\n`, 'utf8'))
+      fs.writeFileSync(path.join(sessDir, 'session.v4.jsonl.zstd'), Buffer.concat([frame1, frame2]))
+
+      const decoded = mod.readZstdSessionEvents(isoHome, 'cmp_zstd_1')
+      expect(decoded).toHaveLength(4)
+      expect(mod.extractFinalAssistantTextFromEvents(decoded, { afterIndex: 2 })).toBe(extracted)
+    }
   })
 })

@@ -219,6 +219,7 @@ export class TaskManager {
   private readonly answeringCardIds = new Set<string>()
   private readonly cancellingCards = new Map<string, Promise<TaskCard>>()
   private readonly resolvingAttentionIds = new Set<string>()
+  private readonly runSettleWaiters = new Map<string, Set<() => void>>()
   private readonly queuedUserRuns: QueuedRunEntry[] = []
   private readonly queuedSystemRuns: QueuedRunEntry[] = []
 
@@ -1161,6 +1162,80 @@ export class TaskManager {
     await this.drainQueue()
   }
 
+  private notifyRunSettled(runId: string): void {
+    const waiters = this.runSettleWaiters.get(runId)
+    if (!waiters || waiters.size === 0) return
+    this.runSettleWaiters.delete(runId)
+    for (const wake of Array.from(waiters)) {
+      try {
+        wake()
+      } catch {
+        // Ignore waiter errors.
+      }
+    }
+  }
+
+  private notifyAllRunWaiters(): void {
+    for (const runId of Array.from(this.runSettleWaiters.keys())) {
+      this.notifyRunSettled(runId)
+    }
+  }
+
+  /** Wait up to `timeoutMs` for a queued/running `TaskRun` to reach a terminal state. */
+  async waitForRunSettled(
+    runId: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<TaskRun | undefined> {
+    const initial = this.store.table('task_runs').get(runId)
+    if (!initial) return undefined
+    if (initial.status !== 'queued' && initial.status !== 'running') {
+      return initial
+    }
+    if (timeoutMs <= 0 || signal?.aborted || this.disposed || this.suspended) {
+      return initial
+    }
+    if (!this.runningRuns.has(runId) && !this.isRunQueued(runId)) {
+      return this.store.table('task_runs').get(runId) ?? initial
+    }
+
+    await new Promise<void>((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        globalThis.clearTimeout(timer)
+        signal?.removeEventListener('abort', finish)
+        const set = this.runSettleWaiters.get(runId)
+        if (set) {
+          set.delete(finish)
+          if (set.size === 0) this.runSettleWaiters.delete(runId)
+        }
+        resolve()
+      }
+
+      let set = this.runSettleWaiters.get(runId)
+      if (!set) {
+        set = new Set()
+        this.runSettleWaiters.set(runId, set)
+      }
+      set.add(finish)
+
+      const timer = globalThis.setTimeout(finish, timeoutMs)
+      ;(timer as { unref?: () => void } | undefined)?.unref?.()
+      if (signal) {
+        signal.addEventListener('abort', finish, { once: true })
+      }
+
+      const current = this.store.table('task_runs').get(runId)
+      if (!current || (current.status !== 'queued' && current.status !== 'running')) {
+        finish()
+      }
+    })
+
+    return this.store.table('task_runs').get(runId)
+  }
+
   private releaseActiveEntry(entry: ActiveRunEntry): void {
     entry.released = true
     this.clearRunTimer(entry)
@@ -1172,6 +1247,7 @@ export class TaskManager {
     if (this.activeCardRuns.get(entry.cardId) === entry.runId) {
       this.activeCardRuns.delete(entry.cardId)
     }
+    this.notifyRunSettled(entry.runId)
   }
 
   private async recordBudgetUsage(
@@ -1197,6 +1273,13 @@ export class TaskManager {
 
   private async settleOutcome(entry: ActiveRunEntry, res: ExecutorRunResult): Promise<void> {
     if (entry.settled || entry.cancelled || entry.timedOut || this.suspended || this.disposed) return
+    if (res.outcome === 'succeeded' && (!res.text || !res.text.trim())) {
+      await this.settleFailed(
+        entry,
+        new Error('Worker finished with empty output (0 bytes); refusing to mark task succeeded'),
+      )
+      return
+    }
     entry.settled = true
 
     if (entry.startPersistPromise) {
@@ -1664,6 +1747,7 @@ export class TaskManager {
           status: 'cancelled',
           endedAt: nowIso,
         }))
+        this.notifyRunSettled(queued.runId)
       } else {
         const entry = this.runningRuns.get(activeRunId)
         if (entry && (entry.settled || entry.settlingPromise)) {
@@ -2207,6 +2291,7 @@ export class TaskManager {
     const entries = Array.from(this.runningRuns.values())
     this.runningRuns.clear()
     this.activeCardRuns.clear()
+    this.notifyAllRunWaiters()
 
     await Promise.all(
       entries.map(async (entry) => {
@@ -2272,6 +2357,7 @@ export class TaskManager {
     const entries = Array.from(this.runningRuns.values())
     this.runningRuns.clear()
     this.activeCardRuns.clear()
+    this.notifyAllRunWaiters()
 
     await Promise.all(
       entries.map(async (entry) => {

@@ -85,6 +85,10 @@ function makeHarness(opts?: {
   collectSpy?: CompanionToolsHost['collectConsentedSources']
   dispatchSpy?: CompanionToolsHost['dispatchTask']
   getPerActionApprovalToken?: CompanionToolsHost['getPerActionApprovalToken']
+  probeExecutor?: CompanionToolsHost['probeExecutor']
+  getCurrentTurnEpoch?: CompanionToolsHost['getCurrentTurnEpoch']
+  listTaskCards?: CompanionToolsHost['listTaskCards']
+  waitForTaskRun?: CompanionToolsHost['waitForTaskRun']
 }) {
   const m3Store = new M3Store(createInMemoryM3Domain())
   const memory = new MemoryEngine({ m3Store, wikiBridge: opts?.wikiBridge })
@@ -170,8 +174,12 @@ function makeHarness(opts?: {
     isActiveCompanionSession: (sid) => (opts?.activeSession ?? true) && sid === sessionId,
     getTimezone: () => 'UTC',
     getTaskCard: (id) => taskCards.get(id),
+    listTaskCards: opts?.listTaskCards,
     listTaskRuns: (cardId) =>
       Array.from(taskRuns.values()).filter((r) => r.taskCardId === cardId),
+    waitForTaskRun: opts?.waitForTaskRun,
+    probeExecutor: opts?.probeExecutor,
+    getCurrentTurnEpoch: opts?.getCurrentTurnEpoch,
     updateTaskCardStatus: vi.fn(async (id, status) => {
       const cur = taskCards.get(id)
       if (!cur) throw new Error(`TaskCard ${id} not found`)
@@ -1403,5 +1411,203 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
     })
     expect(sysL2.status).toBe('denied')
     expect(sysHarness.m3Store.table('companion_cards').list()).toHaveLength(0)
+  })
+
+  it('blocks duplicate L2/L3 card re-emission after user rejection in the same turn and allows fresh approval on a new turn', async () => {
+    let turnEpoch = { seq: 1, startedAtMs: Date.now() }
+    const h = makeHarness({
+      getCurrentTurnEpoch: () => turnEpoch,
+    })
+    const cwd = '/home/tester/projects/cmcc-crawler'
+
+    const l2First = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Patch writer.ts',
+      title: '修改 writer.ts 写入前安全截断 summary_text',
+      cwd,
+      permissionLevel: 'L2',
+    })
+    expect(l2First.status).toBe('needs_approval')
+    expect(typeof l2First.cardId).toBe('string')
+
+    // Simulate user rejecting the card while the assistant turn is still finishing
+    await h.m3Store.table('companion_cards').update(l2First.cardId, (cur) => ({
+      ...cur,
+      status: 'dismissed',
+      resolvedAt: new Date().toISOString(),
+      resolution: 'reject',
+    }))
+
+    // 2.5s later in the SAME turn, model calls dafeiyu_emit_card WITHOUT payload.cardId and even omits targetWorkspace
+    const lateEmit = await h.execTool('dafeiyu_emit_card', {
+      kind: 'l2_confirm',
+      title: '确认修改 writer.ts',
+      summary: '再次确认修改 writer.ts',
+    })
+    expect(lateEmit.deduplicated).toBe(true)
+    expect(lateEmit.rejectedByUser).toBe(true)
+    expect(lateEmit.card.id).toBe(l2First.cardId)
+    expect(
+      h.m3Store.table('companion_cards').list().filter((c) => c.status === 'open'),
+    ).toHaveLength(0)
+
+    // Same-turn re-dispatch of L2 is denied with USER_REJECTED_IN_TURN and creates zero cards
+    const lateDispatch = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Patch writer.ts again',
+      cwd,
+      permissionLevel: 'L2',
+    })
+    expect(lateDispatch.status).toBe('denied')
+    expect(lateDispatch.ruleId).toBe('USER_REJECTED_IN_TURN')
+    expect(
+      h.m3Store.table('companion_cards').list().filter((c) => c.status === 'open'),
+    ).toHaveLength(0)
+
+    // Next user turn explicitly asks again -> fresh L2 card is allowed
+    turnEpoch = { seq: 2, startedAtMs: Date.now() + 1000 }
+    const freshTurnL2 = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Okay now patch writer.ts',
+      cwd,
+      permissionLevel: 'L2',
+    })
+    expect(freshTurnL2.status).toBe('needs_approval')
+    expect(freshTurnL2.cardId).not.toBe(l2First.cardId)
+    expect(
+      h.m3Store.table('companion_cards').list().filter((c) => c.status === 'open'),
+    ).toHaveLength(1)
+  })
+
+  it('enforces executor availability check, in-flight task deduplication, retry limits, and waitForTaskRun in read_task_result', async () => {
+    let turnEpoch = { seq: 1, startedAtMs: Date.now() }
+    const cardsRef: TaskCard[] = []
+    const runsRef = new Map<string, TaskRun[]>()
+    let waitCalledWith: { runId: string; timeoutMs: number } | null = null
+
+    const h = makeHarness({
+      getCurrentTurnEpoch: () => turnEpoch,
+      probeExecutor: async (engine) =>
+        engine === 'dsh'
+          ? { available: true }
+          : { available: false, reason: `${engine} CLI not configured` },
+      listTaskCards: () => [...cardsRef],
+      dispatchSpy: vi.fn(async (req) => {
+        const id = `tc_guard_${cardsRef.length + 1}`
+        const runId = `run_guard_${cardsRef.length + 1}`
+        const now = new Date().toISOString()
+        const card: TaskCard = {
+          id,
+          title: req.title ?? 'Guard task',
+          description: req.prompt,
+          status: 'running',
+          priority: 'normal',
+          engine: req.engine as any,
+          cwd: req.cwd,
+          origin: 'steward_split',
+          isCandidate: false,
+          followUpCount: 0,
+          latestRunId: runId,
+          createdAt: now,
+          updatedAt: now,
+          tags: [],
+        }
+        const run: TaskRun = {
+          id: runId,
+          taskCardId: id,
+          engine: req.engine as any,
+          prompt: req.prompt,
+          cwd: req.cwd,
+          permissionTier: req.permissionTier,
+          origin: req.origin,
+          status: 'running',
+          startedAt: now,
+        }
+        cardsRef.push(card)
+        runsRef.set(id, [run])
+        h.taskCards.set(id, card)
+        h.taskRuns.set(runId, run)
+        h.runOutputs.set(runId, '')
+        return { card, run, status: 'running' as const }
+      }),
+      waitForTaskRun: async (runId, timeoutMs) => {
+        waitCalledWith = { runId, timeoutMs }
+        const r = h.taskRuns.get(runId)
+        if (r) {
+          const settled: TaskRun = { ...r, status: 'succeeded', endedAt: new Date().toISOString() }
+          h.taskRuns.set(runId, settled)
+          runsRef.set(r.taskCardId, [settled])
+          h.runOutputs.set(runId, 'xiaoban sidebar badge test passed (1 passed, 0 failed)')
+        }
+      },
+    })
+    const cwd = '/home/tester/projects/cmcc-crawler'
+
+    // 1. Unavailable engine returns engine_unavailable without dispatching any TaskCard
+    const codexRes = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Check logs',
+      engine: 'codex',
+      cwd,
+      permissionLevel: 'L0',
+    })
+    expect(codexRes.status).toBe('engine_unavailable')
+    expect(codexRes.availableEngines).toEqual(['dsh'])
+    expect(h.dispatchTask).not.toHaveBeenCalled()
+
+    // 2. First DSH dispatch launches; second while still running is deduplicated
+    const first = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Check logs',
+      engine: 'dsh',
+      cwd,
+      permissionLevel: 'L0',
+    })
+    expect(first.status).toBe('dispatched')
+    const dupWhileRunning = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Check logs again',
+      engine: 'dsh',
+      cwd,
+      permissionLevel: 'L0',
+    })
+    expect(dupWhileRunning.status).toBe('deduplicated')
+    expect(dupWhileRunning.taskCardId).toBe(first.taskCardId)
+    expect(h.dispatchTask).toHaveBeenCalledTimes(1)
+
+    // 3. read_task_result waits for running worker and returns real settled output
+    const readRes = await h.execTool('dafeiyu_read_task_result', {
+      taskCardId: first.taskCardId,
+    })
+    expect(waitCalledWith).toMatchObject({ runId: first.runId })
+    expect(readRes.stillRunning).toBe(false)
+    expect(readRes.run.status).toBe('succeeded')
+    expect(readRes.output).toContain('xiaoban sidebar badge test passed')
+
+    // 4. Retry limit (max 2 failed attempts per target per turn)
+    turnEpoch = { seq: 2, startedAtMs: Date.now() + 1000 }
+    const attempt1 = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Attempt 1',
+      engine: 'dsh',
+      cwd,
+      permissionLevel: 'L1',
+    })
+    expect(attempt1.status).toBe('dispatched')
+    // Mark attempt 1 failed
+    h.taskRuns.set(attempt1.runId, { ...h.taskRuns.get(attempt1.runId)!, status: 'failed' })
+    runsRef.set(attempt1.taskCardId, [h.taskRuns.get(attempt1.runId)!])
+
+    const attempt2 = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Attempt 2',
+      engine: 'dsh',
+      cwd,
+      permissionLevel: 'L1',
+    })
+    expect(attempt2.status).toBe('dispatched')
+    h.taskRuns.set(attempt2.runId, { ...h.taskRuns.get(attempt2.runId)!, status: 'failed' })
+    runsRef.set(attempt2.taskCardId, [h.taskRuns.get(attempt2.runId)!])
+
+    const attempt3 = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Attempt 3',
+      engine: 'dsh',
+      cwd,
+      permissionLevel: 'L1',
+    })
+    expect(attempt3.status).toBe('retry_limit_reached')
+    expect(attempt3.maxAttempts).toBe(2)
   })
 })

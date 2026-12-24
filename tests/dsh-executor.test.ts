@@ -323,4 +323,17 @@ describe('DshExecutor', () => {
       { sessionId: 'sess_l1', permissionTier: 'readonly', verificationOnly: true },
     ])
   })
+
+  it('rejects empty/whitespace worker output instead of marking the task succeeded', async () => {
+    const runner: DshSessionRunner = {
+      createWorkerSession: vi.fn(async () => ({ sessionId: 'sess_empty' })),
+      sendAndWait: vi.fn(async () => ({ sessionId: 'sess_empty', text: '   \n\t  ', usage: null })),
+      cancelSession: vi.fn(async () => {}),
+      archiveOrDisposeSession: vi.fn(async () => {}),
+    }
+
+    const executor = createDshExecutor(runner)
+    const handle = await executor.start(makeReq({ runId: 'run_empty_output' }))
+    await expect(handle.result).rejects.toThrow(/empty output/i)
+  })
 })

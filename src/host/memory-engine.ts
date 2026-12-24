@@ -47,6 +47,7 @@ export interface MemoryEngineOptions {
   wikiBridge?: WikiBridgeLike
   getLanguage?: () => 'zh' | 'en'
   getTimezone?: () => string
+  getAllowlistRoots?: () => readonly string[]
   customRedactionPatterns?: readonly string[]
   getCustomRedactionPatterns?: () => readonly string[] | undefined
   now?: () => number
@@ -403,6 +404,7 @@ export class MemoryEngine {
   private readonly wikiBridge?: WikiBridgeLike
   private readonly getLanguage: () => 'zh' | 'en'
   private readonly getTimezone: () => string
+  private readonly getAllowlistRoots?: () => readonly string[]
   private readonly now: () => number
   private readonly staticCustomRedactionPatterns?: readonly string[]
   private readonly getCustomRedactionPatterns?: () => readonly string[] | undefined
@@ -418,6 +420,7 @@ export class MemoryEngine {
     this.wikiBridge = opts.wikiBridge
     this.getLanguage = opts.getLanguage ?? (() => 'zh')
     this.getTimezone = opts.getTimezone ?? (() => 'UTC')
+    this.getAllowlistRoots = opts.getAllowlistRoots
     this.now = opts.now ?? (() => Date.now())
     this.staticCustomRedactionPatterns = opts.customRedactionPatterns
     this.getCustomRedactionPatterns = opts.getCustomRedactionPatterns
@@ -442,7 +445,8 @@ export class MemoryEngine {
 
   private computeMetaSignature(): string {
     const meta = this.m3Store.getCompanionMeta()
-    return `${meta.userDisplayName ?? ''}\0${this.getLanguage()}\0${this.getTimezone()}`
+    const rootsSig = (this.getAllowlistRoots?.() ?? []).join('|')
+    return `${meta.userDisplayName ?? ''}\0${this.getLanguage()}\0${this.getTimezone()}\0${rootsSig}`
   }
 
   private buildSnapshotSync(opts?: {
@@ -453,6 +457,7 @@ export class MemoryEngine {
     const meta = this.m3Store.getCompanionMeta()
     const language = this.getLanguage()
     const timezone = this.getTimezone()
+    const allowlistRoots = this.getAllowlistRoots?.() ?? []
     const wikiSnippets = opts?.wikiSnippets ?? this.cachedWikiSnippets
 
     const { byLayer, matters, commitments } = this.rankActiveRecords({
@@ -470,11 +475,12 @@ export class MemoryEngine {
       commitments,
       projectMemories: byLayer.project,
       episodicMemories: byLayer.episodic,
+      allowlistRoots,
       wikiSnippets,
     })
 
     this.cachedPromptSnapshot = prompt
-    this.cachedMetaSignature = `${meta.userDisplayName ?? ''}\0${language}\0${timezone}`
+    this.cachedMetaSignature = `${meta.userDisplayName ?? ''}\0${language}\0${timezone}\0${allowlistRoots.join('|')}`
     return prompt
   }
 

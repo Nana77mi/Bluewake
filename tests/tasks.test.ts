@@ -1440,4 +1440,40 @@ describe('TaskManager', () => {
     await manager.dispose()
     await ctx.cleanup()
   })
+
+  it('fails runs whose executor returns empty text on succeeded outcome and wakes waitForRunSettled', async () => {
+    const ctx = await createTestStore()
+    cleanups.push(ctx.cleanup)
+    const ws = path.join(ctx.dshHome, 'ws-empty-guard')
+    await fs.mkdir(ws, { recursive: true })
+    await ctx.store.updateSettings({ allowlistRoots: [ws] })
+
+    const registries = createDafeiyuRegistries()
+    const dshCtrl = createControlledExecutor('dsh')
+    registries.executors.register(dshCtrl.executor)
+    const manager = new TaskManager({
+      store: ctx.store,
+      registries,
+      sentinel: new Sentinel(),
+    })
+    cleanups.push(() => manager.dispose())
+
+    const res = await manager.dispatchTask({
+      title: 'Diagnose crawler',
+      prompt: 'Read logs and report',
+      engine: 'dsh',
+      cwd: ws,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'readonly',
+    })
+    expect(res.status).toBe('running')
+    const waitPromise = manager.waitForRunSettled(res.run!.id, 5_000)
+
+    dshCtrl.resolveRun(res.run!.id, { outcome: 'succeeded', text: '   ' })
+    const settled = await waitPromise
+    expect(settled?.status).toBe('failed')
+    expect(settled?.errorRaw).toMatch(/empty output/i)
+    expect(manager.getCard(res.card.id)?.status).toBe('failed')
+  })
 })

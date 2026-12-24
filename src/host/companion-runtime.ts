@@ -358,6 +358,7 @@ export class CompanionRuntime {
   private transitionChain: Promise<void> = Promise.resolve()
   private resumedFromDisk = false
   private readonly turnStates = new Map<string, CompanionTurnState>()
+  private readonly userTurnEpochs = new Map<string, { seq: number; startedAtMs: number }>()
   private readonly turnStartDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
   private readonly turnEndDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
 
@@ -381,6 +382,20 @@ export class CompanionRuntime {
 
   private clearTurnTracking(sessionId: string): void {
     this.turnStates.delete(sessionId)
+    this.userTurnEpochs.delete(sessionId)
+  }
+
+  private bumpUserTurnEpoch(sessionId: string): void {
+    const prev = this.userTurnEpochs.get(sessionId)
+    this.userTurnEpochs.set(sessionId, {
+      seq: (prev?.seq ?? 0) + 1,
+      startedAtMs: Date.now(),
+    })
+  }
+
+  /** Return the current interactive user turn epoch (`seq` increments on every new user turn). */
+  getCurrentTurnEpoch(sessionId: string): { seq: number; startedAtMs: number } {
+    return this.userTurnEpochs.get(sessionId) ?? { seq: 0, startedAtMs: 0 }
   }
 
   private beginProactiveTurn(sessionId: string): () => void {
@@ -432,6 +447,7 @@ export class CompanionRuntime {
     if (sourceKind === 'user') {
       state.activeTurnOrigin = 'user'
       state.preFlippedSystem = false
+      this.bumpUserTurnEpoch(sessionId)
       // Preserve queued proactive notices so finishing this user turn never drops them.
       this.deps.adapter.setTurnOrigin(sessionId, 'user')
       void Promise.resolve(this.deps.onUserTurnStart?.(sessionId)).catch(() => {})
@@ -456,6 +472,7 @@ export class CompanionRuntime {
     if (state.activeTurnOrigin === 'idle') {
       state.activeTurnOrigin = 'user'
       state.preFlippedSystem = false
+      this.bumpUserTurnEpoch(sessionId)
       this.deps.adapter.setTurnOrigin(sessionId, 'user')
       void Promise.resolve(this.deps.onUserTurnStart?.(sessionId)).catch(() => {})
     }

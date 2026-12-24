@@ -565,8 +565,30 @@ export default class DafeiyuService extends Service {
       wikiBridge: this.wikiBridge,
       getLanguage: () => this.store.getSettings().language,
       getTimezone: () => this.store.getSettings().timezone,
+      getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
       getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
     })
+
+    const executorProbeCache = new Map<
+      string,
+      { result: { available: boolean; reason?: string; setupHint?: string }; expiresAt: number }
+    >()
+    const probeExecutorCached = async (engine: 'dsh' | 'codex' | 'agy') => {
+      const nowMs = Date.now()
+      const cached = executorProbeCache.get(engine)
+      if (cached && cached.expiresAt > nowMs) {
+        return cached.result
+      }
+      const adapter = this.registries.executors.get(engine)
+      const result = adapter
+        ? await adapter.probe().catch((err) => ({
+            available: false,
+            reason: err instanceof Error ? err.message : String(err),
+          }))
+        : { available: false, reason: `Executor "${engine}" is not registered` }
+      executorProbeCache.set(engine, { result, expiresAt: nowMs + 30_000 })
+      return result
+    }
 
     const companionCwd = path.join(paths.root, 'companion')
     this.companion = new CompanionRuntime({
@@ -595,11 +617,17 @@ export default class DafeiyuService extends Service {
         isActiveCompanionSession: (sessionId) => this.companion.isActiveCompanionSession(sessionId),
         getTimezone: () => this.store.getSettings().timezone,
         getTaskCard: (id) => this.tasks.getCard(id),
+        listTaskCards: () => this.tasks.listCards(),
         listTaskRuns: (cardId) => this.tasks.listRuns(cardId),
         updateTaskCardStatus: (id, status) => this.tasks.updateCard(id, { status }),
         dispatchTask: (req) => this.dispatchTask(req),
         cancelTask: (id) => this.cancelTask(id),
         readTaskResult: (args) => this.readTaskResultForTools(args),
+        waitForTaskRun: async (runId, timeoutMs, signal) => {
+          await this.tasks.waitForRunSettled(runId, timeoutMs, signal)
+        },
+        probeExecutor: probeExecutorCached,
+        getCurrentTurnEpoch: (sessionId) => this.companion.getCurrentTurnEpoch(sessionId),
         readRecap: (date) => this.readRecap(date),
         collectConsentedSources: (opts) => this.collectConsentedSources(opts),
       }),
@@ -2892,9 +2920,47 @@ export default class DafeiyuService extends Service {
         if (card.matterId) {
           await this.proactivity.recordFeedback(card.matterId, 'dismissed')
         }
+        const attentionId =
+          typeof card.payload.attentionId === 'string' && card.payload.attentionId.trim()
+            ? card.payload.attentionId.trim()
+            : undefined
+        if (attentionId) {
+          const att = this.store.table('attention_items').get(attentionId)
+          if (att && att.status === 'open') {
+            await this.tasks.resolveAttention(att.id, { decision: 'deny' }).catch(() => {})
+          }
+        }
         const updated = await closeCard('dismissed', 'reject')
+        if (card.kind === 'l2_confirm' || card.kind === 'l3_confirm') {
+          const platform = this.adapter.getSentinelEnv().platform ?? process.platform
+          const normWs = card.targetWorkspace
+            ? normalizeFsPath(card.targetWorkspace, platform)
+            : undefined
+          for (const sibling of this.m3Store.table('companion_cards').list()) {
+            if (sibling.id === card.id || sibling.status !== 'open') continue
+            if (sibling.sessionId !== card.sessionId || sibling.kind !== card.kind) continue
+            if (
+              normWs &&
+              sibling.targetWorkspace &&
+              normalizeFsPath(sibling.targetWorkspace, platform) !== normWs
+            ) {
+              continue
+            }
+            await this.m3Store
+              .table('companion_cards')
+              .update(sibling.id, (cur) => ({
+                ...cur,
+                status: 'dismissed',
+                resolvedAt: nowIso,
+                resolution: 'reject',
+              }))
+              .catch(() => {})
+          }
+        }
         const receiptInjected = await injectReceipt(
-          `[Dafeiyu Receipt] User dismissed "${card.title}".`,
+          card.kind === 'l2_confirm' || card.kind === 'l3_confirm'
+            ? `[Dafeiyu Receipt] User rejected "${card.title}" (${card.kind}${card.targetWorkspace ? `, workspace=${card.targetWorkspace}` : ''}). Do not modify files and do not emit another confirmation card for this request.`
+            : `[Dafeiyu Receipt] User dismissed "${card.title}".`,
         )
         return { ok: true, card: updated, receiptInjected }
       }

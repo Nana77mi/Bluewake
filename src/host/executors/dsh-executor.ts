@@ -201,11 +201,17 @@ export function createDshExecutor(
           }
 
           const externalRef = response.sessionId || sessionId
-          const questionText = parseNeedsInputBlock(response.text)
+          const outputText = typeof response.text === 'string' ? response.text : ''
+          if (!outputText.trim()) {
+            throw new Error(
+              `DSH worker session "${externalRef}" finished with empty output (0 bytes); refusing to mark task succeeded`,
+            )
+          }
+          const questionText = parseNeedsInputBlock(outputText)
           if (questionText !== null) {
             return {
               outcome: 'needs_input',
-              text: response.text,
+              text: outputText,
               questionText,
               usage: response.usage ?? null,
               externalRef,
@@ -214,7 +220,7 @@ export function createDshExecutor(
 
           return {
             outcome: 'succeeded',
-            text: response.text,
+            text: outputText,
             usage: response.usage ?? null,
             externalRef,
           }

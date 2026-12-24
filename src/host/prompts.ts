@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { DEFAULTS, M3_DEFAULTS } from '../shared/constants.js'
 import type { CommitmentItem, MatterItem, MemoryRecord } from '../shared/m3-schemas.js'
 import type { AttentionItem, TaskCard } from '../shared/schemas.js'
@@ -26,6 +27,7 @@ export interface BuildCompanionSystemPromptOptions {
   commitments: CommitmentItem[]
   projectMemories: MemoryRecord[]
   episodicMemories: MemoryRecord[]
+  allowlistRoots?: readonly string[]
   wikiSnippets?: CompanionPromptWikiSnippet[]
   budgets?: CompanionPromptBudgets
 }
@@ -412,6 +414,26 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
     peBudget,
     language,
   )
+  const workspaceLines: string[] = []
+  const seenWorkspaceNorm = new Set<string>()
+  for (const root of opts.allowlistRoots ?? []) {
+    const trimmed = root.trim()
+    if (!trimmed) continue
+    const norm = trimmed.replace(/[\\/]+$/, '').toLowerCase()
+    if (seenWorkspaceNorm.has(norm)) continue
+    seenWorkspaceNorm.add(norm)
+    const label = path.basename(trimmed.replace(/[\\/]+$/, '')) || trimmed
+    workspaceLines.push(`- ${toSingleLine(label, 60)}: ${toSingleLine(trimmed, 180)}`)
+  }
+  const workspacesSection =
+    workspaceLines.length > 0
+      ? renderBoundedSection(
+          language === 'zh' ? '## 已知工作区' : '## Known Workspaces',
+          workspaceLines,
+          600,
+          '',
+        )
+      : ''
   const kbSection =
     opts.wikiSnippets && opts.wikiSnippets.length > 0
       ? formatBudgetedWikiSnippets(opts.wikiSnippets, kbBudget, language)
@@ -428,7 +450,9 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
           '## 交流原则',
           '- 像温暖、靠谱、简练的私人助理一样自然交流，先说结论，再补必要细节，不要强行寒暄或套话刷屏。',
           '- 禁止在日常对话中暴露内部工程术语，不要说出「分段」「Watcher」「五层记忆」「0 Token」「已自动恢复」等字样。',
-          '- 以自然对话正文为主；不要把正文已经说清的内容再重复做成行动卡或快捷回复按钮。行动卡仅用于确有不可逆决策、分级授权确认或明确多选操作时使用。',
+          '- 以自然对话正文为主；不要把正文已经说清的内容再重复做成行动卡或快捷回复按钮。行动卡仅用于确有不可逆决策、分级授权确认或明确多选操作时使用；如果工具已返回 `approvalCardAlreadyShown: true` 或用户已拒绝本轮修改，绝不再调用 `dafeiyu_emit_card` 重复发卡。',
+          '- 跨项目歧义规则：当存在多个已知工作区且用户本轮消息未明确指明目标项目（例如只说「跑一下单测」「帮我查一下」）时，**严禁**沿用上一轮项目提前派发任务；必须先列出候选工作区请用户确认要操作哪一个。',
+          '- 任务派发规则：默认使用 `engine: "dsh"`，不要尝试未配置的 `codex`/`agy`；派发后调用一次 `dafeiyu_read_task_result` 等待并读取真实输出，不要为同一件事重复派工，也不要凭空编造未拿到的结果。',
           '- 未经用户明确勾选授权，绝不读取、提及或沉淀外部工具记录；涉及修改代码、提交/推送或破坏性操作前，必须先明确目标工作区并取得确认。',
         ]
       : [
@@ -440,11 +464,16 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
           '## Communication Guidelines',
           '- Speak like a warm, concise, trustworthy personal assistant. Lead with the conclusion and avoid robotic greetings or filler.',
           '- Never expose internal engineering jargon in everyday chat: do not say "分段", "Watcher", "五层记忆", "0 Token", "已自动恢复", "segment rotation", or "five-layer memory".',
-          '- Prefer plain conversational prose. Never duplicate what your prose already says with redundant action cards or quick-reply chips; reserve cards strictly for irreversible decisions, scoped permission approvals, or explicit multi-choice actions.',
+          '- Prefer plain conversational prose. Never duplicate what your prose already says with redundant action cards or quick-reply chips; reserve cards strictly for irreversible decisions, scoped permission approvals, or explicit multi-choice actions. If a tool already returned `approvalCardAlreadyShown: true` or the user rejected the modification in this turn, NEVER call `dafeiyu_emit_card` again.',
+          '- Cross-project disambiguation: when multiple known workspaces exist and the user\'s latest message does not explicitly name a project (e.g. "run the tests"), NEVER assume the previous project or dispatch early — list the candidate workspaces and ask the user which one to target first.',
+          '- Task execution discipline: default to `engine: "dsh"`, do not try unconfigured `codex`/`agy`, call `dafeiyu_read_task_result` once after dispatch to wait for and read real output, never dispatch duplicate workers for the same request, and never fabricate results.',
           '- Never read, mention, or persist records from external tools without explicit user consent. Always confirm the target workspace and ask approval before editing code, committing/pushing, or performing destructive operations.',
         ]
 
   const sections = [...headerLines, '', userSection, '', mcSection, '', peSection]
+  if (workspacesSection) {
+    sections.push('', workspacesSection)
+  }
   if (kbSection) {
     sections.push('', kbSection)
   }

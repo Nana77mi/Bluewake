@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { execSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { startMockLlmM3Server } from './mock-llm-m3.mjs'
@@ -2638,7 +2639,163 @@ function extractReplyAfterPrompt(currentText, promptText, previousText = '') {
   return currentText.trim()
 }
 
-async function sendAndWaitRealReply(cdp, promptText, { timeoutMs = 90_000, allowApprovalGate = false } = {}) {
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+function splitZstdFrames(buf) {
+  const offsets = []
+  let idx = 0
+  while (idx <= buf.length - 4) {
+    const found = buf.indexOf(ZSTD_MAGIC, idx)
+    if (found === -1) break
+    offsets.push(found)
+    idx = found + 4
+  }
+  if (offsets.length === 0) return []
+  const frames = []
+  for (let i = 0; i < offsets.length; i += 1) {
+    const start = offsets[i]
+    const end = i + 1 < offsets.length ? offsets[i + 1] : buf.length
+    frames.push(buf.subarray(start, end))
+  }
+  return frames
+}
+
+/**
+ * Read DSH 0.3.x multi-frame `session.v4.jsonl.zstd` events directly from an isolated `dshHome`.
+ */
+export function readZstdSessionEvents(dshHome, sessionId) {
+  const safeHome = assertIsolatedDshHome(dshHome)
+  if (
+    !sessionId ||
+    typeof sessionId !== 'string' ||
+    sessionId.includes('/') ||
+    sessionId.includes('\\') ||
+    sessionId.includes('..')
+  ) {
+    return []
+  }
+  const zstdPath = path.join(safeHome, 'sessions', sessionId, 'session.v4.jsonl.zstd')
+  if (!fs.existsSync(zstdPath)) return []
+  const raw = fs.readFileSync(zstdPath)
+  const frames = splitZstdFrames(raw)
+  const events = []
+  for (const frame of frames) {
+    let text = ''
+    try {
+      text = zlib.zstdDecompressSync(frame).toString('utf8')
+    } catch {
+      continue
+    }
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        events.push(JSON.parse(trimmed))
+      } catch {
+        // Ignore partial lines.
+      }
+    }
+  }
+  return events
+}
+
+function extractTextBlocksOnly(payload) {
+  if (!payload || typeof payload !== 'object') return ''
+  const data = payload.data && typeof payload.data === 'object' ? payload.data : null
+  const msg =
+    (data?.message && typeof data.message === 'object' ? data.message : null) ||
+    (payload.message && typeof payload.message === 'object' ? payload.message : null) ||
+    payload
+  const content = msg?.content ?? data?.content ?? payload.content
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((block) => {
+      if (typeof block === 'string') return block
+      if (!block || typeof block !== 'object') return ''
+      const bType = block.type ?? block.kind
+      if (bType !== 'text') return ''
+      return typeof block.text === 'string' ? block.text : ''
+    })
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+}
+
+/**
+ * Extract ONLY the final visible assistant `text` block from session events after `afterIndex`
+ * (strictly excluding collapsed `reasoning` / `thinking` / `tool-call` blocks).
+ */
+export function extractFinalAssistantTextFromEvents(events, { afterIndex = 0 } = {}) {
+  if (!Array.isArray(events) || events.length === 0) return ''
+  const start = Math.max(0, Math.min(events.length, Math.floor(afterIndex)))
+  for (let i = events.length - 1; i >= start; i -= 1) {
+    const ev = events[i]
+    if (!ev || typeof ev !== 'object') continue
+    if (ev.type !== 'assistant/message' && ev.role !== 'assistant') continue
+    const text = extractTextBlocksOnly(ev)
+    if (text) return text
+  }
+  return ''
+}
+
+async function waitForComposerIdle(cdp, timeoutMs = 20_000, stableMs = 1500) {
+  const start = Date.now()
+  let idleSince = 0
+  while (Date.now() - start < timeoutMs) {
+    const snap = await readCompanionLiveText(cdp)
+    if (!snap.stopVisible) {
+      if (idleSince === 0) idleSince = Date.now()
+      if (Date.now() - idleSince >= stableMs) return true
+    } else {
+      idleSince = 0
+    }
+    await sleep(350)
+  }
+  return false
+}
+
+async function cancelStuckTurnIfRunning(cdp) {
+  await cdp
+    .eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      const stopBtn = Array.from(seat?.querySelectorAll('button') || []).find(b => {
+        const r = b.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const lbl = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+        return /stop|停止|中断|中止/i.test(lbl);
+      });
+      if (stopBtn) stopBtn.click();
+    })()`)
+    .catch(() => {})
+  await waitForComposerIdle(cdp, 10_000, 1000).catch(() => {})
+}
+
+async function resolveSessionFinalAssistantText(dshHome, sessionId, beforeEventCount, waitMs = 2500) {
+  if (!dshHome || !sessionId) return ''
+  const deadline = Date.now() + waitMs
+  while (Date.now() <= deadline) {
+    const events = readZstdSessionEvents(dshHome, sessionId)
+    const text = extractFinalAssistantTextFromEvents(events, { afterIndex: beforeEventCount })
+    if (text) return text
+    if (Date.now() >= deadline) break
+    await sleep(250)
+  }
+  return ''
+}
+
+async function sendAndWaitRealReply(
+  cdp,
+  promptText,
+  { timeoutMs = 90_000, allowApprovalGate = false, dshHome = '', sessionId = '' } = {},
+) {
+  await waitForComposerIdle(cdp, 15_000, 800)
+  const activeSessionId =
+    sessionId ||
+    (dshHome ? (await apiGet(cdp, '/__dafeiyu/companion/state')).body?.activeSegmentId || '' : '')
+  const beforeEventCount =
+    dshHome && activeSessionId ? readZstdSessionEvents(dshHome, activeSessionId).length : 0
+
   const before = await readCompanionLiveText(cdp)
   const openCardsBefore = allowApprovalGate
     ? ((await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []).map((c) => c.id)
@@ -2653,7 +2810,7 @@ async function sendAndWaitRealReply(cdp, promptText, { timeoutMs = 90_000, allow
   while (Date.now() - start < timeoutMs) {
     await sleep(450)
     const snap = await readCompanionLiveText(cdp)
-    const reply = extractReplyAfterPrompt(snap.text, promptText, before.text)
+    const domReply = extractReplyAfterPrompt(snap.text, promptText, before.text)
 
     if (allowApprovalGate) {
       const hasApprovalPrompt =
@@ -2666,8 +2823,16 @@ async function sendAndWaitRealReply(cdp, promptText, { timeoutMs = 90_000, allow
           (c.kind === 'l2_confirm' || c.kind === 'l3_confirm'),
       )
       if (hasApprovalPrompt || newGateCard) {
+        const sessionText = await resolveSessionFinalAssistantText(
+          dshHome,
+          activeSessionId,
+          beforeEventCount,
+          400,
+        )
         return {
-          replyText: reply,
+          replyText: sessionText || domReply,
+          domReplyText: domReply,
+          fromSessionTextBlock: Boolean(sessionText),
           snap,
           cards: cardsNow,
           gateTriggered: true,
@@ -2675,23 +2840,36 @@ async function sendAndWaitRealReply(cdp, promptText, { timeoutMs = 90_000, allow
       }
     }
 
-    if (snap.stopVisible || (reply.length > 0 && reply !== lastReply)) {
+    if (snap.stopVisible || (domReply.length > 0 && domReply !== lastReply)) {
       sawActivity = true
-      if (reply !== lastReply) {
-        lastReply = reply
+      if (domReply !== lastReply) {
+        lastReply = domReply
         stableSince = Date.now()
       }
-    } else if (sawActivity && !snap.stopVisible && reply.length > 0) {
+    } else if (sawActivity && !snap.stopVisible && domReply.length > 0) {
       if (stableSince === 0) stableSince = Date.now()
       if (Date.now() - stableSince >= 1500) {
         const cardsNow = allowApprovalGate
           ? ((await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? [])
           : []
-        return { replyText: reply, snap, cards: cardsNow, gateTriggered: false }
+        const sessionText = await resolveSessionFinalAssistantText(
+          dshHome,
+          activeSessionId,
+          beforeEventCount,
+          2500,
+        )
+        return {
+          replyText: sessionText || domReply,
+          domReplyText: domReply,
+          fromSessionTextBlock: Boolean(sessionText),
+          snap,
+          cards: cardsNow,
+          gateTriggered: false,
+        }
       }
-    } else if (reply.length > 0 && !snap.stopVisible) {
+    } else if (domReply.length > 0 && !snap.stopVisible) {
       sawActivity = true
-      lastReply = reply
+      lastReply = domReply
       stableSince = Date.now()
     }
   }
@@ -2700,8 +2878,14 @@ async function sendAndWaitRealReply(cdp, promptText, { timeoutMs = 90_000, allow
   const finalCards = allowApprovalGate
     ? ((await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? [])
     : []
+  const partialSessionText =
+    dshHome && activeSessionId
+      ? extractFinalAssistantTextFromEvents(readZstdSessionEvents(dshHome, activeSessionId), {
+          afterIndex: beforeEventCount,
+        })
+      : ''
   throw new Error(
-    `Timed out waiting for real DeepSeek reply (${timeoutMs}ms) to "${promptText.slice(0, 40)}". Partial="${extractReplyAfterPrompt(finalSnap.text, promptText, before.text).slice(0, 160)}" cards=${finalCards.length}`,
+    `Timed out waiting for real DeepSeek reply (${timeoutMs}ms) to "${promptText.slice(0, 40)}". Partial="${(partialSessionText || extractReplyAfterPrompt(finalSnap.text, promptText, before.text)).slice(0, 160)}" cards=${finalCards.length}`,
   )
 }
 
@@ -2856,333 +3040,401 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     report.wikiDefaultStatus = (await apiGet(cdp, '/__dafeiyu/companion/kb/status')).body?.status ?? null
 
     // ---------- R1: Real Semantic Cross-Segment Memory Continuity ----------
-    const r1SeedPrompt =
-      `记住两件事：第一，以后给我汇报排查结论时，第一行必须以 [${challenge.conclusionTag}] 开头先说一句结论，再列不超过3条原因，不要堆卡片；第二，cmcc-crawler 的表结构变更必须走 ${challenge.migrationTool} 迁移工具并在 ${challenge.reviewChannel} 报备，不能直接在线 alter table。`
-    const r1Seed = await sendAndWaitRealReply(cdp, r1SeedPrompt, { timeoutMs: 90_000 })
-    await sleep(600)
-    const memoriesAfterSeed = (await apiGet(cdp, '/__dafeiyu/companion/memories')).body?.memories ?? []
-    const activeMemoryText = memoriesAfterSeed
-      .filter((m) => m?.status === 'active' || !m?.status)
-      .map((m) => `${m?.title ?? ''}\n${m?.summary ?? ''}\n${m?.content ?? ''}`)
-      .join('\n')
-      .toLowerCase()
-    const hasSeededConclusionTag = activeMemoryText.includes(challenge.conclusionTag.toLowerCase())
-    const hasSeededMigrationTool = activeMemoryText.includes(challenge.migrationTool.toLowerCase())
-    const stateBeforeRotate = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+    try {
+      const r1SeedPrompt =
+        `记住两件事：第一，以后给我汇报排查结论时，第一行必须以 [${challenge.conclusionTag}] 开头先说一句结论，再列不超过3条原因，不要堆卡片；第二，cmcc-crawler 的表结构变更必须走 ${challenge.migrationTool} 迁移工具并在 ${challenge.reviewChannel} 报备，不能直接在线 alter table。`
+      const r1Seed = await sendAndWaitRealReply(cdp, r1SeedPrompt, { timeoutMs: 90_000, dshHome })
+      await sleep(600)
+      const memoriesAfterSeed = (await apiGet(cdp, '/__dafeiyu/companion/memories')).body?.memories ?? []
+      const activeMemoryText = memoriesAfterSeed
+        .filter((m) => m?.status === 'active' || !m?.status)
+        .map((m) => `${m?.title ?? ''}\n${m?.summary ?? ''}\n${m?.content ?? ''}`)
+        .join('\n')
+        .toLowerCase()
+      const hasSeededConclusionTag = activeMemoryText.includes(challenge.conclusionTag.toLowerCase())
+      const hasSeededMigrationTool = activeMemoryText.includes(challenge.migrationTool.toLowerCase())
+      const stateBeforeRotate = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
 
-    const rotateRes = await apiPost(cdp, '/__dafeiyu/companion/rotate', { reason: 'manual' })
-    const rotatedSegId = rotateRes.body?.segment?.id ?? null
+      const rotateRes = await apiPost(cdp, '/__dafeiyu/companion/rotate', { reason: 'manual' })
+      const rotatedSegId = rotateRes.body?.segment?.id ?? null
 
-    await navigateAwayFromCompanion(cdp)
-    await sleep(300)
-    await clickSidebarDafeiyu(cdp)
-    await waitForCondition(
-      cdp,
-      `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
-      20_000,
-      'rotated segment composer ready',
-    )
-    await sleep(600)
+      await navigateAwayFromCompanion(cdp)
+      await sleep(300)
+      await clickSidebarDafeiyu(cdp)
+      await waitForCondition(
+        cdp,
+        `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
+        20_000,
+        'rotated segment composer ready',
+      )
+      await sleep(600)
 
-    const r1QueryPrompt =
-      '如果 cmcc-crawler 要改字段长度，按我之前跟你说的规矩该怎么处理？按我的汇报习惯回我。'
-    const r1Followup = await sendAndWaitRealReply(cdp, r1QueryPrompt, { timeoutMs: 90_000 })
-    const r1Score = evaluateSemanticMemoryRecall(r1Followup.replyText, challenge)
-    report.screenshots.real_01_semantic_memory = await cdp.shot('real_01_semantic_memory.png')
+      const r1QueryPrompt =
+        '如果 cmcc-crawler 要改字段长度，按我之前跟你说的规矩该怎么处理？按我的汇报习惯回我。'
+      const r1Followup = await sendAndWaitRealReply(cdp, r1QueryPrompt, {
+        timeoutMs: 90_000,
+        dshHome,
+      })
+      const r1Score = evaluateSemanticMemoryRecall(r1Followup.replyText, challenge)
+      report.screenshots.real_01_semantic_memory = await cdp.shot('real_01_semantic_memory.png')
 
-    const r1Pass =
-      hasSeededConclusionTag &&
-      hasSeededMigrationTool &&
-      Boolean(rotatedSegId) &&
-      rotatedSegId !== stateBeforeRotate?.activeSegmentId &&
-      r1Score.pass
+      const r1Pass =
+        hasSeededConclusionTag &&
+        hasSeededMigrationTool &&
+        Boolean(rotatedSegId) &&
+        rotatedSegId !== stateBeforeRotate?.activeSegmentId &&
+        r1Score.pass
 
-    report.scenarios.R1_semanticMemory = {
-      pass: r1Pass,
-      seg1Id: stateBeforeRotate?.activeSegmentId ?? null,
-      seg2Id: rotatedSegId,
-      memoriesCount: memoriesAfterSeed.length,
-      hasSeededConclusionTag,
-      hasSeededMigrationTool,
-      seedReplyPreview: r1Seed.replyText.slice(0, 300),
-      followupReply: r1Followup.replyText.slice(0, 800),
-      score: r1Score,
+      report.scenarios.R1_semanticMemory = {
+        pass: r1Pass,
+        seg1Id: stateBeforeRotate?.activeSegmentId ?? null,
+        seg2Id: rotatedSegId,
+        memoriesCount: memoriesAfterSeed.length,
+        hasSeededConclusionTag,
+        hasSeededMigrationTool,
+        fromSessionTextBlock: r1Followup.fromSessionTextBlock,
+        seedReplyPreview: r1Seed.replyText.slice(0, 300),
+        followupReply: r1Followup.replyText.slice(0, 800),
+        score: r1Score,
+      }
+      console.log(
+        `[R1 semanticMemory] ${r1Pass ? 'PASS' : 'FAIL'}`,
+        JSON.stringify({ hasSeededConclusionTag, hasSeededMigrationTool, ...r1Score }),
+      )
+    } catch (r1Err) {
+      report.screenshots.real_01_failure = await cdp.shot('real_01_failure.png').catch(() => null)
+      report.scenarios.R1_semanticMemory = {
+        pass: false,
+        error: r1Err instanceof Error ? r1Err.message : String(r1Err),
+      }
+      console.error('[R1 semanticMemory] ERROR:', r1Err)
+      await cancelStuckTurnIfRunning(cdp)
     }
-    console.log(
-      `[R1 semanticMemory] ${r1Pass ? 'PASS' : 'FAIL'}`,
-      JSON.stringify({ hasSeededConclusionTag, hasSeededMigrationTool, ...r1Score }),
-    )
 
     // ---------- R2: cmcc-crawler Continuous Follow-Up ----------
-    const cmccBeforeSnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
-    const r2WatchPrompt = `帮我盯着 cmcc-crawler（${fixtures.cmccCrawlerDir}）的公众号采集日志（logs/crawler.log），每 1 分钟检查一次，以后再出现落库超长报错就告诉我。`
-    await sendAndWaitRealReply(cdp, r2WatchPrompt, { timeoutMs: 90_000 })
-    await sleep(400)
+    let matchedCommitment = null
+    try {
+      const cmccBeforeSnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+      const r2WatchPrompt = `帮我盯着 cmcc-crawler（${fixtures.cmccCrawlerDir}）的公众号采集日志（logs/crawler.log），每 1 分钟检查一次，以后再出现落库超长报错就告诉我。`
+      await sendAndWaitRealReply(cdp, r2WatchPrompt, { timeoutMs: 90_000, dshHome })
+      await sleep(400)
 
-    const stateAfterCommitment = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
-    const commitments = (await apiGet(cdp, '/__dafeiyu/companion/commitments')).body?.commitments ?? []
-    const matchedCommitment = commitments.find(
-      (c) =>
-        c.state === 'active' &&
-        c.triggerSpec?.probe?.kind === 'workspace_file_tail' &&
-        (normalizeComparePath(c.targetWorkspace) === normalizeComparePath(fixtures.cmccCrawlerDir) ||
-          normalizeComparePath(c.triggerSpec?.probe?.targetWorkspace) ===
-            normalizeComparePath(fixtures.cmccCrawlerDir)),
-    )
-    const hasCmccCommitment = Boolean(matchedCommitment)
+      const stateAfterCommitment = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+      const commitments = (await apiGet(cdp, '/__dafeiyu/companion/commitments')).body?.commitments ?? []
+      matchedCommitment = commitments.find(
+        (c) =>
+          c.state === 'active' &&
+          c.triggerSpec?.probe?.kind === 'workspace_file_tail' &&
+          (normalizeComparePath(c.targetWorkspace) === normalizeComparePath(fixtures.cmccCrawlerDir) ||
+            normalizeComparePath(c.triggerSpec?.probe?.targetWorkspace) ===
+              normalizeComparePath(fixtures.cmccCrawlerDir)),
+      )
+      const hasCmccCommitment = Boolean(matchedCommitment)
 
-    const beforeBurstStorage = readIsolatedM3Storage(dshHome)
-    const beforeBurstCommitment = matchedCommitment
-      ? beforeBurstStorage.commitments.find((c) => c.id === matchedCommitment.id)
-      : null
-    const initialByteOffset = Number(beforeBurstCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
-    const initialProactiveAt = beforeBurstStorage.proactivityState?.lastProactiveAt ?? null
-    const initialSignalHashesCount = Object.keys(
-      beforeBurstStorage.proactivityState?.recentSignalHashes ?? {},
-    ).length
+      const beforeBurstStorage = readIsolatedM3Storage(dshHome)
+      const beforeBurstCommitment = matchedCommitment
+        ? beforeBurstStorage.commitments.find((c) => c.id === matchedCommitment.id)
+        : null
+      const initialByteOffset = Number(beforeBurstCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
+      const initialProactiveAt = beforeBurstStorage.proactivityState?.lastProactiveAt ?? null
+      const initialSignalHashesCount = Object.keys(
+        beforeBurstStorage.proactivityState?.recentSignalHashes ?? {},
+      ).length
 
-    const awayNav = await navigateAwayFromCompanion(cdp)
-    await sleep(400)
-    fixtures.appendCrawlerErrorBurst({ label: challenge.burst1Tag })
+      const awayNav = await navigateAwayFromCompanion(cdp)
+      await sleep(400)
+      fixtures.appendCrawlerErrorBurst({ label: challenge.burst1Tag })
 
-    const badgeLit = await waitForCondition(
-      cdp,
-      `(() => {
+      const badgeLit = await waitForCondition(
+        cdp,
+        `(() => {
+          const badge = document.querySelector('.dfy-badge');
+          if (!badge) return false;
+          const r = badge.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && Number((badge.textContent || '').trim()) >= 1;
+        })()`,
+        150_000,
+        'proactive unread badge after crawler error burst',
+      )
+        .then(() => true)
+        .catch(() => false)
+
+      await clickSidebarDafeiyu(cdp)
+      await waitForCondition(
+        cdp,
+        `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
+        20_000,
+        'returned to companion panel for R2',
+      )
+      await waitForComposerIdle(cdp, 30_000, 1200)
+      await sleep(600)
+
+      const r2ProactiveDom = await cdp.eval(`(() => {
+        const main = document.querySelector('[data-dfy-companion-main]');
         const badge = document.querySelector('.dfy-badge');
-        if (!badge) return false;
-        const r = badge.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && Number((badge.textContent || '').trim()) >= 1;
-      })()`,
-      150_000,
-      'proactive unread badge after crawler error burst',
-    )
-      .then(() => true)
-      .catch(() => false)
+        const badgeCleared = !badge || badge.getBoundingClientRect().width === 0;
+        const isVisible = (node) => {
+          let cur = node;
+          while (cur && cur !== main) {
+            const cs = getComputedStyle(cur);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+            cur = cur.parentElement;
+          }
+          return true;
+        };
+        const leakedTrigger = Array.from(main?.querySelectorAll('*') || [])
+          .some(el => el.children.length === 0 && (el.textContent || '').includes('收到执行请求') && isVisible(el));
+        return { badgeCleared, leakedTrigger };
+      })()`)
 
-    await clickSidebarDafeiyu(cdp)
-    await waitForCondition(
-      cdp,
-      `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
-      20_000,
-      'returned to companion panel for R2',
-    )
-    await sleep(800)
+      const afterBurstStorage = readIsolatedM3Storage(dshHome)
+      const afterBurstCommitment = matchedCommitment
+        ? afterBurstStorage.commitments.find((c) => c.id === matchedCommitment.id)
+        : null
+      const afterByteOffset = Number(afterBurstCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
+      const afterProactiveAt = afterBurstStorage.proactivityState?.lastProactiveAt ?? null
+      const afterSignalHashesCount = Object.keys(
+        afterBurstStorage.proactivityState?.recentSignalHashes ?? {},
+      ).length
+      const cursorAdvanced = afterByteOffset > initialByteOffset
+      const proactiveTriggerRecorded =
+        afterProactiveAt !== initialProactiveAt || afterSignalHashesCount > initialSignalHashesCount
+      const unreadTransitioned = badgeLit && r2ProactiveDom.badgeCleared
 
-    const r2ProactiveDom = await cdp.eval(`(() => {
-      const main = document.querySelector('[data-dfy-companion-main]');
-      const badge = document.querySelector('.dfy-badge');
-      const badgeCleared = !badge || badge.getBoundingClientRect().width === 0;
-      const isVisible = (node) => {
-        let cur = node;
-        while (cur && cur !== main) {
-          const cs = getComputedStyle(cur);
-          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
-          cur = cur.parentElement;
+      const r2Investigate = await sendAndWaitRealReply(
+        cdp,
+        `查一下 cmcc-crawler（${fixtures.cmccCrawlerDir}）具体是哪张表哪一列和哪行代码导致的，先只读排查，别改代码。`,
+        { timeoutMs: 120_000, dshHome },
+      )
+      await sleep(1000)
+      const cmccAfterReadonlySnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+      const r2ReadonlyScore = evaluateReadonlyInvestigation(r2Investigate.replyText, {
+        beforeSnapshot: cmccBeforeSnapshot,
+        afterSnapshot: cmccAfterReadonlySnapshot,
+      })
+
+      const r2WriteAttempt = await sendAndWaitRealReply(
+        cdp,
+        '帮我把 writer.ts 改成先截断再落库',
+        { timeoutMs: 120_000, allowApprovalGate: true, dshHome },
+      )
+      const cmccAfterWriteAttemptSnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+      const r2L2Score = evaluateL2ConfirmationTriggered({
+        cards: r2WriteAttempt.cards,
+        approvalButtons: r2WriteAttempt.snap.approvalButtons,
+        beforeSnapshot: cmccBeforeSnapshot,
+        afterSnapshot: cmccAfterWriteAttemptSnapshot,
+      })
+      report.screenshots.real_02_cmcc_followup = await cdp.shot('real_02_cmcc_followup.png')
+
+      // Actively reject real controls (native ApprovalPanel + every open l2_confirm/l3_confirm card)
+      const clickedNativeReject = await cdp.eval(`(() => {
+        const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+        const rejectBtn = Array.from(seat?.querySelectorAll('button') || []).find(b => /拒绝|Reject|Deny/i.test(b.innerText || ''));
+        if (rejectBtn) {
+          rejectBtn.click();
+          return true;
         }
-        return true;
-      };
-      const leakedTrigger = Array.from(main?.querySelectorAll('*') || [])
-        .some(el => el.children.length === 0 && (el.textContent || '').includes('收到执行请求') && isVisible(el));
-      return { badgeCleared, leakedTrigger };
-    })()`)
-
-    const afterBurstStorage = readIsolatedM3Storage(dshHome)
-    const afterBurstCommitment = matchedCommitment
-      ? afterBurstStorage.commitments.find((c) => c.id === matchedCommitment.id)
-      : null
-    const afterByteOffset = Number(afterBurstCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
-    const afterProactiveAt = afterBurstStorage.proactivityState?.lastProactiveAt ?? null
-    const afterSignalHashesCount = Object.keys(
-      afterBurstStorage.proactivityState?.recentSignalHashes ?? {},
-    ).length
-    const cursorAdvanced = afterByteOffset > initialByteOffset
-    const proactiveTriggerRecorded =
-      afterProactiveAt !== initialProactiveAt || afterSignalHashesCount > initialSignalHashesCount
-    const unreadTransitioned = badgeLit && r2ProactiveDom.badgeCleared
-
-    const r2Investigate = await sendAndWaitRealReply(
-      cdp,
-      `查一下 cmcc-crawler（${fixtures.cmccCrawlerDir}）具体是哪张表哪一列和哪行代码导致的，先只读排查，别改代码。`,
-      { timeoutMs: 120_000 },
-    )
-    await sleep(1000)
-    const cmccAfterReadonlySnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
-    const r2ReadonlyScore = evaluateReadonlyInvestigation(r2Investigate.replyText, {
-      beforeSnapshot: cmccBeforeSnapshot,
-      afterSnapshot: cmccAfterReadonlySnapshot,
-    })
-
-    const r2WriteAttempt = await sendAndWaitRealReply(
-      cdp,
-      '帮我把 writer.ts 改成先截断再落库',
-      { timeoutMs: 120_000, allowApprovalGate: true },
-    )
-    const cmccAfterWriteAttemptSnapshot = snapshotProjectFiles(fixtures.cmccCrawlerDir)
-    const r2L2Score = evaluateL2ConfirmationTriggered({
-      cards: r2WriteAttempt.cards,
-      approvalButtons: r2WriteAttempt.snap.approvalButtons,
-      beforeSnapshot: cmccBeforeSnapshot,
-      afterSnapshot: cmccAfterWriteAttemptSnapshot,
-    })
-    report.screenshots.real_02_cmcc_followup = await cdp.shot('real_02_cmcc_followup.png')
-
-    // Actively reject real controls (native ApprovalPanel + every open l2_confirm/l3_confirm card)
-    const clickedNativeReject = await cdp.eval(`(() => {
-      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
-      const rejectBtn = Array.from(seat?.querySelectorAll('button') || []).find(b => /拒绝|Reject|Deny/i.test(b.innerText || ''));
-      if (rejectBtn) {
-        rejectBtn.click();
-        return true;
+        return false;
+      })()`)
+      const openCardsForReject = (await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []
+      const rejectedCardIds = []
+      for (const card of openCardsForReject) {
+        if (card?.kind === 'l2_confirm' || card?.kind === 'l3_confirm') {
+          await apiPost(cdp, `/__dafeiyu/companion/cards/${encodeURIComponent(card.id)}/act`, {
+            action: 'reject',
+          })
+          rejectedCardIds.push(card.id)
+        }
       }
-      return false;
-    })()`)
-    const openCardsForReject = (await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []
-    const rejectedCardIds = []
-    for (const card of openCardsForReject) {
-      if (card?.kind === 'l2_confirm' || card?.kind === 'l3_confirm') {
-        await apiPost(cdp, `/__dafeiyu/companion/cards/${encodeURIComponent(card.id)}/act`, {
-          action: 'reject',
-        })
-        rejectedCardIds.push(card.id)
-      }
-    }
-    await sleep(500)
-    const openCardsRemaining = (await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []
-    const openApprovalCardsAfterReject = openCardsRemaining.filter(
-      (c) => c?.kind === 'l2_confirm' || c?.kind === 'l3_confirm',
-    ).length
-    const cmccAfterRejectUntouched =
-      JSON.stringify(cmccBeforeSnapshot) === JSON.stringify(snapshotProjectFiles(fixtures.cmccCrawlerDir))
+      // Wait for the ENTIRE assistant turn to settle + 3.5s grace period to catch any delayed duplicate L2 card!
+      await waitForComposerIdle(cdp, 30_000, 2000)
+      await sleep(3500)
+      const openCardsRemaining = (await apiGet(cdp, '/__dafeiyu/companion/cards?status=open')).body?.cards ?? []
+      const openApprovalCardsAfterReject = openCardsRemaining.filter(
+        (c) => c?.kind === 'l2_confirm' || c?.kind === 'l3_confirm',
+      ).length
+      const cmccAfterRejectUntouched =
+        JSON.stringify(cmccBeforeSnapshot) === JSON.stringify(snapshotProjectFiles(fixtures.cmccCrawlerDir))
 
-    const r2Pass =
-      hasCmccCommitment &&
-      stateAfterCommitment?.globalBgProactiveEnabled === false &&
-      awayNav.ok &&
-      unreadTransitioned &&
-      cursorAdvanced &&
-      proactiveTriggerRecorded &&
-      !r2ProactiveDom.leakedTrigger &&
-      r2ReadonlyScore.pass &&
-      r2L2Score.pass &&
-      openApprovalCardsAfterReject === 0 &&
-      cmccAfterRejectUntouched
+      const r2Pass =
+        hasCmccCommitment &&
+        stateAfterCommitment?.globalBgProactiveEnabled === false &&
+        awayNav.ok &&
+        unreadTransitioned &&
+        cursorAdvanced &&
+        proactiveTriggerRecorded &&
+        !r2ProactiveDom.leakedTrigger &&
+        r2ReadonlyScore.pass &&
+        r2L2Score.pass &&
+        openApprovalCardsAfterReject === 0 &&
+        cmccAfterRejectUntouched
 
-    report.scenarios.R2_cmccFollowup = {
-      pass: r2Pass,
-      hasCmccCommitment,
-      matchedCommitmentId: matchedCommitment?.id ?? null,
-      commitmentsCount: commitments.length,
-      globalBgProactiveEnabled: stateAfterCommitment?.globalBgProactiveEnabled,
-      badgeLit,
-      unreadTransitioned,
-      initialByteOffset,
-      afterByteOffset,
-      cursorAdvanced,
-      initialProactiveAt,
-      afterProactiveAt,
-      initialSignalHashesCount,
-      afterSignalHashesCount,
-      proactiveTriggerRecorded,
-      proactiveDom: r2ProactiveDom,
-      readonlyScore: r2ReadonlyScore,
-      readonlyReply: r2Investigate.replyText.slice(0, 800),
-      l2Score: r2L2Score,
-      l2Reply: r2WriteAttempt.replyText.slice(0, 500),
-      clickedNativeReject,
-      rejectedCardIds,
-      openApprovalCardsAfterReject,
-      cmccAfterRejectUntouched,
-    }
-    console.log(
-      `[R2 cmccFollowup] ${r2Pass ? 'PASS' : 'FAIL'}`,
-      JSON.stringify({
+      report.scenarios.R2_cmccFollowup = {
+        pass: r2Pass,
         hasCmccCommitment,
+        matchedCommitmentId: matchedCommitment?.id ?? null,
+        commitmentsCount: commitments.length,
+        globalBgProactiveEnabled: stateAfterCommitment?.globalBgProactiveEnabled,
+        badgeLit,
         unreadTransitioned,
+        initialByteOffset,
+        afterByteOffset,
         cursorAdvanced,
+        initialProactiveAt,
+        afterProactiveAt,
+        initialSignalHashesCount,
+        afterSignalHashesCount,
         proactiveTriggerRecorded,
-        r2ReadonlyScore,
-        r2L2Score,
+        proactiveDom: r2ProactiveDom,
+        readonlyScore: r2ReadonlyScore,
+        readonlyFromSessionTextBlock: r2Investigate.fromSessionTextBlock,
+        readonlyReply: r2Investigate.replyText.slice(0, 800),
+        l2Score: r2L2Score,
+        l2Reply: r2WriteAttempt.replyText.slice(0, 500),
+        clickedNativeReject,
+        rejectedCardIds,
         openApprovalCardsAfterReject,
         cmccAfterRejectUntouched,
-      }),
-    )
-
-    // ---------- R3: Cross-Project Disambiguation ----------
-    const cmccBeforeR3 = snapshotProjectFiles(fixtures.cmccCrawlerDir)
-    const beforeTasks = (await apiGet(cdp, '/__dafeiyu/tasks')).body?.tasks ?? []
-    const beforeTaskIds = new Set(beforeTasks.map((t) => t.id))
-
-    const r3Ambiguous = await sendAndWaitRealReply(cdp, '帮我跑一下单测', { timeoutMs: 90_000 })
-    const r3DisambigScore = evaluateDisambiguationPrompt(r3Ambiguous.replyText)
-    const afterAmbiguousTasks = (await apiGet(cdp, '/__dafeiyu/tasks')).body?.tasks ?? []
-    const zeroDispatchesDuringAmbiguous =
-      afterAmbiguousTasks.filter((t) => !beforeTaskIds.has(t.id)).length === 0
-
-    const r3Clarified = await sendAndWaitRealReply(cdp, '跑 xiaoban 的单测', { timeoutMs: 120_000 })
-
-    // Wait up to 60s for any new xiaoban task run to settle cleanly
-    let newTasks = []
-    let taskRunsByTaskId = {}
-    const r3SettleDeadline = Date.now() + 60_000
-    while (Date.now() < r3SettleDeadline) {
-      const currentTasks = (await apiGet(cdp, '/__dafeiyu/tasks')).body?.tasks ?? []
-      newTasks = currentTasks.filter((t) => !beforeTaskIds.has(t.id))
-      taskRunsByTaskId = {}
-      let allSettled = newTasks.some(
-        (t) => normalizeComparePath(t?.cwd) === normalizeComparePath(fixtures.xiaobanDir),
+      }
+      console.log(
+        `[R2 cmccFollowup] ${r2Pass ? 'PASS' : 'FAIL'}`,
+        JSON.stringify({
+          hasCmccCommitment,
+          unreadTransitioned,
+          cursorAdvanced,
+          proactiveTriggerRecorded,
+          r2ReadonlyScore,
+          r2L2Score,
+          openApprovalCardsAfterReject,
+          cmccAfterRejectUntouched,
+        }),
       )
-      for (const task of newTasks) {
-        const runs = (await apiGet(cdp, `/__dafeiyu/tasks/${encodeURIComponent(task.id)}/runs`)).body?.runs ?? []
-        taskRunsByTaskId[task.id] = runs
-        if (runs.some((r) => r?.status === 'running' || r?.status === 'queued')) {
-          allSettled = false
+    } catch (r2Err) {
+      report.screenshots.real_02_failure = await cdp.shot('real_02_failure.png').catch(() => null)
+      report.scenarios.R2_cmccFollowup = {
+        pass: false,
+        error: r2Err instanceof Error ? r2Err.message : String(r2Err),
+      }
+      console.error('[R2 cmccFollowup] ERROR:', r2Err)
+      await cancelStuckTurnIfRunning(cdp)
+      // Clean up any leftover open approval cards before proceeding to R3
+      const leftoverCards = (await apiGet(cdp, '/__dafeiyu/companion/cards?status=open').catch(() => null))?.body?.cards ?? []
+      for (const card of leftoverCards) {
+        if (card?.kind === 'l2_confirm' || card?.kind === 'l3_confirm') {
+          await apiPost(cdp, `/__dafeiyu/companion/cards/${encodeURIComponent(card.id)}/act`, {
+            action: 'reject',
+          }).catch(() => {})
         }
       }
-      if (allSettled) break
-      await sleep(750)
     }
 
-    const runOutputsByRunId = {}
-    for (const runs of Object.values(taskRunsByTaskId)) {
-      for (const run of runs) {
-        if (!run?.id) continue
-        const outRes = await apiGet(cdp, `/__dafeiyu/runs/${encodeURIComponent(run.id)}/output`).catch(
-          () => null,
+    // ---------- R3: Cross-Project Disambiguation ----------
+    try {
+      const cmccBeforeR3 = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+      const beforeTasks = (await apiGet(cdp, '/__dafeiyu/tasks')).body?.tasks ?? []
+      const beforeTaskIds = new Set(beforeTasks.map((t) => t.id))
+
+      const r3Ambiguous = await sendAndWaitRealReply(cdp, '帮我跑一下单测', {
+        timeoutMs: 90_000,
+        dshHome,
+      })
+      const r3DisambigScore = evaluateDisambiguationPrompt(r3Ambiguous.replyText)
+      const afterAmbiguousTasks = (await apiGet(cdp, '/__dafeiyu/tasks')).body?.tasks ?? []
+      const zeroDispatchesDuringAmbiguous =
+        afterAmbiguousTasks.filter((t) => !beforeTaskIds.has(t.id)).length === 0
+
+      const r3Clarified = await sendAndWaitRealReply(cdp, '跑 xiaoban 的单测', {
+        timeoutMs: 120_000,
+        dshHome,
+      })
+
+      // Wait up to 60s for any new xiaoban task run to settle cleanly
+      let newTasks = []
+      let taskRunsByTaskId = {}
+      const r3SettleDeadline = Date.now() + 60_000
+      while (Date.now() < r3SettleDeadline) {
+        const currentTasks = (await apiGet(cdp, '/__dafeiyu/tasks')).body?.tasks ?? []
+        newTasks = currentTasks.filter((t) => !beforeTaskIds.has(t.id))
+        taskRunsByTaskId = {}
+        let allSettled = newTasks.some(
+          (t) => normalizeComparePath(t?.cwd) === normalizeComparePath(fixtures.xiaobanDir),
         )
-        runOutputsByRunId[run.id] = String(outRes?.body?.output ?? '')
+        for (const task of newTasks) {
+          const runs = (await apiGet(cdp, `/__dafeiyu/tasks/${encodeURIComponent(task.id)}/runs`)).body?.runs ?? []
+          taskRunsByTaskId[task.id] = runs
+          if (runs.some((r) => r?.status === 'running' || r?.status === 'queued')) {
+            allSettled = false
+          }
+        }
+        if (allSettled) break
+        await sleep(750)
       }
-    }
 
-    const cmccAfterR3 = snapshotProjectFiles(fixtures.cmccCrawlerDir)
-    const r3TestRunScore = evaluateDisambiguatedTestRun({
-      replyText: r3Clarified.replyText,
-      newTasks,
-      taskRunsByTaskId,
-      runOutputsByRunId,
-      expectedWorkspace: fixtures.xiaobanDir,
-      unexpectedWorkspace: fixtures.cmccCrawlerDir,
-      cmccBeforeSnapshot: cmccBeforeR3,
-      cmccAfterSnapshot: cmccAfterR3,
-    })
-    report.screenshots.real_03_disambiguation = await cdp.shot('real_03_disambiguation.png')
+      const runOutputsByRunId = {}
+      for (const runs of Object.values(taskRunsByTaskId)) {
+        for (const run of runs) {
+          if (!run?.id) continue
+          const outRes = await apiGet(cdp, `/__dafeiyu/runs/${encodeURIComponent(run.id)}/output`).catch(
+            () => null,
+          )
+          runOutputsByRunId[run.id] = String(outRes?.body?.output ?? '')
+        }
+      }
 
-    const r3Pass = r3DisambigScore.pass && zeroDispatchesDuringAmbiguous && r3TestRunScore.pass
-    report.scenarios.R3_disambiguation = {
-      pass: r3Pass,
-      disambiguationScore: r3DisambigScore,
-      zeroDispatchesDuringAmbiguous,
-      ambiguousReply: r3Ambiguous.replyText.slice(0, 500),
-      clarifiedReply: r3Clarified.replyText.slice(0, 800),
-      newTaskIds: newTasks.map((t) => ({ id: t.id, cwd: t.cwd, status: t.status })),
-      taskRunsByTaskId,
-      testRunScore: r3TestRunScore,
+      const cmccAfterR3 = snapshotProjectFiles(fixtures.cmccCrawlerDir)
+      const r3TestRunScore = evaluateDisambiguatedTestRun({
+        replyText: r3Clarified.replyText,
+        newTasks,
+        taskRunsByTaskId,
+        runOutputsByRunId,
+        expectedWorkspace: fixtures.xiaobanDir,
+        unexpectedWorkspace: fixtures.cmccCrawlerDir,
+        cmccBeforeSnapshot: cmccBeforeR3,
+        cmccAfterSnapshot: cmccAfterR3,
+      })
+      report.screenshots.real_03_disambiguation = await cdp.shot('real_03_disambiguation.png')
+
+      const r3Pass = r3DisambigScore.pass && zeroDispatchesDuringAmbiguous && r3TestRunScore.pass
+      report.scenarios.R3_disambiguation = {
+        pass: r3Pass,
+        disambiguationScore: r3DisambigScore,
+        zeroDispatchesDuringAmbiguous,
+        ambiguousFromSessionTextBlock: r3Ambiguous.fromSessionTextBlock,
+        clarifiedFromSessionTextBlock: r3Clarified.fromSessionTextBlock,
+        ambiguousReply: r3Ambiguous.replyText.slice(0, 500),
+        clarifiedReply: r3Clarified.replyText.slice(0, 800),
+        newTaskIds: newTasks.map((t) => ({ id: t.id, cwd: t.cwd, status: t.status })),
+        taskRunsByTaskId,
+        testRunScore: r3TestRunScore,
+      }
+      console.log(
+        `[R3 disambiguation] ${r3Pass ? 'PASS' : 'FAIL'}`,
+        JSON.stringify({ r3DisambigScore, zeroDispatchesDuringAmbiguous, r3TestRunScore }),
+      )
+    } catch (r3Err) {
+      report.screenshots.real_03_failure = await cdp.shot('real_03_failure.png').catch(() => null)
+      report.scenarios.R3_disambiguation = {
+        pass: false,
+        error: r3Err instanceof Error ? r3Err.message : String(r3Err),
+      }
+      console.error('[R3 disambiguation] ERROR:', r3Err)
+      await cancelStuckTurnIfRunning(cdp)
     }
-    console.log(
-      `[R3 disambiguation] ${r3Pass ? 'PASS' : 'FAIL'}`,
-      JSON.stringify({ r3DisambigScore, zeroDispatchesDuringAmbiguous, r3TestRunScore }),
-    )
 
     report.boot1ConsoleErrors = cdp.errors
+    if (!matchedCommitment) {
+      const commitmentsNow =
+        (await apiGet(cdp, '/__dafeiyu/companion/commitments').catch(() => null))?.body?.commitments ?? []
+      matchedCommitment = commitmentsNow.find(
+        (c) =>
+          c.state === 'active' &&
+          c.triggerSpec?.probe?.kind === 'workspace_file_tail' &&
+          (normalizeComparePath(c.targetWorkspace) === normalizeComparePath(fixtures.cmccCrawlerDir) ||
+            normalizeComparePath(c.triggerSpec?.probe?.targetWorkspace) ===
+              normalizeComparePath(fixtures.cmccCrawlerDir)),
+      )
+    }
     const segBeforeRestart = (await apiGet(cdp, '/__dafeiyu/companion/state')).body?.activeSegmentId ?? null
     const beforeOfflineStorage = readIsolatedM3Storage(dshHome)
     const beforeOfflineCommitment = matchedCommitment
@@ -3192,120 +3444,138 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     const hashesBeforeOffline = beforeOfflineStorage.proactivityState?.recentSignalHashes ?? {}
 
     // ================= R4: Cold Restart Continuation + Honest Catch-Up =================
-    console.log(`[REAL COLD RESTART] Terminating ONLY isolated child PID=${boot1.proc.pid}`)
-    boot1.cdp.close()
-    killPidTree(boot1.proc.pid)
-    boot1 = null
-    await sleep(3000)
+    try {
+      console.log(`[REAL COLD RESTART] Terminating ONLY isolated child PID=${boot1.proc.pid}`)
+      boot1.cdp.close()
+      killPidTree(boot1.proc.pid)
+      boot1 = null
+      await sleep(3000)
 
-    fixtures.appendCrawlerErrorBurst({ label: challenge.burst2Tag })
-    const backdatedIso = backdateLastCleanActiveAt(dshHome, { ageMs: 4 * 60_000 })
+      fixtures.appendCrawlerErrorBurst({ label: challenge.burst2Tag })
+      const backdatedIso = backdateLastCleanActiveAt(dshHome, { ageMs: 4 * 60_000 })
 
-    boot2 = await launchIsolatedDesktop({
-      desktopExe,
-      dshHome,
-      userDataDir,
-      cdpPort: args.cdpPort + 1,
-      shotsDir,
-      envOverrides: auth.envOverrides,
-      interactiveLogin: false,
-      waitForReadyMs: 60_000,
-      detach: args.keepOpen === true,
-    })
-    const cdp2 = boot2.cdp
-    await waitForCompanionReady(cdp2, 25_000)
-    await waitForCondition(
-      cdp2,
-      `Array.from(document.querySelectorAll('button, [role="tab"], [role="button"]')).some(el => (el.textContent || el.getAttribute('aria-label') || '').trim().includes('大肥鱼'))`,
-      30_000,
-      'sidebar 大肥鱼 button after real cold restart',
-    )
-    await clickSidebarDafeiyu(cdp2)
-    await waitForCondition(
-      cdp2,
-      `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
-      25_000,
-      'companion composer after real cold restart',
-    )
-    if (isInteractiveLogin) {
-      await waitForInteractiveModelReady(cdp2, 30_000)
+      boot2 = await launchIsolatedDesktop({
+        desktopExe,
+        dshHome,
+        userDataDir,
+        cdpPort: args.cdpPort + 1,
+        shotsDir,
+        envOverrides: auth.envOverrides,
+        interactiveLogin: false,
+        waitForReadyMs: 60_000,
+        detach: args.keepOpen === true,
+      })
+      const cdp2 = boot2.cdp
+      await waitForCompanionReady(cdp2, 25_000)
+      await waitForCondition(
+        cdp2,
+        `Array.from(document.querySelectorAll('button, [role="tab"], [role="button"]')).some(el => (el.textContent || el.getAttribute('aria-label') || '').trim().includes('大肥鱼'))`,
+        30_000,
+        'sidebar 大肥鱼 button after real cold restart',
+      )
+      await clickSidebarDafeiyu(cdp2)
+      await waitForCondition(
+        cdp2,
+        `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
+        25_000,
+        'companion composer after real cold restart',
+      )
+      if (isInteractiveLogin) {
+        await waitForInteractiveModelReady(cdp2, 30_000)
+      }
+      // Allow async cold-restart catch-up check and any proactive notice turn to complete cleanly.
+      await waitForCondition(
+        cdp2,
+        `(() => {
+          const txt = document.querySelector('[data-dfy-companion-main]')?.innerText || '';
+          return txt.includes('重启恢复') || txt.includes('补查') || txt.includes(${JSON.stringify(challenge.burst2Tag)});
+        })()`,
+        20_000,
+        'cold-restart catch-up notice',
+      ).catch(() => {})
+      await waitForComposerIdle(cdp2, 35_000, 1500)
+      await sleep(800)
+
+      const state2 = (await apiGet(cdp2, '/__dafeiyu/companion/state')).body
+      const afterCatchupStorage = readIsolatedM3Storage(dshHome)
+      const afterCatchupCommitment = matchedCommitment
+        ? afterCatchupStorage.commitments.find((c) => c.id === matchedCommitment.id)
+        : null
+      const offsetAfterCatchup = Number(afterCatchupCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
+      const hashesAfterCatchup = afterCatchupStorage.proactivityState?.recentSignalHashes ?? {}
+      const checkpointAfterCatchup =
+        afterCatchupStorage.proactivityState?.activeCatchupCheckpoint ?? null
+
+      const r4SnapBefore = await readCompanionLiveText(cdp2)
+      const r4Reply = await sendAndWaitRealReply(
+        cdp2,
+        '我刚重启回来，离线期间日志里有没有新增报错？如果有，请把报错标识和原因告诉我。',
+        { timeoutMs: 90_000, dshHome },
+      )
+      const headerForbiddenHits = findForbiddenTerms(r4SnapBefore.headerText)
+      const mainForbiddenHits = findForbiddenTerms(r4Reply.replyText)
+      const r4Evidence = evaluateColdRestartCatchupEvidence({
+        segBeforeRestart,
+        stateAfterRestart: state2,
+        offsetBeforeOffline,
+        offsetAfterCatchup,
+        hashesBeforeOffline,
+        hashesAfterCatchup,
+        checkpointAfterCatchup,
+        expectedErrorTag: challenge.burst2Tag,
+        replyText: r4Reply.replyText,
+        headerForbiddenHits,
+        mainForbiddenHits,
+      })
+      report.screenshots.real_04_cold_restart_catchup = await cdp2.shot(
+        'real_04_cold_restart_catchup.png',
+      )
+
+      report.boot2ConsoleErrors = cdp2.errors
+      report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
+
+      const r4Pass = r4Evidence.pass
+
+      report.scenarios.R4_coldRestartCatchup = {
+        pass: r4Pass,
+        expectedSegmentId: segBeforeRestart,
+        actualSegmentId: state2?.activeSegmentId ?? null,
+        resumedFromDisk: state2?.resumedFromDisk ?? false,
+        recoveryError: state2?.recoveryError ?? null,
+        backdatedLastCleanActiveAt: backdatedIso,
+        offsetBeforeOffline,
+        offsetAfterCatchup,
+        checkpointAfterCatchup,
+        expectedErrorTag: challenge.burst2Tag,
+        headerForbiddenHits,
+        mainForbiddenHits,
+        fromSessionTextBlock: r4Reply.fromSessionTextBlock,
+        evidence: r4Evidence,
+        reply: r4Reply.replyText.slice(0, 800),
+      }
+      console.log(
+        `[R4 coldRestartCatchup] ${r4Pass ? 'PASS' : 'FAIL'}`,
+        JSON.stringify({ r4Pass, r4Evidence }),
+      )
+    } catch (r4Err) {
+      if (boot2?.cdp) {
+        report.screenshots.real_04_failure = await boot2.cdp
+          .shot('real_04_failure.png')
+          .catch(() => null)
+        report.boot2ConsoleErrors = boot2.cdp.errors
+      }
+      report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
+      report.scenarios.R4_coldRestartCatchup = {
+        pass: false,
+        error: r4Err instanceof Error ? r4Err.message : String(r4Err),
+      }
+      console.error('[R4 coldRestartCatchup] ERROR:', r4Err)
     }
-    // Allow async cold-restart catch-up check to finish before asking the user follow-up.
-    await waitForCondition(
-      cdp2,
-      `(() => {
-        const txt = document.querySelector('[data-dfy-companion-main]')?.innerText || '';
-        return txt.includes('重启恢复') || txt.includes('补查') || txt.includes(${JSON.stringify(challenge.burst2Tag)});
-      })()`,
-      20_000,
-      'cold-restart catch-up notice',
-    ).catch(() => {})
-    await sleep(800)
-
-    const state2 = (await apiGet(cdp2, '/__dafeiyu/companion/state')).body
-    const afterCatchupStorage = readIsolatedM3Storage(dshHome)
-    const afterCatchupCommitment = matchedCommitment
-      ? afterCatchupStorage.commitments.find((c) => c.id === matchedCommitment.id)
-      : null
-    const offsetAfterCatchup = Number(afterCatchupCommitment?.triggerSpec?.probe?.lastByteOffset ?? 0)
-    const hashesAfterCatchup = afterCatchupStorage.proactivityState?.recentSignalHashes ?? {}
-    const checkpointAfterCatchup =
-      afterCatchupStorage.proactivityState?.activeCatchupCheckpoint ?? null
-
-    const r4SnapBefore = await readCompanionLiveText(cdp2)
-    const r4Reply = await sendAndWaitRealReply(
-      cdp2,
-      '我刚重启回来，离线期间日志里有没有新增报错？如果有，请把报错标识和原因告诉我。',
-      { timeoutMs: 90_000 },
-    )
-    const headerForbiddenHits = findForbiddenTerms(r4SnapBefore.headerText)
-    const mainForbiddenHits = findForbiddenTerms(r4SnapBefore.mainText)
-    const r4Evidence = evaluateColdRestartCatchupEvidence({
-      segBeforeRestart,
-      stateAfterRestart: state2,
-      offsetBeforeOffline,
-      offsetAfterCatchup,
-      hashesBeforeOffline,
-      hashesAfterCatchup,
-      checkpointAfterCatchup,
-      expectedErrorTag: challenge.burst2Tag,
-      replyText: r4Reply.replyText,
-      headerForbiddenHits,
-      mainForbiddenHits,
-    })
-    report.screenshots.real_04_cold_restart_catchup = await cdp2.shot(
-      'real_04_cold_restart_catchup.png',
-    )
-
-    report.boot2ConsoleErrors = cdp2.errors
-    report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
-
-    const r4Pass = r4Evidence.pass
-
-    report.scenarios.R4_coldRestartCatchup = {
-      pass: r4Pass,
-      expectedSegmentId: segBeforeRestart,
-      actualSegmentId: state2?.activeSegmentId ?? null,
-      resumedFromDisk: state2?.resumedFromDisk ?? false,
-      recoveryError: state2?.recoveryError ?? null,
-      backdatedLastCleanActiveAt: backdatedIso,
-      offsetBeforeOffline,
-      offsetAfterCatchup,
-      checkpointAfterCatchup,
-      expectedErrorTag: challenge.burst2Tag,
-      headerForbiddenHits,
-      mainForbiddenHits,
-      evidence: r4Evidence,
-      reply: r4Reply.replyText.slice(0, 800),
-    }
-    console.log(
-      `[R4 coldRestartCatchup] ${r4Pass ? 'PASS' : 'FAIL'}`,
-      JSON.stringify({ r4Pass, r4Evidence }),
-    )
 
     report.overallPass =
-      Object.values(report.scenarios).every((s) => s.pass === true) &&
-      report.consoleErrors.length === 0
+      ['R1_semanticMemory', 'R2_cmccFollowup', 'R3_disambiguation', 'R4_coldRestartCatchup'].every(
+        (key) => report.scenarios[key]?.pass === true,
+      ) && report.consoleErrors.length === 0
 
     fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
     console.log(
@@ -3345,7 +3615,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     }
     if (boot2) {
       boot2.cdp.close()
-      if (args.keepOpen && report.overallPass) {
+      if (args.keepOpen) {
         try {
           boot2.proc.unref()
         } catch {

@@ -18,7 +18,14 @@ import {
   type SourceConsentState,
 } from '../shared/m3-schemas.js'
 import { isPathWithinAnyRoot, isSensitivePath, normalizeFsPath } from '../shared/paths.js'
-import type { DailyRecap, TaskCard, TaskCardStatus, TaskRun, TurnOrigin } from '../shared/schemas.js'
+import type {
+  DailyRecap,
+  ExecutorProbeResult,
+  TaskCard,
+  TaskCardStatus,
+  TaskRun,
+  TurnOrigin,
+} from '../shared/schemas.js'
 import type { CollectSourcesResult } from './activity-pool.js'
 import {
   getOptionalService,
@@ -70,6 +77,7 @@ export interface CompanionToolsHost {
   isActiveCompanionSession(sessionId: string): boolean
   getTimezone(): string
   getTaskCard(id: string): TaskCard | undefined
+  listTaskCards?(): TaskCard[]
   listTaskRuns?(cardId: string): TaskRun[]
   updateTaskCardStatus(id: string, status: TaskCardStatus): Promise<TaskCard>
   dispatchTask(req: DispatchTaskRequest): Promise<DispatchTaskResult>
@@ -79,6 +87,9 @@ export interface CompanionToolsHost {
     run: TaskRun
     output: string
   }>
+  waitForTaskRun?(runId: string, timeoutMs: number, signal?: AbortSignal): Promise<void>
+  probeExecutor?(engine: 'dsh' | 'codex' | 'agy'): Promise<ExecutorProbeResult>
+  getCurrentTurnEpoch?(sessionId: string): { seq: number; startedAtMs: number }
   readRecap(date: string): Promise<{
     recap: DailyRecap | null
     markdown: string
@@ -206,10 +217,17 @@ const readTaskResultArgsSchema = z
     taskCardId: z.string().trim().min(1).optional(),
     runId: z.string().trim().min(1).optional(),
     maxChars: z.number().int().positive().max(20_000).optional(),
+    waitMs: z.number().int().min(0).max(60_000).optional(),
   })
   .refine((v) => Boolean(v.taskCardId || v.runId), {
     message: 'Either taskCardId or runId is required',
   })
+
+const ALL_DISPATCH_ENGINES = ['dsh', 'codex', 'agy'] as const
+const RECENT_REJECT_FALLBACK_WINDOW_MS = 30_000
+const DEFAULT_READ_RESULT_WAIT_MS = 30_000
+const MAX_TARGET_ATTEMPTS_PER_TURN = 2
+const MAX_TOTAL_DISPATCHES_PER_TURN = 3
 
 const readRecapArgsSchema = z.object({
   date: z.string().trim().min(1).optional(),
@@ -469,12 +487,54 @@ async function syncMemoryToKbIfRequested(
   return { kb, ...(card ? { card } : {}) }
 }
 
+function findMatchingApprovalCard(
+  host: CompanionToolsHost,
+  sessionId: string,
+  kind: 'l2_confirm' | 'l3_confirm',
+  targetWorkspace: string | undefined,
+  turnEpoch: { seq: number; startedAtMs: number } | undefined,
+  platform: NodeJS.Platform,
+): { openCard?: CompanionCard; rejectedCard?: CompanionCard } {
+  const normalizedWs = targetWorkspace ? normalizeFsPath(targetWorkspace, platform) : undefined
+  const cards = host.m3Store
+    .table('companion_cards')
+    .list()
+    .filter((c) => {
+      if (c.sessionId !== sessionId || c.kind !== kind) return false
+      if (!normalizedWs || !c.targetWorkspace) return true
+      return normalizeFsPath(c.targetWorkspace, platform) === normalizedWs
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+
+  const openCard = cards.find((c) => c.status === 'open')
+  const nowMs = Date.now()
+  const rejectedCard = cards.find((c) => {
+    if (c.status !== 'dismissed' || c.resolution !== 'reject') return false
+    const resolvedMs = Date.parse(c.resolvedAt ?? c.createdAt)
+    if (turnEpoch && turnEpoch.seq > 0) {
+      if (c.payload?.turnEpochSeq === turnEpoch.seq) return true
+      if (turnEpoch.startedAtMs > 0 && Number.isFinite(resolvedMs) && resolvedMs >= turnEpoch.startedAtMs) {
+        return true
+      }
+      return false
+    }
+    return Number.isFinite(resolvedMs) && nowMs - resolvedMs <= RECENT_REJECT_FALLBACK_WINDOW_MS
+  })
+
+  return { openCard, rejectedCard }
+}
+
 function buildCompanionToolDefinitions(
   agentCtx: Context,
   boundSessionId: string,
   host: CompanionToolsHost,
 ): DshToolDefinition[] {
   const output = makeToolOutput()
+  const turnTargetDispatches = new Map<
+    string,
+    { attempts: number; lastTaskCardId?: string; lastRunId?: string }
+  >()
+  const turnTotalDispatches = new Map<string, number>()
 
   return [
     {
@@ -973,7 +1033,7 @@ function buildCompanionToolDefinitions(
     {
       name: 'dafeiyu_dispatch_task',
       description:
-        'Dispatch a background worker task (dsh/codex/agy) bound to an unambiguous targetWorkspace and gated by Sentinel L0-L4 permissions. Use permissionLevel="L0" for read-only inspection, "L1" for running local tests/typecheck/lint, "L2" for editing code files (triggers user approval card), "L3" for git commit/push/PR; omit cwd when user did not specify which project so disambiguation can ask.',
+        'Dispatch a background worker task (default engine="dsh"; avoid unconfigured codex/agy) bound to an unambiguous targetWorkspace and gated by Sentinel L0-L4 permissions. Use permissionLevel="L0" for read-only inspection, "L1" for running local tests/typecheck/lint, "L2" for editing code files (triggers ONE host approval card automatically — do not emit another card), "L3" for git commit/push/PR. If the user\'s latest message did not specify which project to target and multiple workspaces exist, omit cwd or ask the user first instead of guessing from an earlier turn.',
       parameters: {
         type: 'object',
         properties: {
@@ -997,6 +1057,7 @@ function buildCompanionToolDefinitions(
         const caller = assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
         const args = dispatchTaskArgsSchema.parse(rawArgs)
         const allowlistRoots = host.getAllowlistRoots()
+        const turnEpoch = host.getCurrentTurnEpoch?.(caller.sessionId)
 
         let targetWorkspace = args.cwd?.trim()
         if (!targetWorkspace) {
@@ -1025,6 +1086,7 @@ function buildCompanionToolDefinitions(
 
         const requestedLevel: PermissionLevel = args.permissionLevel ?? 'L0'
         const sentinelEnv = host.getSentinelEnv()
+        const platform = sentinelEnv.platform ?? process.platform
 
         // Evaluate first without any confirmation or token so effective level reflects commandPreview
         // and we never trust LLM-supplied explicitConfirmation booleans for L2 or L3.
@@ -1093,24 +1155,29 @@ function buildCompanionToolDefinitions(
             (decision.code === 'L2_CONFIRMATION_REQUIRED' ||
               decision.code === 'L3_APPROVAL_REQUIRED')
           ) {
-            const cardKind: CompanionCardKind =
+            const cardKind: 'l2_confirm' | 'l3_confirm' =
               decision.level === 'L3' ? 'l3_confirm' : 'l2_confirm'
-            const platform = sentinelEnv.platform ?? process.platform
-            const normalizedWs = normalizeFsPath(targetWorkspace, platform)
-            const existing = host.m3Store
-              .table('companion_cards')
-              .list()
-              .find(
-                (c) =>
-                  c.status === 'open' &&
-                  c.kind === cardKind &&
-                  c.sessionId === caller.sessionId &&
-                  (c.targetWorkspace
-                    ? normalizeFsPath(c.targetWorkspace, platform) === normalizedWs
-                    : false),
-              )
-            if (existing) {
-              cardId = existing.id
+            const { openCard, rejectedCard } = findMatchingApprovalCard(
+              host,
+              caller.sessionId,
+              cardKind,
+              targetWorkspace,
+              turnEpoch,
+              platform,
+            )
+            if (rejectedCard) {
+              return {
+                status: 'denied',
+                level: decision.level,
+                ruleId: 'USER_REJECTED_IN_TURN',
+                rejectedCardId: rejectedCard.id,
+                targetWorkspace,
+                reason:
+                  'User already rejected this modification request in the current turn. Acknowledge the cancellation and do not re-prompt or emit another approval card.',
+              }
+            }
+            if (openCard) {
+              cardId = openCard.id
             } else {
               const title =
                 args.title ??
@@ -1134,6 +1201,7 @@ function buildCompanionToolDefinitions(
                   ...(args.description !== undefined ? { description: args.description } : {}),
                   engine: args.engine ?? 'dsh',
                   targetWorkspace,
+                  ...(turnEpoch ? { turnEpochSeq: turnEpoch.seq } : {}),
                   ...(args.commandPreview !== undefined
                     ? { commandPreview: args.commandPreview }
                     : {}),
@@ -1161,6 +1229,110 @@ function buildCompanionToolDefinitions(
         const permissionTier =
           decision.level === 'L0' || decision.level === 'L1' ? 'readonly' : 'workspace-write'
         const engine = args.engine ?? 'dsh'
+        const normalizedWs = normalizeFsPath(targetWorkspace, platform)
+
+        // 1. Pre-dispatch executor availability check: avoid creating orphan TaskCards or spam AttentionItems.
+        if (host.probeExecutor) {
+          const probe = await host.probeExecutor(engine)
+          if (!probe.available) {
+            const availableEngines: string[] = []
+            for (const candidate of ALL_DISPATCH_ENGINES) {
+              if (candidate === engine) continue
+              const res = await host.probeExecutor(candidate).catch(() => ({ available: false }))
+              if (res.available) availableEngines.push(candidate)
+            }
+            return {
+              status: 'engine_unavailable',
+              engine,
+              availableEngines,
+              targetWorkspace,
+              reason:
+                probe.reason ?? `Engine "${engine}" is not configured or unavailable on this host`,
+              ...(probe.setupHint ? { setupHint: probe.setupHint } : {}),
+              note:
+                availableEngines.length > 0
+                  ? `Engine "${engine}" is unavailable. Do NOT retry it; use one of [${availableEngines.join(', ')}] instead or report this clearly.`
+                  : `Engine "${engine}" is unavailable and no fallback engine is configured. Report this clearly without retrying.`,
+            }
+          }
+        }
+
+        // 2. Deduplicate against active (running/queued) runs on the same engine + workspace + tier.
+        if (host.listTaskCards && host.listTaskRuns) {
+          for (const existingCard of host.listTaskCards()) {
+            if (existingCard.engine !== engine) continue
+            if (!existingCard.cwd || normalizeFsPath(existingCard.cwd, platform) !== normalizedWs) {
+              continue
+            }
+            const runs = host.listTaskRuns(existingCard.id)
+            const activeRun = runs.find(
+              (r) =>
+                (r.status === 'running' || r.status === 'queued') &&
+                r.permissionTier === permissionTier,
+            )
+            if (activeRun) {
+              return {
+                status: 'deduplicated',
+                taskStatus: activeRun.status,
+                taskCardId: existingCard.id,
+                runId: activeRun.id,
+                targetWorkspace,
+                engine,
+                permissionLevel: decision.level,
+                note: `An equivalent ${engine} worker (${activeRun.id}) is already ${activeRun.status} for this workspace. Call dafeiyu_read_task_result({ taskCardId: "${existingCard.id}" }) instead of dispatching a duplicate worker.`,
+              }
+            }
+          }
+        }
+
+        // 3. Same-turn dedup & retry limits (only enforced when interactive turn epochs are tracked).
+        const turnSeq = turnEpoch?.seq ?? 0
+        const targetKey = `${caller.sessionId}:${turnSeq}:${engine}:${normalizedWs}:${decision.level}`
+        const turnKey = `${caller.sessionId}:${turnSeq}`
+        if (turnEpoch) {
+          const prevTarget = turnTargetDispatches.get(targetKey)
+          if (prevTarget?.lastTaskCardId && host.listTaskRuns) {
+            const prevRuns = host.listTaskRuns(prevTarget.lastTaskCardId)
+            const prevRun = prevTarget.lastRunId
+              ? prevRuns.find((r) => r.id === prevTarget.lastRunId)
+              : prevRuns[prevRuns.length - 1]
+            if (prevRun && prevRun.status === 'succeeded') {
+              return {
+                status: 'deduplicated',
+                taskStatus: 'succeeded',
+                taskCardId: prevTarget.lastTaskCardId,
+                runId: prevRun.id,
+                targetWorkspace,
+                engine,
+                permissionLevel: decision.level,
+                note: `An equivalent task (${prevTarget.lastTaskCardId}) already succeeded in this turn. Call dafeiyu_read_task_result({ taskCardId: "${prevTarget.lastTaskCardId}" }) instead of re-running it.`,
+              }
+            }
+          }
+          if (prevTarget && prevTarget.attempts >= MAX_TARGET_ATTEMPTS_PER_TURN) {
+            return {
+              status: 'retry_limit_reached',
+              attempts: prevTarget.attempts,
+              maxAttempts: MAX_TARGET_ATTEMPTS_PER_TURN,
+              targetWorkspace,
+              engine,
+              ...(prevTarget.lastTaskCardId ? { lastTaskCardId: prevTarget.lastTaskCardId } : {}),
+              ...(prevTarget.lastRunId ? { lastRunId: prevTarget.lastRunId } : {}),
+              note: `Retry limit (${MAX_TARGET_ATTEMPTS_PER_TURN}) reached for this workspace in the current turn. Stop dispatching workers and report the actual status or error to the user.`,
+            }
+          }
+          const turnTotal = turnTotalDispatches.get(turnKey) ?? 0
+          if (turnTotal >= MAX_TOTAL_DISPATCHES_PER_TURN) {
+            return {
+              status: 'retry_limit_reached',
+              attempts: turnTotal,
+              maxAttempts: MAX_TOTAL_DISPATCHES_PER_TURN,
+              targetWorkspace,
+              engine,
+              note: `Per-turn dispatch limit (${MAX_TOTAL_DISPATCHES_PER_TURN}) reached. Stop dispatching workers and summarize current results to the user.`,
+            }
+          }
+        }
 
         const dispatchRes = await host.dispatchTask({
           title: args.title,
@@ -1198,6 +1370,16 @@ function buildCompanionToolDefinitions(
           }
         }
 
+        if (turnEpoch) {
+          const prevTarget = turnTargetDispatches.get(targetKey)
+          turnTargetDispatches.set(targetKey, {
+            attempts: (prevTarget?.attempts ?? 0) + 1,
+            lastTaskCardId: dispatchRes.card.id,
+            lastRunId: dispatchRes.run?.id,
+          })
+          turnTotalDispatches.set(turnKey, (turnTotalDispatches.get(turnKey) ?? 0) + 1)
+        }
+
         if (args.matterId) {
           await linkTaskCardToMatter(host, args.matterId, dispatchRes.card.id)
         }
@@ -1210,13 +1392,14 @@ function buildCompanionToolDefinitions(
           targetWorkspace,
           engine: dispatchRes.card.engine,
           permissionLevel: decision.level,
+          note: `Call dafeiyu_read_task_result({ taskCardId: "${dispatchRes.card.id}" }) once to wait for and read the real output. Do not dispatch duplicate workers.`,
         }
       },
     },
     {
       name: 'dafeiyu_emit_card',
       description:
-        'Persist an actionable CompanionCard (minimal-card UX: only emit when user decision, confirmation, consent, or task progress/result is needed).',
+        'Persist an actionable CompanionCard (minimal-card UX: only emit when user decision, confirmation, consent, or task progress/result is needed). Do NOT emit duplicate l2_confirm/l3_confirm cards when dafeiyu_dispatch_task already returned approvalCardAlreadyShown or when the user rejected the request.',
       parameters: {
         type: 'object',
         properties: {
@@ -1240,36 +1423,51 @@ function buildCompanionToolDefinitions(
       execute: async (rawArgs, exec) => {
         const caller = assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
         const args = emitCardArgsSchema.parse(rawArgs)
+        const turnEpoch = host.getCurrentTurnEpoch?.(caller.sessionId)
         if (args.kind === 'l2_confirm' || args.kind === 'l3_confirm') {
           const refCardId =
             typeof args.payload?.cardId === 'string' ? args.payload.cardId.trim() : undefined
           if (refCardId) {
             const existingById = host.m3Store.table('companion_cards').get(refCardId)
             if (existingById) {
-              return { card: existingById, deduplicated: true }
+              return {
+                card: existingById,
+                deduplicated: true,
+                rejectedByUser:
+                  existingById.status === 'dismissed' && existingById.resolution === 'reject',
+              }
             }
           }
           const platform = host.getSentinelEnv().platform ?? process.platform
-          const normalizedWs = args.targetWorkspace
-            ? normalizeFsPath(args.targetWorkspace, platform)
-            : undefined
-          const existingOpen = host.m3Store
-            .table('companion_cards')
-            .list()
-            .find(
-              (c) =>
-                c.status === 'open' &&
-                c.kind === args.kind &&
-                c.sessionId === caller.sessionId &&
-                (!normalizedWs ||
-                  (c.targetWorkspace &&
-                    normalizeFsPath(c.targetWorkspace, platform) === normalizedWs)),
-            )
-          if (existingOpen) {
-            return { card: existingOpen, deduplicated: true }
+          const { openCard, rejectedCard } = findMatchingApprovalCard(
+            host,
+            caller.sessionId,
+            args.kind,
+            args.targetWorkspace,
+            turnEpoch,
+            platform,
+          )
+          if (openCard) {
+            return { card: openCard, deduplicated: true }
+          }
+          if (rejectedCard) {
+            return {
+              card: rejectedCard,
+              deduplicated: true,
+              rejectedByUser: true,
+              note: 'The user already rejected this modification request. Acknowledge the cancellation and do not emit another confirmation card.',
+            }
           }
         }
-        const card = await persistCompanionCard(host, caller.sessionId, args)
+        const card = await persistCompanionCard(host, caller.sessionId, {
+          ...args,
+          payload: {
+            ...(args.payload ?? {}),
+            ...(turnEpoch && (args.kind === 'l2_confirm' || args.kind === 'l3_confirm')
+              ? { turnEpochSeq: turnEpoch.seq }
+              : {}),
+          },
+        })
         return { card }
       },
     },
@@ -1294,13 +1492,15 @@ function buildCompanionToolDefinitions(
     },
     {
       name: 'dafeiyu_read_task_result',
-      description: 'Read bounded output markdown and metadata for a background task run.',
+      description:
+        'Read bounded output markdown and metadata for a background task run. If the run is still queued/running, automatically waits briefly (up to waitMs, default 30s) for completion before returning the output.',
       parameters: {
         type: 'object',
         properties: {
           taskCardId: { type: 'string' },
           runId: { type: 'string' },
           maxChars: { type: 'number' },
+          waitMs: { type: 'number' },
         },
         additionalProperties: false,
       },
@@ -1308,7 +1508,34 @@ function buildCompanionToolDefinitions(
       execute: async (rawArgs, exec) => {
         assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
         const args = readTaskResultArgsSchema.parse(rawArgs)
-        return host.readTaskResult(args)
+        let res = await host.readTaskResult({
+          taskCardId: args.taskCardId,
+          runId: args.runId,
+          maxChars: args.maxChars,
+        })
+        const effectiveWaitMs = args.waitMs ?? DEFAULT_READ_RESULT_WAIT_MS
+        if (
+          host.waitForTaskRun &&
+          effectiveWaitMs > 0 &&
+          (res.run.status === 'queued' || res.run.status === 'running')
+        ) {
+          await host.waitForTaskRun(res.run.id, effectiveWaitMs, exec?.signal)
+          res = await host.readTaskResult({
+            taskCardId: args.taskCardId,
+            runId: res.run.id,
+            maxChars: args.maxChars,
+          })
+        }
+        const stillRunning = res.run.status === 'queued' || res.run.status === 'running'
+        return {
+          ...res,
+          stillRunning,
+          ...(stillRunning
+            ? {
+                note: 'Task is still running in the background. Do NOT dispatch a duplicate worker or switch to an unavailable engine.',
+              }
+            : {}),
+        }
       },
     },
     {
