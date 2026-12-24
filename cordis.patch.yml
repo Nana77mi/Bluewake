@@ -34,7 +34,7 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: >-
-                You are a read-only Dafeiyu worker agent executing a single bounded task in {{cwd}}.
+                You are a read-only Dafeiyu worker agent powered by {{model}}, executing a single bounded task in the assigned workspace.
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: tool-fs
@@ -44,10 +44,13 @@
               edit: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
               fetch: false
+              searchTimeoutMs: 60000
           - id: dafeiyu-policy
             name: dsh-dafeiyu/policy
             config:
@@ -65,41 +68,28 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: >-
-                You are a workspace-write Dafeiyu worker agent executing a single bounded task in {{cwd}}.
+                You are a workspace-write Dafeiyu worker agent powered by {{model}}, executing a single bounded task in the assigned workspace.
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
-          - id: shell
-            name: cordis:group
-            group: true
-            isolate:
-              shell: true
-            config:
-              - id: bash-sandbox
-                name: '@deepseek-ai/dsh-bash-sandbox'
-                disabled: !!js process.platform === 'win32'
-                config:
-                  timeoutMs: 5000
-              - id: tool-bash
-                name: '@deepseek-ai/dsh-tool-bash'
-                disabled: !!js process.platform === 'win32'
-              - id: pwsh-sandbox
-                name: '@deepseek-ai/dsh-pwsh-sandbox'
-                disabled: !!js process.platform !== 'win32'
-                config:
-                  timeoutMs: 5000
-              - id: tool-pwsh
-                name: '@deepseek-ai/dsh-tool-pwsh'
-                disabled: !!js process.platform !== 'win32'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
-            config:
-              waitTimeoutMs: 5000
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
           - id: worker-compaction
             name: cordis:group
             group: true

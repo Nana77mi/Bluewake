@@ -99,6 +99,9 @@ describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Lo
     const patchRaw = await fs.readFile(path.join(ROOT_DIR, 'cordis.patch.yml'), 'utf8')
     expect(patchRaw).toContain('dsh-dafeiyu')
     expect(patchRaw).toContain('dsh-dafeiyu/policy')
+    expect(patchRaw).toContain('sampleOverCapGlobResults: false')
+    expect(patchRaw).toContain('searchTimeoutMs: 60000')
+    expect(patchRaw).not.toContain('{{cwd}}')
   })
 
   it('validates icon.png format, 256x256 RGBA dimensions, transparent corners, and size cap', async () => {
