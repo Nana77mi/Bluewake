@@ -12,8 +12,15 @@ import {
   type TaskCardStatus,
   type TaskRun,
 } from '../shared/schemas.js'
+import {
+  companionModeSchema,
+  type CompanionSegment,
+  type SourceConsentState,
+} from '../shared/m3-schemas.js'
 import type { DshWebRoute, DshWebServerService } from './adapter.js'
+import type { CompanionPublicState, CompanionUnifiedHistoryResult } from './companion-runtime.js'
 import type { LeaseStatus } from './lease.js'
+import type { M3Store } from './m3-storage.js'
 import { RecapConflictError } from './recaps.js'
 import type { DafeiyuServiceApi } from './tools.js'
 import { WatcherAlreadyRunningError } from './watchers.js'
@@ -35,6 +42,20 @@ export interface DafeiyuBootstrapState {
   settings: SettingsState
 }
 
+export interface DafeiyuCompanionHttpApi {
+  getPublicState(): Promise<CompanionPublicState>
+  readUnifiedHistory(opts?: {
+    beforeSegmentSeq?: number
+    limit?: number
+  }): Promise<CompanionUnifiedHistoryResult>
+  markRead(): Promise<{ unreadCount: number }>
+  rotateCompanionSegment(
+    reason: 'auto_threshold' | 'manual' | 'recovery',
+    handoffSummary?: string,
+  ): Promise<CompanionSegment>
+  recoverWithNewSegment(): Promise<CompanionSegment>
+}
+
 export interface DafeiyuHttpHost extends DafeiyuServiceApi {
   getBootstrapState(): DafeiyuBootstrapState
   completeOnboarding(patch: Partial<SettingsState>): Promise<{
@@ -42,6 +63,19 @@ export interface DafeiyuHttpHost extends DafeiyuServiceApi {
     activeSegment: StewardSegment
   }>
   onLeaseAcquired(): Promise<void>
+  readonly m3Store?: M3Store
+  readonly companion?: DafeiyuCompanionHttpApi
+  updateCompanionConsent?(patch: {
+    sources?: Partial<SourceConsentState>
+    globalBgProactiveEnabled?: boolean
+    onboarded?: boolean
+    userDisplayName?: string
+  }): Promise<CompanionPublicState>
+  setCompanionMode?(mode: 'companion' | 'legacy_m2'): Promise<CompanionPublicState>
+  updateLegacyWorkspaceState?(patch: {
+    hidden?: boolean
+    archived?: boolean
+  }): Promise<{ workspaceId: string | null; hidden: boolean; archived: boolean }>
 }
 
 const MAX_BODY_BYTES = 1024 * 1024
@@ -156,6 +190,43 @@ const greetBodySchema = z
   .object({
     scan: z.boolean().optional(),
     force: z.boolean().optional(),
+  })
+  .strict()
+
+const companionConsentBodySchema = z
+  .object({
+    sources: z
+      .object({
+        dsh: z.boolean().optional(),
+        codex: z.boolean().optional(),
+        agy: z.boolean().optional(),
+        github: z.boolean().optional(),
+        folder: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    globalBgProactiveEnabled: z.boolean().optional(),
+    onboarded: z.boolean().optional(),
+    userDisplayName: z.string().trim().min(1).max(80).optional(),
+  })
+  .strict()
+
+const companionModeBodySchema = z
+  .object({
+    mode: companionModeSchema,
+  })
+  .strict()
+
+const companionLegacyWorkspaceBodySchema = z
+  .object({
+    hidden: z.boolean().optional(),
+    archived: z.boolean().optional(),
+  })
+  .strict()
+
+const companionRotateBodySchema = z
+  .object({
+    reason: z.enum(['manual', 'auto_threshold']).optional(),
   })
   .strict()
 
@@ -1260,6 +1331,217 @@ export function registerDafeiyuHttpRoutes(
         const body = parseWithSchema(greetBodySchema, raw)
         const result = await service.greetSteward(body)
         sendJson(res, 200, result)
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/state`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        if (!service.companion) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion runtime is unavailable')
+        }
+        sendJson(res, 200, await service.companion.getPublicState())
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/history`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        if (!service.companion) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion runtime is unavailable')
+        }
+        const rawBefore = url.searchParams.get('beforeSegmentSeq')
+        let beforeSegmentSeq: number | undefined
+        if (rawBefore !== null && rawBefore !== '') {
+          const parsed = Number(rawBefore)
+          if (!Number.isInteger(parsed) || parsed < 1) {
+            throw new HttpError(
+              400,
+              'invalid_parameter',
+              'Invalid beforeSegmentSeq query parameter',
+            )
+          }
+          beforeSegmentSeq = parsed
+        }
+        const rawLimit = url.searchParams.get('limit')
+        let limit: number | undefined
+        if (rawLimit !== null && rawLimit !== '') {
+          const parsed = Number(rawLimit)
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+            throw new HttpError(400, 'invalid_parameter', 'Invalid limit query parameter')
+          }
+          limit = parsed
+        }
+        const result = await service.companion.readUnifiedHistory({
+          ...(beforeSegmentSeq !== undefined ? { beforeSegmentSeq } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        })
+        sendJson(res, 200, result)
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/mark-read`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.companion) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion runtime is unavailable')
+        }
+        const result = await service.companion.markRead()
+        sendJson(res, 200, { ok: true, ...result })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/consent`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.companion) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion runtime is unavailable')
+        }
+        const raw = await readJsonBody(req, true)
+        const body = parseWithSchema(companionConsentBodySchema, raw)
+        let state: CompanionPublicState
+        if (service.updateCompanionConsent) {
+          state = await service.updateCompanionConsent(body)
+        } else if (service.m3Store) {
+          await service.m3Store.updateCompanionMeta((cur) => ({
+            ...cur,
+            ...(body.sources !== undefined
+              ? { sourceConsent: { ...cur.sourceConsent, ...body.sources } }
+              : {}),
+            ...(body.globalBgProactiveEnabled !== undefined
+              ? { globalBgProactiveEnabled: body.globalBgProactiveEnabled }
+              : {}),
+            ...(body.onboarded !== undefined ? { onboarded: body.onboarded } : {}),
+            ...(body.userDisplayName !== undefined
+              ? { userDisplayName: body.userDisplayName }
+              : {}),
+          }))
+          state = await service.companion.getPublicState()
+        } else {
+          throw new HttpError(503, 'companion_unavailable', 'Companion store is unavailable')
+        }
+        sendJson(res, 200, { ok: true, state })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/mode`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.companion) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion runtime is unavailable')
+        }
+        const raw = await readJsonBody(req)
+        const body = parseWithSchema(companionModeBodySchema, raw)
+        let state: CompanionPublicState
+        if (service.setCompanionMode) {
+          state = await service.setCompanionMode(body.mode)
+        } else if (service.m3Store) {
+          await service.m3Store.updateCompanionMeta((cur) => ({
+            ...cur,
+            mode: body.mode,
+          }))
+          state = await service.companion.getPublicState()
+        } else {
+          throw new HttpError(503, 'companion_unavailable', 'Companion store is unavailable')
+        }
+        sendJson(res, 200, { ok: true, state })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/legacy-workspace`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.companion) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion runtime is unavailable')
+        }
+        const raw = await readJsonBody(req, true)
+        const body = parseWithSchema(companionLegacyWorkspaceBodySchema, raw)
+        let legacyWorkspace: { workspaceId: string | null; hidden: boolean; archived: boolean }
+        if (service.updateLegacyWorkspaceState) {
+          legacyWorkspace = await service.updateLegacyWorkspaceState(body)
+        } else if (service.m3Store) {
+          const updated = await service.m3Store.updateCompanionMeta((cur) => ({
+            ...cur,
+            ...(body.hidden !== undefined ? { legacyWorkspaceHidden: body.hidden } : {}),
+            ...(body.archived !== undefined ? { legacyWorkspaceArchived: body.archived } : {}),
+          }))
+          legacyWorkspace = {
+            workspaceId: updated.legacyWorkspaceId ?? null,
+            hidden: updated.legacyWorkspaceHidden,
+            archived: updated.legacyWorkspaceArchived,
+          }
+        } else {
+          throw new HttpError(503, 'companion_unavailable', 'Companion store is unavailable')
+        }
+        sendJson(res, 200, { ok: true, legacyWorkspace })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/rotate`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.companion) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion runtime is unavailable')
+        }
+        const raw = await readJsonBody(req, true)
+        const body = parseWithSchema(companionRotateBodySchema, raw)
+        const segment = await service.companion.rotateCompanionSegment(body.reason ?? 'manual')
+        sendJson(res, 200, { ok: true, segment })
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/recover`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.companion) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion runtime is unavailable')
+        }
+        const segment = await service.companion.recoverWithNewSegment()
+        sendJson(res, 200, { ok: true, segment })
       }),
     },
   ]

@@ -133,7 +133,17 @@ export interface DshCreateAgentOptions {
     readonly parentSession?: string
     readonly origin?: 'subagent' | 'side' | 'rewind'
     readonly agentPreset?: string
+    readonly title?: string
   }
+  readonly agentOptions?: Record<string, unknown>
+  readonly signal?: AbortSignal
+  readonly setup?: (agentCtx: Context, agent: DshAgent) => void | Promise<void>
+}
+
+export interface DshResumeAgentOptions {
+  readonly resumeSessionId?: string
+  readonly sessionId?: string
+  readonly meta?: DshCreateAgentOptions['meta']
   readonly agentOptions?: Record<string, unknown>
   readonly signal?: AbortSignal
   readonly setup?: (agentCtx: Context, agent: DshAgent) => void | Promise<void>
@@ -141,8 +151,23 @@ export interface DshCreateAgentOptions {
 
 export interface DshAgentsService {
   create(opts: DshCreateAgentOptions): Promise<DshAgentHandle>
-  resume?(opts: DshCreateAgentOptions): Promise<DshAgentHandle>
+  resume?(opts: DshResumeAgentOptions): Promise<DshAgentHandle>
   get?(sessionId: string): DshAgent | undefined
+}
+
+export interface DshSessionsService {
+  get?(sessionId: string): DshSession | undefined
+}
+
+export interface DshSessionDataHandle {
+  readEvents?(): Promise<unknown[]>
+  load?(): Promise<{ events?: unknown[] }>
+  events?: unknown[]
+  close?(): Promise<void>
+}
+
+export interface DshSessionDataService {
+  open?(sessionId: string, opts?: { mode?: 'read' | 'write' }): Promise<DshSessionDataHandle>
 }
 
 export interface DshSessionControllerService {
@@ -402,6 +427,77 @@ export async function openM3StorageDomain(
     m3DomainSpec,
     m3DomainSchemas,
   )
+}
+
+interface DshUserApprovalModule {
+  setApprovalPolicy?(session: DshSession, policy: 'ask' | 'never'): void
+}
+
+interface DshLlmModule {
+  createUserMessage?(input: {
+    content: Array<{ type: 'text'; text: string }>
+    source?: Record<string, unknown>
+  }): unknown
+  boundContextSummary?(summary: string): string
+}
+
+const DSH_USER_APPROVAL_PKG = '@deepseek-ai/dsh-user-approval'
+const DSH_LLM_PKG = '@deepseek-ai/dsh-llm'
+
+async function applyApprovalPolicyBestEffort(session: DshSession, policy: 'ask' | 'never'): Promise<void> {
+  try {
+    const mod = (await import(
+      /* @vite-ignore */ DSH_USER_APPROVAL_PKG
+    )) as Partial<DshUserApprovalModule>
+    mod.setApprovalPolicy?.(session, policy)
+  } catch {
+    // Host-provided `@deepseek-ai/dsh-user-approval` may be absent outside DSH runtime.
+  }
+}
+
+async function buildCompanionUserMessage(opts: {
+  text: string
+  source?: {
+    kind: 'dafeiyu-proactive' | 'dafeiyu-task-result' | 'dafeiyu-silent-receipt'
+    form?: 'notice'
+    summary?: string
+  }
+}): Promise<unknown> {
+  let mod: Partial<DshLlmModule> | undefined
+  try {
+    mod = (await import(/* @vite-ignore */ DSH_LLM_PKG)) as Partial<DshLlmModule>
+  } catch {
+    // Unit tests run without host-provided `@deepseek-ai/dsh-llm`.
+  }
+
+  const normalizedSummary =
+    opts.source?.summary !== undefined
+      ? typeof mod?.boundContextSummary === 'function'
+        ? mod.boundContextSummary(opts.source.summary)
+        : opts.source.summary
+      : undefined
+
+  const sourcePayload = opts.source
+    ? {
+        kind: opts.source.kind,
+        ...(opts.source.form ? { form: opts.source.form } : {}),
+        ...(normalizedSummary !== undefined ? { summary: normalizedSummary } : {}),
+      }
+    : undefined
+
+  if (typeof mod?.createUserMessage === 'function') {
+    return mod.createUserMessage({
+      content: [{ type: 'text', text: opts.text }],
+      ...(sourcePayload ? { source: sourcePayload } : {}),
+    })
+  }
+
+  return {
+    id: createId('msg'),
+    role: 'user',
+    content: [{ type: 'text', text: opts.text }],
+    ...(sourcePayload ? { source: sourcePayload } : {}),
+  }
 }
 
 /** Resolve `$DSH_HOME` via DSH `homePaths` service or standard env/OS fallback. */
@@ -1180,6 +1276,204 @@ export class DshRuntimeAdapter {
     if (!registry?.create) return undefined
     await this.store.paths.ensureLayout()
     return registry.create(this.store.paths.workspaceDir, this.resolveStewardWorkspaceTitle())
+  }
+
+  /** Resolve a legacy M2 workspace strictly by filesystem path — never by display name. */
+  async resolveLegacyWorkspaceByPath(
+    workspaceDir: string,
+  ): Promise<{ id: string; title?: string; path: string } | null> {
+    const registry = getOptionalService<DshWorkspaceRegistryService>(this.ctx, 'workspaceRegistry')
+    if (!registry?.resolveByPath) return null
+    const found = await registry.resolveByPath(workspaceDir)
+    if (!found) return null
+    const resolvedId = found.id ?? (found as { workspaceId?: string }).workspaceId
+    if (typeof resolvedId !== 'string' || resolvedId.trim().length === 0) return null
+    return {
+      id: resolvedId,
+      ...(found.title !== undefined ? { title: found.title } : {}),
+      path: found.path,
+    }
+  }
+
+  /** Create a hidden `origin: 'side'` M3 companion session using zero-preset `setup(agentCtx)`. */
+  async createCompanionSideSession(opts: {
+    sessionId: string
+    cwd: string
+    title?: string
+    modelRef?: ModelRef
+    setup: (agentCtx: Context, agent?: DshAgent) => Promise<void> | void
+  }): Promise<DshAgent> {
+    if (this.disposed) {
+      throw new Error('Dafeiyu adapter disposed')
+    }
+    const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
+    if (!agents?.create) {
+      throw new Error('DSH agents service is unavailable')
+    }
+    const agentOptions = opts.modelRef
+      ? {
+          provider: opts.modelRef.provider,
+          model: opts.modelRef.model,
+          ...(opts.modelRef.reasoningEffort ? { reasoningEffort: opts.modelRef.reasoningEffort } : {}),
+        }
+      : { ...this.getModelOptions() }
+
+    let handle: DshAgentHandle | undefined
+    try {
+      handle = await agents.create({
+        sessionId: opts.sessionId,
+        meta: {
+          cwd: opts.cwd,
+          origin: 'side',
+          ...(opts.title !== undefined ? { title: opts.title } : {}),
+        },
+        agentOptions,
+        setup: async (agentCtx, agent) => {
+          await opts.setup(agentCtx, agent)
+        },
+      })
+    } catch (err) {
+      this.cleanupAgent(opts.sessionId)
+      if (handle) {
+        await handle.dispose().catch(() => {})
+      }
+      throw err
+    }
+
+    if (this.disposed) {
+      this.cleanupAgent(opts.sessionId)
+      await handle.dispose().catch(() => {})
+      throw new Error('Dafeiyu adapter disposed')
+    }
+
+    this.agentHandles.set(opts.sessionId, handle)
+    await applyApprovalPolicyBestEffort(handle.agent.session, 'ask')
+    return handle.agent
+  }
+
+  /** Resume a persisted `origin: 'side'` M3 companion session with zero-preset `setup(agentCtx)`. */
+  async resumeCompanionSideSession(opts: {
+    sessionId: string
+    modelRef?: ModelRef
+    setup: (agentCtx: Context, agent?: DshAgent) => Promise<void> | void
+  }): Promise<DshAgent> {
+    if (this.disposed) {
+      throw new Error('Dafeiyu adapter disposed')
+    }
+    const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
+    if (!agents?.resume) {
+      throw new Error('DSH agents.resume service is unavailable')
+    }
+    const agentOptions = opts.modelRef
+      ? {
+          provider: opts.modelRef.provider,
+          model: opts.modelRef.model,
+          ...(opts.modelRef.reasoningEffort ? { reasoningEffort: opts.modelRef.reasoningEffort } : {}),
+        }
+      : { ...this.getModelOptions() }
+
+    const handle = await agents.resume({
+      resumeSessionId: opts.sessionId,
+      agentOptions,
+      setup: async (agentCtx, agent) => {
+        await opts.setup(agentCtx, agent)
+      },
+    })
+
+    if (this.disposed) {
+      this.cleanupAgent(opts.sessionId)
+      await handle.dispose().catch(() => {})
+      throw new Error('Dafeiyu adapter disposed')
+    }
+
+    this.agentHandles.set(opts.sessionId, handle)
+    await applyApprovalPolicyBestEffort(handle.agent.session, 'ask')
+    return handle.agent
+  }
+
+  /** Read live session events or open cold persisted `session.v4.jsonl.zstd` via `sessionData`. */
+  async readSessionHistoryEvents(sessionId: string): Promise<unknown[]> {
+    const liveSessions = getOptionalService<DshSessionsService>(this.ctx, 'sessions')
+    const live = liveSessions?.get?.(sessionId) ?? this.getAgent(sessionId)?.session
+    if (live) {
+      if (typeof live.getEvents === 'function') {
+        const events = live.getEvents()
+        if (Array.isArray(events)) return events
+      }
+      if (Array.isArray(live.events)) {
+        return live.events
+      }
+    }
+
+    const sessionData = getOptionalService<DshSessionDataService>(this.ctx, 'sessionData')
+    if (!sessionData?.open) return []
+
+    const handle = await sessionData.open(sessionId, { mode: 'read' })
+    try {
+      if (typeof handle.readEvents === 'function') {
+        const events = await handle.readEvents()
+        return Array.isArray(events) ? events : []
+      }
+      if (typeof handle.load === 'function') {
+        const loaded = await handle.load()
+        return Array.isArray(loaded?.events) ? loaded.events : []
+      }
+      if (Array.isArray(handle.events)) {
+        return handle.events
+      }
+      return []
+    } finally {
+      await handle.close?.().catch(() => {})
+    }
+  }
+
+  /** Send a proactive or task-result notice to a live companion session via `agent.followup()`. */
+  async sendCompanionNotice(
+    sessionId: string,
+    opts: {
+      kind: 'dafeiyu-proactive' | 'dafeiyu-task-result'
+      summary: string
+      text: string
+    },
+  ): Promise<boolean> {
+    const agent = this.getAgent(sessionId)
+    if (!agent) return false
+    const msg = await buildCompanionUserMessage({
+      text: opts.text,
+      source: {
+        kind: opts.kind,
+        form: 'notice',
+        summary: opts.summary,
+      },
+    })
+    await agent.followup(msg)
+    return true
+  }
+
+  /** Inject silent context into a live companion session with zero LLM wakeup via `agent.inject()`. */
+  async injectCompanionSilentReceipt(sessionId: string, text: string): Promise<boolean> {
+    const agent = this.getAgent(sessionId)
+    if (!agent) return false
+    const msg = await buildCompanionUserMessage({
+      text,
+      source: {
+        kind: 'dafeiyu-silent-receipt',
+      },
+    })
+    await agent.inject(msg)
+    return true
+  }
+
+  /** Dispose a tracked agent handle cleanly and remove per-agent disposers. */
+  async disposeAgentHandle(sessionId: string): Promise<void> {
+    this.cleanupAgent(sessionId)
+    this.activeSendSessions.delete(sessionId)
+    this.frozenPrompts.delete(sessionId)
+    const handle = this.agentHandles.get(sessionId)
+    this.agentHandles.delete(sessionId)
+    if (handle) {
+      await handle.dispose().catch(() => {})
+    }
   }
 
   /** Attach every known Steward segment (active & historical) to the Dafeiyu workspace best-effort. */

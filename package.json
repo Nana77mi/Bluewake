@@ -65,6 +65,8 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.client.json",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm build && pnpm test"
+    "check": "pnpm typecheck && pnpm build && pnpm test",
+    "verify:m3:mock": "node scripts/verify-desktop-m3.mjs --mode mock",
+    "verify:m3:real": "node scripts/verify-desktop-m3.mjs --mode real"
   }
 }

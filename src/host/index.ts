@@ -32,12 +32,16 @@ import {
   DshRuntimeAdapter,
   getOptionalService,
   openDafeiyuStorageDomain,
+  openM3StorageDomain,
   resolveDshHome,
   type DshAgent,
   type DshAgentDefaultModelService,
   type DshStorageDomainService,
   type DshWebServerService,
 } from './adapter.js'
+import { CompanionRuntime, type CompanionPublicState } from './companion-runtime.js'
+import type { CompanionMode, SourceConsentState } from '../shared/m3-schemas.js'
+import { M3Store, type M3StorageHandle } from './m3-storage.js'
 import { BudgetTracker, formatDateInTimezone } from './budget.js'
 import { CredentialHelper, toSinkCredentialRef, type DshCredentialsService } from './credentials.js'
 import { createAgyExecutor } from './executors/agy-executor.js'
@@ -309,6 +313,8 @@ export default class DafeiyuService extends Service {
   readonly sentinel: Sentinel
 
   store!: DafeiyuStore
+  m3Store!: M3Store
+  companion!: CompanionRuntime
   lease!: OwnerLease
   tasks!: TaskManager
   segments!: SegmentManager
@@ -323,6 +329,7 @@ export default class DafeiyuService extends Service {
   credentials!: CredentialHelper
 
   private domain: StorageDomainHandle | null = null
+  private m3Domain: M3StorageHandle | null = null
   private adapter!: DshRuntimeAdapter
   private readonly extensionDisposers: Array<() => void> = []
   private disposeHttpRoutes: (() => void) | null = null
@@ -366,6 +373,9 @@ export default class DafeiyuService extends Service {
     this.domain = await openDafeiyuStorageDomain(storageDomain)
     this.store = new DafeiyuStore(this.domain, paths)
 
+    this.m3Domain = await openM3StorageDomain(storageDomain)
+    this.m3Store = new M3Store(this.m3Domain)
+
     this.credentials = new CredentialHelper(() =>
       getOptionalService<DshCredentialsService>(this.ctx, 'credentials'),
     )
@@ -397,6 +407,7 @@ export default class DafeiyuService extends Service {
       ctx: this.ctx,
       store: this.store,
       isArchivedStewardSession: (sessionId) => {
+        if (this.companion?.isArchivedCompanionSession(sessionId)) return true
         const seg = this.segments?.listSegments().find((s) => s.sessionId === sessionId)
         return seg?.status === 'archived'
       },
@@ -409,6 +420,21 @@ export default class DafeiyuService extends Service {
           openAttention: this.tasks?.listAttention('open') ?? [],
         }
       },
+    })
+
+    const companionCwd = path.join(paths.root, 'companion')
+    this.companion = new CompanionRuntime({
+      m3Store: this.m3Store,
+      legacyStore: this.store,
+      adapter: this.adapter,
+      companionCwd,
+      legacyWorkspaceDir: paths.workspaceDir,
+      sentinel: this.sentinel,
+      isLeaseOwner: () => Boolean(this.lease?.status().isOwner),
+      getLeaseOwnerPid: () => this.lease?.status().current?.pid,
+      getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
+      getModelRef: () => this.getCompanionDefaultModel(),
+      getSystemPromptText: () => this.buildCompanionBasePrompt(),
     })
 
     const ownershipRegistry = {
@@ -683,7 +709,8 @@ export default class DafeiyuService extends Service {
       } else if (
         svcName === 'workspaceRegistry' &&
         !this.stopped &&
-        this.lease?.status().isOwner
+        this.lease?.status().isOwner &&
+        this.shouldSyncLegacyStewardWorkspace()
       ) {
         void this.adapter.syncStewardWorkspace().catch(() => {})
       }
@@ -983,20 +1010,30 @@ export default class DafeiyuService extends Service {
     if (!this.isCurrentAcquireEpoch(epoch)) return
     await this.tasks.reconcileOnOwnerStart()
     if (!this.isCurrentAcquireEpoch(epoch)) return
-    await this.segments.recoverOnOwnerStart()
-    if (!this.isCurrentAcquireEpoch(epoch)) return
-    if (this.store.getMeta().onboarded) {
-      const seg = await this.segments.ensureActiveSegment()
+    const companionMeta = this.m3Store.getCompanionMeta()
+    if (companionMeta.mode === 'companion' && companionMeta.activeCompanionSegmentId) {
+      await this.companion.ensureActiveSession().catch(() => {})
       if (!this.isCurrentAcquireEpoch(epoch)) return
-      await this.adapter.ensureStewardFrozenPrompt(seg.sessionId)
+    } else if (
+      companionMeta.mode === 'legacy_m2' ||
+      this.store.getMeta().onboarded ||
+      this.segments.listSegments().length > 0
+    ) {
+      await this.segments.recoverOnOwnerStart()
       if (!this.isCurrentAcquireEpoch(epoch)) return
-      await this.adapter.syncStewardWorkspace().catch(() => {})
-    } else {
-      const active = this.segments.getActiveSegment()
-      if (active && this.isCurrentAcquireEpoch(epoch)) {
-        await this.adapter.ensureStewardFrozenPrompt(active.sessionId)
+      if (this.store.getMeta().onboarded) {
+        const seg = await this.segments.ensureActiveSegment()
+        if (!this.isCurrentAcquireEpoch(epoch)) return
+        await this.adapter.ensureStewardFrozenPrompt(seg.sessionId)
         if (!this.isCurrentAcquireEpoch(epoch)) return
         await this.adapter.syncStewardWorkspace().catch(() => {})
+      } else {
+        const active = this.segments.getActiveSegment()
+        if (active && this.isCurrentAcquireEpoch(epoch)) {
+          await this.adapter.ensureStewardFrozenPrompt(active.sessionId)
+          if (!this.isCurrentAcquireEpoch(epoch)) return
+          await this.adapter.syncStewardWorkspace().catch(() => {})
+        }
       }
     }
     if (!this.isCurrentAcquireEpoch(epoch)) return
@@ -2040,6 +2077,96 @@ export default class DafeiyuService extends Service {
     return this.adapter.ensureStewardFrozenPrompt(sessionId)
   }
 
+  getCompanionMode(): CompanionMode {
+    return this.m3Store?.getCompanionMeta().mode ?? 'companion'
+  }
+
+  private shouldSyncLegacyStewardWorkspace(): boolean {
+    if (this.getCompanionMode() === 'legacy_m2') return true
+    return (
+      !this.m3Store?.getCompanionMeta().activeCompanionSegmentId &&
+      Boolean(this.segments?.listSegments().length)
+    )
+  }
+
+  private getCompanionDefaultModel() {
+    const defaultModelSvc = getOptionalService<DshAgentDefaultModelService>(
+      this.ctx,
+      'agentDefaultModel',
+    )
+    const selected = defaultModelSvc?.currentSelection?.()
+    if (selected?.provider && selected?.model) {
+      return selected
+    }
+    return this.store.getSettings().models.primary
+  }
+
+  private buildCompanionBasePrompt(): string {
+    const settings = this.store.getSettings()
+    const meta = this.m3Store.getCompanionMeta()
+    const userLabel = meta.userDisplayName?.trim()
+    if (settings.language === 'zh') {
+      return [
+        `你是大肥鱼，${userLabel ? `${userLabel} 的` : '用户的'}独立常驻个人伙伴。`,
+        '交流自然、温暖、简练，先说结论，不要堆砌多余卡片或工程术语。',
+        '未经用户明确勾选授权，不读取或提及任何外部工具记录；涉及修改代码、提交推送或破坏性操作时先明确确认目标目录并等待授权。',
+      ].join('\n')
+    }
+    return [
+      `You are Dafeiyu, ${userLabel ? `${userLabel}'s` : "the user's"} persistent personal companion.`,
+      'Be warm, concise, and direct. Lead with the conclusion and avoid unnecessary cards or internal jargon.',
+      'Never access or mention unauthorized external tool sources. Always confirm the target workspace and obtain explicit approval before modifying code, committing/pushing, or performing destructive actions.',
+    ].join('\n')
+  }
+
+  async updateCompanionConsent(patch: {
+    sources?: Partial<SourceConsentState>
+    globalBgProactiveEnabled?: boolean
+    onboarded?: boolean
+    userDisplayName?: string
+  }): Promise<CompanionPublicState> {
+    await this.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      ...(patch.sources !== undefined
+        ? { sourceConsent: { ...cur.sourceConsent, ...patch.sources } }
+        : {}),
+      ...(patch.globalBgProactiveEnabled !== undefined
+        ? { globalBgProactiveEnabled: patch.globalBgProactiveEnabled }
+        : {}),
+      ...(patch.onboarded !== undefined ? { onboarded: patch.onboarded } : {}),
+      ...(patch.userDisplayName !== undefined ? { userDisplayName: patch.userDisplayName } : {}),
+    }))
+    return this.companion.getPublicState()
+  }
+
+  async setCompanionMode(mode: CompanionMode): Promise<CompanionPublicState> {
+    await this.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      mode,
+    }))
+    if (mode === 'legacy_m2' && !this.stopped && this.lease?.status().isOwner) {
+      await this.adapter.syncStewardWorkspace().catch(() => {})
+    }
+    return this.companion.getPublicState()
+  }
+
+  async updateLegacyWorkspaceState(patch: {
+    hidden?: boolean
+    archived?: boolean
+  }): Promise<{ workspaceId: string | null; hidden: boolean; archived: boolean }> {
+    const updated = await this.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      ...(patch.hidden !== undefined ? { legacyWorkspaceHidden: patch.hidden } : {}),
+      ...(patch.archived !== undefined ? { legacyWorkspaceArchived: patch.archived } : {}),
+    }))
+    const detected = await this.companion.detectLegacyWorkspace().catch(() => null)
+    return {
+      workspaceId: detected?.workspaceId ?? updated.legacyWorkspaceId ?? null,
+      hidden: updated.legacyWorkspaceHidden,
+      archived: updated.legacyWorkspaceArchived,
+    }
+  }
+
   trackAgentDisposer(sessionId: string, disposer: () => void): void {
     this.adapter.trackAgentDisposer(sessionId, disposer)
   }
@@ -2083,6 +2210,8 @@ export default class DafeiyuService extends Service {
     this.extensionDisposers.length = 0
 
     await this.lease?.stop().catch(() => {})
+    await this.m3Domain?.close().catch(() => {})
+    this.m3Domain = null
     await this.domain?.close().catch(() => {})
     this.domain = null
   }

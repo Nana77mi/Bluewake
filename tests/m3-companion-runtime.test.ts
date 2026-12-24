@@ -1,0 +1,1037 @@
+import { EventEmitter } from 'node:events'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { API_PREFIX } from '../src/shared/constants.js'
+import { DshRuntimeAdapter, type DshWebRoute } from '../src/host/adapter.js'
+import { CompanionRuntime } from '../src/host/companion-runtime.js'
+import { registerDafeiyuHttpRoutes, type DafeiyuHttpHost } from '../src/host/http.js'
+import { M3Store, createInMemoryM3Domain } from '../src/host/m3-storage.js'
+import { Sentinel } from '../src/host/sentinel.js'
+import { DafeiyuPaths, DafeiyuStore, createInMemoryDomain } from '../src/host/storage.js'
+
+interface MockAgentRecord {
+  sessionId: string
+  origin?: string
+  cwd?: string
+  title?: string
+  preset?: string
+  agent: any
+  disposed: boolean
+  followups: unknown[]
+  injects: unknown[]
+  preExecuteHandlers: Array<(...args: any[]) => any>
+  approvalHandlers: Array<(...args: any[]) => any>
+  toolsGuards: Array<(exec: any) => unknown>
+  systemPromptSections: Array<{ name: string; order: number; text: string | (() => string); complete?: boolean }>
+}
+
+function makeMockCtx(opts?: {
+  resumeImpl?: (args: any) => Promise<any>
+  createImpl?: (args: any) => Promise<any>
+  liveSessions?: Map<string, any>
+  coldSessions?: Map<string, { events: unknown[]; throwOnRead?: boolean; closed?: boolean }>
+  workspacesByPath?: Map<string, { id: string; title?: string; path: string }>
+  workspacesByTitle?: Array<{ id: string; title: string; path: string }>
+}) {
+  const agentsMap = new Map<string, MockAgentRecord>()
+  const createCalls: any[] = []
+  const resumeCalls: any[] = []
+  const presetMountCalls: any[] = []
+  const resolveByPathCalls: string[] = []
+  const openColdCalls: Array<{ sessionId: string; opts?: unknown }> = []
+  const closedColdIds: string[] = []
+  const services = new Map<string, unknown>()
+
+  function buildAgentRecord(params: {
+    sessionId: string
+    origin?: string
+    cwd?: string
+    title?: string
+    preset?: string
+    setup?: (agentCtx: any, agent?: any) => Promise<void> | void
+  }) {
+    const emitter = new EventEmitter()
+    const preExecuteHandlers: Array<(...args: any[]) => any> = []
+    const approvalHandlers: Array<(...args: any[]) => any> = []
+    const toolsGuards: Array<(exec: any) => unknown> = []
+    const systemPromptSections: Array<{
+      name: string
+      order: number
+      text: string | (() => string)
+      complete?: boolean
+    }> = []
+    const followups: unknown[] = []
+    const injects: unknown[] = []
+
+    const session = {
+      id: params.sessionId,
+      header: {
+        origin: params.origin,
+        cwd: params.cwd,
+        agentPreset: params.preset,
+        sandbox: 'workspace-write',
+      },
+      events: [] as unknown[],
+      getEvents() {
+        return this.events
+      },
+    }
+
+    const toolsSvc = {
+      register: () => () => {},
+      guard: (fn: (exec: any) => unknown) => {
+        toolsGuards.push(fn)
+        return () => {
+          const idx = toolsGuards.indexOf(fn)
+          if (idx !== -1) toolsGuards.splice(idx, 1)
+        }
+      },
+    }
+
+    const systemPromptSvc = {
+      section: (s: { name: string; order: number; text: string | (() => string); complete?: boolean }) => {
+        systemPromptSections.push(s)
+        return () => {}
+      },
+      getSectionOrder: () => 10,
+    }
+
+    const agentServices = new Map<string, unknown>([
+      ['tools', toolsSvc],
+      ['systemPrompt', systemPromptSvc],
+    ])
+
+    const agentCtx = {
+      get: (name: string) => agentServices.get(name),
+      on: (event: string, listener: (...args: any[]) => any) => {
+        if (event === 'tools/pre-execute') preExecuteHandlers.push(listener)
+        if (event === 'approval/request') approvalHandlers.push(listener)
+        emitter.on(event, listener)
+        return () => {
+          emitter.off(event, listener)
+        }
+      },
+      plugin: () => {},
+      effect: (fn: () => () => void) => {
+        const d = fn()
+        return () => d()
+      },
+    }
+
+    const agent = {
+      session,
+      ctx: agentCtx,
+      options: {},
+      status: 'idle',
+      async followup(msg: unknown) {
+        followups.push(msg)
+      },
+      async inject(msg: unknown) {
+        injects.push(msg)
+      },
+      async cancel() {},
+    }
+
+    const record: MockAgentRecord = {
+      sessionId: params.sessionId,
+      origin: params.origin,
+      cwd: params.cwd,
+      title: params.title,
+      preset: params.preset,
+      agent,
+      disposed: false,
+      followups,
+      injects,
+      preExecuteHandlers,
+      approvalHandlers,
+      toolsGuards,
+      systemPromptSections,
+    }
+
+    return { record, agentCtx, agent }
+  }
+
+  const agentsService = {
+    async create(args: any) {
+      createCalls.push(args)
+      if (opts?.createImpl) return opts.createImpl(args)
+      const { record, agentCtx, agent } = buildAgentRecord({
+        sessionId: args.sessionId,
+        origin: args.meta?.origin,
+        cwd: args.meta?.cwd,
+        title: args.meta?.title,
+        preset: args.meta?.agentPreset,
+      })
+      if (args.setup) {
+        await args.setup(agentCtx, agent)
+      }
+      agentsMap.set(args.sessionId, record)
+      return {
+        agent,
+        async dispose() {
+          record.disposed = true
+          agentsMap.delete(args.sessionId)
+        },
+      }
+    },
+    async resume(args: any) {
+      resumeCalls.push(args)
+      if (opts?.resumeImpl) return opts.resumeImpl(args)
+      const sid = args.resumeSessionId ?? args.sessionId
+      const { record, agentCtx, agent } = buildAgentRecord({
+        sessionId: sid,
+        origin: 'side',
+        cwd: args.meta?.cwd,
+      })
+      if (args.setup) {
+        await args.setup(agentCtx, agent)
+      }
+      agentsMap.set(sid, record)
+      return {
+        agent,
+        async dispose() {
+          record.disposed = true
+          agentsMap.delete(sid)
+        },
+      }
+    },
+    get(sessionId: string) {
+      return agentsMap.get(sessionId)?.agent
+    },
+  }
+
+  const agentPresetsService = {
+    async mount(agentCtx: any, presetId: string) {
+      presetMountCalls.push({ agentCtx, presetId })
+    },
+  }
+
+  const sessionsService = {
+    get(sessionId: string) {
+      return opts?.liveSessions?.get(sessionId)
+    },
+  }
+
+  const sessionDataService = {
+    async open(sessionId: string, openOpts?: { mode?: 'read' | 'write' }) {
+      openColdCalls.push({ sessionId, opts: openOpts })
+      const entry = opts?.coldSessions?.get(sessionId)
+      if (!entry) {
+        throw new Error(`Cold session "${sessionId}" not found`)
+      }
+      return {
+        async readEvents() {
+          if (entry.throwOnRead) {
+            throw new Error(`Corrupt zstd stream for "${sessionId}"`)
+          }
+          return entry.events
+        },
+        async close() {
+          entry.closed = true
+          closedColdIds.push(sessionId)
+        },
+      }
+    },
+  }
+
+  const workspaceRegistryService = {
+    async resolveByPath(dirPath: string) {
+      resolveByPathCalls.push(dirPath)
+      return opts?.workspacesByPath?.get(dirPath)
+    },
+    async create(dirPath: string, title?: string) {
+      throw new Error(`Unexpected workspaceRegistry.create(${dirPath}, ${title}) in M3 companion mode`)
+    },
+    list() {
+      return opts?.workspacesByTitle ?? []
+    },
+  }
+
+  services.set('agents', agentsService)
+  services.set('agentPresets', agentPresetsService)
+  services.set('sessions', sessionsService)
+  services.set('sessionData', sessionDataService)
+  services.set('workspaceRegistry', workspaceRegistryService)
+
+  const ctx = {
+    get: (name: string) => services.get(name),
+    on: () => () => {},
+  } as any
+
+  return {
+    ctx,
+    agentsMap,
+    createCalls,
+    resumeCalls,
+    presetMountCalls,
+    resolveByPathCalls,
+    openColdCalls,
+    closedColdIds,
+  }
+}
+
+function createHarness(opts?: Parameters<typeof makeMockCtx>[0] & {
+  systemPromptText?: string
+  isLeaseOwner?: () => boolean
+  registerCompanionTools?: (agentCtx: any, sessionId: string) => () => void
+  onSegmentRotated?: (info: any) => void
+  onUnreadChanged?: (count: number) => void
+}) {
+  const mock = makeMockCtx(opts)
+  const dshHome = path.join(os.tmpdir(), 'dafeiyu-m3-test-home')
+  const paths = new DafeiyuPaths(dshHome)
+  const legacyStore = new DafeiyuStore(createInMemoryDomain(), paths)
+  const m3Store = new M3Store(createInMemoryM3Domain())
+  const sentinel = new Sentinel()
+
+  const adapter = new DshRuntimeAdapter({
+    ctx: mock.ctx,
+    store: legacyStore,
+    isArchivedStewardSession: () => false,
+    getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+  })
+
+  const companionCwd = path.join(paths.root, 'companion')
+  const runtime = new CompanionRuntime({
+    m3Store,
+    legacyStore,
+    adapter,
+    companionCwd,
+    legacyWorkspaceDir: paths.workspaceDir,
+    sentinel,
+    isLeaseOwner: opts?.isLeaseOwner ?? (() => true),
+    getLeaseOwnerPid: () => 4242,
+    getAllowlistRoots: () => [companionCwd],
+    getSystemPromptText: () => opts?.systemPromptText ?? '你是大肥鱼，用户的独立常驻伙伴。',
+    registerCompanionTools: opts?.registerCompanionTools,
+    mountZeroPresetSupport: async () => {},
+    onSegmentRotated: opts?.onSegmentRotated,
+    onUnreadChanged: opts?.onUnreadChanged,
+  })
+
+  return {
+    ...mock,
+    paths,
+    companionCwd,
+    legacyStore,
+    m3Store,
+    adapter,
+    sentinel,
+    runtime,
+  }
+}
+
+async function invokeRoute(
+  routes: DshWebRoute[],
+  method: string,
+  rawUrl: string,
+  opts?: { headers?: Record<string, string>; body?: unknown },
+): Promise<{ status: number; json: any; raw: string }> {
+  const pathname = new URL(rawUrl, 'http://localhost').pathname
+  const route =
+    routes.find((r) => r.kind === 'exact' && r.path === pathname) ??
+    routes
+      .filter((r) => r.kind === 'prefix' && pathname.startsWith(r.path))
+      .sort((a, b) => b.path.length - a.path.length)[0]
+
+  if (!route) {
+    throw new Error(`No route matched ${method} ${rawUrl}`)
+  }
+
+  const req = new EventEmitter() as any
+  req.method = method
+  req.url = rawUrl
+  req.headers = {
+    host: '127.0.0.1:4123',
+    ...(opts?.headers ?? {}),
+  }
+
+  let status = 200
+  const headers: Record<string, unknown> = {}
+  const chunks: Buffer[] = []
+  let resolveDone!: () => void
+  const done = new Promise<void>((r) => {
+    resolveDone = r
+  })
+
+  const res = {
+    headersSent: false,
+    writableEnded: false,
+    get statusCode() {
+      return status
+    },
+    set statusCode(val: number) {
+      status = val
+    },
+    setHeader(k: string, v: unknown) {
+      headers[k.toLowerCase()] = v
+    },
+    writeHead(s: number, h?: Record<string, unknown>) {
+      status = s
+      if (h) {
+        for (const [k, v] of Object.entries(h)) headers[k.toLowerCase()] = v
+      }
+      this.headersSent = true
+    },
+    end(payload?: unknown) {
+      if (payload !== undefined) {
+        chunks.push(Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8'))
+      }
+      this.headersSent = true
+      this.writableEnded = true
+      resolveDone()
+    },
+  } as any
+
+  const handlerPromise = Promise.resolve(route.handler(req, res))
+  if (opts?.body !== undefined) {
+    const serialized = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body)
+    req.emit('data', Buffer.from(serialized, 'utf8'))
+  }
+  req.emit('end')
+  await Promise.all([handlerPromise, done])
+
+  const raw = Buffer.concat(chunks).toString('utf8')
+  let json: any = null
+  try {
+    json = raw ? JSON.parse(raw) : null
+  } catch {
+    json = null
+  }
+  return { status, json, raw }
+}
+
+describe('M3 Companion Runtime (Task 2)', () => {
+  it('creates initial origin:side segment with zero-preset setup and never touches dafeiyu_v1.segments', async () => {
+    const registerSpy = vi.fn(() => vi.fn())
+    const h = createHarness({ registerCompanionTools: registerSpy })
+
+    const res = await h.runtime.ensureActiveSession()
+    expect(res.resumed).toBe(false)
+    expect(res.recoveryError).toBeUndefined()
+    expect(res.segment).not.toBeNull()
+    expect(res.segment?.seq).toBe(1)
+    expect(res.segment?.origin).toBe('side')
+    expect(res.segment?.status).toBe('active')
+
+    expect(h.createCalls).toHaveLength(1)
+    expect(h.createCalls[0].meta).toMatchObject({
+      cwd: h.companionCwd,
+      origin: 'side',
+    })
+    expect(h.createCalls[0].meta.agentPreset).toBeUndefined()
+    expect(h.presetMountCalls).toHaveLength(0)
+    expect(registerSpy).toHaveBeenCalledTimes(1)
+
+    const rec = h.agentsMap.get(res.segment!.sessionId)!
+    expect(rec.toolsGuards.length).toBeGreaterThanOrEqual(1)
+    expect(rec.preExecuteHandlers.length).toBeGreaterThanOrEqual(1)
+    expect(rec.approvalHandlers.length).toBeGreaterThanOrEqual(1)
+    expect(rec.systemPromptSections.length).toBeGreaterThanOrEqual(1)
+
+    // Root tool cua_run_code must be denied by mounted companion guard
+    const guardReason = rec.toolsGuards[0]!({
+      name: 'cua_run_code',
+      arguments: { code: 'echo hi' },
+      sessionId: res.segment!.sessionId,
+      agent: rec.agent,
+    })
+    expect(typeof guardReason).toBe('string')
+
+    expect(h.m3Store.getCompanionMeta().activeCompanionSegmentId).toBe(res.segment!.id)
+    expect(h.legacyStore.table('segments').list()).toHaveLength(0)
+  })
+
+  it('serializes 5 concurrent ensureActiveSession() calls on cold restart via single-flight mutex', async () => {
+    let releaseResume!: () => void
+    const gate = new Promise<void>((r) => {
+      releaseResume = r
+    })
+
+    const h = createHarness({
+      resumeImpl: async (args) => {
+        await gate
+        const sid = args.resumeSessionId
+        const agentCtx = {
+          get: () => ({
+            guard: () => () => {},
+            section: () => () => {},
+            getSectionOrder: () => 10,
+          }),
+          on: () => () => {},
+          plugin: () => {},
+          effect: (fn: () => () => void) => fn(),
+        }
+        const agent = {
+          session: { id: sid, header: { origin: 'side', sandbox: 'workspace-write' }, events: [] },
+          ctx: agentCtx,
+          followup: async () => {},
+          inject: async () => {},
+        }
+        if (args.setup) {
+          await args.setup(agentCtx, agent)
+        }
+        return { agent, dispose: async () => {} }
+      },
+    })
+
+    await h.m3Store.table('companion_segments').put('cmp_existing', {
+      id: 'cmp_existing',
+      seq: 1,
+      sessionId: 'cmp_existing',
+      origin: 'side',
+      status: 'active',
+      createdAt: '2026-12-24T01:00:00.000Z',
+      turnCount: 3,
+    })
+    await h.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      activeCompanionSegmentId: 'cmp_existing',
+    }))
+
+    const promises = Array.from({ length: 5 }, () => h.runtime.ensureActiveSession())
+    await new Promise((r) => setTimeout(r, 20))
+    expect(h.resumeCalls).toHaveLength(1)
+    expect(h.resumeCalls[0].resumeSessionId).toBe('cmp_existing')
+    expect(h.resumeCalls[0].meta?.agentPreset).toBeUndefined()
+    expect(typeof h.resumeCalls[0].setup).toBe('function')
+
+    releaseResume()
+    const results = await Promise.all(promises)
+    for (const r of results) {
+      expect(r.resumed).toBe(true)
+      expect(r.segment?.sessionId).toBe('cmp_existing')
+      expect(r.recoveryError).toBeUndefined()
+    }
+    expect(h.resumeCalls).toHaveLength(1)
+    expect(h.createCalls).toHaveLength(0)
+    expect(h.presetMountCalls).toHaveLength(0)
+  })
+
+  it('never overwrites activeCompanionSegmentId on resume failure and supports explicit recoverWithNewSegment()', async () => {
+    const h = createHarness({
+      resumeImpl: async () => {
+        throw new Error('Disk session corrupted')
+      },
+    })
+
+    await h.m3Store.table('companion_segments').put('cmp_broken', {
+      id: 'cmp_broken',
+      seq: 1,
+      sessionId: 'cmp_broken',
+      origin: 'side',
+      status: 'active',
+      createdAt: '2026-12-24T01:00:00.000Z',
+      turnCount: 2,
+    })
+    await h.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      activeCompanionSegmentId: 'cmp_broken',
+    }))
+
+    const failed = await h.runtime.ensureActiveSession()
+    expect(failed.resumed).toBe(false)
+    expect(failed.segment?.id).toBe('cmp_broken')
+    expect(failed.recoveryError).toContain('Disk session corrupted')
+    expect(h.createCalls).toHaveLength(0)
+
+    const metaAfterFail = h.m3Store.getCompanionMeta()
+    expect(metaAfterFail.activeCompanionSegmentId).toBe('cmp_broken')
+    expect(metaAfterFail.lastRecoveryError).toContain('Disk session corrupted')
+    expect(h.m3Store.table('companion_segments').get('cmp_broken')?.status).toBe('active')
+
+    // Explicit recovery marks old segment corrupt, clears error, creates fresh origin:'side' segment
+    const recovered = await h.runtime.recoverWithNewSegment()
+    expect(recovered.seq).toBe(2)
+    expect(recovered.origin).toBe('side')
+    expect(recovered.status).toBe('active')
+    expect(recovered.id).not.toBe('cmp_broken')
+
+    expect(h.m3Store.table('companion_segments').get('cmp_broken')?.status).toBe('corrupt')
+    const metaAfterRecover = h.m3Store.getCompanionMeta()
+    expect(metaAfterRecover.activeCompanionSegmentId).toBe(recovered.id)
+    expect(metaAfterRecover.lastRecoveryError).toBeUndefined()
+  })
+
+  it('rotates companion segment cleanly and archives the previous segment without modifying M2 segments', async () => {
+    const rotated = vi.fn()
+    const h = createHarness({ onSegmentRotated: rotated })
+    const initial = await h.runtime.ensureActiveSession()
+    const seg1 = initial.segment!
+
+    const seg2 = await h.runtime.rotateCompanionSegment('manual', 'User asked to continue tomorrow')
+    expect(seg2.seq).toBe(2)
+    expect(seg2.origin).toBe('side')
+    expect(seg2.status).toBe('active')
+    expect(seg2.id).not.toBe(seg1.id)
+
+    const archived = h.m3Store.table('companion_segments').get(seg1.id)
+    expect(archived?.status).toBe('archived')
+    expect(archived?.archivedAt).toBeDefined()
+    expect(archived?.handoffSummary).toBe('User asked to continue tomorrow')
+    expect(h.m3Store.getCompanionMeta().activeCompanionSegmentId).toBe(seg2.id)
+    expect(h.legacyStore.table('segments').list()).toHaveLength(0)
+    expect(rotated).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads unified history across read-only M2 segments and archived M3 segments, strips system reminders, and parses nested assistant content', async () => {
+    const liveSessions = new Map<string, any>([
+      [
+        'm3_seg_1',
+        {
+          id: 'm3_seg_1',
+          getEvents: () => [
+            {
+              type: 'user/message',
+              seq: 1,
+              time: Date.parse('2026-12-23T09:00:00.000Z'),
+              data: {
+                source: { kind: 'runtime-context' },
+                content: [{ type: 'text', text: '<system-reminder>noise runtime</system-reminder>' }],
+              },
+            },
+            {
+              type: 'user/message',
+              seq: 2,
+              time: Date.parse('2026-12-23T09:00:01.000Z'),
+              data: {
+                source: { kind: 'time-context' },
+                content: [{ type: 'text', text: '<system-reminder>2026-12-23</system-reminder>' }],
+              },
+            },
+            {
+              type: 'user/message',
+              seq: 3,
+              time: Date.parse('2026-12-23T09:00:02.000Z'),
+              data: {
+                source: { kind: 'user' },
+                content: [{ type: 'text', text: 'M3 user hello' }],
+              },
+            },
+            {
+              type: 'assistant/message',
+              seq: 4,
+              time: Date.parse('2026-12-23T09:00:03.000Z'),
+              data: {
+                message: {
+                  content: [{ kind: 'text', text: 'M3 nested assistant reply' }],
+                },
+              },
+            },
+            {
+              type: 'user/message',
+              seq: 5,
+              time: Date.parse('2026-12-23T09:10:00.000Z'),
+              data: {
+                source: {
+                  kind: 'dafeiyu-proactive',
+                  form: 'notice',
+                  summary: 'cmcc-crawler 落库报错复现',
+                },
+                content: [{ type: 'text', text: 'INTERNAL PROMPT TEXT SHOULD NOT APPEAR' }],
+              },
+            },
+            {
+              type: 'user/message',
+              seq: 6,
+              time: Date.parse('2026-12-23T09:15:00.000Z'),
+              data: {
+                source: {
+                  kind: 'dafeiyu-task-result',
+                  form: 'notice',
+                  summary: 'Codex 只读排查完成',
+                },
+                content: [{ type: 'text', text: 'INTERNAL TASK RESULT PAYLOAD' }],
+              },
+            },
+            {
+              type: 'user/message',
+              seq: 7,
+              time: Date.parse('2026-12-23T09:16:00.000Z'),
+              data: {
+                source: { kind: 'dafeiyu-silent-receipt' },
+                content: [{ type: 'text', text: 'silent receipt hidden' }],
+              },
+            },
+          ],
+        },
+      ],
+    ])
+
+    const coldSessions = new Map<string, { events: unknown[]; throwOnRead?: boolean; closed?: boolean }>([
+      [
+        'm2_seg_1',
+        {
+          events: [
+            {
+              type: 'user/message',
+              seq: 1,
+              time: Date.parse('2026-12-22T10:00:00.000Z'),
+              data: {
+                source: { kind: 'runtime-context' },
+                content: [{ type: 'text', text: '<system-reminder>m2 noise</system-reminder>' }],
+              },
+            },
+            {
+              type: 'user/message',
+              seq: 2,
+              time: Date.parse('2026-12-22T10:00:05.000Z'),
+              data: {
+                source: { kind: 'user' },
+                content: [{ type: 'text', text: 'M2 legacy question' }],
+              },
+            },
+            {
+              type: 'assistant/message',
+              seq: 3,
+              time: Date.parse('2026-12-22T10:00:10.000Z'),
+              data: {
+                content: [{ type: 'text', text: 'M2 legacy answer' }],
+              },
+            },
+          ],
+        },
+      ],
+      [
+        'm2_seg_corrupt',
+        {
+          events: [],
+          throwOnRead: true,
+        },
+      ],
+    ])
+
+    const h = createHarness({ liveSessions, coldSessions })
+
+    // Seed read-only M2 segments
+    await h.legacyStore.table('segments').put('m2_1', {
+      id: 'm2_1',
+      seq: 1,
+      sessionId: 'm2_seg_1',
+      status: 'archived',
+      createdAt: '2026-12-22T09:59:00.000Z',
+      turnCount: 1,
+      compactionCount: 0,
+    })
+    await h.legacyStore.table('segments').put('m2_2', {
+      id: 'm2_2',
+      seq: 2,
+      sessionId: 'm2_seg_corrupt',
+      status: 'active',
+      createdAt: '2026-12-22T12:00:00.000Z',
+      turnCount: 0,
+      compactionCount: 0,
+    })
+
+    // Seed M3 archived + active segments
+    await h.m3Store.table('companion_segments').put('m3_seg_1', {
+      id: 'm3_seg_1',
+      seq: 1,
+      sessionId: 'm3_seg_1',
+      origin: 'side',
+      status: 'archived',
+      createdAt: '2026-12-23T08:59:00.000Z',
+      archivedAt: '2026-12-23T10:00:00.000Z',
+      turnCount: 3,
+    })
+    await h.m3Store.table('companion_segments').put('m3_seg_2', {
+      id: 'm3_seg_2',
+      seq: 2,
+      sessionId: 'm3_seg_2',
+      origin: 'side',
+      status: 'active',
+      createdAt: '2026-12-23T10:00:00.000Z',
+      turnCount: 0,
+    })
+
+    const full = await h.runtime.readUnifiedHistory({ limit: 50 })
+    expect(full.hasMore).toBe(false)
+    expect(full.messages.map((m) => ({ src: m.segmentSource, role: m.role, text: m.text }))).toEqual([
+      { src: 'm2', role: 'user', text: 'M2 legacy question' },
+      { src: 'm2', role: 'assistant', text: 'M2 legacy answer' },
+      { src: 'm3', role: 'user', text: 'M3 user hello' },
+      { src: 'm3', role: 'assistant', text: 'M3 nested assistant reply' },
+      { src: 'm3', role: 'notice', text: 'cmcc-crawler 落库报错复现' },
+      { src: 'm3', role: 'notice', text: 'Codex 只读排查完成' },
+    ])
+    // Ensure cold zstd handles are always closed even when readEvents throws
+    expect(h.closedColdIds).toContain('m2_seg_1')
+    expect(h.closedColdIds).toContain('m2_seg_corrupt')
+
+    // Pagination by beforeSegmentSeq
+    const page1 = await h.runtime.readUnifiedHistory({ limit: 4 })
+    expect(page1.hasMore).toBe(true)
+    expect(page1.nextBeforeSegmentSeq).toBe(3)
+    expect(page1.messages.map((m) => m.segmentSource)).toEqual(['m3', 'm3', 'm3', 'm3'])
+
+    const page2 = await h.runtime.readUnifiedHistory({
+      beforeSegmentSeq: page1.nextBeforeSegmentSeq,
+      limit: 4,
+    })
+    expect(page2.hasMore).toBe(false)
+    expect(page2.messages.map((m) => m.text)).toEqual(['M2 legacy question', 'M2 legacy answer'])
+  })
+
+  it('detects legacy workspace strictly by path and ignores unrelated workspaces titled 大肥鱼', async () => {
+    const hUnrelated = createHarness({
+      workspacesByPath: new Map(),
+      workspacesByTitle: [{ id: 'ws_other', title: '大肥鱼', path: '/some/other/dir' }],
+    })
+    const miss = await hUnrelated.runtime.detectLegacyWorkspace()
+    expect(miss).toEqual({ workspaceId: null, hidden: true, archived: false })
+    expect(hUnrelated.resolveByPathCalls).toEqual([hUnrelated.paths.workspaceDir])
+    expect(hUnrelated.m3Store.getCompanionMeta().legacyWorkspaceId).toBeUndefined()
+
+    const hMatched = createHarness({
+      workspacesByPath: new Map([
+        [
+          path.join(os.tmpdir(), 'dafeiyu-m3-test-home', 'dafeiyu', 'workspace'),
+          { id: 'ws_legacy_real', title: '大肥鱼', path: path.join(os.tmpdir(), 'dafeiyu-m3-test-home', 'dafeiyu', 'workspace') },
+        ],
+      ]),
+    })
+    const hit = await hMatched.runtime.detectLegacyWorkspace()
+    expect(hit).toEqual({ workspaceId: 'ws_legacy_real', hidden: true, archived: false })
+    expect(hMatched.m3Store.getCompanionMeta().legacyWorkspaceId).toBe('ws_legacy_real')
+  })
+
+  it('delivers proactive notices via followup with form:notice, injects silent receipts without wakeup, and clears unread on markRead', async () => {
+    const onUnreadChanged = vi.fn()
+    const h = createHarness({ onUnreadChanged })
+
+    const res = await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: 'cmcc-crawler 异常',
+      text: '检测到一次新的落库失败。',
+    })
+    expect(res.unreadCount).toBe(1)
+    expect(onUnreadChanged).toHaveBeenLastCalledWith(1)
+
+    const rec = h.agentsMap.get(res.sessionId)!
+    expect(rec.followups).toHaveLength(1)
+    const msg = rec.followups[0] as any
+    expect(msg.source).toMatchObject({
+      kind: 'dafeiyu-proactive',
+      form: 'notice',
+      summary: 'cmcc-crawler 异常',
+    })
+    expect(msg.content).toEqual([{ type: 'text', text: '检测到一次新的落库失败。' }])
+
+    // incrementUnread: false keeps badge count unchanged
+    const res2 = await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-task-result',
+      summary: '排查完成',
+      text: '已定位根因。',
+      incrementUnread: false,
+    })
+    expect(res2.unreadCount).toBe(1)
+
+    // Silent receipt uses inject(), never followup()
+    const ok = await h.runtime.injectSilentReceipt('quiet receipt context')
+    expect(ok).toBe(true)
+    expect(rec.injects).toHaveLength(1)
+    expect(rec.followups).toHaveLength(2)
+
+    const cleared = await h.runtime.markRead()
+    expect(cleared.unreadCount).toBe(0)
+    expect(h.m3Store.getProactivityState().unreadCount).toBe(0)
+    expect(onUnreadChanged).toHaveBeenLastCalledWith(0)
+  })
+
+  it('mounts /__dafeiyu/companion/* HTTP routes with auth, CSRF, passive-mode 409, and structured JSON errors', async () => {
+    let isOwner = true
+    const h = createHarness({
+      isLeaseOwner: () => isOwner,
+    })
+
+    const routes: DshWebRoute[] = []
+    const webServer = {
+      register(route: DshWebRoute) {
+        routes.push(route)
+        return () => {}
+      },
+    }
+
+    const fakeHost = {
+      store: h.legacyStore,
+      m3Store: h.m3Store,
+      lease: { status: () => ({ isOwner, current: { pid: 999 } }) },
+      companion: h.runtime,
+      segments: {
+        listSegments: () => [],
+        getActiveSegment: () => undefined,
+        rotateSegment: async () => ({}),
+      },
+      tasks: {
+        listCards: () => [],
+        listAttention: () => [],
+        getCard: () => undefined,
+        listRuns: () => [],
+        acceptCandidate: async () => ({}),
+        dismissCandidate: async () => {},
+        answerQuestion: async () => ({}),
+        resolveAttention: async () => ({}),
+      },
+      watcherStore: { readPrompt: async () => '' },
+      getBootstrapState: () => ({}) as any,
+      completeOnboarding: async () => ({}) as any,
+      onLeaseAcquired: async () => {},
+      updateSettings: async () => ({}) as any,
+      listSources: async () => [],
+      scanSources: async () => ({}) as any,
+      enableProactive: async () => ({}) as any,
+      greetSteward: async () => ({ status: 'sent' as const }),
+      listEngines: async () => [],
+      listTemplates: () => [],
+      listWatchers: () => [],
+      getWatcher: async () => undefined,
+      createWatcher: async () => ({}) as any,
+      updateWatcher: async () => ({}) as any,
+      deleteWatcher: async () => ({ ok: true as const }),
+      runWatcher: async () => ({}) as any,
+      listWatcherRuns: async () => [],
+      listRecaps: () => [],
+      readRecap: async () => ({}) as any,
+      saveRecapEdit: async () => ({}) as any,
+      regenerateRecap: async () => ({}) as any,
+      exportRecap: async () => ({}) as any,
+      listSinks: () => [],
+      listSinkConnections: async () => [],
+      createSinkConnection: async () => ({}) as any,
+      updateSinkConnection: async () => ({}) as any,
+      deleteSinkConnection: async () => ({ ok: true as const }),
+      getBudget: () => ({}) as any,
+      createTask: async () => ({}) as any,
+      updateTask: async () => ({}) as any,
+      dispatchTask: async () => ({}) as any,
+      cancelTask: async () => ({}) as any,
+      scheduleFollowUp: async () => ({}) as any,
+      readRunOutput: async () => ({}) as any,
+      searchMemory: async () => [],
+      resolveOwnership: () => undefined,
+    } as unknown as DafeiyuHttpHost
+
+    registerDafeiyuHttpRoutes(webServer, fakeHost)
+
+    // Verify all companion routes declare auth: 'required'
+    const companionRoutes = routes.filter((r) => r.path.startsWith(`${API_PREFIX}/companion`))
+    expect(companionRoutes.length).toBeGreaterThanOrEqual(8)
+    for (const r of companionRoutes) {
+      expect(r.auth).toBe('required')
+    }
+
+    // GET /state initializes companion session and returns public snapshot
+    const stateRes = await invokeRoute(routes, 'GET', `${API_PREFIX}/companion/state`)
+    expect(stateRes.status).toBe(200)
+    expect(stateRes.json.mode).toBe('companion')
+    expect(stateRes.json.activeSegmentId).toBeTruthy()
+    expect(stateRes.json.globalBgProactiveEnabled).toBe(false)
+
+    // CSRF rejection without Origin or X-Dafeiyu-CSRF
+    const noCsrf = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/mark-read`, {
+      body: {},
+    })
+    expect(noCsrf.status).toBe(403)
+    expect(noCsrf.json.code).toBe('csrf_failed')
+
+    // Updating sources consent NEVER implicitly enables globalBgProactiveEnabled
+    const consentRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/consent`, {
+      headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
+      body: { sources: { dsh: true }, onboarded: true, userDisplayName: 'Nanamic' },
+    })
+    expect(consentRes.status).toBe(200)
+    expect(consentRes.json.state.sourceConsent.dsh).toBe(true)
+    expect(consentRes.json.state.sourceConsent.codex).toBe(false)
+    expect(consentRes.json.state.globalBgProactiveEnabled).toBe(false)
+    expect(consentRes.json.state.onboarded).toBe(true)
+    expect(consentRes.json.state.userDisplayName).toBe('Nanamic')
+
+    // Mark read works with CSRF
+    await h.m3Store.updateProactivityState((cur) => ({ ...cur, unreadCount: 3 }))
+    const readRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/mark-read`, {
+      headers: { 'x-dafeiyu-csrf': '1' },
+    })
+    expect(readRes.status).toBe(200)
+    expect(readRes.json.unreadCount).toBe(0)
+
+    // Legacy workspace toggle
+    const wsRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/legacy-workspace`, {
+      headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
+      body: { hidden: false, archived: true },
+    })
+    expect(wsRes.status).toBe(200)
+    expect(wsRes.json.legacyWorkspace.hidden).toBe(false)
+    expect(wsRes.json.legacyWorkspace.archived).toBe(true)
+
+    // Mode switch
+    const modeRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/mode`, {
+      headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
+      body: { mode: 'legacy_m2' },
+    })
+    expect(modeRes.status).toBe(200)
+    expect(modeRes.json.state.mode).toBe('legacy_m2')
+
+    // Invalid mode returns structured 400
+    const badMode = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/mode`, {
+      headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
+      body: { mode: 'invalid' },
+    })
+    expect(badMode.status).toBe(400)
+    expect(badMode.json.code).toBe('validation_error')
+
+    // Invalid history limit returns structured 400
+    const badHistory = await invokeRoute(routes, 'GET', `${API_PREFIX}/companion/history?limit=999`)
+    expect(badHistory.status).toBe(400)
+    expect(badHistory.json.code).toBe('invalid_parameter')
+
+    // Rotate & recover
+    const rotRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/rotate`, {
+      headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
+      body: { reason: 'manual' },
+    })
+    expect(rotRes.status).toBe(200)
+    expect(rotRes.json.segment.seq).toBe(2)
+
+    const recRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/recover`, {
+      headers: { 'x-dafeiyu-csrf': '1' },
+    })
+    expect(recRes.status).toBe(200)
+    expect(recRes.json.segment.seq).toBe(3)
+
+    // History returns valid JSON
+    const histRes = await invokeRoute(routes, 'GET', `${API_PREFIX}/companion/history?limit=10`)
+    expect(histRes.status).toBe(200)
+    expect(Array.isArray(histRes.json.messages)).toBe(true)
+
+    // Passive mode blocks mutations with 409
+    isOwner = false
+    const passiveRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/rotate`, {
+      headers: { 'x-dafeiyu-csrf': '1' },
+    })
+    expect(passiveRes.status).toBe(409)
+    expect(passiveRes.json.code).toBe('passive_mode')
+
+    // Verify structured JSON error even when runtime throws unexpectedly
+    isOwner = true
+    vi.spyOn(h.runtime, 'getPublicState').mockRejectedValueOnce(new Error('boom'))
+    const errRes = await invokeRoute(routes, 'GET', `${API_PREFIX}/companion/state`)
+    expect(errRes.status).toBe(500)
+    expect(errRes.json.error).toBe('internal_error')
+  })
+
+  it('harness script CLI parser and safety guard reject real ~/.dsh', async () => {
+    const scriptPath = '../scripts/verify-desktop-m3.mjs'
+    const mod = (await import(/* @vite-ignore */ scriptPath)) as {
+      parseCliArgs: (argv: string[]) => { mode: string; cdpPort: number }
+      assertIsolatedDshHome: (dir: string) => string
+    }
+    const parsed = mod.parseCliArgs(['--mode', 'mock', '--cdp-port', '9444'])
+    expect(parsed.mode).toBe('mock')
+    expect(parsed.cdpPort).toBe(9444)
+
+    expect(() => mod.parseCliArgs(['--mode', 'bogus'])).toThrow(/mode/i)
+    expect(() => mod.assertIsolatedDshHome(path.join(os.homedir(), '.dsh'))).toThrow(/real.*dsh/i)
+    expect(() => mod.assertIsolatedDshHome(path.join(os.homedir(), '.dsh', 'profiles', 'desktop'))).toThrow(/real.*dsh/i)
+  })
+})

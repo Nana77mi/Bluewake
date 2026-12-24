@@ -1,0 +1,745 @@
+import fs from 'node:fs/promises'
+import type { Context } from '@deepseek-ai/cordis'
+import { createId } from '../shared/ids.js'
+import type {
+  CompanionMode,
+  CompanionSegment,
+  KbConfigState,
+  SourceConsentState,
+} from '../shared/m3-schemas.js'
+import type { ModelRef } from '../shared/schemas.js'
+import { getOptionalService, type DshRuntimeAdapter, type DshSystemPromptService } from './adapter.js'
+import type { M3Store } from './m3-storage.js'
+import { mountCompanionPolicy, type CompanionPolicyHost } from './policy.js'
+import type { Sentinel } from './sentinel.js'
+import type { DafeiyuStore } from './storage.js'
+
+export interface CompanionHistoryMessage {
+  id: string
+  segmentSeq: number
+  segmentSource: 'm3' | 'm2'
+  role: 'user' | 'assistant' | 'notice'
+  text: string
+  time?: string
+  seq: number
+}
+
+export interface CompanionPublicState {
+  mode: CompanionMode
+  onboarded: boolean
+  activeSegmentId: string | null
+  segmentsCount: number
+  unreadCount: number
+  sourceConsent: SourceConsentState
+  globalBgProactiveEnabled: boolean
+  legacyWorkspace: {
+    workspaceId: string | null
+    hidden: boolean
+    archived: boolean
+  }
+  kbConfig: KbConfigState
+  resumedFromDisk: boolean
+  recoveryError?: string
+  userDisplayName?: string
+}
+
+export interface CompanionEnsureResult {
+  segment: CompanionSegment | null
+  resumed: boolean
+  recoveryError?: string
+}
+
+export interface CompanionUnifiedHistoryResult {
+  messages: CompanionHistoryMessage[]
+  hasMore: boolean
+  nextBeforeSegmentSeq?: number
+}
+
+export interface CompanionRuntimeDeps {
+  m3Store: M3Store
+  legacyStore?: DafeiyuStore
+  adapter: DshRuntimeAdapter
+  companionCwd: string
+  legacyWorkspaceDir?: string
+  sentinel: Sentinel
+  isLeaseOwner?: () => boolean
+  getLeaseOwnerPid?: () => number | undefined
+  getAllowlistRoots?: () => readonly string[]
+  getModelRef?: () => ModelRef | undefined
+  getSystemPromptText: () => Promise<string> | string
+  registerCompanionTools?: (agentCtx: Context, sessionId: string) => () => void
+  mountZeroPresetSupport?: (agentCtx: Context, sessionId: string) => Promise<void> | void
+  onSegmentRotated?: (info: {
+    previous: CompanionSegment | null
+    active: CompanionSegment
+    reason: 'auto_threshold' | 'manual' | 'recovery'
+  }) => void
+  onUnreadChanged?: (unreadCount: number) => void
+}
+
+const DEFAULT_HISTORY_LIMIT = 20
+const MAX_HISTORY_LIMIT = 100
+const ALLOWED_USER_MESSAGE_KINDS = new Set([
+  'user',
+  'dafeiyu-proactive',
+  'dafeiyu-task-result',
+])
+const ZERO_PRESET_SUPPORT_PACKAGES = [
+  '@deepseek-ai/dsh-time-context',
+  '@deepseek-ai/dsh-compaction-basic',
+  '@deepseek-ai/dsh-tool-ask-user',
+] as const
+
+const DSH_AGENT_PKG = '@deepseek-ai/dsh-agent'
+const DSH_SYSTEM_PROMPT_PKG = '@deepseek-ai/dsh-system-prompt'
+
+interface DshAgentModule {
+  installModelSelection?(agentCtx: Context): void
+}
+
+interface DshSystemPromptModule {
+  PERSONA_PREFIX_SECTION?: string
+}
+
+interface DshExtendedSystemPromptService extends DshSystemPromptService {
+  getSectionOrder?(name: string): number
+  section(opts: {
+    name: string
+    order: number
+    text: string | (() => string)
+    interpolate?: boolean
+    complete?: boolean
+  }): () => void
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((block) => {
+      if (!block || typeof block !== 'object') return ''
+      const rec = block as Record<string, unknown>
+      if ((rec.type === 'text' || rec.kind === 'text') && typeof rec.text === 'string') {
+        return rec.text
+      }
+      return ''
+    })
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+}
+
+function normalizeEventTime(rawTime: unknown): string | undefined {
+  if (typeof rawTime === 'number' && Number.isFinite(rawTime)) {
+    return new Date(rawTime).toISOString()
+  }
+  if (typeof rawTime === 'string' && rawTime.trim().length > 0) {
+    return rawTime.trim()
+  }
+  return undefined
+}
+
+function parseSessionEventsToHistory(
+  events: unknown[],
+  segment: { sessionId: string; unifiedSeq: number; source: 'm3' | 'm2' },
+): CompanionHistoryMessage[] {
+  const out: CompanionHistoryMessage[] = []
+
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i]
+    if (!ev || typeof ev !== 'object') continue
+    const rec = ev as Record<string, unknown>
+    const seq = typeof rec.seq === 'number' && Number.isFinite(rec.seq) ? rec.seq : i
+    const time = normalizeEventTime(rec.time)
+    const data =
+      rec.data && typeof rec.data === 'object'
+        ? (rec.data as Record<string, unknown>)
+        : undefined
+
+    if (rec.type === 'user/message') {
+      const source =
+        data?.source && typeof data.source === 'object'
+          ? (data.source as Record<string, unknown>)
+          : rec.source && typeof rec.source === 'object'
+            ? (rec.source as Record<string, unknown>)
+            : undefined
+      const kind = typeof source?.kind === 'string' ? source.kind : undefined
+      if (!kind || !ALLOWED_USER_MESSAGE_KINDS.has(kind)) continue
+      if (source?.form === 'reminder') continue
+
+      if (kind === 'user') {
+        const text = extractTextFromContent(data?.content ?? rec.content)
+        if (!text) continue
+        out.push({
+          id: `${segment.sessionId}-${seq}`,
+          segmentSeq: segment.unifiedSeq,
+          segmentSource: segment.source,
+          role: 'user',
+          text,
+          ...(time ? { time } : {}),
+          seq,
+        })
+      } else {
+        const summary = typeof source?.summary === 'string' ? source.summary.trim() : ''
+        const text = summary || extractTextFromContent(data?.content ?? rec.content)
+        if (!text) continue
+        out.push({
+          id: `${segment.sessionId}-${seq}`,
+          segmentSeq: segment.unifiedSeq,
+          segmentSource: segment.source,
+          role: 'notice',
+          text,
+          ...(time ? { time } : {}),
+          seq,
+        })
+      }
+      continue
+    }
+
+    if (rec.type === 'assistant/message') {
+      const dataMsg =
+        data?.message && typeof data.message === 'object'
+          ? (data.message as Record<string, unknown>)
+          : undefined
+      const rootMsg =
+        rec.message && typeof rec.message === 'object'
+          ? (rec.message as Record<string, unknown>)
+          : undefined
+      const rawContent = dataMsg?.content ?? data?.content ?? rootMsg?.content ?? rec.content
+      const text = extractTextFromContent(rawContent)
+      if (!text) continue
+      out.push({
+        id: `${segment.sessionId}-${seq}`,
+        segmentSeq: segment.unifiedSeq,
+        segmentSource: segment.source,
+        role: 'assistant',
+        text,
+        ...(time ? { time } : {}),
+        seq,
+      })
+    }
+  }
+
+  return out
+}
+
+async function mountDefaultZeroPresetSupport(agentCtx: Context): Promise<void> {
+  const pluginFn = (agentCtx as unknown as { plugin?: (mod: unknown) => unknown }).plugin
+  if (typeof pluginFn !== 'function') return
+
+  for (const pkgName of ZERO_PRESET_SUPPORT_PACKAGES) {
+    try {
+      const mod = (await import(/* @vite-ignore */ pkgName)) as { default?: unknown }
+      pluginFn.call(agentCtx, mod.default ?? mod)
+    } catch {
+      // Optional zero-preset support plugins may be unavailable in unit tests or older hosts.
+    }
+  }
+}
+
+/**
+ * Manages the M3 zero-preset `origin: 'side'` companion session lifecycle, single-flight
+ * cold-restart recovery, safe explicit recovery, cross-segment cold history reading, and
+ * proactive notice / silent receipt delivery.
+ */
+export class CompanionRuntime {
+  private readonly deps: CompanionRuntimeDeps
+  private ensureInFlight: Promise<CompanionEnsureResult> | null = null
+  private transitionChain: Promise<void> = Promise.resolve()
+  private resumedFromDisk = false
+
+  constructor(deps: CompanionRuntimeDeps) {
+    this.deps = deps
+  }
+
+  listSegments(): CompanionSegment[] {
+    return this.deps.m3Store
+      .table('companion_segments')
+      .list()
+      .sort((a, b) => a.seq - b.seq || a.createdAt.localeCompare(b.createdAt))
+  }
+
+  getActiveSegment(): CompanionSegment | undefined {
+    const activeId = this.deps.m3Store.getCompanionMeta().activeCompanionSegmentId
+    if (!activeId) return undefined
+    return this.listSegments().find((s) => s.id === activeId || s.sessionId === activeId)
+  }
+
+  isActiveCompanionSession(sessionId: string): boolean {
+    return this.getActiveSegment()?.sessionId === sessionId
+  }
+
+  isArchivedCompanionSession(sessionId: string): boolean {
+    const seg = this.listSegments().find((s) => s.sessionId === sessionId)
+    return seg?.status === 'archived' || seg?.status === 'corrupt'
+  }
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const op = this.transitionChain.then(fn, fn)
+    this.transitionChain = op.then(
+      () => undefined,
+      () => undefined,
+    )
+    return op
+  }
+
+  private buildPolicyHost(): CompanionPolicyHost {
+    return {
+      sentinel: this.deps.sentinel,
+      getSentinelEnv: () => this.deps.adapter.getSentinelEnv(),
+      resolveOwnership: (sessionId, agent) => this.deps.adapter.resolveOwnership(sessionId, agent),
+      getCompanionGuardOptions: () => ({
+        allowCua: false,
+        allowlistRoots: this.deps.getAllowlistRoots?.() ?? [this.deps.companionCwd],
+        targetWorkspace: this.deps.companionCwd,
+      }),
+      isLeaseOwner: this.deps.isLeaseOwner,
+      getLeaseOwnerPid: this.deps.getLeaseOwnerPid,
+      isActiveCompanionSession: (sessionId) => this.isActiveCompanionSession(sessionId),
+      trackAgentDisposer: (sessionId, disposer) =>
+        this.deps.adapter.trackAgentDisposer(sessionId, disposer),
+    }
+  }
+
+  private buildZeroPresetSetup(sessionId: string) {
+    return async (agentCtx: Context) => {
+      // Register ownership before guards/tools so the earliest call observes valid scope.
+      this.deps.adapter.registerOwnership(sessionId, {
+        role: 'steward',
+        turnOrigin: 'user',
+        accessMode: 'workspace-write',
+        cwd: this.deps.companionCwd,
+        permissionTier: 'workspace-write',
+      })
+
+      try {
+        const agentMod = (await import(/* @vite-ignore */ DSH_AGENT_PKG)) as Partial<DshAgentModule>
+        agentMod.installModelSelection?.(agentCtx)
+      } catch {
+        // Optional outside full DSH runtime.
+      }
+
+      const promptText = await this.deps.getSystemPromptText()
+      const sysPrompt = getOptionalService<DshExtendedSystemPromptService>(agentCtx, 'systemPrompt')
+      if (sysPrompt && typeof sysPrompt.section === 'function') {
+        let sectionName = 'deployment.persona.prefix'
+        try {
+          const spMod = (await import(
+            /* @vite-ignore */ DSH_SYSTEM_PROMPT_PKG
+          )) as Partial<DshSystemPromptModule>
+          if (typeof spMod.PERSONA_PREFIX_SECTION === 'string' && spMod.PERSONA_PREFIX_SECTION) {
+            sectionName = spMod.PERSONA_PREFIX_SECTION
+          }
+        } catch {
+          // Use canonical default section name when host package is not resolvable.
+        }
+        const order =
+          typeof sysPrompt.getSectionOrder === 'function'
+            ? sysPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX')
+            : 10
+        const disposePrompt = sysPrompt.section({
+          name: sectionName,
+          order,
+          text: () => promptText,
+          complete: false,
+        })
+        if (typeof disposePrompt === 'function') {
+          this.deps.adapter.trackAgentDisposer(sessionId, disposePrompt)
+        }
+      }
+
+      if (this.deps.mountZeroPresetSupport) {
+        await this.deps.mountZeroPresetSupport(agentCtx, sessionId)
+      } else {
+        await mountDefaultZeroPresetSupport(agentCtx)
+      }
+
+      mountCompanionPolicy(agentCtx, this.buildPolicyHost(), sessionId)
+
+      if (this.deps.registerCompanionTools) {
+        const disposeTools = this.deps.registerCompanionTools(agentCtx, sessionId)
+        if (typeof disposeTools === 'function') {
+          this.deps.adapter.trackAgentDisposer(sessionId, disposeTools)
+        }
+      }
+    }
+  }
+
+  private getNextSegmentSeq(): number {
+    let maxSeq = 0
+    for (const seg of this.listSegments()) {
+      if (seg.seq > maxSeq) maxSeq = seg.seq
+    }
+    return maxSeq + 1
+  }
+
+  private async createFreshSegment(seq: number): Promise<CompanionSegment> {
+    await fs.mkdir(this.deps.companionCwd, { recursive: true }).catch(() => {})
+    const sessionId = createId('cmp')
+
+    try {
+      await this.deps.adapter.createCompanionSideSession({
+        sessionId,
+        cwd: this.deps.companionCwd,
+        title: '大肥鱼',
+        modelRef: this.deps.getModelRef?.(),
+        setup: this.buildZeroPresetSetup(sessionId),
+      })
+    } catch (err) {
+      this.deps.adapter.unregisterOwnership(sessionId)
+      throw err
+    }
+
+    const segment: CompanionSegment = {
+      id: sessionId,
+      seq,
+      sessionId,
+      origin: 'side',
+      status: 'active',
+      createdAt: new Date().toISOString(),
+      turnCount: 0,
+    }
+
+    await this.deps.m3Store.table('companion_segments').put(segment.id, segment)
+    await this.deps.m3Store.updateCompanionMeta((cur) => {
+      const next = { ...cur, activeCompanionSegmentId: segment.id }
+      delete next.lastRecoveryError
+      return next
+    })
+
+    return segment
+  }
+
+  /**
+   * Ensure the active `origin: 'side'` companion session is live using a single-flight mutex.
+   * On cold-restart resume failure, records `lastRecoveryError` without overwriting
+   * `activeCompanionSegmentId` or silently creating a blank session.
+   */
+  ensureActiveSession(): Promise<CompanionEnsureResult> {
+    if (this.ensureInFlight) {
+      return this.ensureInFlight
+    }
+    const op = this.runSerialized(() => this.ensureActiveSessionImpl()).finally(() => {
+      if (this.ensureInFlight === op) {
+        this.ensureInFlight = null
+      }
+    })
+    this.ensureInFlight = op
+    return op
+  }
+
+  private async ensureActiveSessionImpl(): Promise<CompanionEnsureResult> {
+    const meta = this.deps.m3Store.getCompanionMeta()
+    const activeId = meta.activeCompanionSegmentId
+
+    if (activeId) {
+      const existingSeg = this.listSegments().find(
+        (s) => s.id === activeId || s.sessionId === activeId,
+      )
+      if (!existingSeg) {
+        const message = `Active companion segment "${activeId}" was not found in companion_segments`
+        await this.deps.m3Store.updateCompanionMeta((cur) => ({
+          ...cur,
+          lastRecoveryError: message,
+        }))
+        return { segment: null, resumed: false, recoveryError: message }
+      }
+
+      if (this.deps.adapter.getAgent(existingSeg.sessionId)) {
+        return { segment: existingSeg, resumed: this.resumedFromDisk }
+      }
+
+      try {
+        await this.deps.adapter.resumeCompanionSideSession({
+          sessionId: existingSeg.sessionId,
+          modelRef: this.deps.getModelRef?.(),
+          setup: this.buildZeroPresetSetup(existingSeg.sessionId),
+        })
+        this.resumedFromDisk = true
+        if (meta.lastRecoveryError !== undefined) {
+          await this.deps.m3Store.updateCompanionMeta((cur) => {
+            const next = { ...cur }
+            delete next.lastRecoveryError
+            return next
+          })
+        }
+        return { segment: existingSeg, resumed: true }
+      } catch (err) {
+        this.deps.adapter.unregisterOwnership(existingSeg.sessionId)
+        const message = err instanceof Error ? err.message : String(err)
+        await this.deps.m3Store.updateCompanionMeta((cur) => ({
+          ...cur,
+          lastRecoveryError: message,
+        }))
+        return { segment: existingSeg, resumed: false, recoveryError: message }
+      }
+    }
+
+    const segment = await this.createFreshSegment(this.getNextSegmentSeq())
+    this.resumedFromDisk = false
+    return { segment, resumed: false }
+  }
+
+  /**
+   * Explicitly recover from a broken persisted segment: marks old segment `corrupt`,
+   * clears `lastRecoveryError`, and creates a fresh `origin: 'side'` segment.
+   */
+  async recoverWithNewSegment(): Promise<CompanionSegment> {
+    return this.runSerialized(async () => {
+      const previous = this.getActiveSegment() ?? null
+      const nextSeq = this.getNextSegmentSeq()
+      const fresh = await this.createFreshSegment(nextSeq)
+
+      if (previous && previous.id !== fresh.id) {
+        await this.deps.m3Store
+          .table('companion_segments')
+          .update(previous.id, (cur) => ({
+            ...cur,
+            status: 'corrupt',
+            archivedAt: cur.archivedAt ?? new Date().toISOString(),
+          }))
+          .catch(() => {})
+        await this.deps.adapter.disposeAgentHandle(previous.sessionId)
+        this.deps.adapter.unregisterOwnership(previous.sessionId)
+      }
+
+      this.resumedFromDisk = false
+      this.deps.onSegmentRotated?.({ previous, active: fresh, reason: 'recovery' })
+      return fresh
+    })
+  }
+
+  /** Archive the current segment and create a fresh `origin: 'side'` segment with next `seq`. */
+  async rotateCompanionSegment(
+    reason: 'auto_threshold' | 'manual' | 'recovery',
+    handoffSummary?: string,
+  ): Promise<CompanionSegment> {
+    return this.runSerialized(async () => {
+      const previous = this.getActiveSegment() ?? null
+      const nextSeq = this.getNextSegmentSeq()
+      const fresh = await this.createFreshSegment(nextSeq)
+
+      if (previous && previous.id !== fresh.id) {
+        const archivedAt = new Date().toISOString()
+        await this.deps.m3Store
+          .table('companion_segments')
+          .update(previous.id, (cur) => ({
+            ...cur,
+            status: reason === 'recovery' ? 'corrupt' : 'archived',
+            archivedAt,
+            ...(handoffSummary !== undefined ? { handoffSummary } : {}),
+          }))
+        await this.deps.adapter.disposeAgentHandle(previous.sessionId)
+        this.deps.adapter.unregisterOwnership(previous.sessionId)
+      }
+
+      this.resumedFromDisk = false
+      this.deps.onSegmentRotated?.({ previous, active: fresh, reason })
+      return fresh
+    })
+  }
+
+  /**
+   * Read unified chronological history across read-only M2 `dafeiyu_v1.segments` and archived
+   * M3 `companion_segments`, strictly stripping system reminders and parsing nested assistant payloads.
+   */
+  async readUnifiedHistory(opts?: {
+    beforeSegmentSeq?: number
+    limit?: number
+  }): Promise<CompanionUnifiedHistoryResult> {
+    const rawLimit = opts?.limit ?? DEFAULT_HISTORY_LIMIT
+    const limit = Math.max(1, Math.min(MAX_HISTORY_LIMIT, Math.floor(rawLimit)))
+
+    const m2Segments = (this.deps.legacyStore?.table('segments').list() ?? [])
+      .slice()
+      .sort((a, b) => a.seq - b.seq || a.createdAt.localeCompare(b.createdAt))
+      .map((s) => ({ sessionId: s.sessionId, source: 'm2' as const }))
+
+    const activeId = this.deps.m3Store.getCompanionMeta().activeCompanionSegmentId
+    const m3PriorSegments = this.listSegments()
+      .filter((s) => s.status === 'archived' && s.id !== activeId && s.sessionId !== activeId)
+      .map((s) => ({ sessionId: s.sessionId, source: 'm3' as const }))
+
+    const combined = [...m2Segments, ...m3PriorSegments].map((seg, idx) => ({
+      ...seg,
+      unifiedSeq: idx + 1,
+    }))
+
+    const eligible =
+      opts?.beforeSegmentSeq !== undefined
+        ? combined.filter((s) => s.unifiedSeq < opts.beforeSegmentSeq!)
+        : combined
+
+    if (eligible.length === 0) {
+      return { messages: [], hasMore: false }
+    }
+
+    const minAvailableSeq = eligible[0]!.unifiedSeq
+    const chunks: CompanionHistoryMessage[][] = []
+    let total = 0
+    let oldestIncludedSeq: number | undefined
+    let stoppedEarly = false
+
+    for (let i = eligible.length - 1; i >= 0; i -= 1) {
+      const seg = eligible[i]!
+      let events: unknown[] = []
+      try {
+        events = await this.deps.adapter.readSessionHistoryEvents(seg.sessionId)
+      } catch {
+        // Keep history scrolling resilient if a single cold zstd file is unreadable.
+        continue
+      }
+
+      const parsed = parseSessionEventsToHistory(events, seg)
+      if (parsed.length === 0) continue
+
+      if (total > 0 && total + parsed.length > limit) {
+        stoppedEarly = true
+        break
+      }
+
+      const slice = parsed.length > limit && total === 0 ? parsed.slice(parsed.length - limit) : parsed
+      chunks.push(slice)
+      total += slice.length
+      oldestIncludedSeq = seg.unifiedSeq
+
+      if (total >= limit) {
+        if (i > 0) stoppedEarly = true
+        break
+      }
+    }
+
+    chunks.reverse()
+    const messages = chunks.flat()
+    const hasMore =
+      oldestIncludedSeq !== undefined && (stoppedEarly || oldestIncludedSeq > minAvailableSeq)
+
+    return {
+      messages,
+      hasMore,
+      ...(hasMore && oldestIncludedSeq !== undefined
+        ? { nextBeforeSegmentSeq: oldestIncludedSeq }
+        : {}),
+    }
+  }
+
+  /** Deliver a proactive or task-result notice via `followup()` and optionally bump `unreadCount`. */
+  async deliverProactiveNotice(opts: {
+    kind: 'dafeiyu-proactive' | 'dafeiyu-task-result'
+    summary: string
+    text: string
+    incrementUnread?: boolean
+  }): Promise<{ sessionId: string; unreadCount: number }> {
+    const ensured = await this.ensureActiveSession()
+    if (!ensured.segment) {
+      throw new Error(ensured.recoveryError ?? 'No active companion segment available')
+    }
+
+    const sent = await this.deps.adapter.sendCompanionNotice(ensured.segment.sessionId, {
+      kind: opts.kind,
+      summary: opts.summary,
+      text: opts.text,
+    })
+    if (!sent) {
+      throw new Error(`Companion session "${ensured.segment.sessionId}" is not live`)
+    }
+
+    let unreadCount = this.deps.m3Store.getProactivityState().unreadCount
+    if (opts.incrementUnread !== false) {
+      const updated = await this.deps.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        unreadCount: cur.unreadCount + 1,
+      }))
+      unreadCount = updated.unreadCount
+      this.deps.onUnreadChanged?.(unreadCount)
+    }
+
+    return { sessionId: ensured.segment.sessionId, unreadCount }
+  }
+
+  /** Inject silent context into the active companion session with zero LLM wakeup. */
+  async injectSilentReceipt(text: string): Promise<boolean> {
+    const ensured = await this.ensureActiveSession()
+    if (!ensured.segment) return false
+    return this.deps.adapter.injectCompanionSilentReceipt(ensured.segment.sessionId, text)
+  }
+
+  /** Clear unread badge counter on `proactivity_state`. */
+  async markRead(): Promise<{ unreadCount: number }> {
+    await this.deps.m3Store.updateProactivityState((cur) => ({
+      ...cur,
+      unreadCount: 0,
+    }))
+    this.deps.onUnreadChanged?.(0)
+    return { unreadCount: 0 }
+  }
+
+  /** Resolve legacy M2 workspace strictly by filesystem path — never by display name. */
+  async detectLegacyWorkspace(): Promise<{
+    workspaceId: string | null
+    hidden: boolean
+    archived: boolean
+  }> {
+    const meta = this.deps.m3Store.getCompanionMeta()
+    let resolvedId: string | null = meta.legacyWorkspaceId ?? null
+
+    if (this.deps.legacyWorkspaceDir) {
+      const found = await this.deps.adapter.resolveLegacyWorkspaceByPath(this.deps.legacyWorkspaceDir)
+      if (found) {
+        resolvedId = found.id
+        if (found.id !== meta.legacyWorkspaceId) {
+          await this.deps.m3Store.updateCompanionMeta((cur) => ({
+            ...cur,
+            legacyWorkspaceId: found.id,
+          }))
+        }
+      }
+    }
+
+    const latest = this.deps.m3Store.getCompanionMeta()
+    return {
+      workspaceId: resolvedId,
+      hidden: latest.legacyWorkspaceHidden,
+      archived: latest.legacyWorkspaceArchived,
+    }
+  }
+
+  /** Return the companion public snapshot, ensuring the active session first in `companion` mode. */
+  async getPublicState(): Promise<CompanionPublicState> {
+    const initialMeta = this.deps.m3Store.getCompanionMeta()
+    if (
+      initialMeta.mode === 'companion' &&
+      (this.deps.isLeaseOwner ? this.deps.isLeaseOwner() : true)
+    ) {
+      await this.ensureActiveSession()
+    }
+
+    const legacyWorkspace = await this.detectLegacyWorkspace().catch(() => {
+      const fallbackMeta = this.deps.m3Store.getCompanionMeta()
+      return {
+        workspaceId: fallbackMeta.legacyWorkspaceId ?? null,
+        hidden: fallbackMeta.legacyWorkspaceHidden,
+        archived: fallbackMeta.legacyWorkspaceArchived,
+      }
+    })
+
+    const latestMeta = this.deps.m3Store.getCompanionMeta()
+    const proactivity = this.deps.m3Store.getProactivityState()
+    const segmentsCount = this.listSegments().length
+
+    return {
+      mode: latestMeta.mode,
+      onboarded: latestMeta.onboarded,
+      activeSegmentId: latestMeta.activeCompanionSegmentId ?? null,
+      segmentsCount,
+      unreadCount: proactivity.unreadCount,
+      sourceConsent: latestMeta.sourceConsent,
+      globalBgProactiveEnabled: latestMeta.globalBgProactiveEnabled,
+      legacyWorkspace,
+      kbConfig: latestMeta.kbConfig,
+      resumedFromDisk: this.resumedFromDisk,
+      ...(latestMeta.lastRecoveryError ? { recoveryError: latestMeta.lastRecoveryError } : {}),
+      ...(latestMeta.userDisplayName ? { userDisplayName: latestMeta.userDisplayName } : {}),
+    }
+  }
+}
