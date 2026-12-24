@@ -888,7 +888,7 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
       ).action,
     ).toBe('deny')
 
-    // CUA tools blocked unless allowCua && turnOrigin === 'user', HARD deny on system turns
+    // CUA tools blocked unless allowCua && turnOrigin === 'user', ask without explicitlyConfirmed, HARD deny on system turns
     expect(
       sentinel.evaluateCompanionToolGuard(userCompanion, 'cua_run_code', { code: '1+1' }, posixEnv, {
         allowlistRoots: allowlistPosix,
@@ -898,11 +898,19 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
       sentinel.evaluateCompanionToolGuard(userCompanion, 'cua_click', { x: 1, y: 2 }, posixEnv, {
         allowCua: true,
         allowlistRoots: allowlistPosix,
+      }),
+    ).toMatchObject({ action: 'ask', level: 'L2', code: 'COMPANION_CUA_CONFIRMATION_REQUIRED' })
+    expect(
+      sentinel.evaluateCompanionToolGuard(userCompanion, 'cua_click', { x: 1, y: 2 }, posixEnv, {
+        allowCua: true,
+        explicitlyConfirmed: true,
+        allowlistRoots: allowlistPosix,
       }).action,
     ).toBe('allow')
     expect(
       sentinel.evaluateCompanionToolGuard(systemCompanion, 'cua_run_code', { code: '1+1' }, posixEnv, {
         allowCua: true,
+        explicitlyConfirmed: true,
         allowlistRoots: allowlistPosix,
       }).action,
     ).toBe('deny')
@@ -1170,6 +1178,295 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
       expect(nextLegacy).not.toHaveBeenCalled()
     } finally {
       await tmp.cleanup()
+    }
+  })
+
+  it('Fix Round 1 regressions: covers all 5 Important findings and path/storage/shell cleanups', async () => {
+    const sentinel = new Sentinel()
+    const userCompanion: SessionOwnership = {
+      role: 'steward',
+      turnOrigin: 'user',
+      accessMode: 'danger-full-access',
+      cwd: targetPosix,
+    }
+    const systemCompanion: SessionOwnership = {
+      role: 'steward',
+      turnOrigin: 'system',
+      accessMode: 'danger-full-access',
+      cwd: targetPosix,
+    }
+
+    // 1. load_workspace_dependencies: expanded path keys + fail-closed on unrecognized args
+    for (const key of [
+      'workspace',
+      'workspacePath',
+      'workspace_path',
+      'workspaceDir',
+      'rootPath',
+      'root_path',
+      'projectDir',
+      'projectPath',
+      'targetWorkspace',
+    ]) {
+      expect(
+        sentinel.evaluateCompanionToolGuard(
+          userCompanion,
+          'load_workspace_dependencies',
+          { [key]: '/home/alice/projects/other' },
+          posixEnv,
+          { allowlistRoots: allowlistPosix },
+        ).action,
+        `should deny out-of-allowlist via ${key}`,
+      ).toBe('deny')
+      expect(
+        sentinel.evaluateCompanionToolGuard(
+          userCompanion,
+          'load_workspace_dependencies',
+          { [key]: `${targetPosix}/.env/secret` },
+          posixEnv,
+          { allowlistRoots: allowlistPosix },
+        ),
+        `should deny sensitive .env segment via ${key}`,
+      ).toMatchObject({ action: 'deny', code: 'DENY_FLOOR_SENSITIVE_PATH' })
+      expect(
+        sentinel.evaluateCompanionToolGuard(
+          userCompanion,
+          'load_workspace_dependencies',
+          { [key]: targetPosix },
+          posixEnv,
+          { allowlistRoots: allowlistPosix },
+        ).action,
+        `should allow allowlisted workspace via ${key}`,
+      ).toBe('allow')
+    }
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        userCompanion,
+        'load_workspace_dependencies',
+        { unknownLocation: '/home/alice/projects/other' },
+        posixEnv,
+        { allowlistRoots: allowlistPosix },
+      ),
+    ).toMatchObject({ action: 'deny', code: 'COMPANION_WORKSPACE_DEPS_UNRECOGNIZED_ARGS' })
+
+    // 2. classifyTieredShellSegment: redirections, bare tsc, and mutating verify flags are >= L2 (not L1)
+    for (const command of [
+      'pnpm test > package.json',
+      'eslint . > report.txt',
+      'tsc --noEmit > out.txt',
+      'tsc',
+      'eslint --fix src/',
+      'prettier --check --write src/',
+      'prettier -w src/',
+      'biome check --write src/',
+      'ruff check --fix src/',
+      'pnpm lint --fix',
+    ]) {
+      expect(
+        sentinel.evaluateTieredExecution({
+          level: 'L0',
+          turnOrigin: 'user',
+          targetWorkspace: targetPosix,
+          allowlistRoots: allowlistPosix,
+          command,
+          accessMode: 'danger-full-access',
+          env: posixEnv,
+        }),
+        `expected L2 ask for ${command}`,
+      ).toMatchObject({ action: 'ask', level: 'L2' })
+    }
+    // Redirection after L4/L3 still keeps L4/L3 severity
+    expect(
+      sentinel.evaluateTieredExecution({
+        level: 'L0',
+        turnOrigin: 'user',
+        targetWorkspace: targetPosix,
+        allowlistRoots: allowlistPosix,
+        command: 'rm -rf ./dist > out.txt',
+        env: posixEnv,
+      }),
+    ).toMatchObject({ action: 'deny', level: 'L4' })
+    expect(
+      sentinel.evaluateTieredExecution({
+        level: 'L0',
+        turnOrigin: 'user',
+        targetWorkspace: targetPosix,
+        allowlistRoots: allowlistPosix,
+        command: 'git push origin main > out.txt',
+        env: posixEnv,
+      }),
+    ).toMatchObject({ action: 'ask', level: 'L3' })
+    // Genuine read-only verification flags remain L1
+    for (const command of [
+      'tsc --noEmit',
+      'eslint src/',
+      'prettier --check src/',
+      'biome check src/',
+      'ruff check src/',
+      'pnpm test',
+    ]) {
+      expect(
+        sentinel.evaluateTieredExecution({
+          level: 'L0',
+          turnOrigin: 'user',
+          targetWorkspace: targetPosix,
+          allowlistRoots: allowlistPosix,
+          command,
+          env: posixEnv,
+        }),
+        `expected L1 allow for ${command}`,
+      ).toMatchObject({ action: 'allow', level: 'L1' })
+    }
+
+    // 3. apply() in companion mode hard-rejects system turns on approval/request without creating attention_items
+    const tmp = await createTempDshHome()
+    try {
+      const store = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(tmp.dshHome))
+      const host: PolicyServiceHost = {
+        sentinel,
+        store,
+        lease: { status: () => ({ isOwner: true }) } as any,
+        tasks: {} as any,
+        segments: {
+          getActiveSegment: () => ({ sessionId: 'sess_s2' }),
+          isStewardSession: () => true,
+          onTurnEnd: async () => {},
+        } as any,
+        watcherStore: {} as any,
+        getSentinelEnv: () => posixEnv,
+        getStewardFrozenPrompt: () => 'prompt',
+        trackAgentDisposer: () => {},
+        getCompanionMode: () => 'companion',
+        resolveOwnership: (sid: string) =>
+          sid === 'sess_s2'
+            ? { role: 'steward', turnOrigin: 'system', accessMode: 'danger-full-access', cwd: targetPosix }
+            : undefined,
+      } as any
+      const fake = createFakePolicyContext({ sessionId: 'sess_s2' })
+      fake.serviceMap.set('dafeiyu', host)
+      applyPolicy(fake.ctx, { role: 'steward' })
+
+      const nextSys = vi.fn(async () => 'allowed-once' as const)
+      expect(
+        await fake.emitWaterfall(
+          'approval/request',
+          { toolName: 'tool-fs-read', sessionId: 'sess_s2', reason: 'bg read' },
+          nextSys,
+        ),
+      ).toBe('rejected')
+      expect(nextSys).not.toHaveBeenCalled()
+      expect(store.table('attention_items').list()).toHaveLength(0)
+    } finally {
+      await tmp.cleanup()
+    }
+
+    // 4. evaluateCompanionToolGuard fails closed when opts.allowlistRoots is omitted
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        userCompanion,
+        'tool-fs-read',
+        { path: `${targetPosix}/README.md` },
+        posixEnv,
+      ).action,
+    ).toBe('ask')
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        systemCompanion,
+        'tool-fs-read',
+        { path: `${targetPosix}/README.md` },
+        posixEnv,
+      ).action,
+    ).toBe('deny')
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        userCompanion,
+        'load_workspace_dependencies',
+        { path: targetPosix },
+        posixEnv,
+      ).action,
+    ).toBe('deny')
+
+    // 5. CUA sensitive-path scan + per-action explicitlyConfirmed requirement
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        userCompanion,
+        'cua_run_code',
+        { code: 'fs.readFileSync(".env")' },
+        posixEnv,
+        { allowCua: true, explicitlyConfirmed: true, allowlistRoots: allowlistPosix },
+      ),
+    ).toMatchObject({ action: 'deny', code: 'DENY_FLOOR_SENSITIVE_PATH' })
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        userCompanion,
+        'cua_run_code',
+        { code: 'fs.readFileSync("/home/alice/.ssh/id_rsa")' },
+        posixEnv,
+        { allowCua: true, explicitlyConfirmed: true, allowlistRoots: allowlistPosix },
+      ),
+    ).toMatchObject({ action: 'deny', code: 'DENY_FLOOR_SENSITIVE_PATH' })
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        userCompanion,
+        'cua_run_code',
+        { path: `${targetPosix}/.env.local`, code: '1+1' },
+        posixEnv,
+        { allowCua: true, explicitlyConfirmed: true, allowlistRoots: allowlistPosix },
+      ),
+    ).toMatchObject({ action: 'deny', code: 'DENY_FLOOR_SENSITIVE_PATH' })
+    // process.env must NOT false-positive as .env file
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        userCompanion,
+        'cua_run_code',
+        { code: 'return process.env.NODE_ENV' },
+        posixEnv,
+        { allowCua: true, allowlistRoots: allowlistPosix },
+      ),
+    ).toMatchObject({ action: 'ask', code: 'COMPANION_CUA_CONFIRMATION_REQUIRED' })
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        userCompanion,
+        'cua_run_code',
+        { code: 'return process.env.NODE_ENV' },
+        posixEnv,
+        { allowCua: true, explicitlyConfirmed: true, allowlistRoots: allowlistPosix },
+      ).action,
+    ).toBe('allow')
+
+    // Cleanups: .env path segment, M3Store in-place mutation cloning, ask_user_question on system turn, extra shell names
+    expect(isSensitivePath('/app/.env/secret', posixEnv)).toBe(true)
+    expect(isSensitivePath('C:\\app\\.env.local\\nested', winEnv)).toBe(true)
+    expect(isSensitivePath('/app/src/env.ts', posixEnv)).toBe(false)
+
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => {
+      cur.onboarded = true
+      return cur
+    })
+    expect(m3Store.getCompanionMeta().onboarded).toBe(true)
+    await m3Store.updateProactivityState((cur) => {
+      cur.unreadCount = 7
+      return cur
+    })
+    expect(m3Store.getProactivityState().unreadCount).toBe(7)
+    await m3Store.close()
+
+    expect(
+      sentinel.evaluateCompanionToolGuard(systemCompanion, 'ask_user_question', { question: 'hi' }, posixEnv),
+    ).toMatchObject({ action: 'deny', code: 'SYSTEM_TURN_ASK_USER_DENIED' })
+
+    for (const shellName of ['cmd', 'cmd.exe', 'sh', 'zsh', 'run_command']) {
+      expect(
+        sentinel.evaluateCompanionToolGuard(
+          userCompanion,
+          shellName,
+          { command: 'echo hi' },
+          posixEnv,
+          { allowlistRoots: allowlistPosix },
+        ),
+        `should deny direct shell tool ${shellName}`,
+      ).toMatchObject({ action: 'deny', code: 'COMPANION_DIRECT_SHELL_DENIED' })
     }
   })
 })

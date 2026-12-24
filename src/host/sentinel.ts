@@ -109,6 +109,11 @@ const SHELL_TOOL_NAMES = new Set([
   'pwsh',
   'powershell',
   'shell',
+  'cmd',
+  'cmd.exe',
+  'sh',
+  'zsh',
+  'run_command',
 ])
 
 const FS_READ_TOOL_NAMES = new Set([
@@ -389,6 +394,15 @@ const PATH_ARG_KEYS = new Set([
   'new_path',
   'root',
   'baseDir',
+  'workspace',
+  'workspacePath',
+  'workspace_path',
+  'workspaceDir',
+  'rootPath',
+  'root_path',
+  'projectDir',
+  'projectPath',
+  'targetWorkspace',
 ])
 
 const PATH_ARRAY_KEYS = new Set(['paths', 'files', 'targets', 'directories'])
@@ -1410,10 +1424,45 @@ const L1_VERIFICATION_VERBS = new Set([
   'mypy',
   'flake8',
   'pylint',
-  'tsc',
 ])
 
 const L1_PACKAGE_SCRIPTS = new Set(['test', 't', 'typecheck', 'type-check', 'lint', 'build', 'check', 'verify'])
+
+const CUA_PATH_LITERAL_RE =
+  /(?:(?:~|\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE)[/\\][^\s"'`();,|&<>]+|[a-zA-Z]:[/\\][^\s"'`();,|&<>]+|(?<=^|[\s"'`=(<>,;])\/[^\s"'`();,|&<>]+)/gi
+const CUA_ENV_TOKEN_RE =
+  /(?:^|[\s"'`=(<>:/\\])\.env(?:\.[^"'`\s);,|&<>:/\\]*)?(?:$|[\s"'`);,|&<>:/\\])/i
+
+function extractCuaStringCandidates(value: unknown, depth = 0): string[] {
+  if (depth > 4 || value === null || value === undefined) return []
+  if (typeof value === 'string') return [value]
+  if (Array.isArray(value)) {
+    const out: string[] = []
+    for (const item of value) {
+      out.push(...extractCuaStringCandidates(item, depth + 1))
+    }
+    return out
+  }
+  if (typeof value === 'object') {
+    const out: string[] = []
+    for (const val of Object.values(value as Record<string, unknown>)) {
+      out.push(...extractCuaStringCandidates(val, depth + 1))
+    }
+    return out
+  }
+  return []
+}
+
+function hasMutatingVerifyFlag(verb: string, lowerArgs: readonly string[]): boolean {
+  return lowerArgs.some(
+    (a) =>
+      a === '--fix' ||
+      a.startsWith('--fix=') ||
+      a === '--write' ||
+      a.startsWith('--write=') ||
+      (verb === 'prettier' && a === '-w'),
+  )
+}
 
 const EXTERNAL_SEND_VERBS = new Set(['sendmail', 'mail', 'mailx', 'send-mailmessage'])
 const DB_CLI_VERBS = new Set(['psql', 'mysql', 'sqlite3', 'sqlcmd', 'mongosh'])
@@ -1542,26 +1591,50 @@ function classifyTieredShellSegment(seg: ParsedSegment): TieredShellClassificati
     if (isSend) return { level: 'L4', destructive: false, externalSend: true }
   }
 
+  // File redirection mutates workspace files — never classify as L0 or L1 (still after L4/L3 checks above)
+  if (seg.hasFileRedirection) {
+    return { level: 'L2', destructive: false, externalSend: false }
+  }
+
   // L1 local non-destructive verification
-  if (verb === 'tsc' && args.some((a) => a.toLowerCase() === '--noemit')) {
+  if (verb === 'tsc' && lowerArgs.some((a) => a === '--noemit' || a === '--noemit=true')) {
     return { level: 'L1', destructive: false, externalSend: false }
+  }
+  if (verb === 'eslint') {
+    return {
+      level: hasMutatingVerifyFlag(verb, lowerArgs) ? 'L2' : 'L1',
+      destructive: false,
+      externalSend: false,
+    }
   }
   if (L1_VERIFICATION_VERBS.has(verb)) {
     return { level: 'L1', destructive: false, externalSend: false }
   }
-  if (verb === 'prettier' && lowerArgs.includes('--check')) {
+  if (verb === 'prettier' && lowerArgs.includes('--check') && !hasMutatingVerifyFlag(verb, lowerArgs)) {
     return { level: 'L1', destructive: false, externalSend: false }
   }
-  if ((verb === 'biome' || verb === 'ruff') && lowerArgs[0] === 'check') {
+  if (
+    (verb === 'biome' || verb === 'ruff') &&
+    lowerArgs[0] === 'check' &&
+    !hasMutatingVerifyFlag(verb, lowerArgs)
+  ) {
     return { level: 'L1', destructive: false, externalSend: false }
   }
   if (verb === 'npm' || verb === 'pnpm' || verb === 'yarn' || verb === 'bun') {
     const sub = lowerArgs[0]
     if (sub && L1_PACKAGE_SCRIPTS.has(sub)) {
-      return { level: 'L1', destructive: false, externalSend: false }
+      return {
+        level: hasMutatingVerifyFlag(verb, lowerArgs) ? 'L2' : 'L1',
+        destructive: false,
+        externalSend: false,
+      }
     }
     if (sub === 'run' && lowerArgs[1] && L1_PACKAGE_SCRIPTS.has(lowerArgs[1])) {
-      return { level: 'L1', destructive: false, externalSend: false }
+      return {
+        level: hasMutatingVerifyFlag(verb, lowerArgs) ? 'L2' : 'L1',
+        destructive: false,
+        externalSend: false,
+      }
     }
   }
 
@@ -2111,12 +2184,24 @@ export class Sentinel {
     if (!ownership) return { action: 'allow', level: 'L0' }
 
     const platform = env.platform ?? process.platform
-    const allowlistRoots = opts?.allowlistRoots ?? (ownership.cwd ? [ownership.cwd] : [])
+    const allowlistRoots = opts?.allowlistRoots ?? []
     const baseCwd = opts?.targetWorkspace ?? ownership.cwd
 
     // 1. Companion tools and ask_user_question (retain existing system-turn restrictions)
-    if (toolName.startsWith('dafeiyu_') || toolName === 'ask_user_question') {
-      if (ownership.turnOrigin === 'system' && toolName.startsWith('dafeiyu_')) {
+    if (toolName === 'ask_user_question') {
+      if (ownership.turnOrigin === 'system') {
+        return {
+          action: 'deny',
+          level: 'L2',
+          code: 'SYSTEM_TURN_ASK_USER_DENIED',
+          reason: 'System-initiated turns cannot prompt the user with ask_user_question',
+        }
+      }
+      return { action: 'allow', level: 'L0' }
+    }
+
+    if (toolName.startsWith('dafeiyu_')) {
+      if (ownership.turnOrigin === 'system') {
         const sync = this.evaluateSyncGuard(ownership, toolName, args, env)
         if (!sync.allow) {
           return {
@@ -2140,6 +2225,38 @@ export class Sentinel {
           reason: `Host root CUA tool "${toolName}" is hard-denied during system turns`,
         }
       }
+      const rawPaths = extractRawPathsFromArgs(args)
+      const cuaPathCheck = this.checkPathList(rawPaths, { ...ownership, cwd: baseCwd }, env, true)
+      if (cuaPathCheck.deniedReason) {
+        return {
+          action: 'deny',
+          level: 'L4',
+          code: cuaPathCheck.deniedCode,
+          reason: cuaPathCheck.deniedReason,
+        }
+      }
+      for (const str of extractCuaStringCandidates(args)) {
+        if (CUA_ENV_TOKEN_RE.test(str) || SENSITIVE_SHELL_HOME_PATTERN.test(str)) {
+          return {
+            action: 'deny',
+            level: 'L4',
+            code: 'DENY_FLOOR_SENSITIVE_PATH',
+            reason: `Host root CUA tool "${toolName}" references a sensitive path`,
+          }
+        }
+        const literalMatches = str.match(CUA_PATH_LITERAL_RE)
+        if (literalMatches) {
+          const litCheck = this.checkPathList(literalMatches, { ...ownership, cwd: baseCwd }, env, true)
+          if (litCheck.deniedReason) {
+            return {
+              action: 'deny',
+              level: 'L4',
+              code: litCheck.deniedCode,
+              reason: litCheck.deniedReason,
+            }
+          }
+        }
+      }
       if (opts?.allowCua !== true) {
         return {
           action: 'deny',
@@ -2148,7 +2265,15 @@ export class Sentinel {
           reason: `Host root CUA tool "${toolName}" requires explicit authorization`,
         }
       }
-      return { action: 'allow', level: 'L2' }
+      if (opts?.explicitlyConfirmed === true) {
+        return { action: 'allow', level: 'L2' }
+      }
+      return {
+        action: 'ask',
+        level: 'L2',
+        code: 'COMPANION_CUA_CONFIRMATION_REQUIRED',
+        reason: `Host root CUA tool "${toolName}" requires per-action explicit confirmation`,
+      }
     }
 
     // 3. Inherited Host root workspace dependency loader
@@ -2162,6 +2287,14 @@ export class Sentinel {
         }
       }
       const extracted = extractRawPathsFromArgs(args)
+      if (extracted.length === 0 && Object.keys(args).length > 0) {
+        return {
+          action: 'deny',
+          level: 'L1',
+          code: 'COMPANION_WORKSPACE_DEPS_UNRECOGNIZED_ARGS',
+          reason: `Tool "${toolName}" arguments contain no recognized workspace path`,
+        }
+      }
       const candidates = extracted.length > 0 ? extracted : baseCwd ? [baseCwd] : []
       if (candidates.length === 0) {
         return {

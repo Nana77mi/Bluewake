@@ -509,11 +509,10 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
         return 'rejected'
       }
 
-      if (
-        config.role === 'steward' &&
-        service.getCompanionMode?.() === 'companion' &&
-        ownership.turnOrigin === 'user'
-      ) {
+      if (config.role === 'steward' && service.getCompanionMode?.() === 'companion') {
+        if (ownership.turnOrigin === 'system') {
+          return 'rejected'
+        }
         return next()
       }
 

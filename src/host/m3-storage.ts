@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { M3_DOMAIN_NAME, M3_DOMAIN_VERSION } from '../shared/constants.js'
 import {
@@ -117,8 +118,8 @@ export class M3Store {
   ): Promise<CompanionMeta> {
     const run = async (): Promise<CompanionMeta> => {
       const current = this.getCompanionMeta()
-      const nextRaw = await fn(current)
-      if (nextRaw === current) {
+      const nextRaw = await fn(structuredClone(current))
+      if (isDeepStrictEqual(nextRaw, current)) {
         return current
       }
       const parsed = companionMetaSchema.parse({
@@ -150,8 +151,8 @@ export class M3Store {
   ): Promise<ProactivityState> {
     const run = async (): Promise<ProactivityState> => {
       const current = this.getProactivityState()
-      const nextRaw = await fn(current)
-      if (nextRaw === current) {
+      const nextRaw = await fn(structuredClone(current))
+      if (isDeepStrictEqual(nextRaw, current)) {
         return current
       }
       const parsed = proactivityStateSchema.parse({

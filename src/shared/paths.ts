@@ -89,8 +89,13 @@ export function isSensitivePath(
 
   const normTarget = normalizeFsPath(target, platform)
   if (normTarget) {
-    const base = pathImpl.basename(normTarget).toLowerCase()
-    if (base === '.env' || base.startsWith('.env.')) {
+    const segments = normTarget.split(/[/\\]/).filter(Boolean)
+    if (
+      segments.some((seg) => {
+        const lower = seg.toLowerCase()
+        return lower === '.env' || lower.startsWith('.env.')
+      })
+    ) {
       return true
     }
   }
