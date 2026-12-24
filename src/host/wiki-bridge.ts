@@ -90,6 +90,17 @@ export type KbWriteResult =
       reason: string
     }
 
+/** Raised when a Wiki bridge configuration update violates required constraints (maps to HTTP 400). */
+export class WikiBridgeConfigError extends Error {
+  readonly code: 'missing_vault_dir' | 'invalid_parameter'
+
+  constructor(message: string, code: 'missing_vault_dir' | 'invalid_parameter' = 'invalid_parameter') {
+    super(message)
+    this.name = 'WikiBridgeConfigError'
+    this.code = code
+  }
+}
+
 export type KbRevokeResult =
   | {
       revoked: true
@@ -101,6 +112,7 @@ export type KbRevokeResult =
         | 'not_found'
         | 'already_revoked'
         | 'unavailable'
+        | 'vault_mismatch'
         | 'path_escape'
         | 'modified_by_user'
         | 'io_error'
@@ -565,6 +577,13 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
         (prev.vaultDir ? normalizeFsPath(path.resolve(prev.vaultDir)) : '') !==
         (nextVaultDir ? normalizeFsPath(path.resolve(nextVaultDir)) : '')
 
+      if (patch.writeAuthorized === true && !nextVaultDir) {
+        throw new WikiBridgeConfigError(
+          'Cannot authorize Wiki candidate writes without a vaultDir',
+          'missing_vault_dir',
+        )
+      }
+
       if (!nextEnabled) {
         return {
           ...cur,
@@ -575,10 +594,6 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
             writeAuthorized: false,
           },
         }
-      }
-
-      if (patch.writeAuthorized === true && !nextVaultDir) {
-        throw new Error('Cannot authorize Wiki candidate writes without a vaultDir')
       }
 
       let nextWriteAuthorized = vaultChanged ? false : prev.writeAuthorized
@@ -836,7 +851,45 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
     return scored.slice(0, limit).map((s) => s.snippet)
   }
 
+  private matchesVaultDir(recordVaultDir: string, realVaultDir: string): boolean {
+    return normalizeFsPath(path.resolve(recordVaultDir)) === normalizeFsPath(realVaultDir)
+  }
+
+  private async legacyCandidateFileExists(
+    record: KbSyncRecord,
+    realCandidatesDir: string,
+  ): Promise<boolean> {
+    const relPosix = toPosixRelPath(record.candidateRelPath.trim())
+    if (
+      !CANDIDATE_REL_PATH_RE.test(relPosix) ||
+      relPosix.includes('..') ||
+      relPosix.includes('\0')
+    ) {
+      return false
+    }
+    const filename = relPosix.slice('candidates/'.length)
+    const targetAbs = path.join(realCandidatesDir, filename)
+    if (
+      !isPathWithinRoot(targetAbs, realCandidatesDir) ||
+      normalizeFsPath(path.dirname(targetAbs)) !== normalizeFsPath(realCandidatesDir)
+    ) {
+      return false
+    }
+    try {
+      const lst = await fs.lstat(targetAbs)
+      if (lst.isSymbolicLink() || !lst.isFile()) return false
+      const realTarget = await fs.realpath(targetAbs)
+      return (
+        isPathWithinRoot(realTarget, realCandidatesDir) &&
+        normalizeFsPath(path.dirname(realTarget)) === normalizeFsPath(realCandidatesDir)
+      )
+    } catch {
+      return false
+    }
+  }
+
   private async findExistingCandidateMatch(
+    realVaultDir: string,
     realCandidatesDir: string,
     topicKey: string,
     payloadHash: string,
@@ -851,8 +904,20 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
     const activeRecords = this.m3Store
       .table('kb_sync_records')
       .list()
-      .filter((r) => r.status === 'written')
-    const byRelPath = new Map(activeRecords.map((r) => [toPosixRelPath(r.candidateRelPath), r]))
+      .filter(
+        (r) =>
+          r.status === 'written' &&
+          (!r.vaultDir || this.matchesVaultDir(r.vaultDir, realVaultDir)),
+      )
+    // Prefer vault-exact records over legacy records missing `vaultDir`.
+    const byRelPath = new Map<string, KbSyncRecord>()
+    for (const rec of activeRecords) {
+      const key = toPosixRelPath(rec.candidateRelPath)
+      const prev = byRelPath.get(key)
+      if (!prev || (!prev.vaultDir && rec.vaultDir)) {
+        byRelPath.set(key, rec)
+      }
+    }
 
     let scanned = 0
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -934,7 +999,22 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
         .table('kb_sync_records')
         .list()
         .filter((r) => r.status === 'written')
-      const existingByTopic = activeRecords.find((r) => r.topicKey === topicKey)
+      let existingByTopic: KbSyncRecord | undefined
+      for (const rec of activeRecords) {
+        if (rec.topicKey !== topicKey) continue
+        if (rec.vaultDir) {
+          if (this.matchesVaultDir(rec.vaultDir, realVaultDir)) {
+            existingByTopic = rec
+            break
+          }
+          continue
+        }
+        // Legacy records without `vaultDir` only deduplicate if the file exists in this vault.
+        if (await this.legacyCandidateFileExists(rec, realCandidatesDir)) {
+          existingByTopic = rec
+          break
+        }
+      }
       if (existingByTopic) {
         return {
           status: 'deduplicated',
@@ -944,6 +1024,7 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
       }
 
       const existingOnDisk = await this.findExistingCandidateMatch(
+        realVaultDir,
         realCandidatesDir,
         topicKey,
         payloadHash,
@@ -1000,6 +1081,7 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
 
       const syncRecord: KbSyncRecord = {
         id: createId('kbs', nowMs),
+        vaultDir: realVaultDir,
         candidateRelPath: `candidates/${filename}`,
         memoryId: input.memoryId,
         sourceRef,
@@ -1064,6 +1146,14 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
       const realVaultDir = await this.resolveReadableVaultDir(cfg.vaultDir)
       if (!realVaultDir) {
         return { revoked: false, reason: 'unavailable', detail: 'Wiki vault is unavailable' }
+      }
+
+      if (record.vaultDir && !this.matchesVaultDir(record.vaultDir, realVaultDir)) {
+        return {
+          revoked: false,
+          reason: 'vault_mismatch',
+          detail: 'Candidate record belongs to a different Wiki vault',
+        }
       }
 
       const candidatesDirRes = await this.resolveSafeCandidatesDir(realVaultDir, {

@@ -237,6 +237,7 @@ export type KbSuggestedTarget = z.infer<typeof kbSuggestedTargetSchema>
 
 export const kbSyncRecordSchema = z.object({
   id: z.string(),
+  vaultDir: z.string().optional(),
   candidateRelPath: z.string(),
   memoryId: z.string(),
   sourceRef: z.string(),

@@ -877,4 +877,143 @@ describe('WikiKnowledgeBridge', () => {
     expect(revOk.status).toBe(200)
     expect(revOk.json.revoked).toBe(true)
   })
+
+  it('returns HTTP 400 when authorizing Wiki candidate writes without a vaultDir', async () => {
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const { runner } = createMockRunner({ awikiPath: null })
+    const bridge = new WikiKnowledgeBridge({ m3Store, runner })
+
+    const routes: DshWebRoute[] = []
+    const webServer = {
+      register(route: DshWebRoute) {
+        routes.push(route)
+        return () => {}
+      },
+    }
+    const host = {
+      lease: { status: () => ({ isOwner: true, current: { pid: process.pid } }) },
+      wikiBridge: bridge,
+    } as unknown as DafeiyuHttpHost
+    registerDafeiyuHttpRoutes(webServer as any, host)
+
+    const authOnlyRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/kb/config`, {
+      headers: { 'x-dafeiyu-csrf': '1' },
+      body: { writeAuthorized: true },
+    })
+    expect(authOnlyRes.status).toBe(400)
+    expect(authOnlyRes.json.code).toBe('missing_vault_dir')
+
+    const enabledNoVaultRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/kb/config`, {
+      headers: { 'x-dafeiyu-csrf': '1' },
+      body: { enabled: true, writeAuthorized: true },
+    })
+    expect(enabledNoVaultRes.status).toBe(400)
+    expect(enabledNoVaultRes.json.code).toBe('missing_vault_dir')
+  })
+
+  it('scopes kb_sync_records dedup and revocation strictly per vaultDir', async () => {
+    const vaultA = await createSampleVault()
+    const vaultB = await createSampleVault()
+    const realVaultA = await fs.realpath(vaultA)
+    const realVaultB = await fs.realpath(vaultB)
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const { runner } = createMockRunner({ awikiPath: null })
+    const bridge = new WikiKnowledgeBridge({
+      m3Store,
+      runner,
+      now: () => Date.parse('2026-12-24T08:00:00.000Z'),
+    })
+
+    const topicInput: KbCandidateInput = {
+      memoryId: 'mem_xv',
+      sourceRef: 'session:xv',
+      topicKey: 'cross-vault/shared-topic',
+      suggestedTarget: 'lessons',
+      title: 'Shared topic lesson',
+      body: 'Keep sync records scoped per vault.',
+    }
+
+    await bridge.configure({ enabled: true, vaultDir: vaultA, writeAuthorized: true })
+    const writeA = await bridge.writeCandidate(topicInput)
+    expect(writeA.status).toBe('written')
+    if (writeA.status !== 'written') throw new Error('expected written in vaultA')
+    expect(writeA.syncRecord.vaultDir).toBe(realVaultA)
+
+    // Switch to vaultB and authorize writes there.
+    await bridge.configure({ enabled: true, vaultDir: vaultB, writeAuthorized: true })
+    const writeB = await bridge.writeCandidate({
+      ...topicInput,
+      memoryId: 'mem_xv_b',
+      sourceRef: 'session:xv-b',
+    })
+    expect(writeB.status).toBe('written')
+    if (writeB.status !== 'written') throw new Error('expected written in vaultB (not falsely deduplicated)')
+    expect(writeB.syncRecord.vaultDir).toBe(realVaultB)
+    expect(await fs.readFile(writeB.filePath, 'utf8')).toContain('cross-vault/shared-topic')
+
+    // Revoking vaultA's record while configured to vaultB must refuse without deleting vaultA's file or marking it revoked.
+    const crossRevoke = await bridge.revokeCandidate(writeA.syncRecord.id)
+    expect(crossRevoke).toMatchObject({
+      revoked: false,
+      reason: 'vault_mismatch',
+    })
+    expect(await fs.readFile(writeA.filePath, 'utf8')).toContain('cross-vault/shared-topic')
+    const recA = (await bridge.listSyncRecords()).find((r) => r.id === writeA.syncRecord.id)
+    expect(recA?.status).toBe('written')
+
+    // HTTP revoke also returns 409 vault_mismatch.
+    const routes: DshWebRoute[] = []
+    registerDafeiyuHttpRoutes(
+      {
+        register(route: DshWebRoute) {
+          routes.push(route)
+          return () => {}
+        },
+      } as any,
+      {
+        lease: { status: () => ({ isOwner: true, current: { pid: process.pid } }) },
+        wikiBridge: bridge,
+      } as unknown as DafeiyuHttpHost,
+    )
+    const httpCrossRevoke = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/kb/revoke`, {
+      headers: { 'x-dafeiyu-csrf': '1' },
+      body: { syncRecordId: writeA.syncRecord.id },
+    })
+    expect(httpCrossRevoke.status).toBe(409)
+    expect(httpCrossRevoke.json.reason).toBe('vault_mismatch')
+
+    // Legacy record without vaultDir must NOT falsely deduplicate in vaultB when the file is absent there.
+    await m3Store.table('kb_sync_records').put('kbs_legacy_no_vault', {
+      id: 'kbs_legacy_no_vault',
+      candidateRelPath: 'candidates/2026-12-24-legacy-only-in-a.md',
+      memoryId: 'mem_leg',
+      sourceRef: 'session:leg',
+      topicKey: 'legacy/only-in-a',
+      contentHash: sha256Hex('legacy placeholder'),
+      suggestedTarget: 'knowledge',
+      writtenAt: '2026-12-24T08:00:00.000Z',
+      status: 'written',
+    })
+    const legacyWriteInB = await bridge.writeCandidate({
+      memoryId: 'mem_leg_b',
+      sourceRef: 'session:leg-b',
+      topicKey: 'legacy/only-in-a',
+      suggestedTarget: 'knowledge',
+      title: 'Legacy topic in B',
+      body: 'Should write a real file in vaultB.',
+    })
+    expect(legacyWriteInB.status).toBe('written')
+    if (legacyWriteInB.status !== 'written') throw new Error('expected legacy topic written in vaultB')
+    expect(legacyWriteInB.syncRecord.vaultDir).toBe(realVaultB)
+
+    // Revoking vaultB's own record works cleanly, and switching back to vaultA allows revoking vaultA's record.
+    const revB = await bridge.revokeCandidate(writeB.syncRecord.id)
+    expect(revB.revoked).toBe(true)
+    await expect(fs.access(writeB.filePath)).rejects.toThrow()
+
+    await bridge.configure({ enabled: true, vaultDir: vaultA })
+    const revA = await bridge.revokeCandidate(writeA.syncRecord.id)
+    expect(revA.revoked).toBe(true)
+    await expect(fs.access(writeA.filePath)).rejects.toThrow()
+  })
 })

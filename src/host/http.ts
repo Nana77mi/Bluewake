@@ -46,7 +46,11 @@ import {
 import { RecapConflictError } from './recaps.js'
 import type { DafeiyuServiceApi } from './tools.js'
 import { WatcherAlreadyRunningError } from './watchers.js'
-import type { KbBridgeStatus, KbRevokeResult } from './wiki-bridge.js'
+import {
+  WikiBridgeConfigError,
+  type KbBridgeStatus,
+  type KbRevokeResult,
+} from './wiki-bridge.js'
 
 export interface DafeiyuBootstrapState {
   onboarded: boolean
@@ -740,6 +744,15 @@ function handleCaughtError(res: ServerResponse, err: unknown): void {
 
   if (err instanceof MemoryConflictError) {
     sendJson(res, 409, {
+      error: err.code,
+      code: err.code,
+      message: err.message,
+    })
+    return
+  }
+
+  if (err instanceof WikiBridgeConfigError) {
+    sendJson(res, 400, {
       error: err.code,
       code: err.code,
       message: err.message,
@@ -2016,7 +2029,8 @@ export function registerDafeiyuHttpRoutes(
                 ? 503
                 : result.reason === 'io_error'
                   ? 500
-                  : 409
+                  : // modified_by_user, already_revoked, vault_mismatch
+                    409
         sendJson(res, statusCode, { error: result.reason, code: result.reason, ...result })
       }),
     },
