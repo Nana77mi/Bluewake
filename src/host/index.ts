@@ -554,6 +554,7 @@ export default class DafeiyuService extends Service {
       m3Store: this.m3Store,
       runner: this.adapter.getSubprocessRunner(),
       getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
+      getSentinelEnv: () => this.adapter.getSentinelEnv(),
       onConfigChanged: () => {
         this.memory?.clearWikiCache()
         void this.memory?.buildCachedPromptSnapshot().catch(() => {})
@@ -604,6 +605,11 @@ export default class DafeiyuService extends Service {
       }),
       onSegmentRotated: () => {
         void this.memory.buildCachedPromptSnapshot().catch(() => {})
+      },
+      onUserTurnStart: () => {
+        if (!this.stopped && this.lease?.status().isOwner) {
+          void this.proactivity?.onUserInteractiveTurn().catch(() => {})
+        }
       },
     })
 
@@ -797,6 +803,7 @@ export default class DafeiyuService extends Service {
             info.permissionTier === 'workspace-write' ? 'workspace-write' : 'readonly',
           cwd: info.cwd,
           permissionTier: info.permissionTier,
+          ...(info.verificationOnly ? { verificationOnly: true } : {}),
           taskCardId: info.taskCardId,
           taskRunId: info.runId,
         })
@@ -1100,15 +1107,18 @@ export default class DafeiyuService extends Service {
       input.kind !== 'watcher_actionable'
     ) {
       await this.sinkDispatcher
-        .dispatch({
-          id: createId('evt', nowMs),
-          kind: 'attention.opened',
-          timestamp: item.createdAt,
-          title: item.title,
-          summary: item.summary,
-          attentionId: item.id,
-          metadata: { kind: item.kind },
-        })
+        .dispatch(
+          {
+            id: createId('evt', nowMs),
+            kind: 'attention.opened',
+            timestamp: item.createdAt,
+            title: item.title,
+            summary: item.summary,
+            attentionId: item.id,
+            metadata: { kind: item.kind },
+          },
+          { includePanel: !this.isCompanionRuntimeActive() },
+        )
         .catch(() => {})
     }
 
@@ -1243,6 +1253,14 @@ export default class DafeiyuService extends Service {
     }
 
     const run = (async () => {
+      const settings = this.store.getSettings()
+      if (
+        this.isCompanionRuntimeActive() &&
+        !isInQuietHours(settings.quietHours, settings.timezone, nowMs)
+      ) {
+        await this.drainCompanionDeferredNotices(settings).catch(() => {})
+      }
+
       const commitments = this.m3Store
         .table('commitments')
         .list()
@@ -1286,6 +1304,62 @@ export default class DafeiyuService extends Service {
 
     this.companionHeartbeatInFlight = run
     return run
+  }
+
+  private async drainCompanionDeferredNotices(settings: SettingsState): Promise<void> {
+    const epoch = this.leaseTransitionEpoch
+    if (this.stopped || !this.isCurrentAcquireEpoch(epoch) || !this.companion) return
+
+    const pending = this.store
+      .table('deferred_notifications')
+      .list()
+      .filter((item) => !item.deliveredAt && item.kind.startsWith(COMPANION_DEFERRED_KIND_PREFIX))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    if (pending.length === 0) return
+
+    const redactor = compileRedactor(settings.redactionPatterns)
+    const lines =
+      settings.language === 'zh'
+        ? [`安静时段结束后有 ${pending.length} 条待提醒更新：`]
+        : [`${pending.length} update(s) queued during quiet hours:`]
+    for (const item of pending.slice(0, MAX_DEFERRED_FLUSH_ITEMS)) {
+      const title = redactor.redactText(item.title).replace(/\s+/g, ' ').trim()
+      const snippet = redactor.redactText(item.summary).replace(/\s+/g, ' ').trim().slice(0, 140)
+      lines.push(`- ${title}${snippet && snippet !== title ? `：${snippet}` : ''}`)
+    }
+    if (pending.length > MAX_DEFERRED_FLUSH_ITEMS) {
+      lines.push(
+        settings.language === 'zh'
+          ? `- 另有 ${pending.length - MAX_DEFERRED_FLUSH_ITEMS} 条更新`
+          : `- ... and ${pending.length - MAX_DEFERRED_FLUSH_ITEMS} more update(s)`,
+      )
+    }
+    let text = lines.join('\n')
+    if (text.length > MAX_DEFERRED_FLUSH_CHARS) {
+      text = `${text.slice(0, MAX_DEFERRED_FLUSH_CHARS - 14)}\n...[truncated]`
+    }
+
+    const summary =
+      settings.language === 'zh'
+        ? `安静时段有 ${pending.length} 条更新`
+        : `${pending.length} update(s) from quiet hours`
+
+    // Mark delivered ONLY after deliverProactiveNotice succeeds so failures retry next tick.
+    await this.companion.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary,
+      text,
+      incrementUnread: true,
+    })
+
+    const deliveredAt = new Date().toISOString()
+    for (const item of pending) {
+      if (!this.isCurrentAcquireEpoch(epoch)) break
+      await this.store
+        .table('deferred_notifications')
+        .update(item.id, (cur) => (cur.deliveredAt ? cur : { ...cur, deliveredAt }))
+        .catch(() => {})
+    }
   }
 
   private enqueueLeaseTransition(fn: () => Promise<void>): Promise<void> {
@@ -2827,16 +2901,36 @@ export default class DafeiyuService extends Service {
 
       case 'kb_authorize': {
         const currentKb = this.m3Store.getCompanionMeta().kbConfig
+        const configuredVaultDir = currentKb.vaultDir?.trim()
+        if (!configuredVaultDir) {
+          throw new CardActionError(
+            400,
+            'missing_vault_dir',
+            'Configure a knowledge base vault directory in Settings before authorizing candidate writes',
+          )
+        }
         const payloadVaultDir =
           typeof card.payload.vaultDir === 'string' && card.payload.vaultDir.trim()
             ? card.payload.vaultDir.trim()
             : undefined
-        const vaultDir = currentKb.vaultDir?.trim() || payloadVaultDir
+        const sentinelEnv = this.adapter.getSentinelEnv()
+        const platform = sentinelEnv.platform ?? process.platform
+        if (
+          payloadVaultDir &&
+          normalizeFsPath(path.resolve(payloadVaultDir), platform) !==
+            normalizeFsPath(path.resolve(configuredVaultDir), platform)
+        ) {
+          throw new CardActionError(
+            400,
+            'vault_dir_mismatch',
+            'Card vaultDir does not match the vault directory configured in Settings',
+          )
+        }
         await this.wikiBridge.configure({
           enabled: true,
           mode: 'candidates_write',
           writeAuthorized: true,
-          ...(vaultDir ? { vaultDir } : {}),
+          vaultDir: configuredVaultDir,
         })
 
         let kbResult: unknown
@@ -3431,8 +3525,12 @@ export default class DafeiyuService extends Service {
       ...(patch.archived !== undefined ? { legacyWorkspaceArchived: patch.archived } : {}),
     }))
     const detected = await this.companion.detectLegacyWorkspace().catch(() => null)
+    const workspaceId = detected?.workspaceId ?? updated.legacyWorkspaceId ?? null
+    if (patch.archived === true && workspaceId) {
+      await this.adapter.tryRemoveWorkspaceFromRegistry(workspaceId).catch(() => {})
+    }
     return {
-      workspaceId: detected?.workspaceId ?? updated.legacyWorkspaceId ?? null,
+      workspaceId,
       hidden: updated.legacyWorkspaceHidden,
       archived: updated.legacyWorkspaceArchived,
     }

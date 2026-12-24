@@ -68,6 +68,8 @@ export interface DshWorkspaceEntity {
 export interface DshWorkspaceRegistryService {
   create(dirPath: string, title?: string): Promise<DshWorkspaceEntity>
   resolveByPath?(dirPath: string): Promise<DshWorkspaceEntity | undefined>
+  remove?(workspaceId: string): Promise<unknown>
+  delete?(workspaceId: string): Promise<unknown>
 }
 
 export interface DshAgentPresetsService {
@@ -1303,6 +1305,20 @@ export class DshRuntimeAdapter {
       return '大肥鱼'
     }
     return custom || 'Dafeiyu'
+  }
+
+  /** Best-effort unregister of a legacy workspace ID if the host registry exposes remove/delete. */
+  async tryRemoveWorkspaceFromRegistry(workspaceId: string): Promise<boolean> {
+    const registry = getOptionalService<DshWorkspaceRegistryService>(this.ctx, 'workspaceRegistry')
+    if (!registry || !workspaceId.trim()) return false
+    const fn = registry.remove ?? registry.delete
+    if (typeof fn !== 'function') return false
+    try {
+      await fn.call(registry, workspaceId)
+      return true
+    } catch {
+      return false
+    }
   }
 
   /** Idempotently register `$DSH_HOME/dafeiyu/workspace` in DSH's `workspaceRegistry` when present. */

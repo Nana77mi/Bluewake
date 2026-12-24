@@ -1576,4 +1576,163 @@ describe('Fix Round 1 regressions', () => {
     expect(m3Store.table('commitments').get(cmt.id)!.lastCheckedAt).toBeDefined()
     expect(Object.keys(m3Store.getProactivityState().recentSignalHashes)).toHaveLength(1)
   })
+
+  it('drains quiet-hour companion: deferred notifications after quiet hours end, redacts secrets, and keeps them undelivered on delivery error', async () => {
+    const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'dafeiyu-m3-qh-'))
+    tempDirs.push(tempHome)
+    const dshHome = path.join(tempHome, '.dsh')
+    await fs.mkdir(dshHome, { recursive: true })
+
+    const makeMockStorageDomain = () => ({
+      async open(spec: any) {
+        const tables = new Map<string, Map<string, unknown>>()
+        return {
+          table(name: string) {
+            let map = tables.get(name)
+            if (!map) {
+              map = new Map()
+              tables.set(name, map)
+            }
+            const schema = spec.tables?.[name]?.valueSchema
+            return {
+              get: (k: string) => (map!.has(k) ? structuredClone(map!.get(k)) : undefined),
+              entries: () => Array.from(map!.entries(), ([k, v]) => [k, structuredClone(v)]),
+              async put(k: string, v: unknown) {
+                const parsed = schema ? schema.parse(structuredClone(v)) : structuredClone(v)
+                map!.set(k, structuredClone(parsed))
+              },
+              async update(k: string, fn: (cur: unknown) => unknown) {
+                const cur = map!.get(k)
+                if (cur === undefined) throw new Error(`Missing ${k}`)
+                const next = fn(structuredClone(cur))
+                const parsed = schema ? schema.parse(structuredClone(next)) : structuredClone(next)
+                map!.set(k, structuredClone(parsed))
+                return structuredClone(parsed)
+              },
+              async delete(k: string) {
+                return map!.delete(k)
+              },
+            }
+          },
+          async close() {},
+        }
+      },
+    })
+
+    const ctx = new Context()
+    const createdAgents = new Map<string, any>()
+    ctx.provide('storageDomain', makeMockStorageDomain() as any)
+    ctx.provide('homePaths', { resolveDshHome: () => dshHome } as any)
+    ctx.provide('agents', {
+      async create(opts: any) {
+        const sessionId = opts.sessionId
+        const agentCtx = new Context()
+        const agent = {
+          id: sessionId,
+          status: 'idle',
+          session: { id: sessionId, header: { origin: opts.meta?.origin, cwd: opts.meta?.cwd } },
+          async followup() {},
+          async inject() {},
+          async dispose() {},
+        }
+        createdAgents.set(sessionId, agent)
+        await opts.setup?.(agentCtx)
+        return { agent, dispose: async () => { createdAgents.delete(sessionId) } }
+      },
+      async resume(opts: any) {
+        return this.create(opts)
+      },
+      get: (id: string) => createdAgents.get(id),
+    } as any)
+
+    const svc = new DafeiyuService(ctx)
+    await (svc as any)[Symbol.for('cordis.init')]()
+
+    try {
+      await svc.companion.ensureActiveSession()
+      await svc.updateSettings({
+        timezone: 'Asia/Shanghai',
+        quietHours: { start: '23:00', end: '08:00' },
+        redactionPatterns: ['MY_CUSTOM_SECRET_[0-9]+'],
+      })
+
+      await svc.store.table('deferred_notifications').put('dfn_qh_1', {
+        id: 'dfn_qh_1',
+        kind: 'companion:task_event',
+        title: 'Task finished',
+        summary: 'Token MY_CUSTOM_SECRET_999 leaked',
+        wakeSteward: true,
+        createdAt: '2026-12-23T16:30:00.000Z',
+      })
+      await svc.store.table('deferred_notifications').put('dfn_qh_2', {
+        id: 'dfn_qh_2',
+        kind: 'companion:proactive',
+        title: 'Follow-up ready',
+        summary: 'Ready for review',
+        wakeSteward: true,
+        createdAt: '2026-12-23T17:00:00.000Z',
+      })
+
+      const deliverSpy = vi
+        .spyOn(svc.companion, 'deliverProactiveNotice')
+        .mockRejectedValueOnce(new Error('transient send failure'))
+        .mockResolvedValueOnce({ sessionId: 'cmp_1', unreadCount: 1 })
+
+      // 1) Inside quiet hours (01:00 Asia/Shanghai) -> must NOT drain
+      const quietNowMs = Date.parse('2026-12-23T17:00:00.000Z')
+      await svc.tickCompanionProactivity(quietNowMs)
+      expect(deliverSpy).not.toHaveBeenCalled()
+      expect(svc.store.table('deferred_notifications').get('dfn_qh_1')?.deliveredAt).toBeUndefined()
+      expect(svc.store.table('deferred_notifications').get('dfn_qh_2')?.deliveredAt).toBeUndefined()
+
+      // 2) Outside quiet hours (09:00 Asia/Shanghai), delivery throws -> MUST remain undelivered
+      const awakeNowMs = Date.parse('2026-12-24T01:00:00.000Z')
+      await svc.tickCompanionProactivity(awakeNowMs)
+      expect(deliverSpy).toHaveBeenCalledTimes(1)
+      expect(svc.store.table('deferred_notifications').get('dfn_qh_1')?.deliveredAt).toBeUndefined()
+      expect(svc.store.table('deferred_notifications').get('dfn_qh_2')?.deliveredAt).toBeUndefined()
+
+      // 3) Retry succeeds -> delivers ONE redacted notice and marks deliveredAt
+      await svc.tickCompanionProactivity(awakeNowMs + 60_000)
+      expect(deliverSpy).toHaveBeenCalledTimes(2)
+      const callArg = deliverSpy.mock.calls[1]![0]
+      expect(callArg.text).not.toContain('MY_CUSTOM_SECRET_999')
+      expect(callArg.text).toContain('Task finished')
+      expect(callArg.text).toContain('Follow-up ready')
+      expect(svc.store.table('deferred_notifications').get('dfn_qh_1')?.deliveredAt).toBeDefined()
+      expect(svc.store.table('deferred_notifications').get('dfn_qh_2')?.deliveredAt).toBeDefined()
+
+      // 4) Subsequent tick does NOT re-deliver
+      await svc.tickCompanionProactivity(awakeNowMs + 120_000)
+      expect(deliverSpy).toHaveBeenCalledTimes(2)
+
+      // Finding 6: createAndDispatchAttention passes includePanel: !companionActive
+      const sinkSpy = vi
+        .spyOn(svc.sinkDispatcher, 'dispatch')
+        .mockResolvedValue({ delivered: [], errors: [] })
+
+      await (svc as any).createAndDispatchAttention({
+        kind: 'recovery_needed',
+        title: 'Check needed',
+        summary: 'Companion active',
+      })
+      expect(sinkSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: 'attention.opened', title: 'Check needed' }),
+        expect.objectContaining({ includePanel: false }),
+      )
+
+      await svc.setCompanionMode('legacy_m2')
+      await (svc as any).createAndDispatchAttention({
+        kind: 'recovery_needed',
+        title: 'Check needed legacy',
+        summary: 'Companion inactive',
+      })
+      expect(sinkSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: 'attention.opened', title: 'Check needed legacy' }),
+        expect.objectContaining({ includePanel: true }),
+      )
+    } finally {
+      await svc.stop()
+    }
+  })
 })

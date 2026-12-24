@@ -862,7 +862,31 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
       expect(svc.m3Store.table('companion_cards').get('c_reject')?.status).toBe('dismissed')
       expect(svc.m3Store.getProactivityState().matterCooldowns[mReject.id]).toBeTruthy()
 
-      // 5) kb_authorize
+      // 5) kb_authorize rejects unset or mismatched vaultDir, and succeeds only when matching Settings vaultDir
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_kb_auth/act', {
+        headers: csrfHeaders,
+        body: { action: 'kb_authorize' },
+      })
+      expect(r.status).toBe(400)
+      expect(r.json.code).toBe('missing_vault_dir')
+      expect(svc.m3Store.getCompanionMeta().kbConfig.writeAuthorized).toBe(false)
+
+      await svc.wikiBridge.configure({ enabled: true, vaultDir })
+      const otherVaultDir = path.join(path.dirname(vaultDir), 'other-vault')
+      await makeCard({
+        id: 'c_kb_auth_mismatch',
+        kind: 'kb_auth',
+        payload: { vaultDir: otherVaultDir },
+      })
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_kb_auth_mismatch/act', {
+        headers: csrfHeaders,
+        body: { action: 'kb_authorize' },
+      })
+      expect(r.status).toBe(400)
+      expect(r.json.code).toBe('vault_dir_mismatch')
+      expect(svc.m3Store.getCompanionMeta().kbConfig.writeAuthorized).toBe(false)
+      expect(svc.m3Store.getCompanionMeta().kbConfig.vaultDir).toBe(vaultDir)
+
       r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_kb_auth/act', {
         headers: csrfHeaders,
         body: { action: 'kb_authorize' },

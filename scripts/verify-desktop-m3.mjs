@@ -64,14 +64,14 @@ export function parseCliArgs(argv) {
       args.interactiveLogin = true
     } else if (token === '--cdp-port') {
       const rawPort = Number(readValue())
-      if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
-        throw new Error(`Invalid --cdp-port value: ${rawPort}`)
+      if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort >= 65535) {
+        throw new Error(`Invalid --cdp-port value: ${rawPort} (must be 1..65534; +1 is reserved for restart boot2)`)
       }
       args.cdpPort = rawPort
     } else if (token.startsWith('--cdp-port=')) {
       const rawPort = Number(token.slice('--cdp-port='.length))
-      if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
-        throw new Error(`Invalid --cdp-port value: ${rawPort}`)
+      if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort >= 65535) {
+        throw new Error(`Invalid --cdp-port value: ${rawPort} (must be 1..65534; +1 is reserved for restart boot2)`)
       }
       args.cdpPort = rawPort
     } else {
@@ -2679,7 +2679,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     const r3Ambiguous = await sendAndWaitRealReply(cdp, '帮我跑一下单测', { timeoutMs: 90_000 })
     const r3DisambigScore = evaluateDisambiguationPrompt(r3Ambiguous.replyText)
     const r3Clarified = await sendAndWaitRealReply(cdp, '跑 xiaoban 的单测', { timeoutMs: 120_000 })
-    const r3XiaobanPassed = /pass|通过|ok|成功|sidebar/i.test(r3Clarified.replyText)
+    const r3XiaobanPassed = /pass|通过|\bok\b|成功|sidebar/i.test(r3Clarified.replyText)
     const cmccUntouchedInR3 =
       JSON.stringify(cmccBeforeR3) === JSON.stringify(snapshotProjectFiles(fixtures.cmccCrawlerDir))
     report.screenshots.real_03_disambiguation = await cdp.shot('real_03_disambiguation.png')

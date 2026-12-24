@@ -716,7 +716,6 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
       'git commit -m "feat: x"',
       'git push origin main',
       'gh pr create --title test',
-      'gh pr merge 12',
       'git tag v1.0.0',
     ]) {
       expect(
@@ -1468,5 +1467,221 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
         `should deny direct shell tool ${shellName}`,
       ).toMatchObject({ action: 'deny', code: 'COMPANION_DIRECT_SHELL_DENIED' })
     }
+  })
+
+  it('enforces verificationOnly worker guards allowing L0/L1 checks and hard-denying writes, L2+, cua, and sensitive paths', () => {
+    const sentinel = new Sentinel()
+    const posixEnv = { homeDir: '/home/alice', dshHome: '/home/alice/.dsh', platform: 'linux' as const }
+    const cwd = '/home/alice/projects/xiaoban'
+    const workerOwnership: SessionOwnership = {
+      role: 'worker',
+      turnOrigin: 'user',
+      accessMode: 'readonly',
+      permissionTier: 'readonly',
+      verificationOnly: true,
+      cwd,
+    }
+
+    // L0 read + L1 verification shell inside cwd -> ALLOW
+    expect(
+      sentinel.evaluateSyncGuard(workerOwnership, 'read_file', { path: `${cwd}/src/index.ts` }, posixEnv),
+    ).toMatchObject({ allow: true })
+    for (const cmd of ['pnpm test', 'node --test test/app.test.mjs', 'tsc --noEmit', 'eslint src']) {
+      expect(
+        sentinel.evaluateSyncGuard(workerOwnership, 'bash', { command: cmd }, posixEnv),
+        `syncGuard should allow L1 command: ${cmd}`,
+      ).toMatchObject({ allow: true })
+      expect(
+        sentinel.evaluatePreExecute(workerOwnership, 'bash', { command: cmd }, posixEnv),
+        `preExecute should allow L1 command: ${cmd}`,
+      ).toMatchObject({ action: 'allow' })
+      expect(
+        sentinel.evaluateCompanionToolGuard(
+          workerOwnership,
+          'bash',
+          { command: cmd },
+          posixEnv,
+          { allowlistRoots: [cwd], targetWorkspace: cwd },
+        ),
+        `companionGuard should allow L1 command: ${cmd}`,
+      ).toMatchObject({ action: 'allow' })
+    }
+
+    // Filesystem writes/edits/deletes -> HARD DENY
+    for (const writeTool of ['write_file', 'edit_file', 'tool-fs-delete']) {
+      expect(
+        sentinel.evaluateSyncGuard(workerOwnership, writeTool, { path: `${cwd}/src/index.ts` }, posixEnv),
+      ).toMatchObject({ allow: false, code: 'READONLY_WRITE_DENIED' })
+      expect(
+        sentinel.evaluateCompanionToolGuard(
+          workerOwnership,
+          writeTool,
+          { path: `${cwd}/src/index.ts` },
+          posixEnv,
+          { allowlistRoots: [cwd], targetWorkspace: cwd },
+        ),
+      ).toMatchObject({ action: 'deny' })
+    }
+
+    // L2 / L3 / L4 shell commands, redirection, mutating verify flags -> HARD DENY
+    for (const cmd of [
+      'rm -rf ./dist',
+      'eslint --fix src',
+      'prettier --write .',
+      'git commit -m "nope"',
+      'echo hi > out.txt',
+      'node --require ./evil.js --test',
+      'node -e "console.log(1)" --test',
+    ]) {
+      expect(
+        sentinel.evaluateSyncGuard(workerOwnership, 'bash', { command: cmd }, posixEnv),
+        `syncGuard should deny: ${cmd}`,
+      ).toMatchObject({ allow: false })
+      expect(
+        sentinel.evaluatePreExecute(workerOwnership, 'bash', { command: cmd }, posixEnv),
+        `preExecute should deny: ${cmd}`,
+      ).toMatchObject({ action: 'deny' })
+      expect(
+        sentinel.evaluateCompanionToolGuard(
+          workerOwnership,
+          'bash',
+          { command: cmd },
+          posixEnv,
+          { allowlistRoots: [cwd], targetWorkspace: cwd },
+        ),
+        `companionGuard should deny: ${cmd}`,
+      ).toMatchObject({ action: 'deny' })
+    }
+
+    // cua_* and sensitive paths and cwd escape -> HARD DENY
+    expect(
+      sentinel.evaluateSyncGuard(workerOwnership, 'cua_run_code', { code: '1+1' }, posixEnv),
+    ).toMatchObject({ allow: false })
+    expect(
+      sentinel.evaluateCompanionToolGuard(
+        workerOwnership,
+        'cua_click',
+        { x: 1, y: 2 },
+        posixEnv,
+        { allowlistRoots: [cwd], targetWorkspace: cwd, allowCua: true, explicitlyConfirmed: true },
+      ),
+    ).toMatchObject({ action: 'deny' })
+    expect(
+      sentinel.evaluateSyncGuard(workerOwnership, 'read_file', { path: `${cwd}/.env` }, posixEnv),
+    ).toMatchObject({ allow: false, code: 'DENY_FLOOR_SENSITIVE_PATH' })
+    expect(
+      sentinel.evaluateSyncGuard(workerOwnership, 'bash', { command: 'pnpm test ../other' }, posixEnv),
+    ).toMatchObject({ allow: false })
+  })
+
+  it('classifies final-review tiered shell gaps accurately (gh, curl --json, force-if-includes, branch -D, inline interpreters)', () => {
+    const sentinel = new Sentinel()
+    const posixEnv = { homeDir: '/home/alice', dshHome: '/home/alice/.dsh', platform: 'linux' as const }
+    const targetPosix = '/home/alice/projects/app'
+    const allowlistPosix = ['/home/alice/projects']
+
+    // L4 externalSend (ask inside allowlist, deny outside allowlist)
+    for (const command of [
+      'gh api repos/org/repo/issues -f title=hi',
+      'gh api repos/org/repo/issues --field title=hi',
+      'gh api repos/org/repo/issues -F count=1',
+      'gh api repos/org/repo/issues --raw-field title=hi',
+      'gh api repos/org/repo/issues --input payload.json',
+      'gh pr edit 12 --title updated',
+      'gh pr close 12',
+      'gh pr merge 12',
+      'gh issue edit 5 --title updated',
+      'gh issue close 5',
+      'curl --json \'{"ok":true}\' https://api.example.com/hook',
+      'node -e "fetch(\'https://api.example.com/hook\', { method: \'POST\', body: \'x\' })"',
+    ]) {
+      expect(
+        sentinel.evaluateTieredExecution({
+          level: 'L0',
+          turnOrigin: 'user',
+          targetWorkspace: targetPosix,
+          allowlistRoots: allowlistPosix,
+          command,
+          accessMode: 'danger-full-access',
+          env: posixEnv,
+        }),
+        `expected L4 ask for ${command}`,
+      ).toMatchObject({ action: 'ask', level: 'L4' })
+      expect(
+        sentinel.evaluateTieredExecution({
+          level: 'L4',
+          turnOrigin: 'user',
+          targetWorkspace: '/home/alice/unlisted',
+          allowlistRoots: allowlistPosix,
+          command,
+          perActionApprovalToken: 'apr_1',
+          accessMode: 'danger-full-access',
+          env: posixEnv,
+        }),
+        `expected L4 deny outside allowlist for ${command}`,
+      ).toMatchObject({ action: 'deny', level: 'L4' })
+    }
+
+    // L4 destructive (HARD DENY even with approval token & danger-full-access)
+    for (const command of [
+      'gh repo delete org/repo',
+      'git push --force-if-includes origin main',
+      'git branch -D feature/old',
+      'git branch --delete --force feature/old',
+      'git branch -d -f feature/old',
+      'node -e "require(\'fs\').rmSync(\'src\', { recursive: true })"',
+      'python3 -c "import shutil; shutil.rmtree(\'src\')"',
+    ]) {
+      expect(
+        sentinel.evaluateTieredExecution({
+          level: 'L0',
+          turnOrigin: 'user',
+          targetWorkspace: targetPosix,
+          allowlistRoots: allowlistPosix,
+          command,
+          perActionApprovalToken: 'apr_1',
+          accessMode: 'danger-full-access',
+          env: posixEnv,
+        }),
+        `expected L4 destructive deny for ${command}`,
+      ).toMatchObject({ action: 'deny', level: 'L4', code: 'DESTRUCTIVE_OP_DENIED' })
+    }
+
+    // Inline interpreters -> NEVER L0 or L1 (at least L2)
+    for (const command of [
+      'node -e "console.log(1)"',
+      'node --eval "console.log(1)"',
+      'node -p "1 + 1"',
+      'node --print "1 + 1"',
+      'python -c "print(1)"',
+      'python3 -c "print(1)"',
+      'perl -e "print 1"',
+      'ruby -e "puts 1"',
+    ]) {
+      expect(
+        sentinel.evaluateTieredExecution({
+          level: 'L0',
+          turnOrigin: 'user',
+          targetWorkspace: targetPosix,
+          allowlistRoots: allowlistPosix,
+          command,
+          accessMode: 'danger-full-access',
+          env: posixEnv,
+        }),
+        `expected at least L2 ask for ${command}`,
+      ).toMatchObject({ action: 'ask', level: 'L2' })
+    }
+
+    // python3 -m pytest remains L1
+    expect(
+      sentinel.evaluateTieredExecution({
+        level: 'L0',
+        turnOrigin: 'user',
+        targetWorkspace: targetPosix,
+        allowlistRoots: allowlistPosix,
+        command: 'python3 -m pytest',
+        env: posixEnv,
+      }),
+    ).toMatchObject({ action: 'allow', level: 'L1' })
   })
 })

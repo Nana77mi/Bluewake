@@ -33,6 +33,7 @@ export interface DshExecutorOptions {
     taskCardId: string
     cwd: string
     permissionTier: PermissionTier
+    verificationOnly?: boolean
     origin: TurnOrigin
   }) => void | Promise<void>
   onSessionEnd?: (sessionId: string) => void | Promise<void>
@@ -119,8 +120,9 @@ export function createDshExecutor(
         throw new Error(`Run "${req.runId}" aborted before session creation`)
       }
 
+      const verificationOnly = req.verificationOnly === true && req.permissionTier === 'readonly'
       const presetId =
-        req.permissionTier === 'workspace-write'
+        req.permissionTier === 'workspace-write' || verificationOnly
           ? PRESET_WORKER_WRITE
           : PRESET_WORKER_READONLY
 
@@ -164,6 +166,7 @@ export function createDshExecutor(
             taskCardId: req.taskCardId,
             cwd: req.cwd,
             permissionTier: req.permissionTier,
+            ...(verificationOnly ? { verificationOnly: true } : {}),
             origin: req.origin,
           })
           sessionStartNotified = true

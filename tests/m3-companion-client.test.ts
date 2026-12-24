@@ -1431,4 +1431,63 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
       }
     }
   })
+
+  it('displays exact vaultDir on kb_auth cards and keeps legacy archive copy honest with 4-way locale parity', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const { DafeiyuApiClient, createDafeiyuClientStore, FALLBACK_EN, FALLBACK_ZH } =
+      await import('../src/client/api.js')
+    const { createCompanionTurnTail } = await import('../src/client/companion-cards.js')
+
+    const vaultPath = '/workspace/my-wiki-vault'
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(
+          JSON.stringify(createCompanionStateResponse({ onboarded: true, activeSegmentId: 'cmp_1' })),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'en' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    store.setCompanionCards([
+      {
+        id: 'card_kb_1',
+        kind: 'kb_auth',
+        sessionId: 'cmp_1',
+        turn: 1,
+        title: 'Authorize knowledge base writes',
+        summary: 'Allow saving candidate notes.',
+        status: 'open',
+        payload: { vaultDir: vaultPath },
+      },
+    ])
+    const TurnTail = createCompanionTurnTail(store)
+    const tree = TurnTail({ sessionId: 'cmp_1', turn: 1 })
+    expect(tree).not.toBeNull()
+    expect(miniHost.textOf(tree)).toContain(vaultPath)
+    store.dispose()
+
+    const enJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'locale/en.json'), 'utf8'))
+    const zhJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'locale/zh.json'), 'utf8'))
+    for (const key of ['legacyWorkspaceArchive', 'legacyWorkspaceArchived'] as const) {
+      const fullKey = `companion.drawers.${key}`
+      expect(enJson.companion.drawers[key]).toBe(FALLBACK_EN[fullKey])
+      expect(zhJson.companion.drawers[key]).toBe(FALLBACK_ZH[fullKey])
+      expect(enJson.companion.drawers[key].toLowerCase()).toContain('local files')
+      expect(zhJson.companion.drawers[key]).toContain('本地文件')
+      assertNoForbiddenJargon(enJson.companion.drawers[key], fullKey)
+      assertNoForbiddenJargon(zhJson.companion.drawers[key], fullKey)
+    }
+  })
 })

@@ -84,6 +84,7 @@ export interface CompanionRuntimeDeps {
     reason: 'auto_threshold' | 'manual' | 'recovery'
   }) => void
   onUnreadChanged?: (unreadCount: number) => void
+  onUserTurnStart?: (sessionId: string) => void | Promise<void>
 }
 
 const DEFAULT_HISTORY_LIMIT = 20
@@ -433,6 +434,7 @@ export class CompanionRuntime {
       state.preFlippedSystem = false
       // Preserve queued proactive notices so finishing this user turn never drops them.
       this.deps.adapter.setTurnOrigin(sessionId, 'user')
+      void Promise.resolve(this.deps.onUserTurnStart?.(sessionId)).catch(() => {})
       return
     }
     if (isSystemNoticeSourceKind(sourceKind)) {
@@ -455,6 +457,7 @@ export class CompanionRuntime {
       state.activeTurnOrigin = 'user'
       state.preFlippedSystem = false
       this.deps.adapter.setTurnOrigin(sessionId, 'user')
+      void Promise.resolve(this.deps.onUserTurnStart?.(sessionId)).catch(() => {})
     }
   }
 

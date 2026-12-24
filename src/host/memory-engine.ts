@@ -409,6 +409,7 @@ export class MemoryEngine {
   private cachedPatternsKey: string | null = null
   private redactor: { redactText(input: string): string }
   private cachedWikiSnippets: WikiSnippet[] = []
+  private wikiCacheEpoch = 0
   private cachedPromptSnapshot: string | null = null
   private cachedMetaSignature: string | null = null
 
@@ -1265,6 +1266,7 @@ export class MemoryEngine {
 
   /** Clear cached external Wiki snippets so disabling the bridge takes effect immediately. */
   clearWikiCache(): void {
+    this.wikiCacheEpoch += 1
     this.cachedWikiSnippets = []
     this.cachedPromptSnapshot = null
   }
@@ -1278,13 +1280,18 @@ export class MemoryEngine {
       if (!hint) {
         this.cachedWikiSnippets = []
       } else {
+        const epoch = this.wikiCacheEpoch
         try {
           const snippets = await this.wikiBridge.searchConfirmed(hint, DEFAULT_WIKI_LIMIT)
-          this.cachedWikiSnippets = Array.isArray(snippets)
-            ? snippets.slice(0, DEFAULT_WIKI_LIMIT)
-            : []
+          if (epoch === this.wikiCacheEpoch && this.m3Store.getCompanionMeta().kbConfig.enabled === true) {
+            this.cachedWikiSnippets = Array.isArray(snippets)
+              ? snippets.slice(0, DEFAULT_WIKI_LIMIT)
+              : []
+          }
         } catch {
-          this.cachedWikiSnippets = []
+          if (epoch === this.wikiCacheEpoch) {
+            this.cachedWikiSnippets = []
+          }
         }
       }
     }

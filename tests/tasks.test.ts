@@ -1365,4 +1365,79 @@ describe('TaskManager', () => {
     await flushAsync()
     expect(dshCtrl.startedOrder).toEqual(['run_rec_1', 'run_rec_2'])
   })
+
+  it('propagates verificationOnly=true only for L1 readonly dsh tasks and rejects L1 on system turns', async () => {
+    const ctx = await createTestStore()
+    const registries = createDafeiyuRegistries()
+    const dshCtrl = createControlledExecutor('dsh')
+    registries.executors.register(dshCtrl.executor)
+    const ownerships = new Map<string, SessionOwnership>()
+
+    const manager = new TaskManager({
+      store: ctx.store,
+      registries,
+      sentinel: new Sentinel(),
+      ownershipRegistry: {
+        register(sid, o) {
+          ownerships.set(sid, o)
+        },
+        unregister(sid) {
+          ownerships.delete(sid)
+        },
+      },
+    })
+
+    const ws = path.join(ctx.dshHome, 'proj')
+    await fs.mkdir(ws, { recursive: true })
+    await ctx.store.updateSettings({ allowlistRoots: [ws] })
+
+    const l0Res = await manager.dispatchTask({
+      title: 'Inspect files',
+      prompt: 'Read status',
+      engine: 'dsh',
+      cwd: ws,
+      permissionTier: 'readonly',
+      permissionLevel: 'L0',
+      origin: 'user',
+      accessMode: 'readonly',
+    })
+    expect(l0Res.status).toBe('running')
+    const l0Req = dshCtrl.active.get(l0Res.run!.id)!.req
+    expect(l0Req.verificationOnly).toBeUndefined()
+    expect(ownerships.get(`sess_${l0Res.run!.id}`)?.verificationOnly).toBeUndefined()
+    dshCtrl.resolveRun(l0Res.run!.id, { text: 'done' })
+    await flushAsync()
+
+    const l1Res = await manager.dispatchTask({
+      title: 'Run tests',
+      prompt: 'Run pnpm test',
+      engine: 'dsh',
+      cwd: ws,
+      permissionTier: 'readonly',
+      permissionLevel: 'L1',
+      origin: 'user',
+      accessMode: 'readonly',
+    })
+    expect(l1Res.status).toBe('running')
+    const l1Req = dshCtrl.active.get(l1Res.run!.id)!.req
+    expect(l1Req.verificationOnly).toBe(true)
+    expect(ownerships.get(`sess_${l1Res.run!.id}`)?.verificationOnly).toBe(true)
+    dshCtrl.resolveRun(l1Res.run!.id, { text: 'tests passed' })
+    await flushAsync()
+
+    const sysL1 = await manager.dispatchTask({
+      title: 'System verify',
+      prompt: 'Run tests autonomously',
+      engine: 'dsh',
+      cwd: ws,
+      permissionTier: 'readonly',
+      permissionLevel: 'L1',
+      origin: 'system',
+      accessMode: 'readonly',
+    })
+    expect(sysL1.status).toBe('rejected')
+
+    await manager.dispose()
+    await ctx.cleanup()
+  })
 })

@@ -276,4 +276,51 @@ describe('DshExecutor', () => {
     await expect(h2.result).rejects.toThrow()
     expect(cancelSession).toHaveBeenCalledWith('sess_sig')
   })
+
+  it('routes L1 verificationOnly dsh tasks to PRESET_WORKER_WRITE while keeping L0 on PRESET_WORKER_READONLY', async () => {
+    const startEvents: Array<{ sessionId: string; permissionTier: string; verificationOnly?: boolean }> = []
+    const createWorkerSession = vi
+      .fn<DshSessionRunner['createWorkerSession']>()
+      .mockResolvedValueOnce({ sessionId: 'sess_l0' })
+      .mockResolvedValueOnce({ sessionId: 'sess_l1' })
+    const runner: DshSessionRunner = {
+      createWorkerSession,
+      sendAndWait: vi.fn(async (sessionId) => ({ sessionId, text: 'ok', usage: null })),
+      cancelSession: vi.fn(async () => {}),
+      archiveOrDisposeSession: vi.fn(async () => {}),
+    }
+
+    const executor = createDshExecutor(runner, {
+      onSessionStart: (info) => {
+        startEvents.push({
+          sessionId: info.sessionId,
+          permissionTier: info.permissionTier,
+          verificationOnly: info.verificationOnly,
+        })
+      },
+    })
+
+    const l0 = await executor.start(makeReq({ runId: 'run_l0', permissionTier: 'readonly' }))
+    await l0.result
+    expect(createWorkerSession).toHaveBeenNthCalledWith(1, {
+      presetId: PRESET_WORKER_READONLY,
+      cwd: '/workspace/app',
+      title: expect.any(String),
+    })
+
+    const l1 = await executor.start(
+      makeReq({ runId: 'run_l1', permissionTier: 'readonly', verificationOnly: true }),
+    )
+    await l1.result
+    expect(createWorkerSession).toHaveBeenNthCalledWith(2, {
+      presetId: PRESET_WORKER_WRITE,
+      cwd: '/workspace/app',
+      title: expect.any(String),
+    })
+
+    expect(startEvents).toEqual([
+      { sessionId: 'sess_l0', permissionTier: 'readonly', verificationOnly: undefined },
+      { sessionId: 'sess_l1', permissionTier: 'readonly', verificationOnly: true },
+    ])
+  })
 })

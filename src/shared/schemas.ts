@@ -592,6 +592,7 @@ export interface ExecutorRunRequest {
   prompt: string
   cwd: string
   permissionTier: PermissionTier
+  verificationOnly?: boolean
   accessMode?: 'readonly' | 'workspace-write' | 'danger-full-access'
   origin: TurnOrigin
   signal: AbortSignal

@@ -132,6 +132,9 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
     expect(() => mod.parseCliArgs(['--mode', 'invalid'])).toThrow(/mode/i)
     expect(() => mod.parseCliArgs(['--unknown-flag'])).toThrow(/unknown/i)
     expect(() => mod.parseCliArgs(['--cdp-port', '70000'])).toThrow(/cdp-port/i)
+    expect(() => mod.parseCliArgs(['--cdp-port', '65535'])).toThrow(/cdp-port/i)
+    expect(() => mod.parseCliArgs(['--cdp-port=65535'])).toThrow(/cdp-port/i)
+    expect(mod.parseCliArgs(['--cdp-port', '65534']).cdpPort).toBe(65534)
     expect(() => mod.parseCliArgs(['--work-dir'])).toThrow(/missing value/i)
   })
 

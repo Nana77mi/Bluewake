@@ -53,6 +53,7 @@ export interface SessionOwnership {
   accessMode: SessionAccessMode
   cwd?: string
   permissionTier?: PermissionTier
+  verificationOnly?: boolean
   taskCardId?: string
   taskRunId?: string
 }
@@ -1467,6 +1468,70 @@ function hasMutatingVerifyFlag(verb: string, lowerArgs: readonly string[]): bool
 const EXTERNAL_SEND_VERBS = new Set(['sendmail', 'mail', 'mailx', 'send-mailmessage'])
 const DB_CLI_VERBS = new Set(['psql', 'mysql', 'sqlite3', 'sqlcmd', 'mongosh'])
 const DESTRUCTIVE_SQL_RE = /\b(?:drop\s+(?:database|schema|table)|truncate\s+table)\b/i
+const INLINE_DESTRUCTIVE_RE =
+  /\b(?:rmSync|rmdirSync|unlinkSync|rimraf|shutil\.rmtree|os\.remove|os\.unlink|FileUtils\.rm_rf|File\.unlink|File\.delete|fs\.(?:promises\.)?(?:rm|rmdir|unlink))\b|\brm\s+-[a-zA-Z]*[rR]|\b(?:drop\s+(?:database|schema|table)|truncate\s+table)\b/i
+const INLINE_EXTERNAL_SEND_RE =
+  /\bfetch\s*\([^)]*\b(?:POST|PUT|DELETE|PATCH)\b|\b(?:https?|axios|requests)\.(?:request|post|put|delete|patch)\b|\b(?:urllib\.request|smtplib|sendmail)\b/i
+
+function extractInlineInterpreterCode(verb: string, args: readonly string[]): string | null {
+  const flags = splitBeforeDoubleDash(args)
+  const chunks: string[] = []
+  let matched = false
+
+  for (let i = 0; i < flags.length; i += 1) {
+    const tok = flags[i]!
+    if (verb === 'node' || verb === 'nodejs') {
+      if (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print' || /^-[ep]+$/.test(tok)) {
+        matched = true
+        if (flags[i + 1] !== undefined) chunks.push(flags[i + 1]!)
+      } else if (tok.startsWith('--eval=') || tok.startsWith('--print=')) {
+        matched = true
+        chunks.push(tok.slice(tok.indexOf('=') + 1))
+      } else if (/^-[ep].+/.test(tok) && !tok.startsWith('--')) {
+        matched = true
+        chunks.push(tok.slice(2))
+      }
+    } else if (verb === 'python' || verb === 'python3') {
+      if (tok === '-c') {
+        matched = true
+        if (flags[i + 1] !== undefined) chunks.push(flags[i + 1]!)
+      } else if (/^-c.+/.test(tok) && !tok.startsWith('--')) {
+        matched = true
+        chunks.push(tok.slice(2))
+      }
+    } else if (verb === 'perl') {
+      if (tok === '-e' || tok === '-E') {
+        matched = true
+        if (flags[i + 1] !== undefined) chunks.push(flags[i + 1]!)
+      } else if (/^-[eE].+/.test(tok) && !tok.startsWith('--')) {
+        matched = true
+        chunks.push(tok.slice(2))
+      }
+    } else if (verb === 'ruby') {
+      if (tok === '-e') {
+        matched = true
+        if (flags[i + 1] !== undefined) chunks.push(flags[i + 1]!)
+      } else if (/^-e.+/.test(tok) && !tok.startsWith('--')) {
+        matched = true
+        chunks.push(tok.slice(2))
+      }
+    }
+  }
+
+  return matched ? chunks.join('\n') : null
+}
+
+function classifyInlineInterpreter(verb: string, args: readonly string[]): TieredShellClassification | null {
+  const code = extractInlineInterpreterCode(verb, args)
+  if (code === null) return null
+  if (INLINE_DESTRUCTIVE_RE.test(code)) {
+    return { level: 'L4', destructive: true, externalSend: false }
+  }
+  if (INLINE_EXTERNAL_SEND_RE.test(code)) {
+    return { level: 'L4', destructive: false, externalSend: true }
+  }
+  return { level: 'L2', destructive: false, externalSend: false }
+}
 
 interface TieredShellClassification {
   level: PermissionLevel
@@ -1527,10 +1592,24 @@ function classifyTieredShellSegment(seg: ParsedSegment): TieredShellClassificati
           (a) =>
             a === '--force' ||
             a === '--force-with-lease' ||
+            a.startsWith('--force-with-lease=') ||
+            a === '--force-if-includes' ||
             /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a),
         )
       ) {
         return { level: 'L4', destructive: true, externalSend: false }
+      }
+      if (git.subcommand === 'branch') {
+        const hasUpperD = flags.some((a) => a.startsWith('-') && !a.startsWith('--') && a.includes('D'))
+        const hasDelete = flags.some(
+          (a) => a === '--delete' || (a.startsWith('-') && !a.startsWith('--') && a.includes('d')),
+        )
+        const hasForce = flags.some(
+          (a) => a === '--force' || (a.startsWith('-') && !a.startsWith('--') && a.includes('f')),
+        )
+        if (hasUpperD || (hasDelete && hasForce)) {
+          return { level: 'L4', destructive: true, externalSend: false }
+        }
       }
       if (
         git.subcommand === 'clean' &&
@@ -1550,21 +1629,45 @@ function classifyTieredShellSegment(seg: ParsedSegment): TieredShellClassificati
   if (verb === 'gh') {
     const sub1 = lowerArgs[0]
     const sub2 = lowerArgs[1]
-    if ((sub1 === 'pr' && (sub2 === 'create' || sub2 === 'merge')) || (sub1 === 'release' && sub2 === 'create')) {
+    if ((sub1 === 'pr' && sub2 === 'create') || (sub1 === 'release' && sub2 === 'create')) {
       return { level: 'L3', destructive: false, externalSend: false }
     }
-    if ((sub1 === 'pr' || sub1 === 'issue') && (sub2 === 'comment' || sub2 === 'create')) {
+    if (sub1 === 'repo' && sub2 === 'delete') {
+      return { level: 'L4', destructive: true, externalSend: true }
+    }
+    if (
+      (sub1 === 'pr' && (sub2 === 'comment' || sub2 === 'create' || sub2 === 'edit' || sub2 === 'close' || sub2 === 'merge')) ||
+      (sub1 === 'issue' && (sub2 === 'comment' || sub2 === 'create' || sub2 === 'edit' || sub2 === 'close'))
+    ) {
       return { level: 'L4', destructive: false, externalSend: true }
     }
     if (sub1 === 'api') {
-      const hasMutMethod = args.some((a, i) => {
+      const hasMutFlag = args.some((a, i) => {
         if ((a === '-X' || a === '--method') && args[i + 1]) {
           return /^(?:POST|PUT|DELETE|PATCH)$/i.test(args[i + 1]!)
         }
-        return /^--method=(?:POST|PUT|DELETE|PATCH)$/i.test(a) || /^-X(?:POST|PUT|DELETE|PATCH)$/i.test(a)
+        if (/^--method=(?:POST|PUT|DELETE|PATCH)$/i.test(a) || /^-X(?:POST|PUT|DELETE|PATCH)$/i.test(a)) {
+          return true
+        }
+        return (
+          a === '-f' ||
+          a === '-F' ||
+          /^-[fF][^ -]/.test(a) ||
+          a === '--field' ||
+          a.startsWith('--field=') ||
+          a === '--raw-field' ||
+          a.startsWith('--raw-field=') ||
+          a === '--input' ||
+          a.startsWith('--input=')
+        )
       })
-      if (hasMutMethod) return { level: 'L4', destructive: false, externalSend: true }
+      if (hasMutFlag) return { level: 'L4', destructive: false, externalSend: true }
     }
+  }
+
+  const inlineRes = classifyInlineInterpreter(verb, args)
+  if (inlineRes !== null) {
+    return inlineRes
   }
 
   // L4 external send checks
@@ -1582,6 +1685,8 @@ function classifyTieredShellSegment(seg: ParsedSegment): TieredShellClassificati
         a === '--data' ||
         a.startsWith('--data-') ||
         a.startsWith('--data=') ||
+        a === '--json' ||
+        a.startsWith('--json=') ||
         a === '-F' ||
         a === '--form' ||
         a === '-T' ||
@@ -1598,6 +1703,24 @@ function classifyTieredShellSegment(seg: ParsedSegment): TieredShellClassificati
 
   // L1 local non-destructive verification
   if (verb === 'tsc' && lowerArgs.some((a) => a === '--noemit' || a === '--noemit=true')) {
+    return { level: 'L1', destructive: false, externalSend: false }
+  }
+  if (
+    verb === 'node' &&
+    lowerArgs.includes('--test') &&
+    !lowerArgs.some(
+      (a) =>
+        a === '-r' ||
+        a === '--require' ||
+        a.startsWith('--require=') ||
+        a === '--import' ||
+        a.startsWith('--import=') ||
+        a === '--loader' ||
+        a.startsWith('--loader=') ||
+        a === '--experimental-loader' ||
+        a.startsWith('--experimental-loader='),
+    )
+  ) {
     return { level: 'L1', destructive: false, externalSend: false }
   }
   if (verb === 'eslint') {
@@ -1819,13 +1942,29 @@ export class Sentinel {
       }
     }
 
-    const readOnly = ownership.accessMode === 'readonly' || ownership.permissionTier === 'readonly'
+    const verificationOnly = ownership.verificationOnly === true
+    if (verificationOnly && isHostRootCuaTool(toolName)) {
+      return {
+        allow: false,
+        code: 'VERIFICATION_CUA_DENIED',
+        reason: `Verification-only worker cannot invoke "${toolName}"`,
+      }
+    }
+
+    const readOnly =
+      ownership.accessMode === 'readonly' ||
+      ownership.permissionTier === 'readonly' ||
+      verificationOnly
     const enforceDenyFloor =
       ownership.turnOrigin === 'system' || ownership.accessMode !== 'danger-full-access' || readOnly
 
     const lowerTool = toolName.toLowerCase()
     if (SHELL_TOOL_NAMES.has(lowerTool)) {
       const cmd = extractShellCommand(args)
+      const shellPaths = [
+        ...(typeof args.cwd === 'string' && args.cwd.trim() ? [args.cwd.trim()] : []),
+        ...extractShellPathTokens(cmd),
+      ]
       if (enforceDenyFloor) {
         const deny = this.isDeniedShellCommand(cmd)
         if (deny.denied) {
@@ -1835,17 +1974,40 @@ export class Sentinel {
             reason: `Blocked by built-in deny floor (${deny.rule})`,
           }
         }
-        const shellPaths = [
-          ...(typeof args.cwd === 'string' && args.cwd.trim() ? [args.cwd.trim()] : []),
-          ...extractShellPathTokens(cmd),
-        ]
         const pathCheck = this.checkPathList(shellPaths, ownership, env, true)
         if (pathCheck.deniedReason) {
           return { allow: false, code: pathCheck.deniedCode, reason: pathCheck.deniedReason }
         }
+        if (verificationOnly && shellPaths.length > 0) {
+          const platform = env.platform ?? process.platform
+          const allInCwd =
+            Boolean(ownership.cwd) &&
+            pathCheck.resolvedPaths.length === shellPaths.length &&
+            pathCheck.resolvedPaths.every((p) => isPathWithinRoot(p, ownership.cwd!, platform))
+          if (!allInCwd) {
+            return {
+              allow: false,
+              code: 'VERIFICATION_SHELL_OUTSIDE_CWD',
+              reason: 'Verification-only worker shell command cannot access paths outside cwd',
+            }
+          }
+        }
       }
 
-      if (readOnly) {
+      if (verificationOnly) {
+        const tiered = classifyTieredShellCommand(this, cmd)
+        if (
+          tiered.destructive ||
+          tiered.externalSend ||
+          PERMISSION_LEVEL_RANK[tiered.level] > PERMISSION_LEVEL_RANK.L1
+        ) {
+          return {
+            allow: false,
+            code: 'VERIFICATION_SHELL_DENIED',
+            reason: `Verification-only worker cannot execute ${tiered.level} shell command`,
+          }
+        }
+      } else if (readOnly) {
         const kind = classifyShellCommand(cmd)
         if (kind === 'test' || kind === 'mutating') {
           return {
@@ -1949,6 +2111,11 @@ export class Sentinel {
           pathCheck.resolvedPaths.length === shellPaths.length &&
           pathCheck.resolvedPaths.every((p) => isPathWithinRoot(p, ownership.cwd!, platform)))
 
+      if (ownership.verificationOnly === true) {
+        return pathsInsideCwd
+          ? finalize('allow')
+          : finalize('deny', 'Verification-only worker shell command cannot access paths outside cwd')
+      }
       if (kind === 'readonly') {
         return pathsInsideCwd
           ? finalize('allow')
@@ -2225,6 +2392,14 @@ export class Sentinel {
 
     // 2. Inherited Host root CUA tools
     if (isHostRootCuaTool(toolName)) {
+      if (ownership.verificationOnly === true) {
+        return {
+          action: 'deny',
+          level: 'L4',
+          code: 'VERIFICATION_CUA_DENIED',
+          reason: `Verification-only worker cannot invoke "${toolName}"`,
+        }
+      }
       if (ownership.turnOrigin === 'system') {
         return {
           action: 'deny',
@@ -2353,6 +2528,34 @@ export class Sentinel {
         }
       }
       const detected = classifyTieredShellCommand(this, cmd)
+      if (ownership.verificationOnly === true) {
+        const allowedRoots = allowlistRoots.length > 0 ? allowlistRoots : baseCwd ? [baseCwd] : []
+        const inAllowedScope =
+          shellPaths.length === 0 ||
+          (Boolean(baseCwd) &&
+            pathCheck.resolvedPaths.length === shellPaths.length &&
+            pathCheck.resolvedPaths.every(
+              (p) =>
+                isPathWithinRoot(p, baseCwd!, platform) &&
+                isPathWithinAnyRoot(p, allowedRoots, platform),
+            ))
+        if (
+          !detected.destructive &&
+          !detected.externalSend &&
+          PERMISSION_LEVEL_RANK[detected.level] <= PERMISSION_LEVEL_RANK.L1 &&
+          inAllowedScope
+        ) {
+          return { action: 'allow', level: detected.level }
+        }
+        return {
+          action: 'deny',
+          level: detected.level,
+          code: 'VERIFICATION_SHELL_DENIED',
+          reason: inAllowedScope
+            ? `Verification-only worker cannot execute ${detected.level} shell command`
+            : 'Verification-only worker shell command cannot access paths outside cwd/allowlist',
+        }
+      }
       if (detected.destructive) {
         return {
           action: 'deny',

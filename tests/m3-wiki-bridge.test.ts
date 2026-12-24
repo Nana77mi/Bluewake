@@ -1016,4 +1016,76 @@ describe('WikiKnowledgeBridge', () => {
     expect(revA.revoked).toBe(true)
     await expect(fs.access(writeA.filePath)).rejects.toThrow()
   })
+
+  it('prevents stale external Wiki snippets from repopulating cache after clearWikiCache during pending searchConfirmed', async () => {
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      kbConfig: { enabled: true, vaultDir: '/tmp/vault', mode: 'readonly', writeAuthorized: false },
+    }))
+
+    let resolveSearch!: (snippets: Array<{ docPath: string; title: string; excerpt: string; target: 'lessons' }>) => void
+    const pendingSearch = new Promise<Array<{ docPath: string; title: string; excerpt: string; target: 'lessons' }>>(
+      (resolve) => {
+        resolveSearch = resolve
+      },
+    )
+    const fakeWiki = {
+      searchConfirmed: vi.fn(() => pendingSearch),
+    }
+    const engine = new MemoryEngine({
+      m3Store,
+      wikiBridge: fakeWiki,
+      getLanguage: () => 'en',
+    })
+
+    const snapPromise = engine.buildCachedPromptSnapshot({ queryHint: 'retry' })
+    await vi.waitFor(() => expect(fakeWiki.searchConfirmed).toHaveBeenCalledTimes(1))
+
+    // Disable bridge and clear cache while searchConfirmed is still in flight
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      kbConfig: { enabled: false, mode: 'standalone', writeAuthorized: false },
+    }))
+    engine.clearWikiCache()
+
+    resolveSearch([
+      {
+        docPath: 'lessons/stale.md',
+        title: 'Stale Wiki Snippet',
+        excerpt: 'Must never leak back into cached prompt.',
+        target: 'lessons',
+      },
+    ])
+
+    const resolvedSnap = await snapPromise
+    expect(resolvedSnap).not.toContain('Stale Wiki Snippet')
+    expect(engine.getCachedPromptSnapshot()).not.toContain('Stale Wiki Snippet')
+  })
+
+  it('rejects sensitive vaultDir values in WikiKnowledgeBridge.configure', async () => {
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const { runner } = createMockRunner({ awikiPath: null })
+    const homeDir = path.join(os.tmpdir(), 'dfy-fake-home')
+    const dshHome = path.join(homeDir, '.dsh')
+    const bridge = new WikiKnowledgeBridge({
+      m3Store,
+      runner,
+      getSentinelEnv: () => ({ homeDir, dshHome, platform: process.platform }),
+    })
+
+    await expect(
+      bridge.configure({ enabled: true, vaultDir: path.join(homeDir, '.ssh') }),
+    ).rejects.toMatchObject({
+      name: 'WikiBridgeConfigError',
+      code: 'invalid_parameter',
+    })
+
+    await expect(
+      bridge.configure({ enabled: true, vaultDir: path.join(dshHome, 'dafeiyu') }),
+    ).rejects.toMatchObject({
+      name: 'WikiBridgeConfigError',
+      code: 'invalid_parameter',
+    })
+  })
 })

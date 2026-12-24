@@ -1,5 +1,6 @@
 import { constants as fsConstants } from 'node:fs'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { createId, sha256Hex } from '../shared/ids.js'
 import {
@@ -9,7 +10,7 @@ import {
   type KbSuggestedTarget,
   type KbSyncRecord,
 } from '../shared/m3-schemas.js'
-import { isPathWithinRoot, normalizeFsPath } from '../shared/paths.js'
+import { isPathWithinRoot, isSensitivePath, normalizeFsPath } from '../shared/paths.js'
 import type { M3Store } from './m3-storage.js'
 import type { WikiBridgeLike, WikiSnippet } from './memory-engine.js'
 import { compileRedactor } from './redaction.js'
@@ -124,6 +125,7 @@ export interface WikiKnowledgeBridgeOptions {
   runner?: SubprocessRunner
   awikiPath?: string
   getCustomRedactionPatterns?: () => readonly string[] | undefined
+  getSentinelEnv?: () => { homeDir: string; dshHome: string; platform?: NodeJS.Platform }
   onConfigChanged?: (next: KbConfigState) => void
   now?: () => number
   maxFsFilesScanned?: number
@@ -379,6 +381,7 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
   private readonly runner: SubprocessRunner
   private readonly awikiPath?: string
   private readonly getCustomRedactionPatterns?: () => readonly string[] | undefined
+  private readonly getSentinelEnv?: () => { homeDir: string; dshHome: string; platform?: NodeJS.Platform }
   private readonly onConfigChanged?: (next: KbConfigState) => void
   private readonly now: () => number
   private readonly maxFsFilesScanned: number
@@ -391,6 +394,7 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
     this.runner = opts.runner ?? new SubprocessRunner()
     this.awikiPath = opts.awikiPath
     this.getCustomRedactionPatterns = opts.getCustomRedactionPatterns
+    this.getSentinelEnv = opts.getSentinelEnv
     this.onConfigChanged = opts.onConfigChanged
     this.now = opts.now ?? (() => Date.now())
     this.maxFsFilesScanned = Math.max(1, opts.maxFsFilesScanned ?? DEFAULT_MAX_FS_FILES_SCANNED)
@@ -572,6 +576,27 @@ export class WikiKnowledgeBridge implements WikiBridgeLike {
       const nextEnabled = patch.enabled !== undefined ? patch.enabled : prev.enabled
       const nextVaultDirRaw = 'vaultDir' in patch ? patch.vaultDir : prev.vaultDir
       const nextVaultDir = nextVaultDirRaw?.trim() ? nextVaultDirRaw.trim() : undefined
+
+      if (nextVaultDir) {
+        const sentinelEnv = this.getSentinelEnv?.() ?? {
+          homeDir: os.homedir(),
+          dshHome: process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
+          platform: process.platform,
+        }
+        const platform = sentinelEnv.platform ?? process.platform
+        const pathImpl = platform === 'win32' ? path.win32 : path.posix
+        const expanded =
+          /^~(?:[/\\]|$)/.test(nextVaultDir) && sentinelEnv.homeDir
+            ? pathImpl.join(sentinelEnv.homeDir, nextVaultDir.slice(1))
+            : nextVaultDir
+        const resolvedVault = pathImpl.resolve(expanded)
+        if (isSensitivePath(expanded, sentinelEnv) || isSensitivePath(resolvedVault, sentinelEnv)) {
+          throw new WikiBridgeConfigError(
+            `Refusing sensitive vaultDir path: ${nextVaultDir}`,
+            'invalid_parameter',
+          )
+        }
+      }
 
       const vaultChanged =
         (prev.vaultDir ? normalizeFsPath(path.resolve(prev.vaultDir)) : '') !==

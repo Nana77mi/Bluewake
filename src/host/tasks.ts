@@ -127,6 +127,7 @@ interface ActiveRunEntry {
   origin: TurnOrigin
   engine: TaskRun['engine']
   permissionTier: PermissionTier
+  verificationOnly?: boolean
   cwd: string
   abortController: AbortController
   handle?: ExecutorRunHandle
@@ -339,6 +340,7 @@ export class TaskManager {
       accessMode: entry.permissionTier === 'workspace-write' ? 'workspace-write' : 'readonly',
       cwd: entry.cwd,
       permissionTier: entry.permissionTier,
+      ...(entry.verificationOnly ? { verificationOnly: true } : {}),
       taskCardId: entry.cardId,
       taskRunId: entry.runId,
     })
@@ -539,6 +541,7 @@ export class TaskManager {
       'dafeiyu_dispatch_task',
       {
         permissionTier: req.permissionTier,
+        ...(req.permissionLevel !== undefined ? { permissionLevel: req.permissionLevel } : {}),
         cwd: req.cwd,
         engine: req.engine,
       },
@@ -913,6 +916,11 @@ export class TaskManager {
       }
     }
 
+    const correlation = this.runCorrelations.get(run.id)
+    const verificationOnly =
+      run.engine === 'dsh' &&
+      run.permissionTier === 'readonly' &&
+      correlation?.permissionLevel === 'L1'
     const abortController = new AbortController()
     const entry: ActiveRunEntry = {
       runId: run.id,
@@ -920,6 +928,7 @@ export class TaskManager {
       origin: run.origin,
       engine: run.engine,
       permissionTier: run.permissionTier,
+      ...(verificationOnly ? { verificationOnly: true } : {}),
       cwd: run.cwd,
       abortController,
       settled: false,
@@ -993,6 +1002,7 @@ export class TaskManager {
         prompt: run.prompt,
         cwd: run.cwd,
         permissionTier: run.permissionTier,
+        ...(entry.verificationOnly ? { verificationOnly: true } : {}),
         ...(accessMode ? { accessMode } : {}),
         origin: run.origin,
         signal: abortController.signal,

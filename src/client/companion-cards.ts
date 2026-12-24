@@ -430,6 +430,12 @@ export function createCompanionTurnTail(
       { className: 'dfy-companion-turn-cards' },
       ...cards.map((card) => {
         const wsTag = formatWorkspaceTag(card.targetWorkspace)
+        const kbVaultDir =
+          card.kind === 'kb_auth'
+            ? typeof card.payload?.vaultDir === 'string' && card.payload.vaultDir.trim()
+              ? card.payload.vaultDir.trim()
+              : card.targetWorkspace?.trim() || null
+            : null
         const levelTag =
           card.permissionLevel && card.permissionLevel !== 'L0' ? card.permissionLevel : null
         const busy = Boolean(busyIds[card.id])
@@ -465,6 +471,9 @@ export function createCompanionTurnTail(
                 )
               : null,
           ),
+          kbVaultDir
+            ? h('div', { className: 'dfy-muted dfy-companion-turn-card-meta' }, kbVaultDir)
+            : null,
           card.summary ? h('p', { className: 'dfy-companion-turn-card-summary' }, card.summary) : null,
           cardError
             ? h('div', { className: 'dfy-banner dfy-banner-error', role: 'alert' }, cardError)

@@ -539,8 +539,8 @@
       "advancedTitle": "Advanced & legacy compatibility",
       "legacyWorkspaceShow": "Show legacy workspace in sidebar",
       "legacyWorkspaceHide": "Hide legacy workspace from sidebar",
-      "legacyWorkspaceArchive": "Archive legacy workspace",
-      "legacyWorkspaceArchived": "Legacy workspace archived",
+      "legacyWorkspaceArchive": "Hide and mark legacy workspace archived (keeps local files)",
+      "legacyWorkspaceArchived": "Hidden and marked archived (local files kept)",
       "switchToLegacy": "Switch to legacy task workspace",
       "switchToCompanion": "Switch back to companion view",
       "modeHint": "Switching keeps all existing conversations and records intact."

@@ -1573,4 +1573,60 @@ describe('M3 Companion Runtime (Task 2)', () => {
     expect(sysMsg.source).toEqual({ kind: 'dafeiyu-system', form: 'notice' })
     expect(sysMsg.metadata).toEqual({ origin: 'system' })
   })
+
+  it('invokes onUserTurnStart when CompanionRuntime receives a user turn via session/event', async () => {
+    const onUserTurnStart = vi.fn()
+    const h = createHarness({
+      // pass via wrapper below
+    })
+    const runtime = new CompanionRuntime({
+      m3Store: h.m3Store,
+      legacyStore: h.legacyStore,
+      adapter: h.adapter,
+      companionCwd: path.join(os.tmpdir(), 'dfy-cmp-turnstart'),
+      sentinel: new Sentinel(),
+      getSystemPromptText: () => 'prompt',
+      onUserTurnStart,
+    })
+
+    const ensured = await runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 1,
+      data: { turn: 1, source: { kind: 'user' } },
+    })
+    expect(onUserTurnStart).toHaveBeenCalledTimes(1)
+    expect(onUserTurnStart).toHaveBeenCalledWith(sessionId)
+
+    // System-origin proactive turn must NOT trigger onUserTurnStart
+    await runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: 'notice',
+      text: 'body',
+      incrementUnread: false,
+    })
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 2,
+      data: { turn: 2, source: { kind: 'dafeiyu-proactive' } },
+    })
+    expect(onUserTurnStart).toHaveBeenCalledTimes(1)
+  })
+
+  it('calls workspaceRegistry.remove/delete best-effort on tryRemoveWorkspaceFromRegistry and tolerates absence', async () => {
+    const hAbsent = createHarness()
+    expect(await hAbsent.adapter.tryRemoveWorkspaceFromRegistry('ws_1')).toBe(false)
+
+    const removed: string[] = []
+    const hWithRemove = createHarness()
+    const reg = hWithRemove.ctx.get('workspaceRegistry') as any
+    reg.remove = async (id: string) => {
+      removed.push(id)
+    }
+    expect(await hWithRemove.adapter.tryRemoveWorkspaceFromRegistry('ws_2')).toBe(true)
+    expect(removed).toEqual(['ws_2'])
+  })
 })
