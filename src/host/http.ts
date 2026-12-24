@@ -13,14 +13,32 @@ import {
   type TaskRun,
 } from '../shared/schemas.js'
 import {
+  commitmentStateSchema,
   companionModeSchema,
+  matterStateSchema,
+  memoryLayerSchema,
+  memoryStatusSchema,
+  type CommitmentItem,
+  type CommitmentState,
   type CompanionSegment,
+  type MatterItem,
+  type MatterState,
+  type MemoryLayer,
+  type MemoryRecord,
+  type MemoryStatus,
   type SourceConsentState,
 } from '../shared/m3-schemas.js'
 import type { DshWebRoute, DshWebServerService } from './adapter.js'
 import type { CompanionPublicState, CompanionUnifiedHistoryResult } from './companion-runtime.js'
 import type { LeaseStatus } from './lease.js'
 import type { M3Store } from './m3-storage.js'
+import type {
+  ListCommitmentsFilter,
+  ListMattersFilter,
+  ListMemoriesFilter,
+  WriteMemoryInput,
+  WriteMemoryResult,
+} from './memory-engine.js'
 import { RecapConflictError } from './recaps.js'
 import type { DafeiyuServiceApi } from './tools.js'
 import { WatcherAlreadyRunningError } from './watchers.js'
@@ -57,6 +75,30 @@ export interface DafeiyuCompanionHttpApi {
   recoverWithNewSegment(): Promise<CompanionSegment>
 }
 
+export interface DafeiyuMemoryHttpApi {
+  listMemories(filter?: ListMemoriesFilter): Promise<MemoryRecord[]>
+  writeMemory(input: WriteMemoryInput): Promise<WriteMemoryResult>
+  correctMemory(
+    oldId: string,
+    patch: {
+      title?: string
+      summary: string
+      content?: string
+      sourceRef?: string
+      sourceKind?: WriteMemoryInput['sourceKind']
+    },
+  ): Promise<{ superseded: MemoryRecord; current: MemoryRecord }>
+  forgetMemory(id: string, opts?: { hardDelete?: boolean }): Promise<{ forgotten: boolean }>
+  listMatters(filter?: ListMattersFilter): Promise<MatterItem[]>
+  transitionMatterState(
+    id: string,
+    state: MatterState,
+    patch?: { waitingOn?: string; nextStep?: string; snoozeUntil?: string; summary?: string },
+  ): Promise<MatterItem | null>
+  listCommitments(filter?: ListCommitmentsFilter): Promise<CommitmentItem[]>
+  transitionCommitmentState(id: string, state: CommitmentState): Promise<CommitmentItem | null>
+}
+
 export interface DafeiyuHttpHost extends DafeiyuServiceApi {
   getBootstrapState(): DafeiyuBootstrapState
   completeOnboarding(patch: Partial<SettingsState>): Promise<{
@@ -66,6 +108,7 @@ export interface DafeiyuHttpHost extends DafeiyuServiceApi {
   onLeaseAcquired(): Promise<void>
   readonly m3Store?: M3Store
   readonly companion?: DafeiyuCompanionHttpApi
+  readonly memory?: DafeiyuMemoryHttpApi
   updateCompanionConsent?(patch: {
     sources?: Partial<SourceConsentState>
     globalBgProactiveEnabled?: boolean
@@ -228,6 +271,48 @@ const companionLegacyWorkspaceBodySchema = z
 const companionRotateBodySchema = z
   .object({
     reason: z.enum(['manual', 'auto_threshold']).optional(),
+  })
+  .strict()
+
+const createCompanionMemoryBodySchema = z
+  .object({
+    layer: memoryLayerSchema,
+    canonicalKey: z.string().trim().min(1).max(200).optional(),
+    title: z.string().trim().min(1).max(200),
+    summary: z.string().trim().min(1).max(2000),
+    content: z.string().max(16_000).optional(),
+    category: z.string().trim().min(1).max(80).optional(),
+    projectId: z.string().trim().min(1).max(120).optional(),
+    aliases: z.array(z.string().trim().min(1).max(120)).optional(),
+    rootPaths: z.array(z.string().trim().min(1).max(512)).optional(),
+    importance: z.enum(['low', 'normal', 'high']).optional(),
+    sourceRef: z.string().trim().min(1).max(200).optional(),
+    allowOverrideTombstone: z.boolean().optional(),
+  })
+  .strict()
+
+const patchCompanionMemoryBodySchema = z
+  .object({
+    title: z.string().trim().min(1).max(200).optional(),
+    summary: z.string().trim().min(1).max(2000),
+    content: z.string().max(16_000).optional(),
+    sourceRef: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict()
+
+const patchCompanionMatterBodySchema = z
+  .object({
+    state: matterStateSchema.optional(),
+    waitingOn: z.string().max(400).optional(),
+    nextStep: z.string().max(400).optional(),
+    snoozeUntil: z.string().trim().min(1).max(80).optional(),
+    summary: z.string().trim().min(1).max(2000).optional(),
+  })
+  .strict()
+
+const patchCompanionCommitmentBodySchema = z
+  .object({
+    state: commitmentStateSchema,
   })
   .strict()
 
@@ -1560,6 +1645,262 @@ export function registerDafeiyuHttpRoutes(
         }
         const segment = await service.companion.recoverWithNewSegment()
         sendJson(res, 200, { ok: true, segment })
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/companion/memories`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        if (!service.memory) {
+          throw new HttpError(503, 'memory_unavailable', 'Companion memory engine is unavailable')
+        }
+        const sub = url.pathname.slice(`${API_PREFIX}/companion/memories`.length)
+
+        if (sub === '' || sub === '/') {
+          if (req.method === 'GET') {
+            const rawLayer = url.searchParams.get('layer')
+            const layer: MemoryLayer | undefined =
+              rawLayer && rawLayer.trim()
+                ? parseWithSchema(memoryLayerSchema, rawLayer.trim())
+                : undefined
+            const rawStatus = url.searchParams.get('status')
+            const status: MemoryStatus | undefined =
+              rawStatus && rawStatus.trim()
+                ? parseWithSchema(memoryStatusSchema, rawStatus.trim())
+                : undefined
+            const projectId = url.searchParams.get('projectId')?.trim() || undefined
+            const query = url.searchParams.get('query')?.trim() || undefined
+            const rawLimit = url.searchParams.get('limit')
+            let limit: number | undefined
+            if (rawLimit !== null && rawLimit !== '') {
+              const parsed = Number(rawLimit)
+              if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+                throw new HttpError(400, 'invalid_parameter', 'Invalid limit query parameter')
+              }
+              limit = parsed
+            }
+            const memories = await service.memory.listMemories({
+              ...(layer ? { layer } : {}),
+              ...(status ? { status } : {}),
+              ...(projectId ? { projectId } : {}),
+              ...(query ? { query } : {}),
+              ...(limit !== undefined ? { limit } : {}),
+            })
+            sendJson(res, 200, { memories })
+            return
+          }
+
+          if (req.method === 'POST') {
+            assertCsrf(req)
+            assertOwnerLease(service)
+            const raw = await readJsonBody(req)
+            const body = parseWithSchema(createCompanionMemoryBodySchema, raw)
+            const result = await service.memory.writeMemory({
+              layer: body.layer,
+              ...(body.canonicalKey !== undefined ? { canonicalKey: body.canonicalKey } : {}),
+              title: body.title,
+              summary: body.summary,
+              ...(body.content !== undefined ? { content: body.content } : {}),
+              ...(body.category !== undefined ? { category: body.category } : {}),
+              ...(body.projectId !== undefined ? { projectId: body.projectId } : {}),
+              ...(body.aliases !== undefined ? { aliases: body.aliases } : {}),
+              ...(body.rootPaths !== undefined ? { rootPaths: body.rootPaths } : {}),
+              ...(body.importance !== undefined ? { importance: body.importance } : {}),
+              ...(body.allowOverrideTombstone !== undefined
+                ? { allowOverrideTombstone: body.allowOverrideTombstone }
+                : {}),
+              sourceKind: 'user_edit',
+              sourceRef: body.sourceRef ?? 'companion-ui',
+              userConfirmed: true,
+              confidence: 1,
+            })
+            if (result.action === 'rejected_tombstone') {
+              throw new HttpError(
+                409,
+                'memory_tombstoned',
+                'Memory was previously forgotten; pass allowOverrideTombstone: true to recreate it',
+              )
+            }
+            sendJson(res, result.action === 'created' ? 201 : 200, result)
+            return
+          }
+
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+
+        const idMatch = sub.match(/^\/([^/]+)$/)
+        if (!idMatch) {
+          throw new HttpError(404, 'not_found', 'Unknown companion memories endpoint')
+        }
+        const memoryId = decodeSafeParam(idMatch[1]!, 'memoryId')
+
+        if (req.method === 'PATCH') {
+          assertCsrf(req)
+          assertOwnerLease(service)
+          const raw = await readJsonBody(req)
+          const body = parseWithSchema(patchCompanionMemoryBodySchema, raw)
+          const result = await service.memory.correctMemory(memoryId, {
+            ...(body.title !== undefined ? { title: body.title } : {}),
+            summary: body.summary,
+            ...(body.content !== undefined ? { content: body.content } : {}),
+            ...(body.sourceRef !== undefined ? { sourceRef: body.sourceRef } : {}),
+            sourceKind: 'user_edit',
+          })
+          sendJson(res, 200, { ok: true, ...result })
+          return
+        }
+
+        if (req.method === 'DELETE') {
+          assertCsrf(req)
+          assertOwnerLease(service)
+          const hardDelete = url.searchParams.get('hard') === 'true'
+          const result = await service.memory.forgetMemory(memoryId, { hardDelete })
+          if (!result.forgotten) {
+            throw new HttpError(404, 'not_found', `Memory "${memoryId}" not found`)
+          }
+          sendJson(res, 200, { ok: true, forgotten: true, hardDeleted: hardDelete })
+          return
+        }
+
+        throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/companion/matters`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        if (!service.memory) {
+          throw new HttpError(503, 'memory_unavailable', 'Companion memory engine is unavailable')
+        }
+        const sub = url.pathname.slice(`${API_PREFIX}/companion/matters`.length)
+
+        if (sub === '' || sub === '/') {
+          if (req.method !== 'GET') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          const rawState = url.searchParams.get('state')
+          let state: MatterState[] | undefined
+          if (rawState && rawState.trim()) {
+            const parts = rawState
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+            state = parseWithSchema(z.array(matterStateSchema), parts)
+          }
+          const projectId = url.searchParams.get('projectId')?.trim() || undefined
+          const rawLimit = url.searchParams.get('limit')
+          let limit: number | undefined
+          if (rawLimit !== null && rawLimit !== '') {
+            const parsed = Number(rawLimit)
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+              throw new HttpError(400, 'invalid_parameter', 'Invalid limit query parameter')
+            }
+            limit = parsed
+          }
+          const matters = await service.memory.listMatters({
+            ...(state ? { state } : {}),
+            ...(projectId ? { projectId } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          })
+          sendJson(res, 200, { matters })
+          return
+        }
+
+        const idMatch = sub.match(/^\/([^/]+)$/)
+        if (!idMatch) {
+          throw new HttpError(404, 'not_found', 'Unknown companion matters endpoint')
+        }
+        if (req.method !== 'PATCH') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        const matterId = decodeSafeParam(idMatch[1]!, 'matterId')
+        const raw = await readJsonBody(req)
+        const body = parseWithSchema(patchCompanionMatterBodySchema, raw)
+        let targetState = body.state
+        if (!targetState) {
+          const existing = (await service.memory.listMatters()).find((m) => m.id === matterId)
+          if (!existing) {
+            throw new HttpError(404, 'not_found', `Matter "${matterId}" not found`)
+          }
+          targetState = existing.state
+        }
+        const matter = await service.memory.transitionMatterState(matterId, targetState, {
+          ...(body.waitingOn !== undefined ? { waitingOn: body.waitingOn } : {}),
+          ...(body.nextStep !== undefined ? { nextStep: body.nextStep } : {}),
+          ...(body.snoozeUntil !== undefined ? { snoozeUntil: body.snoozeUntil } : {}),
+          ...(body.summary !== undefined ? { summary: body.summary } : {}),
+        })
+        if (!matter) {
+          throw new HttpError(404, 'not_found', `Matter "${matterId}" not found`)
+        }
+        sendJson(res, 200, { ok: true, matter })
+      }),
+    },
+    {
+      kind: 'prefix',
+      path: `${API_PREFIX}/companion/commitments`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res, url) => {
+        if (!service.memory) {
+          throw new HttpError(503, 'memory_unavailable', 'Companion memory engine is unavailable')
+        }
+        const sub = url.pathname.slice(`${API_PREFIX}/companion/commitments`.length)
+
+        if (sub === '' || sub === '/') {
+          if (req.method !== 'GET') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          const rawState = url.searchParams.get('state')
+          let state: CommitmentState[] | undefined
+          if (rawState && rawState.trim()) {
+            const parts = rawState
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+            state = parseWithSchema(z.array(commitmentStateSchema), parts)
+          }
+          const projectId = url.searchParams.get('projectId')?.trim() || undefined
+          const matterId = url.searchParams.get('matterId')?.trim() || undefined
+          const rawLimit = url.searchParams.get('limit')
+          let limit: number | undefined
+          if (rawLimit !== null && rawLimit !== '') {
+            const parsed = Number(rawLimit)
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+              throw new HttpError(400, 'invalid_parameter', 'Invalid limit query parameter')
+            }
+            limit = parsed
+          }
+          const commitments = await service.memory.listCommitments({
+            ...(state ? { state } : {}),
+            ...(projectId ? { projectId } : {}),
+            ...(matterId ? { matterId } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          })
+          sendJson(res, 200, { commitments })
+          return
+        }
+
+        const idMatch = sub.match(/^\/([^/]+)$/)
+        if (!idMatch) {
+          throw new HttpError(404, 'not_found', 'Unknown companion commitments endpoint')
+        }
+        if (req.method !== 'PATCH') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        const commitmentId = decodeSafeParam(idMatch[1]!, 'commitmentId')
+        const raw = await readJsonBody(req)
+        const body = parseWithSchema(patchCompanionCommitmentBodySchema, raw)
+        const commitment = await service.memory.transitionCommitmentState(commitmentId, body.state)
+        if (!commitment) {
+          throw new HttpError(404, 'not_found', `Commitment "${commitmentId}" not found`)
+        }
+        sendJson(res, 200, { ok: true, commitment })
       }),
     },
   ]

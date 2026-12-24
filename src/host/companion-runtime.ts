@@ -68,6 +68,7 @@ export interface CompanionRuntimeDeps {
   getAllowlistRoots?: () => readonly string[]
   getModelRef?: () => ModelRef | undefined
   getSystemPromptText: () => Promise<string> | string
+  getLiveSystemPromptText?: () => string
   registerCompanionTools?: (agentCtx: Context, sessionId: string) => () => void
   mountZeroPresetSupport?: (agentCtx: Context, sessionId: string) => Promise<void> | void
   onSegmentRotated?: (info: {
@@ -320,7 +321,8 @@ export class CompanionRuntime {
         // Optional outside full DSH runtime.
       }
 
-      const promptText = await this.deps.getSystemPromptText()
+      let cachedPromptText = await this.deps.getSystemPromptText()
+      let refreshInFlight = false
       const sysPrompt = getOptionalService<DshExtendedSystemPromptService>(agentCtx, 'systemPrompt')
       if (sysPrompt && typeof sysPrompt.section === 'function') {
         let sectionName = 'deployment.persona.prefix'
@@ -341,7 +343,29 @@ export class CompanionRuntime {
         const disposePrompt = sysPrompt.section({
           name: sectionName,
           order,
-          text: () => promptText,
+          text: () => {
+            if (this.deps.getLiveSystemPromptText) {
+              return this.deps.getLiveSystemPromptText()
+            }
+            const next = this.deps.getSystemPromptText()
+            if (typeof next === 'string') {
+              cachedPromptText = next
+              return next
+            }
+            if (!refreshInFlight) {
+              refreshInFlight = true
+              void next.then(
+                (val) => {
+                  cachedPromptText = val
+                  refreshInFlight = false
+                },
+                () => {
+                  refreshInFlight = false
+                },
+              )
+            }
+            return cachedPromptText
+          },
           complete: false,
         })
         if (typeof disposePrompt === 'function') {

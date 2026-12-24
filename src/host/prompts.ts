@@ -1,5 +1,34 @@
-import { DEFAULTS } from '../shared/constants.js'
+import { DEFAULTS, M3_DEFAULTS } from '../shared/constants.js'
+import type { CommitmentItem, MatterItem, MemoryRecord } from '../shared/m3-schemas.js'
 import type { AttentionItem, TaskCard } from '../shared/schemas.js'
+
+export interface CompanionPromptWikiSnippet {
+  docPath: string
+  title: string
+  excerpt: string
+  target?: string
+}
+
+export interface CompanionPromptBudgets {
+  userChars?: number
+  mattersCommitmentsChars?: number
+  projectEpisodicChars?: number
+  kbChars?: number
+}
+
+export interface BuildCompanionSystemPromptOptions {
+  assistantName?: string
+  userDisplayName?: string
+  language?: 'zh' | 'en'
+  timezone?: string
+  userMemories: MemoryRecord[]
+  matters: MatterItem[]
+  commitments: CommitmentItem[]
+  projectMemories: MemoryRecord[]
+  episodicMemories: MemoryRecord[]
+  wikiSnippets?: CompanionPromptWikiSnippet[]
+  budgets?: CompanionPromptBudgets
+}
 
 export interface StewardMemorySnapshot {
   user: string
@@ -217,4 +246,208 @@ export function buildHandoffPrompt(opts: {
     '',
     baseline.markdown,
   ].join('\n')
+}
+
+const ACTIVE_MATTER_STATES_PROMPT = new Set<MatterItem['state']>([
+  'active',
+  'waiting_external',
+  'blocked',
+  'snoozed',
+])
+const ACTIVE_COMMITMENT_STATES_PROMPT = new Set<CommitmentItem['state']>(['active', 'paused'])
+
+function renderBoundedSection(heading: string, lines: string[], limit: number, emptyLabel: string): string {
+  const safeLimit = Math.max(0, Math.floor(limit))
+  if (safeLimit === 0) return ''
+
+  const body = lines.length > 0 ? lines.join('\n') : emptyLabel
+  const full = `${heading}\n${body}`
+  if (full.length <= safeLimit) return full
+
+  const prefix = `${heading}\n`
+  if (prefix.length >= safeLimit) {
+    return truncateBlock(heading, safeLimit)
+  }
+  const available = safeLimit - prefix.length
+  return `${prefix}${truncateBlock(body, available)}`
+}
+
+function formatMemoryLine(rec: MemoryRecord): string {
+  const title = toSingleLine(rec.title, 80)
+  const summary = toSingleLine(rec.summary, 200)
+  const projectTag = rec.projectId ? ` [${toSingleLine(rec.projectId, 40)}]` : ''
+  const aliasesTag = rec.aliases?.length
+    ? ` (${rec.aliases.slice(0, 3).map((a) => toSingleLine(a, 24)).join(', ')})`
+    : ''
+  const threadTag = rec.lastConversationThread
+    ? ` — ${toSingleLine(rec.lastConversationThread, 120)}`
+    : ''
+  return `- ${title}${projectTag}${aliasesTag}: ${summary}${threadTag}`
+}
+
+/** Format active `user` memories strictly within `limit` characters (heading included). */
+export function formatBudgetedUserMemories(
+  records: readonly MemoryRecord[],
+  limit: number = M3_DEFAULTS.promptBudgets.userChars,
+  language: 'zh' | 'en' = 'zh',
+): string {
+  const heading = language === 'zh' ? '## 你的偏好' : '## User Preferences'
+  const empty = language === 'zh' ? '- （暂无已记录偏好）' : '- (none yet)'
+  const active = records.filter((r) => r.layer === 'user' && r.status === 'active')
+  const lines = active.map(formatMemoryLine)
+  return renderBoundedSection(heading, lines, limit, empty)
+}
+
+/** Format active commitments and matters strictly within `limit` characters (heading included). */
+export function formatBudgetedMattersCommitments(
+  matters: readonly MatterItem[],
+  commitments: readonly CommitmentItem[],
+  limit: number = M3_DEFAULTS.promptBudgets.mattersCommitmentsChars,
+  language: 'zh' | 'en' = 'zh',
+): string {
+  const heading = language === 'zh' ? '## 正在跟进的事与承诺' : '## Active Commitments & Matters'
+  const empty = language === 'zh' ? '- （暂无进行中的事项或承诺）' : '- (none active)'
+
+  const activeCommitments = commitments.filter((c) => ACTIVE_COMMITMENT_STATES_PROMPT.has(c.state))
+  const activeMatters = matters.filter((m) => ACTIVE_MATTER_STATES_PROMPT.has(m.state))
+
+  const lines: string[] = []
+  for (const c of activeCommitments) {
+    const actor =
+      language === 'zh'
+        ? c.actor === 'user_asked'
+          ? '你交代'
+          : '我答应'
+        : c.actor === 'user_asked'
+          ? 'User asked'
+          : 'Promised'
+    const stateLabel = c.state === 'paused' ? (language === 'zh' ? '已暂停' : 'paused') : ''
+    const proj = c.projectId ? ` [${toSingleLine(c.projectId, 40)}]` : ''
+    const stateTag = stateLabel ? ` (${stateLabel})` : ''
+    lines.push(`- [${actor}]${stateTag}${proj} ${toSingleLine(c.statement, 180)}`)
+  }
+  for (const m of activeMatters) {
+    const proj = m.projectId ? ` [${toSingleLine(m.projectId, 40)}]` : ''
+    const waiting = m.waitingOn ? ` | waiting: ${toSingleLine(m.waitingOn, 80)}` : ''
+    const next = m.nextStep ? ` | next: ${toSingleLine(m.nextStep, 100)}` : ''
+    const snooze =
+      m.state === 'snoozed' && m.snoozeUntil ? ` | until: ${toSingleLine(m.snoozeUntil, 32)}` : ''
+    lines.push(
+      `- [${m.state}]${proj} ${toSingleLine(m.title, 80)}: ${toSingleLine(m.summary, 140)}${waiting}${next}${snooze}`,
+    )
+  }
+
+  return renderBoundedSection(heading, lines, limit, empty)
+}
+
+/** Format active `project` and `episodic` memories strictly within `limit` characters (heading included). */
+export function formatBudgetedProjectEpisodic(
+  projectMemories: readonly MemoryRecord[],
+  episodicMemories: readonly MemoryRecord[],
+  limit: number = M3_DEFAULTS.promptBudgets.projectEpisodicChars,
+  language: 'zh' | 'en' = 'zh',
+): string {
+  const heading =
+    language === 'zh' ? '## 相关项目与最近聊到哪' : '## Relevant Projects & Recent Context'
+  const empty = language === 'zh' ? '- （暂无相关项目或近期对话记录）' : '- (none yet)'
+
+  const lines = [
+    ...projectMemories
+      .filter((r) => r.layer === 'project' && r.status === 'active')
+      .map(formatMemoryLine),
+    ...episodicMemories
+      .filter((r) => r.layer === 'episodic' && r.status === 'active')
+      .map(formatMemoryLine),
+  ]
+
+  return renderBoundedSection(heading, lines, limit, empty)
+}
+
+/** Format optional confirmed external Wiki snippets strictly within `limit` characters (heading included). */
+export function formatBudgetedWikiSnippets(
+  snippets: readonly CompanionPromptWikiSnippet[],
+  limit: number = M3_DEFAULTS.promptBudgets.kbChars,
+  language: 'zh' | 'en' = 'zh',
+): string {
+  if (snippets.length === 0) return ''
+  const heading = language === 'zh' ? '## 参考知识库' : '## Reference Knowledge'
+  const lines = snippets.map((s) => {
+    const title = toSingleLine(s.title, 80)
+    const docPath = toSingleLine(s.docPath, 100)
+    const excerpt = toSingleLine(s.excerpt, 360)
+    return `- ${title} (${docPath}): ${excerpt}`
+  })
+  return renderBoundedSection(heading, lines, limit, '')
+}
+
+/**
+ * Build the everyday M3 companion system prompt with strictly budgeted sections, natural warm tone,
+ * explicit prohibition against exposing internal jargon, and anti-duplication guidance for cards/chips.
+ */
+export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptions): string {
+  const language = opts.language ?? 'zh'
+  const assistantName =
+    toSingleLine(opts.assistantName ?? (language === 'zh' ? '大肥鱼' : 'Dafeiyu'), 60) ||
+    (language === 'zh' ? '大肥鱼' : 'Dafeiyu')
+  const userLabel = opts.userDisplayName ? toSingleLine(opts.userDisplayName, 60) : ''
+  const timezone = toSingleLine(opts.timezone ?? 'UTC', 80) || 'UTC'
+
+  const userBudget = opts.budgets?.userChars ?? M3_DEFAULTS.promptBudgets.userChars
+  const mcBudget =
+    opts.budgets?.mattersCommitmentsChars ?? M3_DEFAULTS.promptBudgets.mattersCommitmentsChars
+  const peBudget =
+    opts.budgets?.projectEpisodicChars ?? M3_DEFAULTS.promptBudgets.projectEpisodicChars
+  const kbBudget = opts.budgets?.kbChars ?? M3_DEFAULTS.promptBudgets.kbChars
+
+  const userSection = formatBudgetedUserMemories(opts.userMemories, userBudget, language)
+  const mcSection = formatBudgetedMattersCommitments(
+    opts.matters,
+    opts.commitments,
+    mcBudget,
+    language,
+  )
+  const peSection = formatBudgetedProjectEpisodic(
+    opts.projectMemories,
+    opts.episodicMemories,
+    peBudget,
+    language,
+  )
+  const kbSection =
+    opts.wikiSnippets && opts.wikiSnippets.length > 0
+      ? formatBudgetedWikiSnippets(opts.wikiSnippets, kbBudget, language)
+      : ''
+
+  const headerLines =
+    language === 'zh'
+      ? [
+          `# ${assistantName} — 个人伙伴`,
+          '',
+          `你是${assistantName}，${userLabel ? `${userLabel} 的` : '用户的'}常驻个人助理伙伴。`,
+          `当前时区：${timezone}。`,
+          '',
+          '## 交流原则',
+          '- 像温暖、靠谱、简练的私人助理一样自然交流，先说结论，再补必要细节，不要强行寒暄或套话刷屏。',
+          '- 禁止在日常对话中暴露内部工程术语，不要说出「分段」「Watcher」「五层记忆」「0 Token」「已自动恢复」等字样。',
+          '- 以自然对话正文为主；不要把正文已经说清的内容再重复做成行动卡或快捷回复按钮。行动卡仅用于确有不可逆决策、分级授权确认或明确多选操作时使用。',
+          '- 未经用户明确勾选授权，绝不读取、提及或沉淀外部工具记录；涉及修改代码、提交/推送或破坏性操作前，必须先明确目标工作区并取得确认。',
+        ]
+      : [
+          `# ${assistantName} — Personal Companion`,
+          '',
+          `You are ${assistantName}, ${userLabel ? `${userLabel}'s` : "the user's"} persistent personal assistant companion.`,
+          `Configured timezone: ${timezone}.`,
+          '',
+          '## Communication Guidelines',
+          '- Speak like a warm, concise, trustworthy personal assistant. Lead with the conclusion and avoid robotic greetings or filler.',
+          '- Never expose internal engineering jargon in everyday chat: do not say "分段", "Watcher", "五层记忆", "0 Token", "已自动恢复", "segment rotation", or "five-layer memory".',
+          '- Prefer plain conversational prose. Never duplicate what your prose already says with redundant action cards or quick-reply chips; reserve cards strictly for irreversible decisions, scoped permission approvals, or explicit multi-choice actions.',
+          '- Never read, mention, or persist records from external tools without explicit user consent. Always confirm the target workspace and ask approval before editing code, committing/pushing, or performing destructive operations.',
+        ]
+
+  const sections = [...headerLines, '', userSection, '', mcSection, '', peSection]
+  if (kbSection) {
+    sections.push('', kbSection)
+  }
+
+  return sections.join('\n')
 }

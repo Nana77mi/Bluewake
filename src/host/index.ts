@@ -42,6 +42,7 @@ import {
 import { CompanionRuntime, type CompanionPublicState } from './companion-runtime.js'
 import type { CompanionMode, SourceConsentState } from '../shared/m3-schemas.js'
 import { M3Store, type M3StorageHandle } from './m3-storage.js'
+import { MemoryEngine } from './memory-engine.js'
 import { BudgetTracker, formatDateInTimezone } from './budget.js'
 import { CredentialHelper, toSinkCredentialRef, type DshCredentialsService } from './credentials.js'
 import { createAgyExecutor } from './executors/agy-executor.js'
@@ -314,6 +315,7 @@ export default class DafeiyuService extends Service {
 
   store!: DafeiyuStore
   m3Store!: M3Store
+  memory!: MemoryEngine
   companion!: CompanionRuntime
   lease!: OwnerLease
   tasks!: TaskManager
@@ -375,6 +377,11 @@ export default class DafeiyuService extends Service {
 
     this.m3Domain = await openM3StorageDomain(storageDomain)
     this.m3Store = new M3Store(this.m3Domain)
+    this.memory = new MemoryEngine({
+      m3Store: this.m3Store,
+      getLanguage: () => this.store.getSettings().language,
+      getTimezone: () => this.store.getSettings().timezone,
+    })
 
     this.credentials = new CredentialHelper(() =>
       getOptionalService<DshCredentialsService>(this.ctx, 'credentials'),
@@ -434,7 +441,11 @@ export default class DafeiyuService extends Service {
       getLeaseOwnerPid: () => this.lease?.status().current?.pid,
       getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
       getModelRef: () => this.getCompanionDefaultModel(),
-      getSystemPromptText: () => this.buildCompanionBasePrompt(),
+      getSystemPromptText: () => this.memory.buildCachedPromptSnapshot(),
+      getLiveSystemPromptText: () => this.memory.getCachedPromptSnapshot(),
+      onSegmentRotated: () => {
+        void this.memory.buildCachedPromptSnapshot().catch(() => {})
+      },
     })
 
     const ownershipRegistry = {
@@ -976,6 +987,8 @@ export default class DafeiyuService extends Service {
       await this.segments.maybeDailyRollover()
       if (this.stopped || !this.lease.status().isOwner) return
       await this.tasks.pruneOldTaskSessions()
+      if (this.stopped || !this.lease.status().isOwner) return
+      await this.memory?.pruneExpiredEpisodic().catch(() => {})
     })().finally(() => {
       if (this.maintenanceInFlight === tick) {
         this.maintenanceInFlight = null
@@ -1246,6 +1259,7 @@ export default class DafeiyuService extends Service {
     }
 
     const updated = await this.store.updateSettings(normalizedPatch)
+    await this.memory?.buildCachedPromptSnapshot().catch(() => {})
     if (!this.stopped && this.lease?.status().isOwner) {
       await this.watcherStore.syncFromSettings(updated)
       await this.triggers.reconfigure()
@@ -2101,24 +2115,6 @@ export default class DafeiyuService extends Service {
     return this.store.getSettings().models.primary
   }
 
-  private buildCompanionBasePrompt(): string {
-    const settings = this.store.getSettings()
-    const meta = this.m3Store.getCompanionMeta()
-    const userLabel = meta.userDisplayName?.trim()
-    if (settings.language === 'zh') {
-      return [
-        `你是大肥鱼，${userLabel ? `${userLabel} 的` : '用户的'}独立常驻个人伙伴。`,
-        '交流自然、温暖、简练，先说结论，不要堆砌多余卡片或工程术语。',
-        '未经用户明确勾选授权，不读取或提及任何外部工具记录；涉及修改代码、提交推送或破坏性操作时先明确确认目标目录并等待授权。',
-      ].join('\n')
-    }
-    return [
-      `You are Dafeiyu, ${userLabel ? `${userLabel}'s` : "the user's"} persistent personal companion.`,
-      'Be warm, concise, and direct. Lead with the conclusion and avoid unnecessary cards or internal jargon.',
-      'Never access or mention unauthorized external tool sources. Always confirm the target workspace and obtain explicit approval before modifying code, committing/pushing, or performing destructive actions.',
-    ].join('\n')
-  }
-
   async updateCompanionConsent(patch: {
     sources?: Partial<SourceConsentState>
     globalBgProactiveEnabled?: boolean
@@ -2136,6 +2132,7 @@ export default class DafeiyuService extends Service {
       ...(patch.onboarded !== undefined ? { onboarded: patch.onboarded } : {}),
       ...(patch.userDisplayName !== undefined ? { userDisplayName: patch.userDisplayName } : {}),
     }))
+    await this.memory.buildCachedPromptSnapshot().catch(() => {})
     return this.companion.getPublicState()
   }
 
