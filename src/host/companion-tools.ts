@@ -1,0 +1,1336 @@
+import path from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import { z } from 'zod'
+import { createId } from '../shared/ids.js'
+import {
+  commitmentActionPolicySchema,
+  commitmentActorSchema,
+  commitmentKindSchema,
+  commitmentProbeSchema,
+  commitmentStateSchema,
+  kbSuggestedTargetSchema,
+  matterStateSchema,
+  memoryLayerSchema,
+  permissionLevelSchema,
+  type CompanionCard,
+  type MatterItem,
+  type PermissionLevel,
+  type SourceConsentState,
+} from '../shared/m3-schemas.js'
+import { isPathWithinAnyRoot, isSensitivePath, normalizeFsPath } from '../shared/paths.js'
+import type { DailyRecap, TaskCard, TaskCardStatus, TaskRun, TurnOrigin } from '../shared/schemas.js'
+import type { CollectSourcesResult } from './activity-pool.js'
+import {
+  getOptionalService,
+  type DshAgent,
+  type DshToolDefinition,
+  type DshToolRunContext,
+  type DshToolsService,
+} from './adapter.js'
+import { formatDateInTimezone } from './budget.js'
+import type { M3Store } from './m3-storage.js'
+import type { MemoryEngine } from './memory-engine.js'
+import type { Sentinel, SentinelEnv, SessionAccessMode, SessionOwnership } from './sentinel.js'
+import type { DispatchTaskRequest, DispatchTaskResult } from './tasks.js'
+import type { WikiKnowledgeBridge } from './wiki-bridge.js'
+
+export const SUPPORTED_COMPANION_CARD_KINDS = [
+  'followup',
+  'workspace_confirm',
+  'kb_auth',
+  'task_progress',
+  'task_result',
+  'l2_confirm',
+  'l3_confirm',
+  'consent',
+] as const
+
+export type CompanionCardKind = (typeof SUPPORTED_COMPANION_CARD_KINDS)[number]
+
+export const CONSENTABLE_SOURCE_IDS = ['dsh', 'codex', 'agy', 'github', 'folder'] as const
+export type ConsentableSourceId = (typeof CONSENTABLE_SOURCE_IDS)[number]
+
+export interface WorkspaceCandidate {
+  projectId: string
+  title: string
+  cwd: string
+  aliases?: string[]
+}
+
+export interface CompanionToolsHost {
+  m3Store: M3Store
+  memory: MemoryEngine
+  sentinel: Sentinel
+  wikiBridge?: WikiKnowledgeBridge
+  getSentinelEnv(): SentinelEnv
+  resolveOwnership(sessionId: string, agent?: DshAgent): SessionOwnership | undefined
+  getAllowlistRoots(): readonly string[]
+  isLeaseOwner(): boolean
+  getLeaseOwnerPid(): number | undefined
+  isActiveCompanionSession(sessionId: string): boolean
+  getTimezone(): string
+  getTaskCard(id: string): TaskCard | undefined
+  listTaskRuns?(cardId: string): TaskRun[]
+  updateTaskCardStatus(id: string, status: TaskCardStatus): Promise<TaskCard>
+  dispatchTask(req: DispatchTaskRequest): Promise<DispatchTaskResult>
+  cancelTask(id: string): Promise<TaskCard>
+  readTaskResult(args: { taskCardId?: string; runId?: string; maxChars?: number }): Promise<{
+    card?: TaskCard
+    run: TaskRun
+    output: string
+  }>
+  readRecap(date: string): Promise<{
+    recap: DailyRecap | null
+    markdown: string
+    canRegenerate: boolean
+  }>
+  collectConsentedSources(opts: {
+    sourceIds: readonly string[]
+    since?: string
+    limit?: number
+  }): Promise<CollectSourcesResult>
+  /**
+   * Optional hook returning a host-verified one-shot approval token for L3 operations.
+   * Deliberately decoupled from LLM-supplied `explicitConfirmation` booleans so the model
+   * cannot self-approve L3 git commit/push/PR/tag dispatches.
+   */
+  getPerActionApprovalToken?: (info: {
+    sessionId: string
+    level: PermissionLevel
+    targetWorkspace: string
+    command?: string
+  }) => string | undefined
+}
+
+const companionCardKindSchema = z.enum(SUPPORTED_COMPANION_CARD_KINDS)
+
+const manageMatterArgsSchema = z.object({
+  action: z.enum(['create', 'list', 'update', 'snooze', 'close']),
+  id: z.string().trim().min(1).optional(),
+  title: z.string().trim().min(1).optional(),
+  summary: z.string().optional(),
+  projectId: z.string().trim().min(1).optional(),
+  targetWorkspace: z.string().trim().min(1).optional(),
+  state: z.union([matterStateSchema, z.array(matterStateSchema)]).optional(),
+  waitingOn: z.string().optional(),
+  nextStep: z.string().optional(),
+  snoozeUntil: z.string().trim().min(1).optional(),
+  linkedTaskCardIds: z.array(z.string().trim().min(1)).optional(),
+  linkedCommitmentIds: z.array(z.string().trim().min(1)).optional(),
+  linkedSourceRefs: z.array(z.string().trim().min(1)).optional(),
+  limit: z.number().int().positive().max(200).optional(),
+})
+
+const manageCommitmentArgsSchema = z.object({
+  action: z.enum(['create', 'list', 'pause', 'resume', 'cancel', 'fulfill']),
+  id: z.string().trim().min(1).optional(),
+  actor: commitmentActorSchema.optional(),
+  statement: z.string().trim().min(1).optional(),
+  kind: commitmentKindSchema.optional(),
+  projectId: z.string().trim().min(1).optional(),
+  targetWorkspace: z.string().trim().min(1).optional(),
+  matterId: z.string().trim().min(1).optional(),
+  conditionSummary: z.string().trim().min(1).optional(),
+  keywords: z.array(z.string().trim().min(1)).optional(),
+  sourceIds: z.array(z.string().trim().min(1)).optional(),
+  checkIntervalMinutes: z.number().int().positive().optional(),
+  dueAt: z.string().trim().min(1).optional(),
+  actionPolicy: commitmentActionPolicySchema.optional(),
+  probe: commitmentProbeSchema.omit({ lastByteOffset: true }).optional(),
+  state: z.union([commitmentStateSchema, z.array(commitmentStateSchema)]).optional(),
+  limit: z.number().int().positive().max(200).optional(),
+})
+
+const memoryRecallArgsSchema = z.object({
+  query: z.string().trim().min(1),
+  layer: memoryLayerSchema.optional(),
+  projectId: z.string().trim().min(1).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+  includeWiki: z.boolean().optional(),
+})
+
+const memoryWriteArgsSchema = z.object({
+  action: z.enum(['write', 'correct', 'forget']),
+  layer: memoryLayerSchema.optional(),
+  key: z.string().trim().min(1).optional(),
+  title: z.string().trim().min(1).optional(),
+  summary: z.string().trim().min(1).optional(),
+  content: z.string().optional(),
+  projectId: z.string().trim().min(1).optional(),
+  aliases: z.array(z.string().trim().min(1)).optional(),
+  rootPaths: z.array(z.string().trim().min(1)).optional(),
+  importance: z.enum(['low', 'normal', 'high']).optional(),
+  oldId: z.string().trim().min(1).optional(),
+  id: z.string().trim().min(1).optional(),
+  hardDelete: z.boolean().optional(),
+  syncToKb: z.boolean().optional(),
+  suggestedTarget: kbSuggestedTargetSchema.optional(),
+  emitKbAuthCard: z.boolean().optional(),
+})
+
+const dispatchTaskArgsSchema = z.object({
+  prompt: z.string().trim().min(1),
+  title: z.string().trim().min(1).optional(),
+  description: z.string().optional(),
+  engine: z.enum(['dsh', 'codex', 'agy']).optional(),
+  cwd: z.string().trim().min(1).optional(),
+  projectHint: z.string().trim().min(1).optional(),
+  permissionLevel: permissionLevelSchema.optional(),
+  explicitConfirmation: z.boolean().optional(),
+  matterId: z.string().trim().min(1).optional(),
+  commitmentId: z.string().trim().min(1).optional(),
+  commandPreview: z.string().optional(),
+})
+
+const emitCardArgsSchema = z.object({
+  kind: companionCardKindSchema,
+  title: z.string().trim().min(1),
+  summary: z.string().trim().min(1),
+  matterId: z.string().trim().min(1).optional(),
+  commitmentId: z.string().trim().min(1).optional(),
+  taskCardId: z.string().trim().min(1).optional(),
+  taskRunId: z.string().trim().min(1).optional(),
+  kbSyncId: z.string().trim().min(1).optional(),
+  permissionLevel: permissionLevelSchema.optional(),
+  targetWorkspace: z.string().trim().min(1).optional(),
+  turn: z.number().int().nonnegative().optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+})
+
+const cancelTaskArgsSchema = z.object({
+  taskCardId: z.string().trim().min(1),
+})
+
+const readTaskResultArgsSchema = z
+  .object({
+    taskCardId: z.string().trim().min(1).optional(),
+    runId: z.string().trim().min(1).optional(),
+    maxChars: z.number().int().positive().max(20_000).optional(),
+  })
+  .refine((v) => Boolean(v.taskCardId || v.runId), {
+    message: 'Either taskCardId or runId is required',
+  })
+
+const readRecapArgsSchema = z.object({
+  date: z.string().trim().min(1).optional(),
+})
+
+const scanSourcesArgsSchema = z.object({
+  sourceIds: z.array(z.string().trim().min(1)).optional(),
+  sinceIso: z.string().trim().min(1).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+})
+
+const TERMINAL_CARD_STATUSES = new Set<TaskCardStatus>(['done', 'cancelled'])
+const CANCEL_ONLY_CLOSE_STATUSES = new Set<TaskCardStatus>(['candidate', 'failed'])
+const OPEN_COMMITMENT_STATES = new Set(['active', 'paused'])
+
+export function isSourceIdConsented(sourceId: string, consent: SourceConsentState): boolean {
+  switch (sourceId) {
+    case 'dsh':
+      return consent.dsh === true
+    case 'codex':
+      return consent.codex === true
+    case 'agy':
+      return consent.agy === true
+    case 'github':
+      return consent.github === true
+    case 'folder':
+      return consent.folder === true
+    default:
+      // Fail closed for unknown external sources.
+      return false
+  }
+}
+
+function makeToolOutput(): DshToolDefinition['output'] {
+  return {
+    schema: { type: 'object', additionalProperties: true },
+    render: (_args, value) => [
+      {
+        type: 'text',
+        text: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+      },
+    ],
+  }
+}
+
+function resolveCallerSessionId(
+  boundSessionId: string,
+  exec: DshToolRunContext | undefined,
+  agentCtx: Context,
+): string {
+  const fromExec = exec?.agent?.session?.id ?? exec?.session?.id ?? exec?.sessionId
+  if (fromExec) return fromExec
+  const agent = getOptionalService<DshAgent>(agentCtx, 'agent')
+  if (agent?.session?.id) return agent.session.id
+  const session = getOptionalService<{ id?: string }>(agentCtx, 'session')
+  if (session?.id) return session.id
+  return boundSessionId
+}
+
+function assertActiveCompanionCaller(
+  host: CompanionToolsHost,
+  boundSessionId: string,
+  exec: DshToolRunContext | undefined,
+  agentCtx: Context,
+): { sessionId: string; turnOrigin: TurnOrigin; accessMode: SessionAccessMode } {
+  if (!host.isLeaseOwner()) {
+    throw new Error(
+      `Companion tool rejected: host is in passive mode (owner PID: ${host.getLeaseOwnerPid() ?? 'unknown'})`,
+    )
+  }
+
+  const callerSessionId = resolveCallerSessionId(boundSessionId, exec, agentCtx)
+  if (callerSessionId !== boundSessionId || !host.isActiveCompanionSession(callerSessionId)) {
+    throw new Error(
+      `Companion tool rejected: session "${callerSessionId}" is not the active companion segment`,
+    )
+  }
+
+  const ownership = host.resolveOwnership(callerSessionId, exec?.agent)
+  return {
+    sessionId: callerSessionId,
+    turnOrigin: ownership?.turnOrigin ?? 'user',
+    accessMode: ownership?.accessMode ?? 'workspace-write',
+  }
+}
+
+async function resolveWorkspaceCandidates(
+  host: CompanionToolsHost,
+  allowlistRoots: readonly string[],
+): Promise<WorkspaceCandidate[]> {
+  const env = host.getSentinelEnv()
+  const platform = env.platform ?? process.platform
+  const projectMemories = await host.memory.listMemories({
+    layer: 'project',
+    status: 'active',
+  })
+
+  const seenPaths = new Set<string>()
+  const fromProjects: WorkspaceCandidate[] = []
+
+  for (const mem of projectMemories) {
+    for (const rawPath of mem.rootPaths ?? []) {
+      const normalized = normalizeFsPath(rawPath, platform)
+      if (!normalized || seenPaths.has(normalized)) continue
+      seenPaths.add(normalized)
+      fromProjects.push({
+        projectId: mem.projectId ?? mem.title,
+        title: mem.title,
+        cwd: rawPath,
+        ...(mem.aliases && mem.aliases.length > 0 ? { aliases: mem.aliases } : {}),
+      })
+    }
+  }
+
+  if (fromProjects.length > 0) {
+    return fromProjects
+  }
+
+  const fromAllowlist: WorkspaceCandidate[] = []
+  for (const root of allowlistRoots) {
+    const normalized = normalizeFsPath(root, platform)
+    if (!normalized || seenPaths.has(normalized)) continue
+    seenPaths.add(normalized)
+    const base = path.basename(root.replace(/[\\/]+$/, '')) || root
+    fromAllowlist.push({
+      projectId: base,
+      title: base,
+      cwd: root,
+    })
+  }
+  return fromAllowlist
+}
+
+function matchWorkspaceCandidate(candidate: WorkspaceCandidate, hintLower: string): boolean {
+  const base = path.basename(candidate.cwd.replace(/[\\/]+$/, '')).toLowerCase()
+  const fields = [
+    candidate.projectId.toLowerCase(),
+    candidate.title.toLowerCase(),
+    base,
+    candidate.cwd.toLowerCase(),
+    ...(candidate.aliases ?? []).map((a) => a.toLowerCase()),
+  ]
+  return fields.some((f) => f === hintLower || f.includes(hintLower) || hintLower.includes(f))
+}
+
+async function persistCompanionCard(
+  host: CompanionToolsHost,
+  sessionId: string,
+  input: {
+    kind: CompanionCardKind
+    title: string
+    summary: string
+    matterId?: string
+    commitmentId?: string
+    taskCardId?: string
+    taskRunId?: string
+    kbSyncId?: string
+    permissionLevel?: PermissionLevel
+    targetWorkspace?: string
+    turn?: number
+    payload?: Record<string, unknown>
+  },
+): Promise<CompanionCard> {
+  const card: CompanionCard = {
+    id: createId('card'),
+    kind: input.kind,
+    sessionId,
+    ...(input.turn !== undefined ? { turn: input.turn } : {}),
+    title: input.title,
+    summary: input.summary,
+    status: 'open',
+    ...(input.matterId ? { matterId: input.matterId } : {}),
+    ...(input.commitmentId ? { commitmentId: input.commitmentId } : {}),
+    ...(input.taskCardId ? { taskCardId: input.taskCardId } : {}),
+    ...(input.taskRunId ? { taskRunId: input.taskRunId } : {}),
+    ...(input.kbSyncId ? { kbSyncId: input.kbSyncId } : {}),
+    ...(input.permissionLevel ? { permissionLevel: input.permissionLevel } : {}),
+    ...(input.targetWorkspace ? { targetWorkspace: input.targetWorkspace } : {}),
+    payload: input.payload ?? {},
+    createdAt: new Date().toISOString(),
+  }
+  await host.m3Store.table('companion_cards').put(card.id, card)
+  return card
+}
+
+async function linkTaskCardToMatter(
+  host: CompanionToolsHost,
+  matterId: string,
+  taskCardId: string,
+): Promise<void> {
+  const existing = host.m3Store.table('matters').get(matterId)
+  if (!existing) return
+  if (existing.linkedTaskCardIds.includes(taskCardId)) return
+  const nowIso = new Date().toISOString()
+  await host.m3Store.table('matters').update(matterId, (cur: MatterItem) => ({
+    ...cur,
+    linkedTaskCardIds: Array.from(new Set([...cur.linkedTaskCardIds, taskCardId])),
+    lastActivityAt: nowIso,
+    updatedAt: nowIso,
+  }))
+}
+
+async function linkCommitmentToMatter(
+  host: CompanionToolsHost,
+  matterId: string,
+  commitmentId: string,
+): Promise<void> {
+  const existing = host.m3Store.table('matters').get(matterId)
+  if (!existing) return
+  if (existing.linkedCommitmentIds.includes(commitmentId)) return
+  const nowIso = new Date().toISOString()
+  await host.m3Store.table('matters').update(matterId, (cur: MatterItem) => ({
+    ...cur,
+    linkedCommitmentIds: Array.from(new Set([...cur.linkedCommitmentIds, commitmentId])),
+    lastActivityAt: nowIso,
+    updatedAt: nowIso,
+  }))
+}
+
+async function syncMemoryToKbIfRequested(
+  host: CompanionToolsHost,
+  sessionId: string,
+  record: { id: string; canonicalKey: string; title: string; summary: string; content: string; updatedAt: string },
+  opts: {
+    syncToKb?: boolean
+    suggestedTarget?: z.infer<typeof kbSuggestedTargetSchema>
+    emitKbAuthCard?: boolean
+  },
+): Promise<{
+  kb?: Awaited<ReturnType<WikiKnowledgeBridge['writeCandidate']>>
+  card?: CompanionCard
+}> {
+  if (!opts.syncToKb || !host.wikiBridge) {
+    return {}
+  }
+
+  const kb = await host.wikiBridge.writeCandidate({
+    memoryId: record.id,
+    sourceRef: `companion:${sessionId}`,
+    topicKey: record.canonicalKey,
+    suggestedTarget: opts.suggestedTarget ?? 'knowledge',
+    title: record.title,
+    body: record.content || record.summary,
+    observedAt: record.updatedAt,
+  })
+
+  let card: CompanionCard | undefined
+  if (kb.status === 'needs_authorization' && opts.emitKbAuthCard) {
+    card = await persistCompanionCard(host, sessionId, {
+      kind: 'kb_auth',
+      title: `Allow saving "${record.title}" to knowledge base candidates?`,
+      summary:
+        'External knowledge base candidate writes are not authorized yet. Approve once to enable writing only under candidates/.',
+      payload: {
+        memoryId: record.id,
+        topicKey: record.canonicalKey,
+        suggestedTarget: opts.suggestedTarget ?? 'knowledge',
+      },
+    })
+  }
+
+  return { kb, ...(card ? { card } : {}) }
+}
+
+function buildCompanionToolDefinitions(
+  agentCtx: Context,
+  boundSessionId: string,
+  host: CompanionToolsHost,
+): DshToolDefinition[] {
+  const output = makeToolOutput()
+
+  return [
+    {
+      name: 'dafeiyu_manage_matter',
+      description:
+        'Create, list, update, snooze, or close long-term MatterItems (the single user-facing source of truth). Closing cascades to linked commitments and non-running linked task cards while keeping running tasks alive.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['create', 'list', 'update', 'snooze', 'close'] },
+          id: { type: 'string' },
+          title: { type: 'string' },
+          summary: { type: 'string' },
+          projectId: { type: 'string' },
+          targetWorkspace: { type: 'string' },
+          state: {
+            oneOf: [
+              {
+                type: 'string',
+                enum: ['active', 'waiting_external', 'blocked', 'snoozed', 'done', 'dropped'],
+              },
+              {
+                type: 'array',
+                items: {
+                  type: 'string',
+                  enum: ['active', 'waiting_external', 'blocked', 'snoozed', 'done', 'dropped'],
+                },
+              },
+            ],
+          },
+          waitingOn: { type: 'string' },
+          nextStep: { type: 'string' },
+          snoozeUntil: { type: 'string' },
+          linkedTaskCardIds: { type: 'array', items: { type: 'string' } },
+          linkedCommitmentIds: { type: 'array', items: { type: 'string' } },
+          linkedSourceRefs: { type: 'array', items: { type: 'string' } },
+          limit: { type: 'number' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = manageMatterArgsSchema.parse(rawArgs)
+
+        if (args.action === 'list') {
+          const matters = await host.memory.listMatters({
+            state: args.state,
+            projectId: args.projectId,
+            limit: args.limit,
+          })
+          return { matters }
+        }
+
+        if (args.action === 'create') {
+          if (!args.title) {
+            throw new Error('title is required for dafeiyu_manage_matter(create)')
+          }
+          const singleState = Array.isArray(args.state) ? args.state[0] : args.state
+          const matter = await host.memory.upsertMatter({
+            id: args.id,
+            title: args.title,
+            summary: args.summary ?? args.title,
+            projectId: args.projectId,
+            targetWorkspace: args.targetWorkspace,
+            state: singleState,
+            waitingOn: args.waitingOn,
+            nextStep: args.nextStep,
+            snoozeUntil: args.snoozeUntil,
+            linkedTaskCardIds: args.linkedTaskCardIds,
+            linkedCommitmentIds: args.linkedCommitmentIds,
+            linkedSourceRefs: args.linkedSourceRefs,
+          })
+          return { matter }
+        }
+
+        if (!args.id) {
+          throw new Error(`id is required for dafeiyu_manage_matter(${args.action})`)
+        }
+
+        if (args.action === 'update') {
+          const existing = host.m3Store.table('matters').get(args.id)
+          if (!existing) {
+            throw new Error(`Matter "${args.id}" not found`)
+          }
+          const singleState = Array.isArray(args.state) ? args.state[0] : args.state
+          const matter = await host.memory.upsertMatter({
+            id: existing.id,
+            title: args.title ?? existing.title,
+            summary: args.summary ?? existing.summary,
+            projectId: args.projectId,
+            targetWorkspace: args.targetWorkspace,
+            state: singleState,
+            waitingOn: args.waitingOn,
+            nextStep: args.nextStep,
+            snoozeUntil: args.snoozeUntil,
+            linkedTaskCardIds: args.linkedTaskCardIds,
+            linkedCommitmentIds: args.linkedCommitmentIds,
+            linkedSourceRefs: args.linkedSourceRefs,
+          })
+          return { matter }
+        }
+
+        if (args.action === 'snooze') {
+          if (!args.snoozeUntil || Number.isNaN(Date.parse(args.snoozeUntil))) {
+            throw new Error('A valid ISO snoozeUntil timestamp is required for snooze')
+          }
+          const matter = await host.memory.transitionMatterState(args.id, 'snoozed', {
+            snoozeUntil: args.snoozeUntil,
+            summary: args.summary,
+            nextStep: args.nextStep,
+          })
+          if (!matter) {
+            throw new Error(`Matter "${args.id}" not found`)
+          }
+          return { matter }
+        }
+
+        // action === 'close'
+        const existing = host.m3Store.table('matters').get(args.id)
+        if (!existing) {
+          throw new Error(`Matter "${args.id}" not found`)
+        }
+        const singleState = Array.isArray(args.state) ? args.state[0] : args.state
+        const targetState: 'done' | 'dropped' = singleState === 'dropped' ? 'dropped' : 'done'
+        const matter = (await host.memory.transitionMatterState(existing.id, targetState, {
+          summary: args.summary,
+          nextStep: args.nextStep,
+        }))!
+
+        // Cascade linked commitments (from both matter.linkedCommitmentIds and commitment.matterId).
+        const targetCommitmentState = targetState === 'done' ? 'fulfilled' : 'cancelled'
+        const linkedCommitments = new Set<string>(matter.linkedCommitmentIds)
+        for (const cmt of host.m3Store.table('commitments').list()) {
+          if (cmt.matterId === matter.id) {
+            linkedCommitments.add(cmt.id)
+          }
+        }
+        const closedCommitmentIds: string[] = []
+        for (const cmtId of linkedCommitments) {
+          const cmt = host.m3Store.table('commitments').get(cmtId)
+          if (!cmt || !OPEN_COMMITMENT_STATES.has(cmt.state)) continue
+          await host.memory.transitionCommitmentState(cmtId, targetCommitmentState)
+          closedCommitmentIds.push(cmtId)
+        }
+
+        // Cascade non-running linked TaskCards; leave active running TaskCards alive with a warning.
+        const closedTaskCardIds: string[] = []
+        const runningTaskCardIds: string[] = []
+        for (const cardId of matter.linkedTaskCardIds) {
+          const card = host.getTaskCard(cardId)
+          if (!card || TERMINAL_CARD_STATUSES.has(card.status)) continue
+
+          const hasRunningRun =
+            card.status === 'running' ||
+            (host.listTaskRuns?.(card.id).some((r) => r.status === 'running') ?? false)
+          if (hasRunningRun) {
+            runningTaskCardIds.push(card.id)
+            continue
+          }
+
+          const desiredCardStatus: TaskCardStatus =
+            targetState === 'done' && !CANCEL_ONLY_CLOSE_STATUSES.has(card.status)
+              ? 'done'
+              : 'cancelled'
+          await host.updateTaskCardStatus(card.id, desiredCardStatus)
+          closedTaskCardIds.push(card.id)
+        }
+
+        return {
+          matter,
+          closedCommitmentIds,
+          closedTaskCardIds,
+          runningTaskCardIds,
+          ...(runningTaskCardIds.length > 0
+            ? {
+                warning: `${runningTaskCardIds.length} linked task(s) are still running and were left active. Cancel them explicitly if desired.`,
+              }
+            : {}),
+        }
+      },
+    },
+    {
+      name: 'dafeiyu_manage_commitment',
+      description:
+        'Create, list, pause, resume, cancel, or fulfill scoped user commitments and watch conditions. Never enables global background proactive monitoring.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['create', 'list', 'pause', 'resume', 'cancel', 'fulfill'],
+          },
+          id: { type: 'string' },
+          actor: { type: 'string', enum: ['user_asked', 'companion_promised'] },
+          statement: { type: 'string' },
+          kind: {
+            type: 'string',
+            enum: ['watch_condition', 'follow_up_reminder', 'deferred_action', 'recurring_check'],
+          },
+          projectId: { type: 'string' },
+          targetWorkspace: { type: 'string' },
+          matterId: { type: 'string' },
+          conditionSummary: { type: 'string' },
+          keywords: { type: 'array', items: { type: 'string' } },
+          sourceIds: { type: 'array', items: { type: 'string' } },
+          checkIntervalMinutes: { type: 'number' },
+          dueAt: { type: 'string' },
+          actionPolicy: { type: 'string', enum: ['notify_only', 'verify_readonly_then_notify'] },
+          probe: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['activity_sources', 'workspace_file_tail'] },
+              targetWorkspace: { type: 'string' },
+              fileGlobs: { type: 'array', items: { type: 'string' } },
+              maxBytesPerRead: { type: 'number' },
+            },
+            required: ['kind'],
+            additionalProperties: false,
+          },
+          state: {
+            oneOf: [
+              { type: 'string', enum: ['active', 'paused', 'fulfilled', 'cancelled', 'expired'] },
+              {
+                type: 'array',
+                items: {
+                  type: 'string',
+                  enum: ['active', 'paused', 'fulfilled', 'cancelled', 'expired'],
+                },
+              },
+            ],
+          },
+          limit: { type: 'number' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = manageCommitmentArgsSchema.parse(rawArgs)
+
+        // Single-delegation invariant: NEVER mutate companion_meta.globalBgProactiveEnabled.
+        if (args.action === 'list') {
+          const commitments = await host.memory.listCommitments({
+            state: args.state,
+            projectId: args.projectId,
+            matterId: args.matterId,
+            limit: args.limit,
+          })
+          return { commitments }
+        }
+
+        if (args.action === 'create') {
+          if (!args.statement) {
+            throw new Error('statement is required for dafeiyu_manage_commitment(create)')
+          }
+          if (args.dueAt && Number.isNaN(Date.parse(args.dueAt))) {
+            throw new Error(`Invalid dueAt ISO timestamp: "${args.dueAt}"`)
+          }
+
+          let probe = args.probe
+          if (probe?.kind === 'workspace_file_tail') {
+            const probeWs = probe.targetWorkspace ?? args.targetWorkspace
+            if (!probeWs) {
+              throw new Error(
+                'workspace_file_tail probe requires targetWorkspace inside allowlistRoots',
+              )
+            }
+            const env = host.getSentinelEnv()
+            const platform = env.platform ?? process.platform
+            if (isSensitivePath(probeWs, env)) {
+              throw new Error(`workspace_file_tail targetWorkspace is a sensitive path: ${probeWs}`)
+            }
+            if (!isPathWithinAnyRoot(probeWs, host.getAllowlistRoots(), platform)) {
+              throw new Error(
+                `workspace_file_tail targetWorkspace "${probeWs}" is outside allowlistRoots`,
+              )
+            }
+            probe = { ...probe, targetWorkspace: probeWs }
+          }
+
+          const commitment = await host.memory.upsertCommitment({
+            id: args.id,
+            actor: args.actor ?? 'user_asked',
+            statement: args.statement,
+            kind: args.kind ?? 'watch_condition',
+            projectId: args.projectId,
+            targetWorkspace: args.targetWorkspace ?? probe?.targetWorkspace,
+            matterId: args.matterId,
+            actionPolicy: args.actionPolicy ?? 'verify_readonly_then_notify',
+            triggerSpec: {
+              conditionSummary: args.conditionSummary ?? args.statement,
+              ...(args.keywords ? { keywords: args.keywords } : {}),
+              ...(args.sourceIds ? { sourceIds: args.sourceIds } : {}),
+              ...(args.checkIntervalMinutes !== undefined
+                ? { checkIntervalMinutes: args.checkIntervalMinutes }
+                : {}),
+              ...(args.dueAt ? { dueAt: args.dueAt } : {}),
+              ...(probe ? { probe } : {}),
+            },
+          })
+
+          if (args.matterId) {
+            await linkCommitmentToMatter(host, args.matterId, commitment.id)
+          }
+
+          return {
+            commitment,
+            globalBgProactiveEnabled: host.m3Store.getCompanionMeta().globalBgProactiveEnabled,
+          }
+        }
+
+        if (!args.id) {
+          throw new Error(`id is required for dafeiyu_manage_commitment(${args.action})`)
+        }
+        const nextState =
+          args.action === 'pause'
+            ? 'paused'
+            : args.action === 'resume'
+              ? 'active'
+              : args.action === 'cancel'
+                ? 'cancelled'
+                : 'fulfilled'
+        const commitment = await host.memory.transitionCommitmentState(args.id, nextState)
+        if (!commitment) {
+          throw new Error(`Commitment "${args.id}" not found`)
+        }
+        return {
+          commitment,
+          globalBgProactiveEnabled: host.m3Store.getCompanionMeta().globalBgProactiveEnabled,
+        }
+      },
+    },
+    {
+      name: 'dafeiyu_memory_recall',
+      description:
+        'Recall relevant records from the 5-layer companion memory plus optional confirmed external Wiki snippets.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          layer: { type: 'string', enum: ['user', 'project', 'matter', 'commitment', 'episodic'] },
+          projectId: { type: 'string' },
+          limit: { type: 'number' },
+          includeWiki: { type: 'boolean' },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = memoryRecallArgsSchema.parse(rawArgs)
+        const res = await host.memory.recall({
+          text: args.query,
+          layers: args.layer ? [args.layer] : undefined,
+          projectId: args.projectId,
+          limit: args.limit,
+          includeWiki: args.includeWiki,
+        })
+        return {
+          query: args.query,
+          memories: res.memories,
+          byLayer: res.byLayer,
+          matters: res.matters,
+          commitments: res.commitments,
+          wikiSnippets: res.wikiSnippets,
+        }
+      },
+    },
+    {
+      name: 'dafeiyu_memory_write',
+      description:
+        'Write, correct (supersede), or forget companion memories. Optionally stages a candidate in the external Wiki bridge only after explicit write authorization.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['write', 'correct', 'forget'] },
+          layer: { type: 'string', enum: ['user', 'project', 'matter', 'commitment', 'episodic'] },
+          key: { type: 'string' },
+          title: { type: 'string' },
+          summary: { type: 'string' },
+          content: { type: 'string' },
+          projectId: { type: 'string' },
+          aliases: { type: 'array', items: { type: 'string' } },
+          rootPaths: { type: 'array', items: { type: 'string' } },
+          importance: { type: 'string', enum: ['low', 'normal', 'high'] },
+          oldId: { type: 'string' },
+          id: { type: 'string' },
+          hardDelete: { type: 'boolean' },
+          syncToKb: { type: 'boolean' },
+          suggestedTarget: {
+            type: 'string',
+            enum: ['projects', 'decisions', 'lessons', 'people', 'knowledge'],
+          },
+          emitKbAuthCard: { type: 'boolean' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        const caller = assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = memoryWriteArgsSchema.parse(rawArgs)
+
+        if (args.action === 'forget') {
+          const targetId = args.oldId ?? args.id
+          if (!targetId) {
+            throw new Error('oldId is required for dafeiyu_memory_write(forget)')
+          }
+          const res = await host.memory.forgetMemory(targetId, { hardDelete: args.hardDelete })
+          return {
+            status: res.forgotten ? 'forgotten' : 'not_found',
+            forgotten: res.forgotten,
+            id: targetId,
+          }
+        }
+
+        if (args.action === 'correct') {
+          const targetId = args.oldId ?? args.id
+          if (!targetId) {
+            throw new Error('oldId is required for dafeiyu_memory_write(correct)')
+          }
+          if (!args.summary) {
+            throw new Error('summary is required for dafeiyu_memory_write(correct)')
+          }
+          const corrected = await host.memory.correctMemory(targetId, {
+            title: args.title,
+            summary: args.summary,
+            content: args.content,
+            sourceRef: `companion:${caller.sessionId}`,
+            sourceKind: caller.turnOrigin === 'user' ? 'user_edit' : 'companion_chat',
+          })
+          const kbRes = await syncMemoryToKbIfRequested(host, caller.sessionId, corrected.current, {
+            syncToKb: args.syncToKb,
+            suggestedTarget: args.suggestedTarget,
+            emitKbAuthCard: args.emitKbAuthCard,
+          })
+          return {
+            status: kbRes.kb ? kbRes.kb.status : 'corrected',
+            superseded: corrected.superseded,
+            record: corrected.current,
+            ...(kbRes.kb ? { kb: kbRes.kb } : {}),
+            ...(kbRes.card ? { card: kbRes.card } : {}),
+          }
+        }
+
+        // action === 'write'
+        if (!args.layer) {
+          throw new Error('layer is required for dafeiyu_memory_write(write)')
+        }
+        if (!args.summary) {
+          throw new Error('summary is required for dafeiyu_memory_write(write)')
+        }
+        const writeRes = await host.memory.writeMemory({
+          layer: args.layer,
+          canonicalKey: args.key,
+          title: args.title ?? args.summary.slice(0, 60),
+          summary: args.summary,
+          content: args.content,
+          projectId: args.projectId,
+          aliases: args.aliases,
+          rootPaths: args.rootPaths,
+          importance: args.importance,
+          sourceKind: caller.turnOrigin === 'user' ? 'user_edit' : 'companion_chat',
+          sourceRef: `companion:${caller.sessionId}`,
+          userConfirmed: caller.turnOrigin === 'user',
+        })
+
+        if (!writeRes.record) {
+          return { status: writeRes.action, action: writeRes.action, record: null }
+        }
+
+        const kbRes = await syncMemoryToKbIfRequested(host, caller.sessionId, writeRes.record, {
+          syncToKb: args.syncToKb,
+          suggestedTarget: args.suggestedTarget,
+          emitKbAuthCard: args.emitKbAuthCard,
+        })
+        return {
+          status: kbRes.kb ? kbRes.kb.status : writeRes.action,
+          action: writeRes.action,
+          record: writeRes.record,
+          ...(kbRes.kb ? { kb: kbRes.kb } : {}),
+          ...(kbRes.card ? { card: kbRes.card } : {}),
+        }
+      },
+    },
+    {
+      name: 'dafeiyu_dispatch_task',
+      description:
+        'Dispatch a background worker task (dsh/codex/agy) bound to an unambiguous targetWorkspace and gated by Sentinel L0-L4 permissions.',
+      parameters: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string' },
+          title: { type: 'string' },
+          description: { type: 'string' },
+          engine: { type: 'string', enum: ['dsh', 'codex', 'agy'] },
+          cwd: { type: 'string' },
+          projectHint: { type: 'string' },
+          permissionLevel: { type: 'string', enum: ['L0', 'L1', 'L2', 'L3', 'L4'] },
+          explicitConfirmation: { type: 'boolean' },
+          matterId: { type: 'string' },
+          commitmentId: { type: 'string' },
+          commandPreview: { type: 'string' },
+        },
+        required: ['prompt'],
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        const caller = assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = dispatchTaskArgsSchema.parse(rawArgs)
+        const allowlistRoots = host.getAllowlistRoots()
+
+        let targetWorkspace = args.cwd?.trim()
+        if (!targetWorkspace) {
+          const allCandidates = await resolveWorkspaceCandidates(host, allowlistRoots)
+          const hintLower = args.projectHint?.trim().toLowerCase()
+          const matched = hintLower
+            ? allCandidates.filter((c) => matchWorkspaceCandidate(c, hintLower))
+            : allCandidates
+
+          if (matched.length !== 1) {
+            const candidates = matched.length > 0 ? matched : allCandidates
+            return {
+              status: 'needs_disambiguation',
+              reason: hintLower
+                ? matched.length === 0
+                  ? `No project workspace matched "${args.projectHint}". Ask the user to pick one or specify cwd.`
+                  : `Multiple project workspaces matched "${args.projectHint}". Ask the user to clarify.`
+                : candidates.length === 0
+                  ? 'No project workspace is known yet. Ask the user to specify cwd.'
+                  : 'Multiple project workspaces exist and cwd was omitted. Ask the user which project to target.',
+              candidates,
+            }
+          }
+          targetWorkspace = matched[0]!.cwd
+        }
+
+        const requestedLevel: PermissionLevel = args.permissionLevel ?? 'L0'
+        const approvalToken = host.getPerActionApprovalToken?.({
+          sessionId: caller.sessionId,
+          level: requestedLevel,
+          targetWorkspace,
+          command: args.commandPreview,
+        })
+
+        const decision = host.sentinel.evaluateTieredExecution({
+          level: requestedLevel,
+          turnOrigin: caller.turnOrigin,
+          targetWorkspace,
+          allowlistRoots,
+          command: args.commandPreview,
+          explicitlyConfirmed: args.explicitConfirmation === true,
+          ...(approvalToken ? { perActionApprovalToken: approvalToken } : {}),
+          accessMode: caller.accessMode,
+          env: host.getSentinelEnv(),
+        })
+
+        // Hard-deny L4 regardless of approval token or danger-full-access: background task dispatch only maps L0-L3.
+        if (decision.action === 'deny' || decision.level === 'L4') {
+          return {
+            status: 'denied',
+            level: decision.level,
+            reason: decision.reason ?? 'L4 operations cannot be dispatched via companion task tool',
+            ruleId: decision.code ?? 'L4_DENIED',
+            targetWorkspace,
+          }
+        }
+
+        if (decision.action === 'ask') {
+          return {
+            status: 'needs_approval',
+            level: decision.level,
+            reason: decision.reason ?? `${decision.level} operation requires explicit approval`,
+            targetWorkspace,
+            ...(decision.code ? { code: decision.code } : {}),
+          }
+        }
+
+        const permissionTier =
+          decision.level === 'L0' || decision.level === 'L1' ? 'readonly' : 'workspace-write'
+        const engine = args.engine ?? 'dsh'
+
+        const dispatchRes = await host.dispatchTask({
+          title: args.title,
+          description: args.description,
+          prompt: args.prompt,
+          engine,
+          cwd: targetWorkspace,
+          permissionTier,
+          origin: caller.turnOrigin,
+          accessMode: caller.accessMode,
+          matterId: args.matterId,
+          commitmentId: args.commitmentId,
+          permissionLevel: decision.level,
+        })
+
+        if (dispatchRes.status === 'awaiting_approval' || dispatchRes.status === 'awaiting_allowlist') {
+          return {
+            status: 'needs_approval',
+            level: decision.level,
+            reason: dispatchRes.reason ?? 'Dispatch requires explicit approval',
+            targetWorkspace,
+            taskCardId: dispatchRes.card.id,
+            ...(dispatchRes.attention?.id ? { attentionId: dispatchRes.attention.id } : {}),
+          }
+        }
+
+        if (dispatchRes.status === 'rejected') {
+          return {
+            status: 'denied',
+            level: decision.level,
+            reason: dispatchRes.reason ?? 'Task dispatch rejected',
+            ruleId: 'TASK_MANAGER_REJECTED',
+            targetWorkspace,
+            taskCardId: dispatchRes.card.id,
+          }
+        }
+
+        if (args.matterId) {
+          await linkTaskCardToMatter(host, args.matterId, dispatchRes.card.id)
+        }
+
+        return {
+          status: 'dispatched',
+          taskStatus: dispatchRes.status,
+          taskCardId: dispatchRes.card.id,
+          ...(dispatchRes.run?.id ? { runId: dispatchRes.run.id } : {}),
+          targetWorkspace,
+          engine: dispatchRes.card.engine,
+          permissionLevel: decision.level,
+        }
+      },
+    },
+    {
+      name: 'dafeiyu_emit_card',
+      description:
+        'Persist an actionable CompanionCard (minimal-card UX: only emit when user decision, confirmation, consent, or task progress/result is needed).',
+      parameters: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: [...SUPPORTED_COMPANION_CARD_KINDS] },
+          title: { type: 'string' },
+          summary: { type: 'string' },
+          matterId: { type: 'string' },
+          commitmentId: { type: 'string' },
+          taskCardId: { type: 'string' },
+          taskRunId: { type: 'string' },
+          kbSyncId: { type: 'string' },
+          permissionLevel: { type: 'string', enum: ['L0', 'L1', 'L2', 'L3', 'L4'] },
+          targetWorkspace: { type: 'string' },
+          turn: { type: 'number' },
+          payload: { type: 'object', additionalProperties: true },
+        },
+        required: ['kind', 'title', 'summary'],
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        const caller = assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = emitCardArgsSchema.parse(rawArgs)
+        const card = await persistCompanionCard(host, caller.sessionId, args)
+        return { card }
+      },
+    },
+    {
+      name: 'dafeiyu_cancel_task',
+      description: 'Cancel a queued or running background task card and its active run.',
+      parameters: {
+        type: 'object',
+        properties: {
+          taskCardId: { type: 'string' },
+        },
+        required: ['taskCardId'],
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = cancelTaskArgsSchema.parse(rawArgs)
+        const card = await host.cancelTask(args.taskCardId)
+        return { card }
+      },
+    },
+    {
+      name: 'dafeiyu_read_task_result',
+      description: 'Read bounded output markdown and metadata for a background task run.',
+      parameters: {
+        type: 'object',
+        properties: {
+          taskCardId: { type: 'string' },
+          runId: { type: 'string' },
+          maxChars: { type: 'number' },
+        },
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = readTaskResultArgsSchema.parse(rawArgs)
+        return host.readTaskResult(args)
+      },
+    },
+    {
+      name: 'dafeiyu_read_recap',
+      description:
+        'Read the daily recap markdown and metadata for a calendar date (defaults to today in configured timezone).',
+      parameters: {
+        type: 'object',
+        properties: {
+          date: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = readRecapArgsSchema.parse(rawArgs ?? {})
+        const targetDate = args.date ?? formatDateInTimezone(Date.now(), host.getTimezone())
+        const res = await host.readRecap(targetDate)
+        return { date: targetDate, ...res }
+      },
+    },
+    {
+      name: 'dafeiyu_scan_sources',
+      description:
+        'Scan explicitly consented activity sources (dsh, codex, agy, github, folder) and index discovered project roots. Never invokes adapters for unconsented sources.',
+      parameters: {
+        type: 'object',
+        properties: {
+          sourceIds: { type: 'array', items: { type: 'string' } },
+          sinceIso: { type: 'string' },
+          limit: { type: 'number' },
+        },
+        additionalProperties: false,
+      },
+      output,
+      execute: async (rawArgs, exec) => {
+        assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const args = scanSourcesArgsSchema.parse(rawArgs ?? {})
+        const consent = host.m3Store.getCompanionMeta().sourceConsent
+
+        const requestedIds =
+          args.sourceIds && args.sourceIds.length > 0
+            ? Array.from(new Set(args.sourceIds))
+            : [...CONSENTABLE_SOURCE_IDS]
+
+        const allowedIds: string[] = []
+        const skippedUnconsented: string[] = []
+        for (const id of requestedIds) {
+          if (isSourceIdConsented(id, consent)) {
+            allowedIds.push(id)
+          } else {
+            skippedUnconsented.push(id)
+          }
+        }
+
+        if (allowedIds.length === 0) {
+          return {
+            status: 'consent_required',
+            items: [],
+            bySource: {},
+            count: 0,
+            skippedUnconsented,
+            indexedProjects: 0,
+          }
+        }
+
+        const scanned = await host.collectConsentedSources({
+          sourceIds: allowedIds,
+          since: args.sinceIso,
+          limit: args.limit,
+        })
+        const sync = await host.memory.syncProjectsFromConsentedActivities(scanned.items, consent)
+
+        return {
+          status: 'ok',
+          items: scanned.items,
+          bySource: scanned.bySource,
+          count: scanned.items.length,
+          skippedUnconsented,
+          indexedProjects: sync.indexed,
+        }
+      },
+    },
+  ]
+}
+
+/**
+ * Register the 10 cohesive M3 companion tools onto `agentCtx`'s `tools` service.
+ * Watches `internal/service` so late-mounted or replaced `tools` services stay synchronized,
+ * and returns an idempotent cleanup disposer.
+ */
+export function registerCompanionTools(
+  agentCtx: Context,
+  sessionId: string,
+  host: CompanionToolsHost,
+): () => void {
+  let toolDisposers: Array<() => void> = []
+  let disposed = false
+
+  const clearTools = () => {
+    for (let i = toolDisposers.length - 1; i >= 0; i -= 1) {
+      try {
+        toolDisposers[i]!()
+      } catch {
+        // Best-effort tool unregistration.
+      }
+    }
+    toolDisposers = []
+  }
+
+  const mountTools = (toolsSvc: DshToolsService | undefined) => {
+    clearTools()
+    if (disposed || !toolsSvc) return
+    const definitions = buildCompanionToolDefinitions(agentCtx, sessionId, host)
+    toolDisposers = definitions.map((def) => toolsSvc.register(def))
+  }
+
+  mountTools(getOptionalService<DshToolsService>(agentCtx, 'tools'))
+
+  const offServiceWatch =
+    typeof agentCtx.on === 'function'
+      ? agentCtx.on('internal/service', (svcName: string, value: unknown) => {
+          if (svcName === 'tools') {
+            mountTools(value as DshToolsService | undefined)
+          }
+        })
+      : undefined
+
+  return () => {
+    if (disposed) return
+    disposed = true
+    if (typeof offServiceWatch === 'function') {
+      try {
+        offServiceWatch()
+      } catch {
+        // Best-effort listener cleanup.
+      }
+    }
+    clearTools()
+  }
+}
+
+/** Helper factory producing the `registerCompanionTools` callback expected by `CompanionRuntimeDeps`. */
+export function createCompanionToolsRegistrar(
+  host: CompanionToolsHost,
+): (agentCtx: Context, sessionId: string) => () => void {
+  return (agentCtx, sessionId) => registerCompanionTools(agentCtx, sessionId, host)
+}

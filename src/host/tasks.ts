@@ -1,6 +1,7 @@
 import { DEFAULTS } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
 import { isPathWithinRoot, normalizeFsPath } from '../shared/paths.js'
+import type { PermissionLevel } from '../shared/m3-schemas.js'
 import type {
   AttentionItem,
   ExecutorAdapter,
@@ -32,6 +33,15 @@ export interface TaskManagerEvent {
   card: TaskCard
   run?: TaskRun
   attention?: AttentionItem
+  matterId?: string
+  commitmentId?: string
+  permissionLevel?: PermissionLevel
+}
+
+interface RunCorrelationMeta {
+  matterId?: string
+  commitmentId?: string
+  permissionLevel?: PermissionLevel
 }
 
 export interface WorkerOwnershipRegistry {
@@ -93,6 +103,9 @@ export interface DispatchTaskRequest {
   permissionTier: PermissionTier
   origin: TurnOrigin
   accessMode: SessionAccessMode
+  matterId?: string
+  commitmentId?: string
+  permissionLevel?: PermissionLevel
 }
 
 export interface DispatchTaskResult {
@@ -200,6 +213,7 @@ export class TaskManager {
   private readonly runningRuns = new Map<string, ActiveRunEntry>()
   private readonly activeCardRuns = new Map<string, string>()
   private readonly runAccessModes = new Map<string, SessionAccessMode>()
+  private readonly runCorrelations = new Map<string, RunCorrelationMeta>()
   private readonly pendingCardDispatches = new Set<string>()
   private readonly answeringCardIds = new Set<string>()
   private readonly cancellingCards = new Map<string, Promise<TaskCard>>()
@@ -229,6 +243,18 @@ export class TaskManager {
 
   private nowIso(nowMs: number = this.now()): string {
     return new Date(nowMs).toISOString()
+  }
+
+  private extractCorrelation(source: {
+    matterId?: string
+    commitmentId?: string
+    permissionLevel?: PermissionLevel
+  }): RunCorrelationMeta | undefined {
+    const meta: RunCorrelationMeta = {}
+    if (source.matterId !== undefined) meta.matterId = source.matterId
+    if (source.commitmentId !== undefined) meta.commitmentId = source.commitmentId
+    if (source.permissionLevel !== undefined) meta.permissionLevel = source.permissionLevel
+    return Object.keys(meta).length > 0 ? meta : undefined
   }
 
   private emitEvent(evt: TaskManagerEvent): void {
@@ -645,7 +671,12 @@ export class TaskManager {
             createdAt: nowIso,
           }
           await this.store.table('attention_items').put(attention.id, attention)
-          this.emitEvent({ kind: 'attention.opened', card: blockedCard, attention })
+          this.emitEvent({
+            kind: 'attention.opened',
+            card: blockedCard,
+            attention,
+            ...this.extractCorrelation(req),
+          })
           return {
             card: blockedCard,
             attention,
@@ -694,7 +725,12 @@ export class TaskManager {
             createdAt: nowIso,
           }
           await this.store.table('attention_items').put(attention.id, attention)
-          this.emitEvent({ kind: 'attention.opened', card, attention })
+          this.emitEvent({
+            kind: 'attention.opened',
+            card,
+            attention,
+            ...this.extractCorrelation(req),
+          })
           return {
             card,
             attention,
@@ -732,7 +768,12 @@ export class TaskManager {
           createdAt: nowIso,
         }
         await this.store.table('attention_items').put(attention.id, attention)
-        this.emitEvent({ kind: 'attention.opened', card: blockedCard, attention })
+        this.emitEvent({
+          kind: 'attention.opened',
+          card: blockedCard,
+          attention,
+          ...this.extractCorrelation(req),
+        })
         return {
           card: blockedCard,
           attention,
@@ -754,6 +795,10 @@ export class TaskManager {
       await this.store.table('task_runs').put(run.id, run)
       this.activeCardRuns.set(card.id, run.id)
       this.runAccessModes.set(run.id, req.accessMode)
+      const correlation = this.extractCorrelation(req)
+      if (correlation) {
+        this.runCorrelations.set(run.id, correlation)
+      }
 
       if (this.canStartOrigin(req.origin)) {
         const launchRes = await this.launchRun(run, card)
@@ -787,7 +832,12 @@ export class TaskManager {
         pendingQuestion: undefined,
         updatedAt: nowIso,
       }))
-      this.emitEvent({ kind: 'task.queued', card: queuedCard, run })
+      this.emitEvent({
+        kind: 'task.queued',
+        card: queuedCard,
+        run,
+        ...this.runCorrelations.get(run.id),
+      })
       return {
         card: queuedCard,
         run,
@@ -807,6 +857,7 @@ export class TaskManager {
     const executor = this.registries.executors.get(run.engine)
     if (!executor) {
       this.runAccessModes.delete(run.id)
+      this.runCorrelations.delete(run.id)
       if (this.activeCardRuns.get(card.id) === run.id) {
         this.activeCardRuns.delete(card.id)
       }
@@ -832,6 +883,7 @@ export class TaskManager {
     const budgetRejection = this.checkSystemBudgetAllowance(run.origin, run.engine)
     if (budgetRejection) {
       this.runAccessModes.delete(run.id)
+      this.runCorrelations.delete(run.id)
       if (this.activeCardRuns.get(card.id) === run.id) {
         this.activeCardRuns.delete(card.id)
       }
@@ -1042,7 +1094,12 @@ export class TaskManager {
 
     await persistStart
     if (!entry.settled && !this.suspended) {
-      this.emitEvent({ kind: 'task.started', card: runningCard, run: runningRun })
+      this.emitEvent({
+        kind: 'task.started',
+        card: runningCard,
+        run: runningRun,
+        ...this.runCorrelations.get(run.id),
+      })
     }
 
     return { card: runningCard, run: runningRun, launched: true }
@@ -1093,6 +1150,7 @@ export class TaskManager {
     this.unregisterWorkerOwnership(entry)
     this.releaseTrackedExternalRefs(entry)
     this.runAccessModes.delete(entry.runId)
+    this.runCorrelations.delete(entry.runId)
     this.runningRuns.delete(entry.runId)
     if (this.activeCardRuns.get(entry.cardId) === entry.runId) {
       this.activeCardRuns.delete(entry.cardId)
@@ -1137,6 +1195,7 @@ export class TaskManager {
     const externalRef = res.externalRef ?? entry.handle?.externalRef ?? entry.externalRef
     this.retainTrackedExternalRef(entry, externalRef)
 
+    const correlation = this.runCorrelations.get(entry.runId)
     let settledCard: TaskCard | undefined
     let settledRun: TaskRun | undefined
     let openedAttention: AttentionItem | undefined
@@ -1219,6 +1278,7 @@ export class TaskManager {
         card: settledCard,
         run: settledRun,
         ...(openedAttention ? { attention: openedAttention } : {}),
+        ...correlation,
       })
     }
 
@@ -1248,6 +1308,7 @@ export class TaskManager {
     const externalRef = entry.handle?.externalRef ?? entry.externalRef
     this.retainTrackedExternalRef(entry, externalRef)
 
+    const correlation = this.runCorrelations.get(entry.runId)
     let failedRun: TaskRun | undefined
     let failedCard: TaskCard | undefined
     let attention: AttentionItem | undefined
@@ -1295,6 +1356,7 @@ export class TaskManager {
         card: failedCard,
         run: failedRun,
         ...(attention ? { attention } : {}),
+        ...correlation,
       })
     }
 
@@ -1323,6 +1385,7 @@ export class TaskManager {
     const externalRef = entry.handle?.externalRef ?? entry.externalRef
     this.retainTrackedExternalRef(entry, externalRef)
 
+    const correlation = this.runCorrelations.get(entry.runId)
     let timedOutRun: TaskRun | undefined
     let failedCard: TaskCard | undefined
     let attention: AttentionItem | undefined
@@ -1368,6 +1431,7 @@ export class TaskManager {
         card: failedCard,
         run: timedOutRun,
         ...(attention ? { attention } : {}),
+        ...correlation,
       })
     }
 
@@ -1553,13 +1617,16 @@ export class TaskManager {
 
     const nowIso = this.nowIso()
     let cancelledRun: TaskRun | undefined
+    let cancelledCorrelation: RunCorrelationMeta | undefined
 
     const activeRunId = this.activeCardRuns.get(taskCardId)
     if (activeRunId) {
+      cancelledCorrelation = this.runCorrelations.get(activeRunId)
       const queued = this.removeQueuedByRunId(activeRunId)
       if (queued) {
         this.activeCardRuns.delete(taskCardId)
         this.runAccessModes.delete(queued.runId)
+        this.runCorrelations.delete(queued.runId)
         cancelledRun = await this.store.table('task_runs').update(queued.runId, (cur) => ({
           ...cur,
           status: 'cancelled',
@@ -1602,7 +1669,12 @@ export class TaskManager {
             } finally {
               this.releaseActiveEntry(entry)
             }
-            const finalizedCard = await this.finalizeCardCancellation(taskCardId, nowIso, runAfterCancel)
+            const finalizedCard = await this.finalizeCardCancellation(
+              taskCardId,
+              nowIso,
+              runAfterCancel,
+              cancelledCorrelation,
+            )
             await this.drainQueue()
             return finalizedCard
           })()
@@ -1615,7 +1687,12 @@ export class TaskManager {
       }
     }
 
-    const updatedCard = await this.finalizeCardCancellation(taskCardId, nowIso, cancelledRun)
+    const updatedCard = await this.finalizeCardCancellation(
+      taskCardId,
+      nowIso,
+      cancelledRun,
+      cancelledCorrelation,
+    )
     await this.drainQueue()
     return updatedCard
   }
@@ -1624,6 +1701,7 @@ export class TaskManager {
     taskCardId: string,
     nowIso: string,
     cancelledRun: TaskRun | undefined,
+    correlation?: RunCorrelationMeta,
   ): Promise<TaskCard> {
     const openAtts = this.store
       .table('attention_items')
@@ -1648,6 +1726,7 @@ export class TaskManager {
       kind: 'task.cancelled',
       card: updatedCard,
       ...(cancelledRun ? { run: cancelledRun } : {}),
+      ...correlation,
     })
 
     return updatedCard
@@ -1812,6 +1891,7 @@ export class TaskManager {
             card: dispatchRes.card,
             ...(dispatchRes.run ? { run: dispatchRes.run } : {}),
             attention: updated,
+            ...(dispatchRes.run ? this.runCorrelations.get(dispatchRes.run.id) : undefined),
           })
           return dispatchRes.nextAttention ?? updated
         }
@@ -1850,6 +1930,7 @@ export class TaskManager {
             card: dispatchRes.card,
             ...(dispatchRes.run ? { run: dispatchRes.run } : {}),
             attention: updated,
+            ...(dispatchRes.run ? this.runCorrelations.get(dispatchRes.run.id) : undefined),
           })
           return updated
         }
@@ -2089,6 +2170,7 @@ export class TaskManager {
     this.queuedUserRuns.length = 0
     this.queuedSystemRuns.length = 0
     this.runAccessModes.clear()
+    this.runCorrelations.clear()
 
     const entries = Array.from(this.runningRuns.values())
     this.runningRuns.clear()
@@ -2153,6 +2235,7 @@ export class TaskManager {
     this.queuedUserRuns.length = 0
     this.queuedSystemRuns.length = 0
     this.runAccessModes.clear()
+    this.runCorrelations.clear()
 
     const entries = Array.from(this.runningRuns.values())
     this.runningRuns.clear()

@@ -40,6 +40,7 @@ import {
   type DshWebServerService,
 } from './adapter.js'
 import { CompanionRuntime, type CompanionPublicState } from './companion-runtime.js'
+import { createCompanionToolsRegistrar, isSourceIdConsented } from './companion-tools.js'
 import type { CompanionMode, SourceConsentState } from '../shared/m3-schemas.js'
 import { M3Store, type M3StorageHandle } from './m3-storage.js'
 import { MemoryEngine } from './memory-engine.js'
@@ -457,6 +458,27 @@ export default class DafeiyuService extends Service {
       getModelRef: () => this.getCompanionDefaultModel(),
       getSystemPromptText: () => this.memory.buildCachedPromptSnapshot(),
       getLiveSystemPromptText: () => this.memory.getCachedPromptSnapshot(),
+      registerCompanionTools: createCompanionToolsRegistrar({
+        m3Store: this.m3Store,
+        memory: this.memory,
+        sentinel: this.sentinel,
+        wikiBridge: this.wikiBridge,
+        getSentinelEnv: () => this.adapter.getSentinelEnv(),
+        resolveOwnership: (sessionId, agent) => this.adapter.resolveOwnership(sessionId, agent),
+        getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
+        isLeaseOwner: () => Boolean(this.lease?.status().isOwner),
+        getLeaseOwnerPid: () => this.lease?.status().current?.pid,
+        isActiveCompanionSession: (sessionId) => this.companion.isActiveCompanionSession(sessionId),
+        getTimezone: () => this.store.getSettings().timezone,
+        getTaskCard: (id) => this.tasks.getCard(id),
+        listTaskRuns: (cardId) => this.tasks.listRuns(cardId),
+        updateTaskCardStatus: (id, status) => this.tasks.updateCard(id, { status }),
+        dispatchTask: (req) => this.dispatchTask(req),
+        cancelTask: (id) => this.cancelTask(id),
+        readTaskResult: (args) => this.readTaskResultForTools(args),
+        readRecap: (date) => this.readRecap(date),
+        collectConsentedSources: (opts) => this.collectConsentedSources(opts),
+      }),
       onSegmentRotated: () => {
         void this.memory.buildCachedPromptSnapshot().catch(() => {})
       },
@@ -1322,6 +1344,73 @@ export default class DafeiyuService extends Service {
       writeToPool: true,
     })
     return { ...res, count: res.items.length }
+  }
+
+  /**
+   * Collect items strictly from sources consented in `dafeiyu_m3_v1.companion_meta.sourceConsent`,
+   * without mutating `dafeiyu_v1.meta.settings.enabledSources`.
+   */
+  async collectConsentedSources(opts: {
+    sourceIds: readonly string[]
+    since?: string
+    limit?: number
+  }): Promise<CollectSourcesResult> {
+    const consent = this.m3Store.getCompanionMeta().sourceConsent
+    const allowedIds = Array.from(new Set(opts.sourceIds)).filter((id) =>
+      isSourceIdConsented(id, consent),
+    )
+    if (allowedIds.length === 0) {
+      return { items: [], bySource: {} }
+    }
+
+    const baseSettings = this.store.getSettings()
+    const scopedEnabledSources: Record<string, boolean> = {}
+    for (const id of allowedIds) {
+      scopedEnabledSources[id] = true
+    }
+    const scopedStore = Object.assign(Object.create(this.store) as DafeiyuStore, {
+      getSettings: () => ({ ...baseSettings, enabledSources: scopedEnabledSources }),
+    })
+
+    return collectSources({
+      store: scopedStore,
+      registry: this.sources,
+      pool: this.pool,
+      scopeKey: 'global',
+      sourceIds: allowedIds,
+      limit: opts.limit,
+      since: opts.since,
+      writeToPool: true,
+    })
+  }
+
+  private async readTaskResultForTools(args: {
+    taskCardId?: string
+    runId?: string
+    maxChars?: number
+  }): Promise<{ card?: TaskCard; run: TaskRun; output: string }> {
+    let card: TaskCard | undefined
+    let targetRunId = args.runId
+
+    if (args.taskCardId) {
+      card = this.tasks.getCard(args.taskCardId)
+      if (!card) {
+        throw new Error(`TaskCard "${args.taskCardId}" not found`)
+      }
+      if (!targetRunId) {
+        targetRunId = card.latestRunId ?? this.tasks.listRuns(card.id).at(-1)?.id
+      }
+    }
+
+    if (!targetRunId) {
+      throw new Error(`No TaskRun found for TaskCard "${args.taskCardId ?? ''}"`)
+    }
+
+    const { run, output } = await this.readRunOutput(targetRunId, args.maxChars)
+    if (!card) {
+      card = this.tasks.getCard(run.taskCardId)
+    }
+    return { ...(card ? { card } : {}), run, output }
   }
 
   async enableProactive(opts?: {

@@ -1,0 +1,942 @@
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import type { DshToolDefinition } from '../src/host/adapter.js'
+import { DshRuntimeAdapter } from '../src/host/adapter.js'
+import { CompanionRuntime } from '../src/host/companion-runtime.js'
+import {
+  SUPPORTED_COMPANION_CARD_KINDS,
+  createCompanionToolsRegistrar,
+  registerCompanionTools,
+  type CompanionToolsHost,
+} from '../src/host/companion-tools.js'
+import { M3Store, createInMemoryM3Domain } from '../src/host/m3-storage.js'
+import { MemoryEngine } from '../src/host/memory-engine.js'
+import { Sentinel, type SessionOwnership } from '../src/host/sentinel.js'
+import { DafeiyuPaths, DafeiyuStore, createInMemoryDomain } from '../src/host/storage.js'
+import { createDafeiyuRegistries } from '../src/host/registry.js'
+import {
+  TaskManager,
+  type DispatchTaskRequest,
+  type DispatchTaskResult,
+  type TaskManagerEvent,
+} from '../src/host/tasks.js'
+import { WikiKnowledgeBridge } from '../src/host/wiki-bridge.js'
+import type { ActivityItem, ExecutorAdapter, TaskCard, TaskRun } from '../src/shared/schemas.js'
+
+const EXPECTED_TOOLS = [
+  'dafeiyu_manage_matter',
+  'dafeiyu_manage_commitment',
+  'dafeiyu_memory_recall',
+  'dafeiyu_memory_write',
+  'dafeiyu_dispatch_task',
+  'dafeiyu_emit_card',
+  'dafeiyu_cancel_task',
+  'dafeiyu_read_task_result',
+  'dafeiyu_read_recap',
+  'dafeiyu_scan_sources',
+] as const
+
+const TEST_ENV = {
+  homeDir: '/home/tester',
+  dshHome: '/home/tester/.dsh',
+  platform: 'linux' as NodeJS.Platform,
+}
+
+function makeMockAgentCtx() {
+  const emitter = new EventEmitter()
+  const registered = new Map<string, DshToolDefinition>()
+  const toolsSvc = {
+    register: (def: DshToolDefinition) => {
+      registered.set(def.name, def)
+      return () => {
+        if (registered.get(def.name) === def) {
+          registered.delete(def.name)
+        }
+      }
+    },
+    guard: () => () => {},
+  }
+  const services = new Map<string, unknown>([['tools', toolsSvc]])
+  const agentCtx = {
+    get: (name: string) => services.get(name),
+    on: (event: string, listener: (...args: any[]) => any) => {
+      emitter.on(event, listener)
+      return () => emitter.off(event, listener)
+    },
+    plugin: () => {},
+    effect: (fn: () => () => void) => {
+      const dispose = fn()
+      return () => dispose()
+    },
+  }
+  return { agentCtx: agentCtx as any, registered, services, emitter, toolsSvc }
+}
+
+function makeHarness(opts?: {
+  allowlistRoots?: string[]
+  ownership?: Partial<SessionOwnership>
+  isLeaseOwner?: boolean
+  activeSession?: boolean
+  wikiBridge?: WikiKnowledgeBridge
+  collectSpy?: CompanionToolsHost['collectConsentedSources']
+  dispatchSpy?: CompanionToolsHost['dispatchTask']
+  getPerActionApprovalToken?: CompanionToolsHost['getPerActionApprovalToken']
+}) {
+  const m3Store = new M3Store(createInMemoryM3Domain())
+  const memory = new MemoryEngine({ m3Store, wikiBridge: opts?.wikiBridge })
+  const sentinel = new Sentinel()
+  const sessionId = 'cmp_test_1'
+
+  const taskCards = new Map<string, TaskCard>()
+  const taskRuns = new Map<string, TaskRun>()
+  const runOutputs = new Map<string, string>()
+
+  const ownership: SessionOwnership = {
+    role: 'steward',
+    turnOrigin: 'user',
+    accessMode: 'workspace-write',
+    cwd: opts?.allowlistRoots?.[0] ?? '/home/tester/projects/cmcc-crawler',
+    permissionTier: 'workspace-write',
+    ...opts?.ownership,
+  }
+
+  let allowlistRoots = opts?.allowlistRoots ?? [
+    '/home/tester/projects/cmcc-crawler',
+    '/home/tester/projects/xiaoban',
+  ]
+
+  const collectConsentedSources =
+    opts?.collectSpy ??
+    vi.fn(async ({ sourceIds }: { sourceIds: readonly string[] }) => ({
+      items: [] as ActivityItem[],
+      bySource: Object.fromEntries(
+        sourceIds.map((id) => [id, { collected: 0, written: 0, deduplicated: 0 }]),
+      ),
+    }))
+
+  const defaultDispatch = async (req: DispatchTaskRequest): Promise<DispatchTaskResult> => {
+    const id = `tc_${taskCards.size + 1}`
+    const runId = `run_${taskRuns.size + 1}`
+    const now = new Date().toISOString()
+    const card: TaskCard = {
+      id,
+      title: req.title ?? 'Task',
+      description: req.description ?? req.prompt,
+      status: 'running',
+      priority: 'normal',
+      engine: req.engine === 'codex' || req.engine === 'agy' ? req.engine : 'dsh',
+      cwd: req.cwd,
+      origin: 'steward_split',
+      isCandidate: false,
+      followUpCount: 0,
+      latestRunId: runId,
+      createdAt: now,
+      updatedAt: now,
+      tags: [],
+    }
+    const run: TaskRun = {
+      id: runId,
+      taskCardId: id,
+      engine: req.engine === 'codex' || req.engine === 'agy' ? req.engine : 'dsh',
+      prompt: req.prompt,
+      cwd: req.cwd,
+      permissionTier: req.permissionTier,
+      origin: req.origin,
+      status: 'running',
+      startedAt: now,
+    }
+    taskCards.set(id, card)
+    taskRuns.set(runId, run)
+    runOutputs.set(runId, `Output for ${id}`)
+    return { card, run, status: 'running' }
+  }
+
+  const dispatchTask = opts?.dispatchSpy ?? vi.fn(defaultDispatch)
+
+  const host: CompanionToolsHost = {
+    m3Store,
+    memory,
+    sentinel,
+    wikiBridge: opts?.wikiBridge,
+    getSentinelEnv: () => TEST_ENV,
+    resolveOwnership: () => ownership,
+    getAllowlistRoots: () => allowlistRoots,
+    isLeaseOwner: () => opts?.isLeaseOwner ?? true,
+    getLeaseOwnerPid: () => 4242,
+    isActiveCompanionSession: (sid) => (opts?.activeSession ?? true) && sid === sessionId,
+    getTimezone: () => 'UTC',
+    getTaskCard: (id) => taskCards.get(id),
+    listTaskRuns: (cardId) =>
+      Array.from(taskRuns.values()).filter((r) => r.taskCardId === cardId),
+    updateTaskCardStatus: vi.fn(async (id, status) => {
+      const cur = taskCards.get(id)
+      if (!cur) throw new Error(`TaskCard ${id} not found`)
+      const next: TaskCard = { ...cur, status, updatedAt: new Date().toISOString() }
+      taskCards.set(id, next)
+      return next
+    }),
+    dispatchTask,
+    cancelTask: vi.fn(async (id) => {
+      const cur = taskCards.get(id)
+      if (!cur) throw new Error(`TaskCard ${id} not found`)
+      const next: TaskCard = { ...cur, status: 'cancelled', updatedAt: new Date().toISOString() }
+      taskCards.set(id, next)
+      return next
+    }),
+    readTaskResult: vi.fn(async ({ taskCardId, runId, maxChars }) => {
+      const card = taskCardId ? taskCards.get(taskCardId) : undefined
+      const resolvedRunId = runId ?? card?.latestRunId
+      if (!resolvedRunId) throw new Error('Run not found')
+      const run = taskRuns.get(resolvedRunId)
+      if (!run) throw new Error(`TaskRun ${resolvedRunId} not found`)
+      const raw = runOutputs.get(resolvedRunId) ?? ''
+      const output = maxChars && raw.length > maxChars ? raw.slice(0, maxChars) : raw
+      return { card: card ?? taskCards.get(run.taskCardId), run, output }
+    }),
+    readRecap: vi.fn(async (date) => ({
+      recap: null,
+      markdown: `# Daily Recap ${date}`,
+      canRegenerate: true,
+    })),
+    collectConsentedSources,
+    getPerActionApprovalToken: opts?.getPerActionApprovalToken,
+  }
+
+  const { agentCtx, registered, services, emitter } = makeMockAgentCtx()
+  const dispose = registerCompanionTools(agentCtx, sessionId, host)
+
+  const execTool = async (name: (typeof EXPECTED_TOOLS)[number], args: Record<string, unknown> = {}) => {
+    const def = registered.get(name)
+    if (!def) throw new Error(`Tool "${name}" is not registered`)
+    return def.execute(args, { name, sessionId }) as Promise<any>
+  }
+
+  return {
+    sessionId,
+    m3Store,
+    memory,
+    sentinel,
+    host,
+    ownership,
+    taskCards,
+    taskRuns,
+    runOutputs,
+    registered,
+    services,
+    emitter,
+    dispose,
+    execTool,
+    collectConsentedSources,
+    dispatchTask,
+    setAllowlistRoots: (roots: string[]) => {
+      allowlistRoots = roots
+    },
+  }
+}
+
+describe('M3 Companion Tools (10 cohesive tools)', () => {
+  it('registers all 10 companion tools inside CompanionRuntime zero-preset setup and unregisters on dispose', async () => {
+    const h = makeHarness()
+    h.dispose()
+    expect(h.registered.size).toBe(0)
+
+    const { agentCtx, registered } = makeMockAgentCtx()
+    let capturedDispose: (() => void) | undefined
+    const dshStore = new DafeiyuStore(
+      createInMemoryDomain(),
+      new DafeiyuPaths(path.join(os.tmpdir(), 'dafeiyu-tools-runtime-test')),
+    )
+    const adapter = new DshRuntimeAdapter({
+      ctx: {
+        get: (name: string) => {
+          if (name === 'agents') {
+            return {
+              create: async (args: any) => {
+                await args.setup?.(agentCtx)
+                const agent = {
+                  session: { id: args.sessionId, header: { origin: 'side' } },
+                }
+                return {
+                  agent,
+                  dispose: async () => {},
+                }
+              },
+              get: () => undefined,
+            }
+          }
+          return undefined
+        },
+        on: () => () => {},
+      } as any,
+      store: dshStore,
+      isArchivedStewardSession: () => false,
+      getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+    })
+    const origTrack = adapter.trackAgentDisposer.bind(adapter)
+    vi.spyOn(adapter, 'trackAgentDisposer').mockImplementation((sid, d) => {
+      capturedDispose = d
+      origTrack(sid, d)
+    })
+
+    const runtime = new CompanionRuntime({
+      m3Store: h.m3Store,
+      adapter,
+      companionCwd: path.join(os.tmpdir(), 'dafeiyu-tools-runtime-cwd'),
+      sentinel: h.sentinel,
+      getSystemPromptText: () => 'system prompt',
+      mountZeroPresetSupport: () => {},
+      registerCompanionTools: createCompanionToolsRegistrar(h.host),
+    })
+
+    await runtime.ensureActiveSession()
+    expect(Array.from(registered.keys()).sort()).toEqual([...EXPECTED_TOOLS].sort())
+
+    // Dispose all disposers tracked by adapter for the session
+    const seg = runtime.getActiveSegment()!
+    await adapter.disposeAgentHandle(seg.sessionId)
+    expect(capturedDispose).toBeTypeOf('function')
+    expect(registered.size).toBe(0)
+
+    // Late-mounted tools service via internal/service still registers all 10 tools cleanly
+    const late = makeMockAgentCtx()
+    const savedTools = late.toolsSvc
+    late.services.delete('tools')
+    const lateDispose = registerCompanionTools(late.agentCtx, h.sessionId, h.host)
+    expect(late.registered.size).toBe(0)
+    late.services.set('tools', savedTools)
+    late.emitter.emit('internal/service', 'tools', savedTools)
+    expect(Array.from(late.registered.keys()).sort()).toEqual([...EXPECTED_TOOLS].sort())
+    lateDispose()
+    expect(late.registered.size).toBe(0)
+  })
+
+  it('rejects tool calls in passive mode or from non-active companion sessions', async () => {
+    const passive = makeHarness({ isLeaseOwner: false })
+    await expect(passive.execTool('dafeiyu_manage_matter', { action: 'list' })).rejects.toThrow(
+      /passive/i,
+    )
+
+    const inactive = makeHarness({ activeSession: false })
+    await expect(inactive.execTool('dafeiyu_manage_matter', { action: 'list' })).rejects.toThrow(
+      /active companion/i,
+    )
+  })
+
+  it('keeps globalBgProactiveEnabled false when creating, updating, pausing, resuming, fulfilling, or cancelling commitments', async () => {
+    const h = makeHarness()
+    expect(h.m3Store.getCompanionMeta().globalBgProactiveEnabled).toBe(false)
+
+    const created = await h.execTool('dafeiyu_manage_commitment', {
+      action: 'create',
+      statement: '盯着公众号采集，落库失败了告诉我',
+      kind: 'watch_condition',
+      projectId: 'cmcc-crawler',
+      targetWorkspace: '/home/tester/projects/cmcc-crawler',
+      conditionSummary: 'log contains summary_text overflow',
+      keywords: ['summary_text', 'ERROR'],
+      checkIntervalMinutes: 30,
+      actionPolicy: 'verify_readonly_then_notify',
+      probe: {
+        kind: 'workspace_file_tail',
+        targetWorkspace: '/home/tester/projects/cmcc-crawler',
+        fileGlobs: ['logs/*.log'],
+        maxBytesPerRead: 32_768,
+      },
+    })
+
+    expect(created.commitment.id).toBeTruthy()
+    expect(created.commitment.triggerSpec.probe).toMatchObject({
+      kind: 'workspace_file_tail',
+      targetWorkspace: '/home/tester/projects/cmcc-crawler',
+      fileGlobs: ['logs/*.log'],
+      maxBytesPerRead: 32_768,
+    })
+    expect(created.globalBgProactiveEnabled).toBe(false)
+    expect(h.m3Store.getCompanionMeta().globalBgProactiveEnabled).toBe(false)
+
+    await h.execTool('dafeiyu_manage_commitment', { action: 'pause', id: created.commitment.id })
+    await h.execTool('dafeiyu_manage_commitment', { action: 'resume', id: created.commitment.id })
+    const listed = await h.execTool('dafeiyu_manage_commitment', { action: 'list' })
+    expect(listed.commitments).toHaveLength(1)
+    expect(listed.commitments[0].state).toBe('active')
+    expect(h.m3Store.getCompanionMeta().globalBgProactiveEnabled).toBe(false)
+
+    await h.execTool('dafeiyu_manage_commitment', { action: 'cancel', id: created.commitment.id })
+    expect(h.m3Store.getCompanionMeta().globalBgProactiveEnabled).toBe(false)
+  })
+
+  it('enforces allowlist and non-sensitive path check on workspace_file_tail commitment probes', async () => {
+    const h = makeHarness()
+    await expect(
+      h.execTool('dafeiyu_manage_commitment', {
+        action: 'create',
+        statement: 'Watch unlisted repo',
+        probe: {
+          kind: 'workspace_file_tail',
+          targetWorkspace: '/home/tester/projects/unlisted',
+          fileGlobs: ['*.log'],
+        },
+      }),
+    ).rejects.toThrow(/allowlist/i)
+
+    await expect(
+      h.execTool('dafeiyu_manage_commitment', {
+        action: 'create',
+        statement: 'Watch missing workspace',
+        probe: {
+          kind: 'workspace_file_tail',
+          fileGlobs: ['*.log'],
+        },
+      }),
+    ).rejects.toThrow(/targetWorkspace/i)
+  })
+
+  it('strictly skips unconsented sources in dafeiyu_scan_sources and never invokes their adapters', async () => {
+    const collectSpy = vi.fn(async ({ sourceIds }: { sourceIds: readonly string[] }) => ({
+      items: sourceIds.includes('dsh')
+        ? [
+            {
+              id: 'act_1',
+              sourceId: 'dsh',
+              sourceRef: 'dsh:sess_1',
+              timestamp: new Date().toISOString(),
+              project: '/home/tester/projects/cmcc-crawler',
+              title: 'Investigate summary_text overflow',
+              summary: 'Looked into cmcc-crawler DB error',
+            } satisfies ActivityItem,
+          ]
+        : [],
+      bySource: Object.fromEntries(
+        sourceIds.map((id) => [id, { collected: id === 'dsh' ? 1 : 0, written: 1, deduplicated: 0 }]),
+      ),
+    }))
+    const h = makeHarness({ collectSpy })
+
+    // None consented yet -> returns consent_required and never invokes collectSpy
+    const noneRes = await h.execTool('dafeiyu_scan_sources', { sourceIds: ['codex', 'github'] })
+    expect(noneRes).toMatchObject({
+      status: 'consent_required',
+      items: [],
+      skippedUnconsented: ['codex', 'github'],
+    })
+    expect(collectSpy).not.toHaveBeenCalled()
+
+    // Consent only dsh
+    await h.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { ...cur.sourceConsent, dsh: true },
+    }))
+
+    const partialRes = await h.execTool('dafeiyu_scan_sources', {
+      sourceIds: ['dsh', 'codex', 'github'],
+      limit: 10,
+    })
+    expect(partialRes.status).toBe('ok')
+    expect(partialRes.skippedUnconsented).toEqual(['codex', 'github'])
+    expect(collectSpy).toHaveBeenCalledTimes(1)
+    expect(collectSpy).toHaveBeenCalledWith({
+      sourceIds: ['dsh'],
+      since: undefined,
+      limit: 10,
+    })
+    expect(partialRes.indexedProjects).toBe(1)
+
+    // Explicitly requesting only unconsented sources still skips adapter call
+    collectSpy.mockClear()
+    const onlyUnconsented = await h.execTool('dafeiyu_scan_sources', {
+      sourceIds: ['codex', 'github'],
+    })
+    expect(onlyUnconsented.status).toBe('consent_required')
+    expect(onlyUnconsented.skippedUnconsented).toEqual(['codex', 'github'])
+    expect(collectSpy).not.toHaveBeenCalled()
+
+    // Omitting sourceIds only scans consented sources and skips all others
+    collectSpy.mockClear()
+    const defaultScan = await h.execTool('dafeiyu_scan_sources', {})
+    expect(defaultScan.status).toBe('ok')
+    expect(defaultScan.skippedUnconsented).toEqual(['codex', 'agy', 'github', 'folder'])
+    expect(collectSpy).toHaveBeenCalledTimes(1)
+    expect(collectSpy).toHaveBeenCalledWith({
+      sourceIds: ['dsh'],
+      since: undefined,
+      limit: undefined,
+    })
+  })
+
+  it('returns needs_disambiguation instead of guessing when cwd is omitted and multiple projects exist', async () => {
+    const h = makeHarness()
+    await h.memory.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:xiaoban',
+      projectId: 'xiaoban',
+      title: 'xiaoban',
+      summary: 'Xiaoban UI',
+      rootPaths: ['/home/tester/projects/xiaoban'],
+      aliases: ['晓伴'],
+      sourceKind: 'user_edit',
+      sourceRef: 'seed:1',
+    })
+    await h.memory.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:cmcc-crawler',
+      projectId: 'cmcc-crawler',
+      title: 'cmcc-crawler',
+      summary: 'Crawler service',
+      rootPaths: ['/home/tester/projects/cmcc-crawler'],
+      aliases: ['公众号采集'],
+      sourceKind: 'user_edit',
+      sourceRef: 'seed:2',
+    })
+
+    const res = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Investigate latest log error',
+      permissionLevel: 'L0',
+    })
+    expect(res.status).toBe('needs_disambiguation')
+    expect(res.candidates.map((c: any) => c.projectId).sort()).toEqual(['cmcc-crawler', 'xiaoban'])
+    expect(h.dispatchTask).not.toHaveBeenCalled()
+
+    // Unique projectHint resolves cleanly
+    const resolved = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Investigate latest log error',
+      projectHint: '公众号采集',
+      permissionLevel: 'L0',
+    })
+    expect(resolved.status).toBe('dispatched')
+    expect(resolved.targetWorkspace).toBe('/home/tester/projects/cmcc-crawler')
+    expect(h.dispatchTask).toHaveBeenCalledTimes(1)
+  })
+
+  it('enforces L0-L4 Sentinel gating on dafeiyu_dispatch_task and links taskCardId onto MatterItem', async () => {
+    const h = makeHarness({
+      ownership: { turnOrigin: 'system', accessMode: 'danger-full-access' },
+    })
+    const cwd = '/home/tester/projects/cmcc-crawler'
+
+    // System turn: blocks L1-L4 even with danger-full-access and explicitConfirmation
+    for (const permissionLevel of ['L1', 'L2', 'L3', 'L4'] as const) {
+      const denied = await h.execTool('dafeiyu_dispatch_task', {
+        prompt: 'Attempt elevated task during system turn',
+        cwd,
+        permissionLevel,
+        explicitConfirmation: true,
+      })
+      expect(denied.status).toBe('denied')
+      expect(h.dispatchTask).not.toHaveBeenCalled()
+    }
+
+    // System turn: allows L0 inside allowlist
+    const sysL0 = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Read logs',
+      cwd,
+      permissionLevel: 'L0',
+    })
+    expect(sysL0.status).toBe('dispatched')
+    expect(h.dispatchTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cwd,
+        permissionTier: 'readonly',
+        origin: 'system',
+        permissionLevel: 'L0',
+      }),
+    )
+
+    // Switch to user turn under danger-full-access
+    h.ownership.turnOrigin = 'user'
+    h.ownership.accessMode = 'danger-full-access'
+
+    // L3 commit/push requires per-action approval even inside allowlist and under danger-full-access
+    const l3NoConfirm = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Commit fix',
+      cwd,
+      permissionLevel: 'L3',
+      commandPreview: 'git commit -m "fix overflow"',
+    })
+    expect(l3NoConfirm).toMatchObject({ status: 'needs_approval', level: 'L3', targetWorkspace: cwd })
+
+    // Even a self-asserted explicitConfirmation boolean from an LLM call cannot bypass L3 without a host token
+    const l3SelfConfirm = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Push fix',
+      cwd,
+      permissionLevel: 'L3',
+      commandPreview: 'git push origin main',
+      explicitConfirmation: true,
+    })
+    expect(l3SelfConfirm).toMatchObject({ status: 'needs_approval', level: 'L3', targetWorkspace: cwd })
+
+    // L4 destructive op is hard-denied even with danger-full-access and explicitConfirmation
+    const l4Destructive = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Clean folder',
+      cwd,
+      permissionLevel: 'L2',
+      commandPreview: 'rm -rf ./data',
+      explicitConfirmation: true,
+    })
+    expect(l4Destructive.status).toBe('denied')
+
+    // L4 explicit level is hard-denied
+    const l4Explicit = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Send webhook',
+      cwd,
+      permissionLevel: 'L4',
+      explicitConfirmation: true,
+    })
+    expect(l4Explicit.status).toBe('denied')
+
+    // L2 outside allowlistRoots requires approval even under danger-full-access
+    const l2Outside = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Edit unrelated project',
+      cwd: '/home/tester/projects/other-repo',
+      permissionLevel: 'L2',
+      explicitConfirmation: true,
+    })
+    expect(l2Outside).toMatchObject({
+      status: 'needs_approval',
+      level: 'L2',
+      targetWorkspace: '/home/tester/projects/other-repo',
+    })
+
+    // L2 inside allowlist requires explicitConfirmation, and dispatches as workspace-write once confirmed
+    const l2Unconfirmed = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Patch summary_text column',
+      cwd,
+      permissionLevel: 'L2',
+    })
+    expect(l2Unconfirmed).toMatchObject({
+      status: 'needs_approval',
+      level: 'L2',
+      targetWorkspace: cwd,
+    })
+    const l2Confirmed = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Patch summary_text column',
+      cwd,
+      permissionLevel: 'L2',
+      explicitConfirmation: true,
+    })
+    expect(l2Confirmed.status).toBe('dispatched')
+    expect(h.dispatchTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cwd,
+        permissionTier: 'workspace-write',
+        permissionLevel: 'L2',
+      }),
+    )
+
+    // L1 inside allowlist succeeds and links created taskCardId onto MatterItem
+    const { matter } = await h.execTool('dafeiyu_manage_matter', {
+      action: 'create',
+      title: 'Fix summary_text column',
+      summary: 'Column overflows on long articles',
+      projectId: 'cmcc-crawler',
+    })
+    const l1Allowed = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Run tests',
+      cwd,
+      engine: 'codex',
+      permissionLevel: 'L1',
+      matterId: matter.id,
+      commitmentId: 'cmt_demo_1',
+    })
+    expect(l1Allowed).toMatchObject({
+      status: 'dispatched',
+      targetWorkspace: cwd,
+      engine: 'codex',
+    })
+    expect(h.dispatchTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        permissionTier: 'readonly',
+        matterId: matter.id,
+        commitmentId: 'cmt_demo_1',
+        permissionLevel: 'L1',
+      }),
+    )
+    const updatedMatter = h.m3Store.table('matters').get(matter.id)!
+    expect(updatedMatter.linkedTaskCardIds).toContain(l1Allowed.taskCardId)
+
+    // With host-verified per-action token, L3 inside allowlist dispatches as workspace-write
+    const approvedHarness = makeHarness({
+      ownership: { turnOrigin: 'user', accessMode: 'danger-full-access' },
+      getPerActionApprovalToken: () => 'host_tok_l3_once',
+    })
+    const l3Approved = await approvedHarness.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Commit fix',
+      cwd,
+      permissionLevel: 'L3',
+      commandPreview: 'git commit -m "fix overflow"',
+    })
+    expect(l3Approved.status).toBe('dispatched')
+    expect(approvedHarness.dispatchTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        permissionTier: 'workspace-write',
+        permissionLevel: 'L3',
+      }),
+    )
+  })
+
+  it('cascades dafeiyu_manage_matter(close) to linked commitments and non-running tasks while keeping active running tasks alive', async () => {
+    const h = makeHarness()
+    const now = new Date().toISOString()
+
+    // Seed one running task card and one todo (non-running) task card
+    h.taskCards.set('tc_running', {
+      id: 'tc_running',
+      title: 'Active codex run',
+      description: '',
+      status: 'running',
+      priority: 'normal',
+      engine: 'codex',
+      origin: 'steward_split',
+      isCandidate: false,
+      followUpCount: 0,
+      createdAt: now,
+      updatedAt: now,
+      tags: [],
+    })
+    h.taskCards.set('tc_todo', {
+      id: 'tc_todo',
+      title: 'Queued follow-up',
+      description: '',
+      status: 'todo',
+      priority: 'normal',
+      engine: 'dsh',
+      origin: 'steward_split',
+      isCandidate: false,
+      followUpCount: 0,
+      createdAt: now,
+      updatedAt: now,
+      tags: [],
+    })
+
+    const { matter } = await h.execTool('dafeiyu_manage_matter', {
+      action: 'create',
+      title: 'Crawler overflow',
+      summary: 'Handle summary_text error',
+      linkedTaskCardIds: ['tc_running', 'tc_todo'],
+    })
+
+    const { commitment } = await h.execTool('dafeiyu_manage_commitment', {
+      action: 'create',
+      statement: 'Watch crawler errors',
+      matterId: matter.id,
+    })
+
+    const closed = await h.execTool('dafeiyu_manage_matter', {
+      action: 'close',
+      id: matter.id,
+      state: 'done',
+    })
+
+    expect(closed.matter.state).toBe('done')
+    expect(closed.closedCommitmentIds).toEqual([commitment.id])
+    expect(h.m3Store.table('commitments').get(commitment.id)?.state).toBe('fulfilled')
+    expect(closed.closedTaskCardIds).toEqual(['tc_todo'])
+    expect(h.taskCards.get('tc_todo')?.status).toBe('done')
+    expect(closed.runningTaskCardIds).toEqual(['tc_running'])
+    expect(h.taskCards.get('tc_running')?.status).toBe('running')
+    expect(h.host.cancelTask).not.toHaveBeenCalled()
+  })
+
+  it('handles dafeiyu_memory_write with syncToKb authorization gate and dafeiyu_memory_recall', async () => {
+    const tmpVault = await fs.mkdtemp(path.join(os.tmpdir(), 'dafeiyu-tools-kb-'))
+    try {
+      await fs.mkdir(path.join(tmpVault, 'lessons'), { recursive: true })
+      await fs.writeFile(
+        path.join(tmpVault, 'lessons', 'db.md'),
+        '---\ntitle: DB Lesson\n---\n# DB Lesson\nUse TEXT for summary_text.\n',
+        'utf8',
+      )
+
+      const m3Store = new M3Store(createInMemoryM3Domain())
+      const wikiBridge = new WikiKnowledgeBridge({ m3Store })
+      await wikiBridge.configure({ enabled: true, vaultDir: tmpVault, mode: 'readonly' })
+
+      const h = makeHarness({ wikiBridge })
+      // Use the same m3Store backing wikiBridge
+      h.host.m3Store = m3Store
+      h.host.memory = new MemoryEngine({ m3Store, wikiBridge })
+
+      const unauthWrite = await h.execTool('dafeiyu_memory_write', {
+        action: 'write',
+        layer: 'project',
+        key: 'project:cmcc-crawler:summary-overflow',
+        projectId: 'cmcc-crawler',
+        title: 'summary_text overflow lesson',
+        summary: 'Change summary_text column to TEXT',
+        syncToKb: true,
+        suggestedTarget: 'lessons',
+        emitKbAuthCard: true,
+      })
+      expect(unauthWrite.status).toBe('needs_authorization')
+      expect(unauthWrite.card?.kind).toBe('kb_auth')
+      // Confirm no candidate file was created
+      const candidatesExists = await fs
+        .access(path.join(tmpVault, 'candidates'))
+        .then(() => true)
+        .catch(() => false)
+      expect(candidatesExists).toBe(false)
+
+      // Authorize candidate writes and retry
+      await wikiBridge.configure({ enabled: true, vaultDir: tmpVault, writeAuthorized: true })
+      const authWrite = await h.execTool('dafeiyu_memory_write', {
+        action: 'write',
+        layer: 'project',
+        key: 'project:cmcc-crawler:summary-overflow-2',
+        projectId: 'cmcc-crawler',
+        title: 'PostgreSQL TEXT migration note',
+        summary: 'Migrated summary_text to TEXT safely',
+        syncToKb: true,
+        suggestedTarget: 'lessons',
+      })
+      expect(authWrite.status).toBe('written')
+      expect(authWrite.kb.filePath).toContain(path.join(tmpVault, 'candidates'))
+
+      // Recall returns internal memory + confirmed wiki snippet
+      const recall = await h.execTool('dafeiyu_memory_recall', {
+        query: 'summary_text',
+        projectId: 'cmcc-crawler',
+      })
+      expect(recall.memories.length).toBeGreaterThanOrEqual(1)
+      expect(recall.wikiSnippets.length).toBeGreaterThanOrEqual(1)
+
+      // Correct & forget
+      const corrected = await h.execTool('dafeiyu_memory_write', {
+        action: 'correct',
+        oldId: unauthWrite.record.id,
+        summary: 'Use unbounded TEXT in PostgreSQL for summary_text',
+      })
+      expect(corrected.status).toBe('corrected')
+      expect(corrected.superseded.status).toBe('superseded')
+      expect(corrected.record.supersedesId).toBe(unauthWrite.record.id)
+
+      const forgotten = await h.execTool('dafeiyu_memory_write', {
+        action: 'forget',
+        oldId: corrected.record.id,
+      })
+      expect(forgotten.forgotten).toBe(true)
+    } finally {
+      await fs.rm(tmpVault, { recursive: true, force: true })
+    }
+  })
+
+  it('supports dafeiyu_emit_card, dafeiyu_cancel_task, dafeiyu_read_task_result, and dafeiyu_read_recap', async () => {
+    const h = makeHarness()
+
+    // Reject unsupported card kinds
+    await expect(
+      h.execTool('dafeiyu_emit_card', {
+        kind: 'marketing_banner',
+        title: 'Nope',
+        summary: 'Unsupported',
+      }),
+    ).rejects.toThrow()
+
+    for (const kind of SUPPORTED_COMPANION_CARD_KINDS) {
+      const emitted = await h.execTool('dafeiyu_emit_card', {
+        kind,
+        title: `Card ${kind}`,
+        summary: `Summary for ${kind}`,
+        turn: 2,
+      })
+      expect(emitted.card.kind).toBe(kind)
+      expect(emitted.card.status).toBe('open')
+      expect(emitted.card.sessionId).toBe(h.sessionId)
+    }
+
+    const dispatched = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Inspect output',
+      cwd: '/home/tester/projects/cmcc-crawler',
+      permissionLevel: 'L0',
+    })
+
+    const readRes = await h.execTool('dafeiyu_read_task_result', {
+      taskCardId: dispatched.taskCardId,
+      maxChars: 12,
+    })
+    expect(readRes.output).toBe(`Output for ${dispatched.taskCardId}`.slice(0, 12))
+
+    const cancelled = await h.execTool('dafeiyu_cancel_task', {
+      taskCardId: dispatched.taskCardId,
+    })
+    expect(cancelled.card.status).toBe('cancelled')
+
+    const recap = await h.execTool('dafeiyu_read_recap', { date: '2026-12-24' })
+    expect(recap.date).toBe('2026-12-24')
+    expect(recap.markdown).toContain('2026-12-24')
+  })
+
+  it('propagates non-persisted matterId, commitmentId, and permissionLevel onto TaskManagerEvent without altering dafeiyu_v1 schema', async () => {
+    const store = new DafeiyuStore(
+      createInMemoryDomain(),
+      new DafeiyuPaths(path.join(os.tmpdir(), 'dafeiyu-tools-tasks-meta')),
+    )
+    await store.updateSettings({ allowlistRoots: ['/home/tester/projects/cmcc-crawler'] })
+    const registries = createDafeiyuRegistries()
+    const sentinel = new Sentinel()
+    const events: TaskManagerEvent[] = []
+
+    let resolveRun!: (v: { outcome: 'succeeded'; text: string; usage: null }) => void
+    const runPromise = new Promise<{ outcome: 'succeeded'; text: string; usage: null }>((resolve) => {
+      resolveRun = resolve
+    })
+
+    const fakeExec: ExecutorAdapter = {
+      id: 'dsh',
+      label: 'DSH',
+      probe: async () => ({ available: true }),
+      start: async (req) => ({
+        runId: req.runId,
+        result: runPromise,
+      }),
+      cancel: async () => {},
+    }
+    registries.executors.register(fakeExec)
+
+    const tasks = new TaskManager({
+      store,
+      registries,
+      sentinel,
+      platform: 'linux',
+      onEvent: (evt) => {
+        events.push(evt)
+      },
+    })
+
+    const res = await tasks.dispatchTask({
+      prompt: 'Check logs',
+      engine: 'dsh',
+      cwd: '/home/tester/projects/cmcc-crawler',
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
+      matterId: 'mtr_123',
+      commitmentId: 'cmt_456',
+      permissionLevel: 'L0',
+    })
+
+    resolveRun({ outcome: 'succeeded', text: 'Done!', usage: null })
+    // Wait for async settlement
+    await new Promise((r) => setTimeout(r, 30))
+
+    const started = events.find((e) => e.kind === 'task.started')
+    const completed = events.find((e) => e.kind === 'task.completed')
+    expect(started).toMatchObject({
+      matterId: 'mtr_123',
+      commitmentId: 'cmt_456',
+      permissionLevel: 'L0',
+    })
+    expect(completed).toMatchObject({
+      matterId: 'mtr_123',
+      commitmentId: 'cmt_456',
+      permissionLevel: 'L0',
+    })
+
+    // Persisted dafeiyu_v1.task_cards must not contain M3 correlation columns
+    const storedCard = store.table('task_cards').get(res.card.id) as Record<string, unknown>
+    expect(storedCard).not.toHaveProperty('matterId')
+    expect(storedCard).not.toHaveProperty('commitmentId')
+    expect(storedCard).not.toHaveProperty('permissionLevel')
+  })
+})
