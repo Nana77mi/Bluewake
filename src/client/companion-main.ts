@@ -33,6 +33,10 @@ export interface RetainedSessionHandleLike {
 }
 
 export interface CompanionSessionsServiceLike {
+  list?: {
+    getSnapshot?: () => { byId?: Record<string, unknown> } | unknown[]
+    subscribe?: (listener: () => void) => (() => void) | void
+  }
   retain?: (
     sessionId: string,
     opts?: { source: string; facets?: { conversation?: boolean } },
@@ -101,32 +105,65 @@ export function isCompanionSessionBusy(handle: RetainedSessionHandleLike | null)
   return false
 }
 
+function findActiveStopButton(root: unknown): { click: () => void } | null {
+  if (!root || typeof root !== 'object') return null
+  const container = root as {
+    querySelectorAll?: (sel: string) => ArrayLike<{
+      disabled?: boolean
+      textContent?: string | null
+      getAttribute?: (name: string) => string | null
+      click?: () => void
+    }>
+  }
+  if (typeof container.querySelectorAll !== 'function') return null
+  const buttons = container.querySelectorAll('[data-composer-seat] button')
+  for (let i = 0; i < buttons.length; i += 1) {
+    const btn = buttons[i]
+    if (!btn || btn.disabled || typeof btn.click !== 'function') continue
+    const label = [
+      btn.getAttribute?.('aria-label') ?? '',
+      btn.getAttribute?.('title') ?? '',
+      btn.textContent ?? '',
+    ].join(' ')
+    if (/停止生成|stop generating|停止输出|stop response|^停止$|^stop$/i.test(label.trim())) {
+      return { click: () => btn.click!() }
+    }
+  }
+  return null
+}
+
 function cancelRetainedSession(
   handle: RetainedSessionHandleLike | null,
   sessions: CompanionSessionsServiceLike | undefined,
   sessionId: string | null,
-): void {
+): boolean {
   if (typeof handle?.cancel === 'function') {
     handle.cancel()
-    return
+    return true
   }
   if (typeof handle?.abort === 'function') {
     handle.abort()
-    return
+    return true
   }
   if (typeof handle?.stop === 'function') {
     handle.stop()
-    return
+    return true
   }
   if (sessionId) {
     if (typeof sessions?.cancel === 'function') {
       sessions.cancel(sessionId)
-    } else if (typeof sessions?.abort === 'function') {
+      return true
+    }
+    if (typeof sessions?.abort === 'function') {
       sessions.abort(sessionId)
-    } else if (typeof sessions?.stop === 'function') {
+      return true
+    }
+    if (typeof sessions?.stop === 'function') {
       sessions.stop(sessionId)
+      return true
     }
   }
+  return false
 }
 
 /**
@@ -230,6 +267,7 @@ export function createCompanionMain(
     )
     const [recovering, setRecovering] = React.useState(false)
     const [recoveryFailed, setRecoveryFailed] = React.useState(false)
+    const rootRef = React.useRef<HTMLDivElement | null>(null)
     const retainedRef = React.useRef<RetainedSessionHandleLike | null>(null)
     const activeSegIdRef = React.useRef<string | null>(activeSegmentId)
     const unreadCountRef = React.useRef<number>(unreadCount)
@@ -245,6 +283,11 @@ export function createCompanionMain(
         setRecoveryFailed(false)
       }
     }, [recoveryError])
+
+    React.useEffect(() => {
+      void store.refreshCompanionState()
+      void store.refreshCompanionCards()
+    }, [store])
 
     React.useEffect(() => {
       function maybeMarkRead(): void {
@@ -284,25 +327,98 @@ export function createCompanionMain(
         return
       }
 
-      const retained = sessions.retain(activeSegmentId, {
-        source: 'dafeiyuCompanion',
-        facets: { conversation: true },
-      })
-      const handle =
-        retained && typeof retained === 'object' ? (retained as RetainedSessionHandleLike) : null
-      retainedRef.current = handle
-      setRetainedSession(handle)
+      let disposed = false
+      let retaining = false
+      let currentRetained: RetainedSessionHandleLike | (() => void) | undefined
+      let currentHandle: RetainedSessionHandleLike | null = null
+      let retryTimer: ReturnType<typeof globalThis.setTimeout> | null = null
+      let listUnsub: (() => void) | null = null
+      let attempts = 0
+      const MAX_RETRIES = 20
+
+      const clearRetry = () => {
+        if (retryTimer !== null) {
+          globalThis.clearTimeout(retryTimer)
+          retryTimer = null
+        }
+      }
+
+      const detachList = () => {
+        if (listUnsub) {
+          try {
+            listUnsub()
+          } catch {
+            // Best-effort unsubscribe
+          }
+          listUnsub = null
+        }
+      }
+
+      const tryRetain = (): boolean => {
+        if (disposed || retaining || currentRetained) return true
+        retaining = true
+        try {
+          const retained = sessions.retain!(activeSegmentId, {
+            source: 'dafeiyuCompanion',
+            facets: { conversation: true },
+          })
+          currentRetained = retained
+          currentHandle =
+            retained && typeof retained === 'object' ? (retained as RetainedSessionHandleLike) : null
+          retainedRef.current = currentHandle
+          setRetainedSession(currentHandle)
+          clearRetry()
+          detachList()
+          return true
+        } catch {
+          // Host session list sync may trail GET /companion/state on first boot or rotation.
+          return false
+        } finally {
+          retaining = false
+        }
+      }
+
+      const scheduleRetry = (immediate = false) => {
+        if (disposed || currentRetained || retryTimer !== null || (!immediate && attempts >= MAX_RETRIES)) {
+          return
+        }
+        const delayMs = immediate ? 0 : Math.min(1000, 150 * Math.pow(1.4, attempts))
+        if (!immediate) attempts += 1
+        retryTimer = globalThis.setTimeout(() => {
+          retryTimer = null
+          if (!tryRetain()) {
+            scheduleRetry()
+          }
+        }, delayMs)
+      }
+
+      if (!tryRetain()) {
+        retainedRef.current = null
+        setRetainedSession(null)
+        if (typeof sessions.list?.subscribe === 'function') {
+          const unsub = sessions.list.subscribe(() => {
+            if (!disposed && !currentRetained) {
+              scheduleRetry(true)
+            }
+          })
+          if (typeof unsub === 'function') listUnsub = unsub
+        }
+        scheduleRetry()
+      }
 
       return () => {
-        if (retainedRef.current === handle) {
+        disposed = true
+        clearRetry()
+        detachList()
+        if (retainedRef.current === currentHandle) {
           retainedRef.current = null
         }
-        if (typeof retained === 'function') {
-          retained()
-        } else if (typeof handle?.release === 'function') {
-          handle.release()
-        } else if (typeof handle?.dispose === 'function') {
-          handle.dispose()
+        if (typeof currentRetained === 'function') {
+          currentRetained()
+        } else if (typeof currentHandle?.release === 'function') {
+          currentHandle.release()
+        } else if (typeof currentHandle?.dispose === 'function') {
+          currentHandle.dispose()
         }
       }
     }, [activeSegmentId, sessions])
@@ -313,9 +429,19 @@ export function createCompanionMain(
           windowMs: M3_DEFAULTS.doubleEscWindowMs,
           isBlocked: (target) =>
             store.getSnapshot().activeDrawer !== null || isTargetInsideOverlay(target),
-          isBusy: () => isCompanionSessionBusy(retainedRef.current),
-          onCancel: () =>
-            cancelRetainedSession(retainedRef.current, sessionsRef.current, activeSegIdRef.current),
+          isBusy: () =>
+            isCompanionSessionBusy(retainedRef.current) ||
+            Boolean(findActiveStopButton(rootRef.current)),
+          onCancel: () => {
+            const called = cancelRetainedSession(
+              retainedRef.current,
+              sessionsRef.current,
+              activeSegIdRef.current,
+            )
+            if (!called) {
+              findActiveStopButton(rootRef.current)?.click()
+            }
+          },
         }),
       [store],
     )
@@ -354,6 +480,7 @@ export function createCompanionMain(
     return h(
       'div',
       {
+        ref: rootRef,
         className: 'dfy-companion-main',
         'data-dfy-companion-main': 'true',
         tabIndex: -1,

@@ -28,6 +28,8 @@ export interface CompanionTurnTailProps {
   session?: { id?: string }
   turn?: number
   turnIndex?: number
+  isLast?: boolean
+  isLatest?: boolean
 }
 
 function resolveTurnTailSessionId(props: CompanionTurnTailProps): string | undefined {
@@ -217,27 +219,128 @@ function buildServerCardActions(
 
 /**
  * Filter pending actionable cards strictly for the active companion session and matching turn.
+ * Cards without an explicit `turn` anchor render only on the single latest turn (`isLatestTurn`).
  */
 export function selectCompanionTurnTailCards(opts: {
   mode: 'companion' | 'legacy_m2'
   activeSegmentId: string | null
   sessionId: string | undefined
   turn: number | undefined
+  isLatestTurn?: boolean
   cards: readonly CompanionClientCard[]
 }): CompanionClientCard[] {
   if (opts.mode !== 'companion') return []
   if (!opts.activeSegmentId || !opts.sessionId || opts.sessionId !== opts.activeSegmentId) {
     return []
   }
+  const isLatest = opts.isLatestTurn ?? true
   return opts.cards.filter((card) => {
     if (card.sessionId !== opts.sessionId) return false
     if (!ACTIONABLE_CARD_KINDS.has(card.kind)) return false
     if (card.status !== undefined && card.status !== 'open') return false
-    if (card.turn !== undefined && opts.turn !== undefined && card.turn !== opts.turn) {
-      return false
+    if (card.turn !== undefined) {
+      if (opts.turn !== undefined && card.turn !== opts.turn) {
+        return false
+      }
+      return true
     }
-    return true
+    return isLatest
   })
+}
+
+interface TurnTailSlotEntry {
+  turn: number | undefined
+  order: number
+}
+
+function createLatestTurnTailTracker() {
+  let seq = 0
+  const entriesBySession = new Map<string, Map<symbol, TurnTailSlotEntry>>()
+  const winnerBySession = new Map<string, symbol | null>()
+  const listenersBySession = new Map<string, Set<() => void>>()
+
+  function recomputeWinner(sessionId: string): void {
+    const entries = entriesBySession.get(sessionId)
+    let nextWinner: symbol | null = null
+    if (entries && entries.size > 0) {
+      let best: { id: symbol; entry: TurnTailSlotEntry } | null = null
+      for (const [id, entry] of entries) {
+        if (!best) {
+          best = { id, entry }
+          continue
+        }
+        const curHasTurn = entry.turn !== undefined
+        const bestHasTurn = best.entry.turn !== undefined
+        if (curHasTurn && bestHasTurn) {
+          if (
+            entry.turn! > best.entry.turn! ||
+            (entry.turn! === best.entry.turn! && entry.order > best.entry.order)
+          ) {
+            best = { id, entry }
+          }
+        } else if (curHasTurn && !bestHasTurn) {
+          best = { id, entry }
+        } else if (!curHasTurn && !bestHasTurn && entry.order > best.entry.order) {
+          best = { id, entry }
+        }
+      }
+      nextWinner = best?.id ?? null
+    }
+
+    const prevWinner = winnerBySession.get(sessionId) ?? null
+    if (prevWinner !== nextWinner) {
+      if (nextWinner === null) winnerBySession.delete(sessionId)
+      else winnerBySession.set(sessionId, nextWinner)
+      const listeners = listenersBySession.get(sessionId)
+      if (listeners) {
+        for (const fn of Array.from(listeners)) {
+          fn()
+        }
+      }
+    }
+  }
+
+  return {
+    register(sessionId: string, instanceId: symbol, turn: number | undefined): void {
+      let entries = entriesBySession.get(sessionId)
+      if (!entries) {
+        entries = new Map()
+        entriesBySession.set(sessionId, entries)
+      }
+      const existing = entries.get(instanceId)
+      if (existing && existing.turn === turn) return
+      entries.set(instanceId, { turn, order: existing ? existing.order : ++seq })
+      recomputeWinner(sessionId)
+    },
+    unregister(sessionId: string, instanceId: symbol): void {
+      const entries = entriesBySession.get(sessionId)
+      if (!entries || !entries.delete(instanceId)) return
+      if (entries.size === 0) {
+        entriesBySession.delete(sessionId)
+      }
+      recomputeWinner(sessionId)
+    },
+    isWinner(sessionId: string, instanceId: symbol): boolean {
+      const winner = winnerBySession.get(sessionId)
+      return winner !== undefined && winner === instanceId
+    },
+    subscribe(sessionId: string, listener: () => void): () => void {
+      let listeners = listenersBySession.get(sessionId)
+      if (!listeners) {
+        listeners = new Set()
+        listenersBySession.set(sessionId, listeners)
+      }
+      listeners.add(listener)
+      return () => {
+        const set = listenersBySession.get(sessionId)
+        if (!set) return
+        set.delete(listener)
+        if (set.size === 0) {
+          listenersBySession.delete(sessionId)
+        }
+      }
+    },
+  }
 }
 
 /**
@@ -247,17 +350,49 @@ export function selectCompanionTurnTailCards(opts: {
 export function createCompanionTurnTail(
   store: DafeiyuClientStore,
 ): React.FC<CompanionTurnTailProps> {
+  const latestTracker = createLatestTurnTailTracker()
+
   return function CompanionTurnTail(props: CompanionTurnTailProps = {}): React.ReactElement | null {
     const snap = useDafeiyuStore(store)
     const { t } = store
     const [busyIds, setBusyIds] = React.useState<Record<string, boolean>>({})
     const [errorById, setErrorById] = React.useState<Record<string, string>>({})
+    const [, bumpLatest] = React.useState(0)
+    const instanceIdRef = React.useRef<symbol>(Symbol('turnTail'))
+
+    const sessionId = resolveTurnTailSessionId(props)
+    const turn = resolveTurnNumber(props)
+    const explicitLatest =
+      props.isLast === true || props.isLatest === true
+        ? true
+        : props.isLast === false || props.isLatest === false
+          ? false
+          : undefined
+
+    React.useEffect(() => {
+      if (!sessionId || explicitLatest !== undefined) return
+      const id = instanceIdRef.current
+      const unsub = latestTracker.subscribe(sessionId, () => bumpLatest((n) => n + 1))
+      latestTracker.register(sessionId, id, turn)
+      return () => {
+        unsub()
+        latestTracker.unregister(sessionId, id)
+      }
+    }, [sessionId, turn, explicitLatest])
+
+    const isLatestTurn =
+      explicitLatest !== undefined
+        ? explicitLatest
+        : sessionId
+          ? latestTracker.isWinner(sessionId, instanceIdRef.current)
+          : true
 
     const cards = selectCompanionTurnTailCards({
       mode: store.getEffectiveMode(),
       activeSegmentId: snap.companionState?.activeSegmentId ?? null,
-      sessionId: resolveTurnTailSessionId(props),
-      turn: resolveTurnNumber(props),
+      sessionId,
+      turn,
+      isLatestTurn,
       cards: snap.companionCards,
     })
 

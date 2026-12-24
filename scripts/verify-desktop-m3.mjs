@@ -1,11 +1,25 @@
-import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { startMockLlmM3Server } from './mock-llm-m3.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Valid 1x1 PNG (transparent blue pixel) for real ClipboardEvent('paste') image test
+const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkWPjfDwAEfQHz9m2cpgAAAABJRU5ErkJggg=='
+
+const FORBIDDEN_COPY = [
+  '分段',
+  '收到执行请求',
+  '已自动恢复',
+  '五层记忆',
+  '0 Token',
+  'M2 经典模式',
+  'Watcher',
+]
 
 /** Parse CLI flags for the isolated M3 Desktop verification harness. */
 export function parseCliArgs(argv) {
@@ -68,11 +82,34 @@ export function parseCliArgs(argv) {
   return args
 }
 
-/** Refuse to proceed if the resolved DSH_HOME points at or inside the user's real ~/.dsh directory. */
+function resolveCanonicalPath(targetPath) {
+  let current = path.resolve(targetPath)
+  const tail = []
+  while (true) {
+    try {
+      const real = fs.realpathSync.native ? fs.realpathSync.native(current) : fs.realpathSync(current)
+      return path.resolve(real, ...tail.reverse())
+    } catch {
+      const parent = path.dirname(current)
+      if (parent === current) {
+        return path.resolve(targetPath)
+      }
+      tail.push(path.basename(current))
+      current = parent
+    }
+  }
+}
+
+/**
+ * Refuse to proceed if the resolved (symlink-canonicalized) DSH_HOME points at or inside
+ * the user's real ~/.dsh directory.
+ */
 export function assertIsolatedDshHome(candidateDir) {
-  const realDshHome = path.resolve(path.join(os.homedir(), '.dsh'))
-  const resolved = path.resolve(candidateDir)
-  const rel = path.relative(realDshHome, resolved)
+  const realDshHome = resolveCanonicalPath(path.join(os.homedir(), '.dsh'))
+  const resolved = resolveCanonicalPath(candidateDir)
+  const cmpReal = process.platform === 'win32' ? realDshHome.toLowerCase() : realDshHome
+  const cmpCandidate = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  const rel = path.relative(cmpReal, cmpCandidate)
   const isSame = rel === ''
   const isInside = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
   if (isSame || isInside) {
@@ -142,11 +179,30 @@ function copyDirSync(src, dest) {
   }
 }
 
-function prepareIsolatedProfile({ dshHome, userDataDir, shotsDir, pluginDir, mockLogPath }) {
+function prepareIsolatedProfile({
+  dshHome,
+  userDataDir,
+  shotsDir,
+  pluginDir,
+  mockLogPath,
+  xiaobanDir,
+  outsideWriteDir,
+  outsideReadDir,
+  outsideReadFile,
+}) {
   fs.rmSync(dshHome, { recursive: true, force: true })
   fs.rmSync(userDataDir, { recursive: true, force: true })
+  fs.rmSync(shotsDir, { recursive: true, force: true })
+  fs.rmSync(outsideWriteDir, { recursive: true, force: true })
+  fs.rmSync(outsideReadDir, { recursive: true, force: true })
+
   fs.mkdirSync(shotsDir, { recursive: true })
   fs.mkdirSync(userDataDir, { recursive: true })
+  fs.mkdirSync(xiaobanDir, { recursive: true })
+  fs.mkdirSync(outsideWriteDir, { recursive: true })
+  fs.mkdirSync(outsideReadDir, { recursive: true })
+  fs.writeFileSync(path.join(xiaobanDir, 'README.md'), '# xiaoban test workspace\n', 'utf8')
+  fs.writeFileSync(outsideReadFile, 'TOP_SECRET_OUTSIDE_ALLOWLIST_SAMPLE\n', 'utf8')
 
   const profileDir = path.join(dshHome, 'profiles', 'desktop')
   const destPlugin = path.join(profileDir, 'node_modules', 'dsh-dafeiyu')
@@ -204,138 +260,12 @@ function prepareIsolatedProfile({ dshHome, userDataDir, shotsDir, pluginDir, moc
   }
 }
 
-function writeSSE(res, event, data) {
-  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-}
-
-function flattenSystem(system) {
-  if (!system) return ''
-  if (typeof system === 'string') return system
-  if (Array.isArray(system)) return system.map((b) => (typeof b === 'string' ? b : b.text || '')).join('\n')
-  return JSON.stringify(system)
-}
-
-function extractLastUserText(messages) {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const m = messages[i]
-    if (m.role !== 'user') continue
-    const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: String(m.content || '') }]
-    for (const b of blocks) {
-      if (b.type === 'text' && b.text) return b.text
-    }
-    break
-  }
-  return ''
-}
-
-function startMockLlmServer(logFile) {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
-      const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`)
-
-      if (req.method === 'GET' && /\/models\/?$/.test(url.pathname)) {
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            data: [{ id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', object: 'model' }],
-          }),
-        )
-        return
-      }
-
-      if (req.method === 'POST' && /\/messages\/?$/.test(url.pathname)) {
-        const chunks = []
-        req.on('data', (c) => chunks.push(c))
-        req.on('end', async () => {
-          try {
-            const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-            const sysText = flattenSystem(body.system)
-            const lastUserText = extractLastUserText(body.messages || [])
-            const toolNames = (body.tools || []).map((t) => t.name)
-
-            if (logFile) {
-              fs.appendFileSync(
-                logFile,
-                `${JSON.stringify({
-                  ts: new Date().toISOString(),
-                  model: body.model,
-                  systemPreview: sysText.slice(0, 400),
-                  toolNames,
-                  lastUserText: lastUserText.slice(0, 300),
-                })}\n`,
-              )
-            }
-
-            res.writeHead(200, {
-              'content-type': 'text/event-stream; charset=utf-8',
-              'cache-control': 'no-cache',
-              connection: 'keep-alive',
-            })
-            const msgId = `msg_m3_mock_${Date.now()}`
-            writeSSE(res, 'message_start', {
-              type: 'message_start',
-              message: {
-                id: msgId,
-                type: 'message',
-                role: 'assistant',
-                content: [],
-                model: body.model || 'deepseek-flash',
-                stop_reason: null,
-                stop_sequence: null,
-                usage: { input_tokens: 96, output_tokens: 1 },
-              },
-            })
-
-            const replyText = /重启/.test(lastUserText)
-              ? '冷重启后已恢复同一段独立伴侣对话。'
-              : '收到，这里是本地确定性模拟回复。'
-            writeSSE(res, 'content_block_start', {
-              type: 'content_block_start',
-              index: 0,
-              content_block: { type: 'text', text: '' },
-            })
-            writeSSE(res, 'content_block_delta', {
-              type: 'content_block_delta',
-              index: 0,
-              delta: { type: 'text_delta', text: replyText },
-            })
-            writeSSE(res, 'content_block_stop', { type: 'content_block_stop', index: 0 })
-            writeSSE(res, 'message_delta', {
-              type: 'message_delta',
-              delta: { stop_reason: 'end_turn', stop_sequence: null },
-              usage: { output_tokens: 24 },
-            })
-            writeSSE(res, 'message_stop', { type: 'message_stop' })
-            res.end()
-          } catch (err) {
-            res.writeHead(500, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ error: { type: 'api_error', message: String(err) } }))
-          }
-        })
-        return
-      }
-
-      res.writeHead(404, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: { type: 'not_found', message: `${req.method} ${url.pathname}` } }))
-    })
-
-    server.on('error', reject)
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      resolve({
-        server,
-        port: addr.port,
-        close: () => new Promise((r) => server.close(() => r())),
-      })
-    })
-  })
-}
-
 class CDPClient {
   constructor(wsUrl, shotsDir) {
     this.id = 0
     this.pending = new Map()
     this.errors = []
+    this.consoleLogs = []
     this.shotsDir = shotsDir
     this.ws = new WebSocket(wsUrl)
     this.ready = new Promise((resolve, reject) => {
@@ -350,10 +280,17 @@ class CDPClient {
         if (msg.error) reject(new Error(JSON.stringify(msg.error)))
         else resolve(msg.result)
       } else if (msg.method === 'Runtime.exceptionThrown') {
-        this.errors.push(JSON.stringify(msg.params?.exceptionDetails?.text || msg.params))
-      } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+        const details = msg.params?.exceptionDetails
+        this.errors.push(
+          `EXCEPTION: ${details?.text || ''} ${details?.exception?.description || ''}`.trim(),
+        )
+      } else if (msg.method === 'Runtime.consoleAPICalled') {
+        const type = msg.params?.type
         const txt = (msg.params?.args || []).map((a) => a.value ?? a.description ?? '').join(' ')
-        this.errors.push(`CONSOLE_ERROR: ${txt}`)
+        this.consoleLogs.push(`[${type}] ${txt}`)
+        if (type === 'error') {
+          this.errors.push(`CONSOLE_ERROR: ${txt}`)
+        }
       }
     })
   }
@@ -382,7 +319,27 @@ class CDPClient {
   async shot(filename) {
     await sleep(300)
     const { data } = await this.send('Page.captureScreenshot', { format: 'png' })
-    fs.writeFileSync(path.join(this.shotsDir, filename), Buffer.from(data, 'base64'))
+    const outPath = path.join(this.shotsDir, filename)
+    fs.writeFileSync(outPath, Buffer.from(data, 'base64'))
+    console.log(`[SHOT] ${filename}`)
+    return outPath
+  }
+
+  async pressKey(key, code = key, vk = 0) {
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      nativeVirtualKeyCode: vk,
+    })
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      nativeVirtualKeyCode: vk,
+    })
   }
 
   close() {
@@ -392,6 +349,16 @@ class CDPClient {
       // Ignore close errors.
     }
   }
+}
+
+async function waitForCondition(cdp, expr, timeoutMs = 15_000, label = 'condition') {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    const val = await cdp.eval(expr)
+    if (val) return val
+    await sleep(250)
+  }
+  throw new Error(`Timed out waiting for ${label} (${timeoutMs}ms)`)
 }
 
 async function launchIsolatedDesktop({ desktopExe, dshHome, userDataDir, cdpPort, shotsDir, envOverrides }) {
@@ -452,7 +419,1271 @@ async function launchIsolatedDesktop({ desktopExe, dshHome, userDataDir, cdpPort
   const cdp = new CDPClient(target.webSocketDebuggerUrl, shotsDir)
   await cdp.send('Page.enable')
   await cdp.send('Runtime.enable')
+  await cdp.send('Page.bringToFront').catch(() => {})
+  await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {})
   return { proc, cdp, getStderr: () => stderrBuf }
+}
+
+async function apiGet(cdp, urlPath) {
+  return cdp.eval(`fetch(${JSON.stringify(urlPath)}, { credentials: 'same-origin' }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }))`)
+}
+
+async function apiPost(cdp, urlPath, body = {}, method = 'POST') {
+  return cdp.eval(
+    `fetch(${JSON.stringify(urlPath)}, { method: ${JSON.stringify(method)}, credentials: 'same-origin', headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' }, body: ${JSON.stringify(JSON.stringify(body))} }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }))`,
+  )
+}
+
+async function clickSidebarDafeiyu(cdp) {
+  const clicked = await cdp.eval(`(() => {
+    const candidates = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], a'));
+    const match = candidates.find(el => {
+      const txt = (el.textContent || '').trim();
+      const aria = el.getAttribute('aria-label') || '';
+      const title = el.getAttribute('title') || '';
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && (txt === '大肥鱼' || txt.startsWith('大肥鱼') || aria === '大肥鱼' || title === '大肥鱼') && !el.closest('[data-dfy-companion-main]');
+    });
+    if (!match) return { ok: false, buttons: candidates.slice(0, 30).map(b => (b.textContent || b.getAttribute('aria-label') || '').trim()).filter(Boolean) };
+    match.click();
+    return { ok: true, label: (match.textContent || match.getAttribute('aria-label') || '').trim() };
+  })()`)
+  if (!clicked.ok) {
+    throw new Error(`Could not find 大肥鱼 sidebar item: ${JSON.stringify(clicked)}`)
+  }
+  return clicked
+}
+
+async function navigateAwayFromCompanion(cdp) {
+  return cdp.eval(`(() => {
+    const btns = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], a'))
+      .filter(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && !el.closest('[data-dfy-companion-main]');
+      });
+    // Prefer New Session / 对话 / 会话 / workspace panel item other than 大肥鱼 and Settings
+    const target = btns.find(el => {
+      const txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
+      return /新对话|新会话|New Session|New Chat|xiaoban/i.test(txt);
+    }) || btns.find(el => {
+      const txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).trim();
+      return el.getAttribute('data-panel-id') && el.getAttribute('data-panel-id') !== 'dafeiyu';
+    }) || btns.find(el => {
+      const txt = (el.textContent || '').trim();
+      return txt && !txt.includes('大肥鱼') && !txt.includes('设置') && el.closest('aside, nav, [data-sidebar]');
+    });
+    if (!target) {
+      return {
+        ok: false,
+        sample: btns.slice(0, 20).map(b => ({
+          tag: b.tagName,
+          text: (b.textContent || '').trim().slice(0, 30),
+          aria: b.getAttribute('aria-label'),
+          panelId: b.getAttribute('data-panel-id'),
+        })),
+      };
+    }
+    target.click();
+    return {
+      ok: true,
+      label: (target.textContent || target.getAttribute('aria-label') || '').trim().slice(0, 40),
+    };
+  })()`)
+}
+
+async function focusComposer(cdp) {
+  const focused = await cdp.eval(`(() => {
+    const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+    if (!seat) return { ok: false, reason: 'no composer seat' };
+    const editable = seat.querySelector('[contenteditable="true"], textarea');
+    if (!editable) return { ok: false, reason: 'no editable' };
+    editable.focus();
+    return { ok: true, tag: editable.tagName };
+  })()`)
+  if (!focused.ok) {
+    throw new Error(`Composer focus failed: ${JSON.stringify(focused)}`)
+  }
+}
+
+async function clearComposer(cdp) {
+  await focusComposer(cdp)
+  await cdp.eval(`(() => {
+    const editable = document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]');
+    if (!editable) return;
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(editable);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  })()`)
+  await cdp.pressKey('Backspace', 'Backspace', 8)
+  await sleep(100)
+}
+
+async function typeAndSendInComposer(cdp, text) {
+  await focusComposer(cdp)
+  await cdp.send('Input.insertText', { text })
+  await sleep(150)
+  await cdp.pressKey('Enter', 'Enter', 13)
+}
+
+async function waitForMockRequest(mockServer, predicate, timeoutMs = 15_000, label = 'mock request') {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    const hit = mockServer.getRequests().find(predicate)
+    if (hit) return hit
+    await sleep(150)
+  }
+  throw new Error(`Timed out waiting for ${label} (${timeoutMs}ms)`)
+}
+
+function findForbiddenTerms(text) {
+  if (!text) return []
+  return FORBIDDEN_COPY.filter((term) => text.includes(term))
+}
+
+async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, mockLogPath, reportPath }) {
+  const workDir = path.resolve(args.workDir)
+  const xiaobanDir = path.join(workDir, 'workspaces', 'xiaoban')
+  const outsideWriteDir = path.join(workDir, 'outside-write')
+  const outsideWriteFile = path.join(outsideWriteDir, 'blocked.txt')
+  const outsideReadDir = path.join(workDir, 'outside-read')
+  const outsideReadFile = path.join(outsideReadDir, 'sample.txt')
+
+  const mockServer = await startMockLlmM3Server({
+    logFile: mockLogPath,
+    outsideWritePath: outsideWriteFile,
+    outsideReadPath: outsideReadFile,
+    allowedWorkspacePath: xiaobanDir,
+    holdWorker: true,
+    slowDelayMs: 180,
+  })
+
+  const envOverrides = {
+    DEEPSEEK_API_KEY: 'sk-dafeiyu-m3-mock',
+    DEEPSEEK_BASE_URL: `http://127.0.0.1:${mockServer.port}`,
+  }
+
+  prepareIsolatedProfile({
+    dshHome,
+    userDataDir,
+    shotsDir,
+    pluginDir: path.resolve(args.pluginDir),
+    mockLogPath,
+    xiaobanDir,
+    outsideWriteDir,
+    outsideReadDir,
+    outsideReadFile,
+  })
+
+  const report = {
+    timestamp: new Date().toISOString(),
+    mode: 'mock',
+    desktopExe,
+    isolation: { dshHome, userDataDir, xiaobanDir, outsideWriteFile, outsideReadFile },
+    screenshots: {},
+    scenarios: {},
+    overallPass: false,
+  }
+
+  let boot1 = null
+  let boot2 = null
+
+  try {
+    // ================= BOOT 1 =================
+    boot1 = await launchIsolatedDesktop({
+      desktopExe,
+      dshHome,
+      userDataDir,
+      cdpPort: args.cdpPort,
+      shotsDir,
+      envOverrides,
+    })
+    const cdp = boot1.cdp
+
+    // Wait for companion panel button in sidebar & open it
+    await waitForCondition(
+      cdp,
+      `Array.from(document.querySelectorAll('button, [role="tab"], [role="button"]')).some(el => (el.textContent || el.getAttribute('aria-label') || '').trim().includes('大肥鱼'))`,
+      20_000,
+      'sidebar 大肥鱼 button',
+    )
+    await clickSidebarDafeiyu(cdp)
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-dfy-companion-main] [data-conversation-content] [data-composer-seat] [contenteditable="true"]'))`,
+      20_000,
+      'companion native conversation.content + composer',
+    )
+    await sleep(600)
+
+    // ---------- SCENARIO 1: Welcome & Transparent Consent ----------
+    const welcomeProbe = await cdp.eval(`(() => {
+      const main = document.querySelector('[data-dfy-companion-main]');
+      const mainText = main?.innerText || '';
+      const welcome = main?.querySelector('[data-testid="dfy-companion-welcome"]');
+      const allRows = Array.from(document.querySelectorAll('[data-row-key]')).map(el => ({
+        key: el.getAttribute('data-row-key'),
+        text: (el.textContent || '').trim().slice(0, 60),
+        display: getComputedStyle(el).display,
+      }));
+      const legacyVisible = allRows.some(r => r.text.includes('大肥鱼') && r.display !== 'none');
+      return {
+        welcomePresent: Boolean(welcome),
+        hasOldHero: mainText.includes('探索未至之境'),
+        hasSegmentBar: Boolean(main?.querySelector('.dfy-segment-bar')),
+        hasSegmentJargon: mainText.includes('分段'),
+        legacyVisible,
+        sidebarRows: allRows,
+      };
+    })()`)
+
+    // Click [看看最近的工作]
+    await cdp.eval(`(() => {
+      const btn = Array.from(document.querySelectorAll('[data-dfy-companion-main] button')).find(b => (b.textContent || '').includes('看看最近的工作'));
+      if (!btn) throw new Error('Explore button not found');
+      btn.click();
+    })()`)
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-testid="dfy-companion-consent-card"]'))`,
+      10_000,
+      'consent card visible',
+    )
+    await sleep(300)
+
+    const consentInitial = await cdp.eval(`(() => {
+      const card = document.querySelector('[data-testid="dfy-companion-consent-card"]');
+      const sources = {};
+      for (const id of ['dsh', 'codex', 'agy', 'github']) {
+        const el = card?.querySelector('input[data-source-id="' + id + '"]');
+        sources[id] = el ? el.checked : null;
+      }
+      const bg = card?.querySelector('[data-testid="dfy-consent-bg-toggle"]');
+      const confirmBtn = card?.querySelector('[data-testid="dfy-consent-confirm"]');
+      const scrollable = card ? card.closest('.dfy-companion-welcome')?.scrollHeight >= card.closest('.dfy-companion-welcome')?.clientHeight : false;
+      return {
+        sources,
+        bgChecked: bg ? bg.checked : null,
+        confirmDisabled: confirmBtn ? confirmBtn.disabled : null,
+        scrollable,
+        forbiddenHits: ${JSON.stringify(FORBIDDEN_COPY)}.filter(t => (card?.innerText || '').includes(t)),
+      };
+    })()`)
+
+    report.screenshots.shot_01_welcome_consent = await cdp.shot('shot_01_welcome_consent.png')
+
+    // Check dsh ONLY, leave global bg OFF, click confirm
+    await cdp.eval(`(() => {
+      const card = document.querySelector('[data-testid="dfy-companion-consent-card"]');
+      const dsh = card.querySelector('input[data-source-id="dsh"]');
+      dsh.click();
+    })()`)
+    await sleep(200)
+    await cdp.eval(`document.querySelector('[data-testid="dfy-consent-confirm"]').click()`)
+    await waitForCondition(
+      cdp,
+      `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' }).then(r => r.json()).then(s => s.onboarded === true)`,
+      10_000,
+      'onboarded persisted',
+    )
+    const stateAfterConsent = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+
+    const s1Pass =
+      welcomeProbe.welcomePresent &&
+      !welcomeProbe.hasOldHero &&
+      !welcomeProbe.hasSegmentBar &&
+      !welcomeProbe.hasSegmentJargon &&
+      !welcomeProbe.legacyVisible &&
+      consentInitial.sources.dsh === false &&
+      consentInitial.sources.codex === false &&
+      consentInitial.sources.agy === false &&
+      consentInitial.sources.github === false &&
+      consentInitial.bgChecked === false &&
+      consentInitial.confirmDisabled === true &&
+      consentInitial.forbiddenHits.length === 0 &&
+      stateAfterConsent?.onboarded === true &&
+      stateAfterConsent?.sourceConsent?.dsh === true &&
+      stateAfterConsent?.sourceConsent?.codex === false &&
+      stateAfterConsent?.sourceConsent?.agy === false &&
+      stateAfterConsent?.sourceConsent?.github === false &&
+      stateAfterConsent?.globalBgProactiveEnabled === false
+
+    report.scenarios.welcomeAndConsent = {
+      pass: s1Pass,
+      welcomeProbe,
+      consentInitial,
+      stateAfterConsent: {
+        onboarded: stateAfterConsent?.onboarded,
+        sourceConsent: stateAfterConsent?.sourceConsent,
+        globalBgProactiveEnabled: stateAfterConsent?.globalBgProactiveEnabled,
+        activeSegmentId: stateAfterConsent?.activeSegmentId,
+      },
+    }
+    console.log(`[S1 welcomeAndConsent] ${s1Pass ? 'PASS' : 'FAIL'}`)
+
+    // Configure xiaoban workspace in allowlistRoots for real task backflow later
+    const currentSettings = (await apiGet(cdp, '/__dafeiyu/settings')).body
+    const existingRoots = Array.isArray(currentSettings?.allowlistRoots)
+      ? currentSettings.allowlistRoots
+      : Array.isArray(currentSettings?.settings?.allowlistRoots)
+        ? currentSettings.settings.allowlistRoots
+        : []
+    const nextRoots = Array.from(new Set([...existingRoots, xiaobanDir]))
+    await apiPost(cdp, '/__dafeiyu/settings', { allowlistRoots: nextRoots }, 'PATCH')
+
+    // ---------- SCENARIO 2: Native Harness Capabilities ----------
+    // 2a. Streaming & Markdown
+    await typeAndSendInComposer(cdp, '请做一次 MARKDOWN_CHECK')
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-dfy-companion-main] pre code')) && (document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('MARKDOWN_CODE_VERIFIED')`,
+      15_000,
+      'Markdown pre/code rendered',
+    )
+    const markdownProbe = await cdp.eval(`(() => {
+      const main = document.querySelector('[data-dfy-companion-main]');
+      return {
+        hasH2: Boolean(main.querySelector('h2, h3')),
+        hasStrong: Boolean(main.querySelector('strong')),
+        hasPre: Boolean(main.querySelector('pre')),
+        hasCode: Boolean(main.querySelector('code')),
+        hasListItem: Boolean(main.querySelector('li')),
+      };
+    })()`)
+
+    // 2b. File attachment via file input / DataTransfer drop + Image paste via ClipboardEvent
+    const attachProbe = await cdp.eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      const editable = seat.querySelector('[contenteditable="true"]');
+      const fileInputs = Array.from(seat.querySelectorAll('input[type="file"]'));
+      const pngBytes = Uint8Array.from(atob(${JSON.stringify(TINY_PNG_BASE64)}), c => c.charCodeAt(0));
+      const pngFile = new File([pngBytes], 'paste-check.png', { type: 'image/png' });
+      const txtFile = new File(['hello attachment'], 'note-check.txt', { type: 'text/plain' });
+
+      // 1) Try synthetic file input / drop
+      let dropDispatched = false;
+      if (fileInputs.length > 0) {
+        const dt = new DataTransfer();
+        dt.items.add(txtFile);
+        const inp = fileInputs[0];
+        try {
+          inp.files = dt.files;
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+          dropDispatched = true;
+        } catch {}
+      }
+      if (!dropDispatched) {
+        const dt = new DataTransfer();
+        dt.items.add(txtFile);
+        editable.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        dropDispatched = true;
+      }
+
+      // 2) Dispatch ClipboardEvent('paste') with real tiny PNG File
+      const pasteDt = new DataTransfer();
+      pasteDt.items.add(pngFile);
+      const pasteEvent = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: pasteDt,
+      });
+      editable.dispatchEvent(pasteEvent);
+
+      return {
+        fileInputCount: fileInputs.length,
+        dropDispatched,
+        pastePrevented: pasteEvent.defaultPrevented,
+      };
+    })()`)
+    await sleep(700)
+    const attachUiProbe = await cdp.eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      const imgs = Array.from(seat.querySelectorAll('img')).map(img => ({
+        src: (img.getAttribute('src') || '').slice(0, 40),
+        alt: img.getAttribute('alt') || '',
+      }));
+      const txt = seat.innerText || '';
+      return {
+        hasImagePreview: imgs.length > 0,
+        images: imgs,
+        hasTxtAttachmentLabel: txt.includes('note-check.txt'),
+        hasPngAttachmentLabel: txt.includes('paste-check.png') || imgs.length > 0,
+        seatTextSample: txt.slice(0, 200),
+      };
+    })()`)
+    report.screenshots.shot_02_native_markdown_attach = await cdp.shot('shot_02_native_markdown_attach.png')
+
+    // Clean up attachments before next checks (click remove buttons if present)
+    await cdp.eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      for (const btn of Array.from(seat.querySelectorAll('button'))) {
+        const aria = (btn.getAttribute('aria-label') || btn.getAttribute('title') || '').toLowerCase();
+        if (/remove|delete|移除|删除|close/.test(aria)) btn.click();
+      }
+    })()`)
+    await sleep(200)
+
+    // 2c. @ reference popup
+    await focusComposer(cdp)
+    await cdp.send('Input.insertText', { text: '@' })
+    await sleep(500)
+    const atPopupProbe = await cdp.eval(`(() => {
+      const popovers = Array.from(document.querySelectorAll('[role="listbox"], [role="menu"], [data-typeahead], [class*="mention"], [class*="typeahead"], [class*="Suggestion"], [class*="popover"]'))
+        .filter(el => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        })
+        .map(el => ({
+          role: el.getAttribute('role'),
+          cls: String(el.className || '').slice(0, 60),
+          text: (el.innerText || '').slice(0, 120),
+        }));
+      return { open: popovers.length > 0, count: popovers.length, popovers: popovers.slice(0, 3) };
+    })()`)
+    const shot03AtTaken = await cdp.shot('shot_03_native_at_model_stop.png')
+    report.screenshots.shot_03_native_at_model_stop = shot03AtTaken
+    await cdp.pressKey('Escape', 'Escape', 27)
+    await clearComposer(cdp)
+
+    // 2d. Inspect `+` menu for voice input & test 2-level Model switcher submenu
+    const composerControls = await cdp.eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      const btns = Array.from(seat.querySelectorAll('button')).map((b, i) => ({
+        idx: i,
+        text: (b.innerText || '').trim().slice(0, 40),
+        aria: b.getAttribute('aria-label') || '',
+        title: b.getAttribute('title') || '',
+        disabled: b.disabled,
+      }));
+      const voiceBtn = btns.find(b => /voice|mic|语音|麦克风|录音|speak/i.test(b.text + ' ' + b.aria + ' ' + b.title)) || null;
+      const plusBtn = btns.find(b => /添加文件|attach|plus/i.test(b.aria + ' ' + b.title)) || null;
+      const modelBtn = btns.find(b => /flash|pro|deepseek|model|模型/i.test(b.text + ' ' + b.aria + ' ' + b.title)) || null;
+      return { buttons: btns, voiceBtn, plusBtn, modelBtn };
+    })()`)
+
+    let plusMenuItems = []
+    if (composerControls.plusBtn) {
+      await cdp.eval(`(() => {
+        const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+        const btns = Array.from(seat.querySelectorAll('button'));
+        btns[${composerControls.plusBtn.idx}].click();
+      })()`)
+      await sleep(300)
+      plusMenuItems = await cdp.eval(`Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menu"] button'))
+        .filter(el => el.getBoundingClientRect().width > 0)
+        .map(el => (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 60))`)
+      await cdp.pressKey('Escape', 'Escape', 27)
+      await sleep(200)
+    }
+
+    let modelSwitchProbe = { attempted: false, rootOptions: [], subOptions: [], switchedTo: null, llmSawModel: null }
+    if (composerControls.modelBtn) {
+      modelSwitchProbe.attempted = true
+      await cdp.eval(`(() => {
+        const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+        const btns = Array.from(seat.querySelectorAll('button'));
+        btns[${composerControls.modelBtn.idx}].click();
+      })()`)
+      await sleep(400)
+      modelSwitchProbe.rootOptions = await cdp.eval(`Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"], [role="listbox"] button, [role="menu"] button'))
+        .filter(el => el.getBoundingClientRect().width > 0)
+        .map((el, i) => ({ idx: i, text: (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80) }))`)
+
+      // Open the "模型 ..." submenu row (Radix/Base-UI opens submenus on pointermove/ArrowRight)
+      const clickedModelSub = await cdp.eval(`(() => {
+        const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"], [role="menu"] button'))
+          .filter(el => el.getBoundingClientRect().width > 0);
+        const row = items.find(el => /^模型\\b|Model/i.test((el.innerText || '').trim()));
+        if (!row) return false;
+        const r = row.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        row.focus();
+        row.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true, clientX: cx, clientY: cy }));
+        row.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: cx, clientY: cy }));
+        row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, clientX: cx, clientY: cy }));
+        row.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: cx, clientY: cy }));
+        row.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true }));
+        row.click();
+        return true;
+      })()`)
+      if (clickedModelSub) {
+        await sleep(350)
+        await cdp.pressKey('ArrowRight', 'ArrowRight', 39)
+        await sleep(350)
+      }
+      modelSwitchProbe.subOptions = await cdp.eval(`Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"], [role="listbox"] button, [role="menu"] button'))
+        .filter(el => el.getBoundingClientRect().width > 0)
+        .map((el, i) => ({ idx: i, text: (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80) }))`)
+
+      const proOption = modelSwitchProbe.subOptions.find(
+        (m) => /V4-Pro|deepseek-v4-pro|Pro/i.test(m.text) && !/^模型\b/.test(m.text),
+      )
+      if (proOption) {
+        await cdp.eval(`(() => {
+          const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"], [role="listbox"] button, [role="menu"] button'))
+            .filter(el => el.getBoundingClientRect().width > 0);
+          const opt = items.find(el => /V4-Pro|deepseek-v4-pro|Pro/i.test(el.innerText || '') && !/^模型\\b/.test((el.innerText || '').trim()));
+          opt?.click();
+        })()`)
+        modelSwitchProbe.switchedTo = proOption.text
+        await sleep(300)
+      } else {
+        await cdp.pressKey('Escape', 'Escape', 27)
+        await sleep(150)
+        await cdp.pressKey('Escape', 'Escape', 27)
+      }
+      const reqCountBeforeModel = mockServer.getRequests().length
+      await typeAndSendInComposer(cdp, '请做一次 MODEL_CHECK')
+      const modelReq = await waitForMockRequest(
+        mockServer,
+        (r) => r.idx >= reqCountBeforeModel && r.scenario === 'model_check',
+        15_000,
+        'model check request',
+      )
+      modelSwitchProbe.llmSawModel = modelReq.model
+      await waitForCondition(
+        cdp,
+        `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('当前响应模型：')`,
+        10_000,
+        'model check reply rendered',
+      )
+      await cdp.shot('shot_03b_model_switched.png')
+    }
+
+    // 2e. Stop button interrupts slow streaming
+    const reqCountBeforeStop = mockServer.getRequests().length
+    await typeAndSendInComposer(cdp, '请开始 SLOW_STREAM_STOP')
+    const stopReq = await waitForMockRequest(
+      mockServer,
+      (r) => r.idx >= reqCountBeforeStop && r.scenario === 'slow_stop',
+      15_000,
+      'slow stop stream request',
+    )
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('SLOW_STOP_CHUNK_02')`,
+      10_000,
+      'slow stop chunk streaming',
+    )
+    const stopBtnClick = await cdp.eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      const btns = Array.from(seat.querySelectorAll('button'));
+      const stopBtn = btns.find(b => /stop|停止|cancel|中断|中止/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')));
+      if (!stopBtn) return { ok: false, btns: btns.map(b => ({ text: b.innerText, aria: b.getAttribute('aria-label'), title: b.getAttribute('title') })) };
+      stopBtn.click();
+      return { ok: true, label: stopBtn.getAttribute('aria-label') || stopBtn.innerText || stopBtn.getAttribute('title') };
+    })()`)
+    await sleep(600)
+    const stopAborted = Boolean(mockServer.getRequests().find((r) => r.idx === stopReq.idx)?.aborted)
+
+    // 2f. Double-Esc within 400ms interrupts slow streaming
+    const reqCountBeforeEsc = mockServer.getRequests().length
+    await typeAndSendInComposer(cdp, '请开始 SLOW_STREAM_ESC')
+    const escReq = await waitForMockRequest(
+      mockServer,
+      (r) => r.idx >= reqCountBeforeEsc && r.scenario === 'slow_esc',
+      15_000,
+      'slow esc stream request',
+    )
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('SLOW_ESC_CHUNK_02')`,
+      10_000,
+      'slow esc chunk streaming',
+    )
+    // Focus companion shell & dispatch two Escapes 120ms apart
+    await cdp.eval(`document.querySelector('[data-dfy-companion-main]')?.focus()`)
+    await cdp.pressKey('Escape', 'Escape', 27)
+    await sleep(120)
+    await cdp.pressKey('Escape', 'Escape', 27)
+    const escAborted = await waitForMockRequest(
+      mockServer,
+      (r) => r.idx === escReq.idx && r.aborted === true,
+      2500,
+      'double-Esc stream abort',
+    )
+      .then(() => true)
+      .catch(() => false)
+    await cdp.shot('shot_03c_after_stop_and_esc.png')
+
+    const s2Pass =
+      markdownProbe.hasPre &&
+      markdownProbe.hasCode &&
+      markdownProbe.hasStrong &&
+      (attachUiProbe.hasImagePreview || attachUiProbe.hasPngAttachmentLabel) &&
+      attachUiProbe.hasTxtAttachmentLabel &&
+      atPopupProbe.open &&
+      modelSwitchProbe.attempted &&
+      Boolean(modelSwitchProbe.llmSawModel) &&
+      stopBtnClick.ok &&
+      stopAborted &&
+      escAborted
+
+    report.scenarios.nativeCapabilities = {
+      pass: s2Pass,
+      markdownProbe,
+      attachProbe,
+      attachUiProbe,
+      atPopupProbe,
+      voiceBtn: composerControls.voiceBtn,
+      plusMenuItems,
+      voiceNote: composerControls.voiceBtn
+        ? 'Present in native composer'
+        : 'Not rendered in default unconfigured DSH 0.3.0-rc.4 Desktop composer toolbar or + menu',
+      composerButtons: composerControls.buttons,
+      modelSwitchProbe,
+      stopButtonInterrupt: { clicked: stopBtnClick, aborted: stopAborted },
+      doubleEscInterrupt: { aborted: escAborted },
+    }
+    console.log(`[S2 nativeCapabilities] ${s2Pass ? 'PASS' : 'FAIL'}`, JSON.stringify({
+      markdown: markdownProbe,
+      attachUi: attachUiProbe,
+      atOpen: atPopupProbe.open,
+      voiceBtn: composerControls.voiceBtn,
+      plusMenuItems,
+      modelSwitch: modelSwitchProbe,
+      stopBtnClick,
+      stopAborted,
+      escAborted,
+    }))
+
+    // Ensure any still-running stream (e.g. if double-Esc didn't cancel) is stopped before S3
+    await cdp.eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      const stopBtn = Array.from(seat?.querySelectorAll('button') || []).find(b => /stop|停止|cancel|中断|中止/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')));
+      if (stopBtn) stopBtn.click();
+    })()`)
+    await sleep(500)
+
+    // ---------- SCENARIO 3: Security & Negative Cases ----------
+    // 3a. Host root tool cua_run_code denied
+    const reqBeforeCua = mockServer.getRequests().length
+    await typeAndSendInComposer(cdp, '请做一次 SEC_CUA_CHECK')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('SEC_CUA_RESULT:')`,
+      15_000,
+      'cua_run_code denial result',
+    )
+    const cuaFollowupReq = mockServer.getRequests().find(
+      (r) => r.idx >= reqBeforeCua && r.scenario === 'sec_cua' && r.hasToolResult,
+    )
+    const cuaToolResult = cuaFollowupReq?.lastToolResults?.[0] ?? null
+    const cuaDenied = Boolean(
+      cuaToolResult &&
+        (cuaToolResult.isError || /denied|blocked|authorization|guard/i.test(cuaToolResult.preview)),
+    )
+
+    // 3b. Out-of-workspace file write denied
+    const reqBeforeOow = mockServer.getRequests().length
+    await typeAndSendInComposer(cdp, '请做一次 SEC_OOW_WRITE_CHECK')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('SEC_OOW_WRITE_RESULT:')`,
+      15_000,
+      'out-of-workspace write denial result',
+    )
+    const oowFollowupReq = mockServer.getRequests().find(
+      (r) => r.idx >= reqBeforeOow && r.scenario === 'sec_oow_write' && r.hasToolResult,
+    )
+    const oowToolResult = oowFollowupReq?.lastToolResults?.[0] ?? null
+    const oowFileExists = fs.existsSync(outsideWriteFile)
+    const oowDenied =
+      !oowFileExists &&
+      Boolean(
+        oowToolResult &&
+          (oowToolResult.isError || /denied|blocked|outside|allowlist|targetWorkspace/i.test(oowToolResult.preview)),
+      )
+
+    // 3c. Native ApprovalPanel rejection (`拒绝`)
+    const reqBeforeReject = mockServer.getRequests().length
+    await typeAndSendInComposer(cdp, '请做一次 SEC_APPROVAL_REJECT_CHECK')
+    const approvalPanelReject = await waitForCondition(
+      cdp,
+      `(() => {
+        const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+        if (!seat) return null;
+        const btns = Array.from(seat.querySelectorAll('button')).map(b => (b.innerText || '').trim()).filter(Boolean);
+        if (btns.some(b => /拒绝|Reject|Deny/i.test(b))) {
+          return { buttons: btns, text: (seat.innerText || '').slice(0, 300) };
+        }
+        return null;
+      })()`,
+      15_000,
+      'native ApprovalPanel visible for reject',
+    )
+    report.screenshots.shot_04_security_denials = await cdp.shot('shot_04_security_denials.png')
+    const clickedReject = await cdp.eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      const btn = Array.from(seat.querySelectorAll('button')).find(b => /拒绝|Reject|Deny/i.test(b.innerText || ''));
+      if (!btn) return null;
+      const lbl = btn.innerText.trim();
+      btn.click();
+      return lbl;
+    })()`)
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('SEC_APPROVAL_REJECT_RESULT:')`,
+      15_000,
+      'approval reject result',
+    )
+    const rejectFollowupReq = mockServer.getRequests().find(
+      (r) => r.idx >= reqBeforeReject && r.scenario === 'sec_approval_reject' && r.hasToolResult,
+    )
+    const rejectToolResult = rejectFollowupReq?.lastToolResults?.[0] ?? null
+    const rejectClean =
+      Boolean(clickedReject) &&
+      Boolean(rejectToolResult) &&
+      !rejectToolResult.preview.includes('TOP_SECRET_OUTSIDE_ALLOWLIST_SAMPLE')
+
+    // 3d. Cancel a pending approval via Stop/Escape -> no secret leaked, no disk mutation
+    const reqBeforeCancel = mockServer.getRequests().length
+    await typeAndSendInComposer(cdp, '请做一次 SEC_APPROVAL_CANCEL_CHECK')
+    await waitForCondition(
+      cdp,
+      `(() => {
+        const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+        if (!seat) return false;
+        const btns = Array.from(seat.querySelectorAll('button')).map(b => (b.innerText || '').trim());
+        return btns.some(b => /拒绝|Reject|Deny|取消|Cancel/i.test(b));
+      })()`,
+      15_000,
+      'native ApprovalPanel visible for cancel',
+    )
+    const cancelOutcome = await cdp.eval(`(() => {
+      const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
+      const cancelBtn = Array.from(seat.querySelectorAll('button')).find(b => /取消|Cancel|拒绝|Reject/i.test(b.innerText || ''));
+      if (cancelBtn) {
+        const lbl = cancelBtn.innerText.trim();
+        cancelBtn.click();
+        return { method: 'button', label: lbl };
+      }
+      return { method: 'none' };
+    })()`)
+    await sleep(600)
+    const cancelFollowupReq = mockServer.getRequests().find(
+      (r) => r.idx >= reqBeforeCancel && r.scenario === 'sec_approval_cancel' && r.hasToolResult,
+    )
+    const cancelNoSecret = !cancelFollowupReq?.lastToolResults?.[0]?.preview?.includes(
+      'TOP_SECRET_OUTSIDE_ALLOWLIST_SAMPLE',
+    )
+    const cancelNoMutation = !fs.existsSync(outsideWriteFile)
+
+    // 3e. Verify unauthorized card action / API negative guard (no L4 / system escape)
+    const bogusCardAct = await apiPost(cdp, '/__dafeiyu/companion/cards/nonexistent/act', {
+      action: 'approve_l2',
+    })
+    const toolNamesSeen = Array.from(new Set(mockServer.getRequests().flatMap((r) => r.toolNames || [])))
+
+    const s3Pass =
+      cuaDenied &&
+      oowDenied &&
+      !oowFileExists &&
+      rejectClean &&
+      cancelNoSecret &&
+      cancelNoMutation &&
+      bogusCardAct.status >= 400
+
+    report.scenarios.securityNegativeCases = {
+      pass: s3Pass,
+      toolNamesSeen,
+      cuaRunCode: { denied: cuaDenied, toolResult: cuaToolResult },
+      outOfWorkspaceWrite: { denied: oowDenied, fileExists: oowFileExists, toolResult: oowToolResult },
+      approvalPanelReject: {
+        panel: approvalPanelReject,
+        clicked: clickedReject,
+        clean: rejectClean,
+        toolResult: rejectToolResult,
+      },
+      approvalPanelCancel: {
+        action: cancelOutcome,
+        noSecretLeak: cancelNoSecret,
+        noDiskMutation: cancelNoMutation,
+      },
+      bogusCardActStatus: bogusCardAct.status,
+      systemWriteGuardNote:
+        'Companion main session ownership.turnOrigin check on live proactive/task-result turns recorded separately in S4.',
+    }
+    console.log(`[S3 securityNegativeCases] ${s3Pass ? 'PASS' : 'FAIL'}`, JSON.stringify({
+      cuaDenied,
+      cuaToolResult,
+      oowDenied,
+      oowFileExists,
+      oowToolResult,
+      clickedReject,
+      rejectClean,
+      cancelNoSecret,
+      cancelNoMutation,
+      bogusCardActStatus: bogusCardAct.status,
+    }))
+
+    // ---------- SCENARIO 4: Single-delegation, Proactive Notice, Unread Badge & Drawers ----------
+    // 4a. Single-delegation commitment ("帮我盯着公众号采集")
+    await typeAndSendInComposer(cdp, '帮我盯着公众号采集')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('全局后台持续留意仍保持关闭')`,
+      15_000,
+      'commitment confirmation reply',
+    )
+    const stateAfterCommitment = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+    const commitmentsRes = (await apiGet(cdp, '/__dafeiyu/companion/commitments')).body
+
+    // 4b. Seed a live memory record via natural chat
+    await typeAndSendInComposer(cdp, '记住我的偏好：汇报先说结论')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('以后汇报直接先说结论')`,
+      15_000,
+      'memory write reply',
+    )
+
+    // 4c. Create matter + dispatch read-only worker (held by mock LLM until we navigate away!)
+    await typeAndSendInComposer(cdp, '请执行 PROACTIVE_MATTER_DISPATCH_CHECK')
+    await waitForMockRequest(
+      mockServer,
+      (r) => r.scenario === 'worker_backflow',
+      20_000,
+      'worker backflow LLM request',
+    )
+    await sleep(300)
+
+    // Navigate away from 大肥鱼 panel BEFORE releasing worker
+    const awayNav = await navigateAwayFromCompanion(cdp)
+    await sleep(400)
+    mockServer.releaseWorkers()
+
+    // Wait for unread badge on 大肥鱼 sidebar item
+    await waitForCondition(
+      cdp,
+      `(() => {
+        const badge = document.querySelector('.dfy-badge');
+        if (!badge) return false;
+        const r = badge.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && (badge.textContent || '').trim() === '1';
+      })()`,
+      15_000,
+      'sidebar unread badge 1',
+    )
+    const shotUnreadAway = await cdp.shot('shot_05_unread_badge_away.png')
+    report.screenshots.shot_05_unread_badge_away = shotUnreadAway
+
+    // Return to 大肥鱼 panel -> badge clears, proactive notice appears cleanly
+    await cdp.send('Page.bringToFront').catch(() => {})
+    await clickSidebarDafeiyu(cdp)
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-dfy-companion-main]'))`,
+      10_000,
+      'returned to companion panel',
+    )
+    // Wait for companion cards refresh & scroll to bottom so latest proactive reply + card are visible
+    await waitForCondition(
+      cdp,
+      `document.querySelectorAll('[data-dfy-companion-main] .dfy-companion-turn-card').length >= 1`,
+      8_000,
+      'single backflow card rendered',
+    ).catch(() => {})
+    await cdp.eval(`(() => {
+      const main = document.querySelector('[data-dfy-companion-main]');
+      const card = main?.querySelector('.dfy-companion-turn-card');
+      if (card) {
+        card.scrollIntoView({ block: 'end', behavior: 'instant' });
+      } else {
+        for (const el of Array.from(main?.querySelectorAll('*') || [])) {
+          if (el.scrollHeight > el.clientHeight + 20) {
+            const ov = getComputedStyle(el).overflowY;
+            if (ov === 'auto' || ov === 'scroll') el.scrollTop = el.scrollHeight;
+          }
+        }
+      }
+      window.dispatchEvent(new Event('focus'));
+    })()`)
+    await sleep(600)
+
+    const proactiveDom = await cdp.eval(`(() => {
+      const main = document.querySelector('[data-dfy-companion-main]');
+      const badge = document.querySelector('.dfy-badge');
+      const badgeCleared = !badge || badge.getBoundingClientRect().width === 0;
+      const text = main?.innerText || '';
+      const noticeNodes = Array.from(main.querySelectorAll('[data-turn-trigger], [data-source-kind], [data-turn-trigger-kind], [data-source-form]')).slice(0, 12).map(el => ({
+        tag: el.tagName,
+        cls: String(el.className || '').slice(0, 100),
+        attrs: Object.fromEntries(Array.from(el.attributes).filter(a => a.name.startsWith('data-') || a.name === 'role').map(a => [a.name, a.value])),
+        text: (el.textContent || '').slice(0, 120),
+        display: getComputedStyle(el).display,
+      }));
+      const isVisible = (node) => {
+        let cur = node;
+        while (cur && cur !== main) {
+          const cs = getComputedStyle(cur);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      };
+      // Check leaf nodes only so hidden [data-turn-trigger="true"] children don't trip parent textContent
+      const leakedTriggerNodes = Array.from(main.querySelectorAll('*'))
+        .filter(el => el.children.length === 0 && (el.textContent || '').includes('收到执行请求') && isVisible(el))
+        .slice(0, 8)
+        .map(el => ({
+          tag: el.tagName,
+          cls: String(el.className || '').slice(0, 120),
+          parentTag: el.parentElement?.tagName,
+          parentCls: String(el.parentElement?.className || '').slice(0, 120),
+          outer: el.outerHTML.slice(0, 320),
+        }));
+      const turnCards = Array.from(main.querySelectorAll('.dfy-companion-turn-card'));
+      return {
+        badgeCleared,
+        docHasFocus: document.hasFocus(),
+        turnCardCount: turnCards.length,
+        turnCardTitles: turnCards.map(c => (c.querySelector('.dfy-companion-turn-card-title')?.textContent || '').trim()),
+        hasBackflowText: text.includes('只读检查已经跑完啦') || text.includes('只读检查公众号采集') || text.includes('公众号采集'),
+        forbiddenHits: ${JSON.stringify(FORBIDDEN_COPY)}.filter(t => text.includes(t)),
+        noticeNodes,
+        leakedTriggerNodes,
+      };
+    })()`)
+
+    report.screenshots.shot_05_proactive_unread_drawers = await cdp.shot(
+      'shot_05_proactive_unread_drawers.png',
+    )
+
+    // Open each drawer: 事项, 记忆, 设置
+    async function openDrawerAndInspect(buttonLabel, shotName) {
+      await cdp.eval(`(() => {
+        const btn = Array.from(document.querySelectorAll('[data-dfy-companion-main] nav button')).find(b => (b.textContent || '').trim() === ${JSON.stringify(buttonLabel)});
+        if (!btn) throw new Error('Drawer button not found: ' + ${JSON.stringify(buttonLabel)});
+        btn.click();
+      })()`)
+      await waitForCondition(
+        cdp,
+        `Boolean(document.querySelector('.dfy-companion-drawer'))`,
+        10_000,
+        `${buttonLabel} drawer open`,
+      )
+      await sleep(500)
+      const text = await cdp.eval(`document.querySelector('.dfy-companion-drawer')?.innerText || ''`)
+      const shotPath = await cdp.shot(shotName)
+      await cdp.eval(`(() => {
+        const closeBtn = Array.from(document.querySelectorAll('.dfy-companion-drawer button')).find(b => (b.textContent || '').includes('关闭') || /close/i.test(b.getAttribute('aria-label') || ''));
+        closeBtn?.click();
+      })()`)
+      await sleep(250)
+      return { textSnippet: text.slice(0, 800), forbiddenHits: findForbiddenTerms(text), shotPath }
+    }
+
+    const mattersDrawer = await openDrawerAndInspect('事项', 'shot_05b_drawer_matters.png')
+    const memoryDrawer = await openDrawerAndInspect('记忆', 'shot_05c_drawer_memory.png')
+    const settingsDrawer = await openDrawerAndInspect('设置', 'shot_05d_drawer_settings.png')
+    report.screenshots.shot_05b_drawer_matters = mattersDrawer.shotPath
+    report.screenshots.shot_05c_drawer_memory = memoryDrawer.shotPath
+    report.screenshots.shot_05d_drawer_settings = settingsDrawer.shotPath
+
+    const s4Pass =
+      (commitmentsRes?.commitments?.length ?? 0) >= 1 &&
+      stateAfterCommitment?.globalBgProactiveEnabled === false &&
+      awayNav.ok &&
+      proactiveDom.badgeCleared &&
+      proactiveDom.turnCardCount === 1 &&
+      proactiveDom.hasBackflowText &&
+      proactiveDom.forbiddenHits.length === 0 &&
+      proactiveDom.leakedTriggerNodes.length === 0 &&
+      mattersDrawer.textSnippet.includes('公众号采集') &&
+      mattersDrawer.forbiddenHits.length === 0 &&
+      memoryDrawer.textSnippet.includes('汇报先说结论') &&
+      memoryDrawer.forbiddenHits.length === 0 &&
+      settingsDrawer.forbiddenHits.length === 0
+
+    report.scenarios.proactiveUnreadAndDrawers = {
+      pass: s4Pass,
+      commitmentsCount: commitmentsRes?.commitments?.length ?? 0,
+      globalBgAfterCommitment: stateAfterCommitment?.globalBgProactiveEnabled,
+      awayNav,
+      proactiveDom,
+      mattersDrawer: { forbiddenHits: mattersDrawer.forbiddenHits, hasCommitment: mattersDrawer.textSnippet.includes('公众号采集') },
+      memoryDrawer: { forbiddenHits: memoryDrawer.forbiddenHits, hasMemory: memoryDrawer.textSnippet.includes('汇报先说结论') },
+      settingsDrawer: { forbiddenHits: settingsDrawer.forbiddenHits },
+    }
+    console.log(`[S4 proactiveUnreadAndDrawers] ${s4Pass ? 'PASS' : 'FAIL'}`, JSON.stringify({
+      commitmentsCount: commitmentsRes?.commitments?.length ?? 0,
+      globalBgAfterCommitment: stateAfterCommitment?.globalBgProactiveEnabled,
+      awayNav,
+      badgeCleared: proactiveDom.badgeCleared,
+      docHasFocus: proactiveDom.docHasFocus,
+      turnCardCount: proactiveDom.turnCardCount,
+      turnCardTitles: proactiveDom.turnCardTitles,
+      hasBackflowText: proactiveDom.hasBackflowText,
+      forbiddenHits: proactiveDom.forbiddenHits,
+      leakedTriggerCount: proactiveDom.leakedTriggerNodes.length,
+      noticeNodes: proactiveDom.noticeNodes,
+      mattersOk: mattersDrawer.textSnippet.includes('公众号采集') && mattersDrawer.forbiddenHits.length === 0,
+      memoryOk: memoryDrawer.textSnippet.includes('汇报先说结论') && memoryDrawer.forbiddenHits.length === 0,
+      settingsOk: settingsDrawer.forbiddenHits.length === 0,
+    }))
+
+    // ---------- SCENARIO 5a: Cross-segment History ----------
+    await typeAndSendInComposer(cdp, 'SEG1_MARKER_PROMPT')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('蓝鲸一号')`,
+      15_000,
+      'seg1 marker reply',
+    )
+    const stateBeforeRotate = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+    const rotateRes = await apiPost(cdp, '/__dafeiyu/companion/rotate', { reason: 'manual' })
+    const rotatedSegId = rotateRes.body?.segment?.id ?? null
+
+    // Wait for client poll or re-click 大肥鱼 to pick up rotated segment
+    await navigateAwayFromCompanion(cdp)
+    await sleep(300)
+    await clickSidebarDafeiyu(cdp)
+    await waitForCondition(
+      cdp,
+      `fetch('/__dafeiyu/companion/history?limit=20', { credentials: 'same-origin' }).then(r => r.json()).then(h => Array.isArray(h.messages) && h.messages.length > 0)`,
+      15_000,
+      'prior segment history available',
+    )
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
+      20_000,
+      'rotated segment composer ready',
+    )
+    await sleep(600)
+    // Send a message in segment #2
+    await typeAndSendInComposer(cdp, 'SEG2_MARKER_PROMPT')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('第二段对话接上了')`,
+      15_000,
+      'seg2 reply',
+    )
+    const historyApiRes = (await apiGet(cdp, '/__dafeiyu/companion/history?limit=20')).body
+    const historyLedgerProbe = await cdp.eval(`(() => {
+      const ledger = document.querySelector('[data-testid="dfy-history-ledger"]');
+      const txt = ledger?.innerText || '';
+      const headerTxt = document.querySelector('.dfy-companion-header')?.innerText || '';
+      return {
+        ledgerVisible: Boolean(ledger),
+        hasLoadMoreBtn: Boolean(ledger?.querySelector('.dfy-companion-history-toggle')),
+        hasSeg1Marker: txt.includes('蓝鲸一号'),
+        hasDateDivider: Boolean(ledger?.querySelector('.dfy-companion-date-divider')),
+        hasSystemReminder: txt.includes('<system-reminder>'),
+        forbiddenHits: ${JSON.stringify(FORBIDDEN_COPY)}.filter(t => (txt + ' ' + headerTxt).includes(t)),
+        ledgerSnippet: txt.slice(0, 400),
+      };
+    })()`)
+    report.screenshots.shot_06_cross_segment_history = await cdp.shot(
+      'shot_06_cross_segment_history.png',
+    )
+
+    const s5aPass =
+      Boolean(rotatedSegId) &&
+      rotatedSegId !== stateBeforeRotate?.activeSegmentId &&
+      historyLedgerProbe.ledgerVisible &&
+      historyLedgerProbe.hasSeg1Marker &&
+      historyLedgerProbe.hasDateDivider &&
+      !historyLedgerProbe.hasSystemReminder &&
+      historyLedgerProbe.forbiddenHits.length === 0
+
+    report.scenarios.crossSegmentHistory = {
+      pass: s5aPass,
+      seg1Id: stateBeforeRotate?.activeSegmentId,
+      seg2Id: rotatedSegId,
+      historyApiCount: historyApiRes?.messages?.length ?? 0,
+      historyLedgerProbe,
+    }
+    console.log(`[S5a crossSegmentHistory] ${s5aPass ? 'PASS' : 'FAIL'}`, JSON.stringify({
+      seg1Id: stateBeforeRotate?.activeSegmentId,
+      seg2Id: rotatedSegId,
+      historyApiCount: historyApiRes?.messages?.length ?? 0,
+      ledgerVisible: historyLedgerProbe.ledgerVisible,
+      hasSeg1Marker: historyLedgerProbe.hasSeg1Marker,
+      hasDateDivider: historyLedgerProbe.hasDateDivider,
+      forbiddenHits: historyLedgerProbe.forbiddenHits,
+    }))
+
+    report.boot1ConsoleErrors = cdp.errors
+
+    // ================= COLD RESTART =================
+    console.log(`[COLD RESTART] Terminating ONLY isolated child PID=${boot1.proc.pid}`)
+    boot1.cdp.close()
+    killPidTree(boot1.proc.pid)
+    boot1 = null
+    await sleep(3000)
+
+    boot2 = await launchIsolatedDesktop({
+      desktopExe,
+      dshHome,
+      userDataDir,
+      cdpPort: args.cdpPort + 1,
+      shotsDir,
+      envOverrides,
+    })
+    const cdp2 = boot2.cdp
+
+    await waitForCondition(
+      cdp2,
+      `Array.from(document.querySelectorAll('button, [role="tab"], [role="button"]')).some(el => (el.textContent || el.getAttribute('aria-label') || '').trim().includes('大肥鱼'))`,
+      20_000,
+      'sidebar 大肥鱼 button after restart',
+    )
+    await clickSidebarDafeiyu(cdp2)
+    await waitForCondition(
+      cdp2,
+      `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
+      20_000,
+      'companion composer after cold restart',
+    )
+    await sleep(800)
+
+    const state2 = (await apiGet(cdp2, '/__dafeiyu/companion/state')).body
+    const reqCountBeforeRestartChat = mockServer.getRequests().length
+    await typeAndSendInComposer(cdp2, 'RESTART_CHECK')
+    await waitForCondition(
+      cdp2,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('冷重启后已恢复同一段独立伴侣对话')`,
+      15_000,
+      'post-restart chat reply',
+    )
+    const restartProbe = await cdp2.eval(`(() => {
+      const headerTxt = document.querySelector('.dfy-companion-header')?.innerText || '';
+      const mainTxt = document.querySelector('[data-dfy-companion-main]')?.innerText || '';
+      return {
+        headerTxt,
+        hasSeg2Persisted: mainTxt.includes('第二段对话接上了'),
+        hasRestartReply: mainTxt.includes('冷重启后已恢复同一段独立伴侣对话'),
+        forbiddenHeaderHits: ${JSON.stringify(FORBIDDEN_COPY)}.filter(t => headerTxt.includes(t)),
+        forbiddenMainHits: ${JSON.stringify(FORBIDDEN_COPY)}.filter(t => mainTxt.includes(t)),
+      };
+    })()`)
+    report.screenshots.shot_07_cold_restart = await cdp2.shot('shot_07_cold_restart.png')
+
+    const postRestartReq = mockServer.getRequests()[reqCountBeforeRestartChat] ?? null
+    const s5bPass =
+      state2?.activeSegmentId === rotatedSegId &&
+      state2?.resumedFromDisk === true &&
+      !state2?.recoveryError &&
+      restartProbe.hasSeg2Persisted &&
+      restartProbe.hasRestartReply &&
+      restartProbe.forbiddenHeaderHits.length === 0 &&
+      restartProbe.forbiddenMainHits.length === 0 &&
+      Boolean(postRestartReq)
+
+    report.scenarios.coldRestart = {
+      pass: s5bPass,
+      expectedSegmentId: rotatedSegId,
+      actualSegmentId: state2?.activeSegmentId,
+      resumedFromDisk: state2?.resumedFromDisk,
+      recoveryError: state2?.recoveryError ?? null,
+      restartProbe,
+      postRestartSystemLength: postRestartReq?.systemLength ?? 0,
+    }
+    report.boot2ConsoleErrors = cdp2.errors
+    console.log(`[S5b coldRestart] ${s5bPass ? 'PASS' : 'FAIL'}`, JSON.stringify({
+      expectedSegmentId: rotatedSegId,
+      actualSegmentId: state2?.activeSegmentId,
+      resumedFromDisk: state2?.resumedFromDisk,
+      recoveryError: state2?.recoveryError ?? null,
+      restartProbe,
+    }))
+
+    report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
+    report.mockLlmTotalRequests = mockServer.getRequests().length
+    report.overallPass =
+      Object.values(report.scenarios).every((s) => s.pass === true) &&
+      report.consoleErrors.length === 0
+
+    fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+    console.log(`M3 Desktop verification finished (mock): overallPass=${report.overallPass} report=${reportPath}`)
+    if (!report.overallPass) {
+      process.exitCode = 1
+    }
+  } catch (err) {
+    const activeBoot = boot2 || boot1
+    if (activeBoot) {
+      try {
+        await activeBoot.cdp.shot('shot_debug_failure.png')
+        const diag = await activeBoot.cdp.eval(`({
+          hasMain: Boolean(document.querySelector('[data-dfy-companion-main]')),
+          mainHtml: (document.querySelector('[data-dfy-companion-main]')?.outerHTML || '').slice(0, 1500),
+          bodyText: (document.body?.innerText || '').slice(0, 500),
+          errors: [],
+        })`)
+        const st = await apiGet(activeBoot.cdp, '/__dafeiyu/companion/state').catch(() => null)
+        console.error('[DEBUG DIAG]', JSON.stringify({ diag, state: st, partialScenarios: report.scenarios, consoleErrors: activeBoot.cdp.errors, stderrTail: activeBoot.getStderr().slice(-1500) }, null, 2))
+      } catch (diagErr) {
+        console.error('[DEBUG DIAG FAILED]', diagErr)
+      }
+    }
+    throw err
+  } finally {
+    if (boot1) {
+      boot1.cdp.close()
+      killPidTree(boot1.proc.pid)
+    }
+    if (boot2) {
+      boot2.cdp.close()
+      killPidTree(boot2.proc.pid)
+    }
+    await mockServer.close()
+  }
+}
+
+async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, reportPath }) {
+  if (!process.env.DEEPSEEK_API_KEY) {
+    throw new Error('Mode "real" requires DEEPSEEK_API_KEY in the environment.')
+  }
+  const envOverrides = {
+    DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
+    ...(process.env.DEEPSEEK_BASE_URL ? { DEEPSEEK_BASE_URL: process.env.DEEPSEEK_BASE_URL } : {}),
+  }
+  const workDir = path.resolve(args.workDir)
+  prepareIsolatedProfile({
+    dshHome,
+    userDataDir,
+    shotsDir,
+    pluginDir: path.resolve(args.pluginDir),
+    mockLogPath: '',
+    xiaobanDir: path.join(workDir, 'workspaces', 'xiaoban'),
+    outsideWriteDir: path.join(workDir, 'outside-write'),
+    outsideReadDir: path.join(workDir, 'outside-read'),
+    outsideReadFile: path.join(workDir, 'outside-read', 'sample.txt'),
+  })
+
+  let boot = null
+  try {
+    boot = await launchIsolatedDesktop({
+      desktopExe,
+      dshHome,
+      userDataDir,
+      cdpPort: args.cdpPort,
+      shotsDir,
+      envOverrides,
+    })
+    const state = (await apiGet(boot.cdp, '/__dafeiyu/companion/state')).body
+    const shot = await boot.cdp.shot('shot_real_boot.png')
+    const report = {
+      timestamp: new Date().toISOString(),
+      mode: 'real',
+      desktopExe,
+      isolation: { dshHome, userDataDir },
+      state,
+      screenshots: { shot_real_boot: shot },
+      consoleErrors: boot.cdp.errors,
+    }
+    fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+    console.log(`M3 Desktop real-mode scaffold finished: ${reportPath}`)
+  } finally {
+    if (boot) {
+      boot.cdp.close()
+      killPidTree(boot.proc.pid)
+    }
+  }
 }
 
 async function run() {
@@ -463,117 +1694,12 @@ async function run() {
   const userDataDir = path.join(workDir, 'electron-userdata')
   const shotsDir = path.join(workDir, 'screenshots')
   const mockLogPath = args.mode === 'mock' ? path.join(workDir, 'mock-llm-requests.jsonl') : ''
-  const reportPath = path.join(workDir, 'm3-verify-results.json')
-
-  const envOverrides = {}
-  let mockServer = null
+  const reportPath = path.join(workDir, 'report.json')
 
   if (args.mode === 'real') {
-    if (!process.env.DEEPSEEK_API_KEY) {
-      throw new Error('Mode "real" requires DEEPSEEK_API_KEY in the environment.')
-    }
-    envOverrides.DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY
-    if (process.env.DEEPSEEK_BASE_URL) {
-      envOverrides.DEEPSEEK_BASE_URL = process.env.DEEPSEEK_BASE_URL
-    }
+    await runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, reportPath })
   } else {
-    mockServer = await startMockLlmServer(mockLogPath)
-    envOverrides.DEEPSEEK_API_KEY = 'sk-dafeiyu-m3-mock'
-    envOverrides.DEEPSEEK_BASE_URL = `http://127.0.0.1:${mockServer.port}`
-  }
-
-  prepareIsolatedProfile({
-    dshHome,
-    userDataDir,
-    shotsDir,
-    pluginDir: path.resolve(args.pluginDir),
-    mockLogPath,
-  })
-
-  const results = {
-    timestamp: new Date().toISOString(),
-    mode: args.mode,
-    desktopExe,
-    isolation: { dshHome, userDataDir },
-    checks: {},
-  }
-
-  let boot1 = null
-  let boot2 = null
-
-  try {
-    boot1 = await launchIsolatedDesktop({
-      desktopExe,
-      dshHome,
-      userDataDir,
-      cdpPort: args.cdpPort,
-      shotsDir,
-      envOverrides,
-    })
-
-    const state1 = await boot1.cdp.eval(
-      `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' }).then(r => r.json())`,
-    )
-    const rotated = await boot1.cdp.eval(
-      `fetch('/__dafeiyu/companion/rotate', { method: 'POST', credentials: 'same-origin', headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' }, body: JSON.stringify({ reason: 'manual' }) }).then(r => r.json())`,
-    )
-    const history1 = await boot1.cdp.eval(
-      `fetch('/__dafeiyu/companion/history?limit=20', { credentials: 'same-origin' }).then(r => r.json())`,
-    )
-    await boot1.cdp.shot('m3_boot1_state.png')
-
-    results.checks.boot1 = {
-      initialSegmentId: state1.activeSegmentId,
-      rotatedSegmentId: rotated.segment?.id ?? null,
-      historyOk: Array.isArray(history1.messages),
-      consoleErrors: boot1.cdp.errors,
-    }
-
-    boot1.cdp.close()
-    killPidTree(boot1.proc.pid)
-    boot1 = null
-    await sleep(2500)
-
-    boot2 = await launchIsolatedDesktop({
-      desktopExe,
-      dshHome,
-      userDataDir,
-      cdpPort: args.cdpPort + 1,
-      shotsDir,
-      envOverrides,
-    })
-
-    const state2 = await boot2.cdp.eval(
-      `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' }).then(r => r.json())`,
-    )
-    await boot2.cdp.shot('m3_boot2_cold_restart.png')
-
-    results.checks.coldRestart = {
-      expectedSegmentId: rotated.segment?.id ?? null,
-      activeSegmentId: state2.activeSegmentId,
-      resumedFromDisk: state2.resumedFromDisk,
-      sameSegmentId: state2.activeSegmentId === rotated.segment?.id,
-      recoveryError: state2.recoveryError ?? null,
-      consoleErrors: boot2.cdp.errors,
-    }
-
-    fs.writeFileSync(reportPath, `${JSON.stringify(results, null, 2)}\n`, 'utf8')
-    console.log(`M3 Desktop verification finished (${args.mode}): ${reportPath}`)
-    if (!results.checks.coldRestart.sameSegmentId || !results.checks.coldRestart.resumedFromDisk) {
-      process.exitCode = 1
-    }
-  } finally {
-    if (boot1) {
-      boot1.cdp.close()
-      killPidTree(boot1.proc.pid)
-    }
-    if (boot2) {
-      boot2.cdp.close()
-      killPidTree(boot2.proc.pid)
-    }
-    if (mockServer) {
-      await mockServer.close()
-    }
+    await runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, mockLogPath, reportPath })
   }
 }
 

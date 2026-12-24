@@ -1721,6 +1721,7 @@ const DAFEIYU_CSS = `
   display: none !important;
 }
 
+[data-dfy-companion-main] [data-turn-trigger="true"],
 [data-dfy-companion-main] [data-source-kind="dafeiyu-proactive"] [data-role="turn-trigger-label"],
 [data-dfy-companion-main] [data-source-kind="dafeiyu-task-result"] [data-role="turn-trigger-label"],
 [data-dfy-companion-main] [data-turn-trigger-kind="dafeiyu-proactive"] .turn-trigger-label,

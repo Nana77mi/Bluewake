@@ -98,6 +98,7 @@ export interface DshUserMessage {
   id: string
   role: 'user'
   content: Array<{ type: 'text'; text: string }>
+  source?: { kind: string; [key: string]: unknown }
   metadata?: Record<string, unknown>
 }
 
@@ -533,6 +534,7 @@ export function createDshUserMessage(text: string, origin?: TurnOrigin): DshUser
     id: createId('msg'),
     role: 'user',
     content: [{ type: 'text', text }],
+    source: { kind: 'user' },
     ...(origin ? { metadata: { origin } } : {}),
   }
 }
@@ -676,9 +678,28 @@ function extractRecentConversationForHandoff(
   return merged
 }
 
+function formatErrorDetail(detail: unknown): string {
+  if (detail instanceof Error) return detail.message
+  if (typeof detail === 'string') return detail
+  if (detail && typeof detail === 'object') {
+    const msg = (detail as Record<string, unknown>).message
+    if (typeof msg === 'string' && msg.trim()) return msg
+  }
+  return String(detail)
+}
+
 function extractTurnEndFailure(rec: Record<string, unknown>): string | null {
-  if (rec.error) {
-    return rec.error instanceof Error ? rec.error.message : String(rec.error)
+  const payload =
+    rec.reason === undefined &&
+    rec.stopReason === undefined &&
+    rec.error === undefined &&
+    rec.data &&
+    typeof rec.data === 'object'
+      ? (rec.data as Record<string, unknown>)
+      : rec
+
+  if (payload.error) {
+    return formatErrorDetail(payload.error)
   }
   const failureReasons = new Set([
     'error',
@@ -689,7 +710,7 @@ function extractTurnEndFailure(rec: Record<string, unknown>): string | null {
     'max-steps',
     'max_steps',
   ])
-  const reason = rec.reason ?? rec.stopReason
+  const reason = payload.reason ?? payload.stopReason
   if (typeof reason === 'string') {
     if (failureReasons.has(reason)) {
       return `Worker turn ended with reason: ${reason}`
@@ -702,11 +723,11 @@ function extractTurnEndFailure(rec: Record<string, unknown>): string | null {
     if (kind && failureReasons.has(kind)) {
       const detail = r.failure ?? r.message ?? r.error
       return detail
-        ? `Worker turn ${kind}: ${detail instanceof Error ? detail.message : String(detail)}`
+        ? `Worker turn ${kind}: ${formatErrorDetail(detail)}`
         : `Worker turn ended with reason: ${kind}`
     }
   }
-  if (rec.aborted === true || rec.cancelled === true || rec.canceled === true) {
+  if (payload.aborted === true || payload.cancelled === true || payload.canceled === true) {
     return 'Worker turn aborted'
   }
   return null
@@ -1658,12 +1679,26 @@ export class DshRuntimeAdapter {
   private getModelOptions(): Record<string, unknown> {
     const settings = this.store.getSettings()
     const primary = settings.models.primary
-    if (!primary) return {}
-    return {
-      provider: primary.provider,
-      model: primary.model,
-      ...(primary.reasoningEffort ? { reasoningEffort: primary.reasoningEffort } : {}),
+    if (primary) {
+      return {
+        provider: primary.provider,
+        model: primary.model,
+        ...(primary.reasoningEffort ? { reasoningEffort: primary.reasoningEffort } : {}),
+      }
     }
+    const defaultModelSvc = getOptionalService<DshAgentDefaultModelService>(
+      this.ctx,
+      'agentDefaultModel',
+    )
+    const selected = defaultModelSvc?.currentSelection?.()
+    if (selected?.provider && selected?.model) {
+      return {
+        provider: selected.provider,
+        model: selected.model,
+        ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}),
+      }
+    }
+    return {}
   }
 
   createSegmentHostBridge(callbacks: {
