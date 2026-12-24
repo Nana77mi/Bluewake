@@ -4,7 +4,7 @@ import path from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { DEFAULTS, M2_DEFAULTS } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
-import { isPathWithinRoot } from '../shared/paths.js'
+import { isPathWithinRoot, normalizeFsPath } from '../shared/paths.js'
 import {
   computeBillableEquivalentTokens,
   resolveM2Settings,
@@ -260,6 +260,27 @@ const VALID_KB_TARGETS = new Set<KbSuggestedTarget>([
 ])
 
 const VALID_DISPATCH_ENGINES = new Set(['dsh', 'codex', 'agy'])
+
+const PERMISSION_LEVEL_RANK: Record<PermissionLevel, number> = {
+  L0: 0,
+  L1: 1,
+  L2: 2,
+  L3: 3,
+  L4: 4,
+}
+
+function maxPermissionLevel(a: PermissionLevel, b: PermissionLevel): PermissionLevel {
+  return PERMISSION_LEVEL_RANK[a] >= PERMISSION_LEVEL_RANK[b] ? a : b
+}
+
+function readAttentionDispatchCwd(attention: AttentionItem): string | undefined {
+  const dispatchReq = attention.payload?.dispatchReq
+  if (dispatchReq && typeof dispatchReq === 'object') {
+    const cwd = (dispatchReq as Record<string, unknown>).cwd
+    if (typeof cwd === 'string' && cwd.trim()) return cwd.trim()
+  }
+  return undefined
+}
 
 function extractSessionIdFromAgentArg(arg: unknown): string | undefined {
   if (typeof arg === 'string') return arg
@@ -2899,6 +2920,128 @@ export default class DafeiyuService extends Service {
           )
         }
         const cleanWs = targetWorkspace.trim()
+        const sentinelEnv = this.adapter.getSentinelEnv()
+        const platform = sentinelEnv.platform ?? process.platform
+        const normCleanWs = normalizeFsPath(cleanWs, platform)
+
+        const attentionId =
+          typeof card.payload.attentionId === 'string' && card.payload.attentionId.trim()
+            ? card.payload.attentionId.trim()
+            : undefined
+        const existingAttention = attentionId
+          ? this.store.table('attention_items').get(attentionId)
+          : undefined
+
+        let dispatchResult: unknown
+        if (existingAttention && existingAttention.status === 'open') {
+          if (existingAttention.kind !== 'cwd_allowlist') {
+            throw new CardActionError(
+              400,
+              'invalid_attention_kind',
+              `pick_workspace cannot resolve attention kind "${existingAttention.kind}"`,
+            )
+          }
+          const payloadCwd =
+            typeof existingAttention.payload?.cwd === 'string' && existingAttention.payload.cwd.trim()
+              ? existingAttention.payload.cwd.trim()
+              : undefined
+          const dispatchCwd = readAttentionDispatchCwd(existingAttention)
+          const authoritativeCwd = dispatchCwd ?? payloadCwd
+          if (!authoritativeCwd) {
+            throw new CardActionError(
+              400,
+              'missing_attention_workspace',
+              `AttentionItem "${existingAttention.id}" is missing its target cwd`,
+            )
+          }
+          const normAuthoritative = normalizeFsPath(authoritativeCwd, platform)
+          const normPayloadCwd = payloadCwd ? normalizeFsPath(payloadCwd, platform) : undefined
+          if (
+            !normCleanWs ||
+            normCleanWs !== normAuthoritative ||
+            (normPayloadCwd !== undefined && normCleanWs !== normPayloadCwd)
+          ) {
+            throw new CardActionError(
+              400,
+              'workspace_mismatch',
+              `Chosen workspace "${cleanWs}" does not match attention target "${authoritativeCwd}"`,
+            )
+          }
+          const item = await this.tasks.resolveAttention(existingAttention.id, {
+            decision: 'allow_once',
+          })
+          dispatchResult = { status: 'attention_resolved', attention: item }
+        } else {
+          const pendingDispatch = card.payload.pendingDispatch
+          if (pendingDispatch && typeof pendingDispatch === 'object') {
+            const rec = pendingDispatch as Record<string, unknown>
+            const reqLevel: PermissionLevel =
+              rec.permissionLevel === 'L1' ||
+              rec.permissionLevel === 'L2' ||
+              rec.permissionLevel === 'L3' ||
+              rec.permissionLevel === 'L4'
+                ? rec.permissionLevel
+                : 'L0'
+            const command =
+              typeof rec.commandPreview === 'string'
+                ? rec.commandPreview
+                : typeof rec.command === 'string'
+                  ? rec.command
+                  : undefined
+            const decision = this.sentinel.evaluateTieredExecution({
+              level: reqLevel,
+              turnOrigin: 'user',
+              targetWorkspace: cleanWs,
+              allowlistRoots: this.store.getSettings().allowlistRoots,
+              command,
+              explicitlyConfirmed: false,
+              isDestructive: rec.isDestructive === true,
+              isExternalSend: rec.isExternalSend === true,
+              env: sentinelEnv,
+            })
+            if (decision.action === 'deny' || decision.level === 'L4') {
+              throw new CardActionError(
+                403,
+                decision.code ?? 'sentinel_denied',
+                decision.reason ?? 'Workspace dispatch denied by security policy',
+                { level: decision.level },
+              )
+            }
+            if (decision.action === 'allow') {
+              const rawEngine = typeof rec.engine === 'string' ? rec.engine : 'dsh'
+              const engine = VALID_DISPATCH_ENGINES.has(rawEngine) ? rawEngine : 'dsh'
+              const permissionTier =
+                decision.level === 'L0' || decision.level === 'L1' ? 'readonly' : 'workspace-write'
+              const accessMode =
+                permissionTier === 'workspace-write' ? 'workspace-write' : 'readonly'
+              const dispatchRes = await this.dispatchTask({
+                taskCardId: card.taskCardId,
+                title: typeof rec.title === 'string' ? rec.title : card.title,
+                description: typeof rec.description === 'string' ? rec.description : card.summary,
+                prompt:
+                  body.prompt ??
+                  (typeof rec.prompt === 'string' ? rec.prompt : card.summary || card.title),
+                engine,
+                cwd: cleanWs,
+                permissionTier,
+                origin: 'user',
+                accessMode,
+                matterId: card.matterId,
+                commitmentId: card.commitmentId,
+                permissionLevel: decision.level,
+              })
+              dispatchResult = dispatchRes
+            } else {
+              dispatchResult = {
+                status: 'needs_approval',
+                level: decision.level,
+                code: decision.code,
+                reason: decision.reason,
+              }
+            }
+          }
+        }
+
         if (card.matterId && this.m3Store.table('matters').get(card.matterId)) {
           await this.m3Store.table('matters').update(card.matterId, (cur) => ({
             ...cur,
@@ -2906,64 +3049,6 @@ export default class DafeiyuService extends Service {
             updatedAt: nowIso,
           }))
           void this.memory?.buildCachedPromptSnapshot().catch(() => {})
-        }
-
-        let dispatchResult: unknown
-        const pendingDispatch = card.payload.pendingDispatch
-        if (pendingDispatch && typeof pendingDispatch === 'object') {
-          const rec = pendingDispatch as Record<string, unknown>
-          const reqLevel: PermissionLevel =
-            rec.permissionLevel === 'L1' ||
-            rec.permissionLevel === 'L2' ||
-            rec.permissionLevel === 'L3' ||
-            rec.permissionLevel === 'L4'
-              ? rec.permissionLevel
-              : 'L0'
-          const decision = this.sentinel.evaluateTieredExecution({
-            level: reqLevel,
-            turnOrigin: 'user',
-            targetWorkspace: cleanWs,
-            allowlistRoots: this.store.getSettings().allowlistRoots,
-            command: typeof rec.commandPreview === 'string' ? rec.commandPreview : undefined,
-            explicitlyConfirmed: false,
-            env: this.adapter.getSentinelEnv(),
-          })
-          if (decision.action === 'deny') {
-            throw new CardActionError(
-              403,
-              decision.code ?? 'sentinel_denied',
-              decision.reason ?? 'Workspace dispatch denied by security policy',
-            )
-          }
-          if (decision.action === 'allow') {
-            const rawEngine = typeof rec.engine === 'string' ? rec.engine : 'dsh'
-            const engine = VALID_DISPATCH_ENGINES.has(rawEngine) ? rawEngine : 'dsh'
-            const dispatchRes = await this.dispatchTask({
-              taskCardId: card.taskCardId,
-              title: typeof rec.title === 'string' ? rec.title : card.title,
-              description: typeof rec.description === 'string' ? rec.description : card.summary,
-              prompt:
-                body.prompt ??
-                (typeof rec.prompt === 'string' ? rec.prompt : card.summary || card.title),
-              engine,
-              cwd: cleanWs,
-              permissionTier:
-                decision.level === 'L0' || decision.level === 'L1' ? 'readonly' : 'workspace-write',
-              origin: 'user',
-              accessMode: 'workspace-write',
-              matterId: card.matterId,
-              commitmentId: card.commitmentId,
-              permissionLevel: decision.level,
-            })
-            dispatchResult = dispatchRes
-          } else {
-            dispatchResult = {
-              status: 'needs_approval',
-              level: decision.level,
-              code: decision.code,
-              reason: decision.reason,
-            }
-          }
         }
 
         const updated = await closeCard('resolved', 'pick_workspace', {
@@ -2983,20 +3068,102 @@ export default class DafeiyuService extends Service {
       case 'dispatch_readonly':
       case 'approve_l2':
       case 'approve_l3': {
-        const targetWorkspace =
-          body.targetWorkspace ??
-          card.targetWorkspace ??
-          (typeof card.payload.targetWorkspace === 'string'
-            ? card.payload.targetWorkspace
-            : undefined)
-        if (!targetWorkspace || !targetWorkspace.trim()) {
+        const actionLevel: PermissionLevel =
+          body.action === 'dispatch_readonly'
+            ? 'L0'
+            : body.action === 'approve_l2'
+              ? 'L2'
+              : 'L3'
+        const kindBaseline: PermissionLevel =
+          card.kind === 'l3_confirm'
+            ? 'L3'
+            : card.kind === 'l2_confirm'
+              ? 'L2'
+              : 'L0'
+        const requiredLevel = card.permissionLevel
+          ? maxPermissionLevel(kindBaseline, card.permissionLevel)
+          : kindBaseline
+
+        if (
+          card.payload.isExternalSend === true ||
+          card.payload.isDestructive === true ||
+          requiredLevel === 'L4'
+        ) {
           throw new CardActionError(
-            400,
-            'missing_target_workspace',
-            'targetWorkspace is required to dispatch or approve task execution',
+            403,
+            card.payload.isDestructive === true ? 'DESTRUCTIVE_OP_DENIED' : 'L4_DENIED',
+            'L4 operations are hard-denied on companion cards',
+            { level: 'L4' },
           )
         }
-        const cleanWs = targetWorkspace.trim()
+
+        if (PERMISSION_LEVEL_RANK[actionLevel] < PERMISSION_LEVEL_RANK[requiredLevel]) {
+          throw new CardActionError(
+            403,
+            'tier_downgrade_denied',
+            `Action "${body.action}" (${actionLevel}) cannot approve a ${requiredLevel} card`,
+            { level: requiredLevel },
+          )
+        }
+
+        const sentinelEnv = this.adapter.getSentinelEnv()
+        const platform = sentinelEnv.platform ?? process.platform
+
+        const attentionId =
+          typeof card.payload.attentionId === 'string' && card.payload.attentionId.trim()
+            ? card.payload.attentionId.trim()
+            : undefined
+        const existingAttention = attentionId
+          ? this.store.table('attention_items').get(attentionId)
+          : undefined
+
+        let cleanWs: string
+        if (existingAttention && existingAttention.status === 'open') {
+          if (existingAttention.kind !== 'approval') {
+            throw new CardActionError(
+              400,
+              'invalid_attention_kind',
+              `Action "${body.action}" cannot resolve attention kind "${existingAttention.kind}"`,
+            )
+          }
+          const authoritativeCwd = readAttentionDispatchCwd(existingAttention)
+          if (!authoritativeCwd) {
+            throw new CardActionError(
+              400,
+              'missing_attention_workspace',
+              `AttentionItem "${existingAttention.id}" is missing dispatchReq.cwd`,
+            )
+          }
+          if (body.targetWorkspace !== undefined) {
+            if (
+              normalizeFsPath(body.targetWorkspace.trim(), platform) !==
+              normalizeFsPath(authoritativeCwd, platform)
+            ) {
+              throw new CardActionError(
+                400,
+                'workspace_mismatch',
+                `Requested workspace "${body.targetWorkspace}" does not match attention dispatchReq.cwd "${authoritativeCwd}"`,
+              )
+            }
+          }
+          cleanWs = authoritativeCwd
+        } else {
+          const targetWorkspace =
+            body.targetWorkspace ??
+            card.targetWorkspace ??
+            (typeof card.payload.targetWorkspace === 'string'
+              ? card.payload.targetWorkspace
+              : undefined)
+          if (!targetWorkspace || !targetWorkspace.trim()) {
+            throw new CardActionError(
+              400,
+              'missing_target_workspace',
+              'targetWorkspace is required to dispatch or approve task execution',
+            )
+          }
+          cleanWs = targetWorkspace.trim()
+        }
+
         const command =
           typeof card.payload.commandPreview === 'string'
             ? card.payload.commandPreview
@@ -3004,29 +3171,49 @@ export default class DafeiyuService extends Service {
               ? card.payload.command
               : undefined
 
-        const requestedLevel: PermissionLevel =
-          body.action === 'dispatch_readonly'
-            ? 'L0'
-            : body.action === 'approve_l2'
-              ? 'L2'
-              : 'L3'
-        // Generate one-shot approval token strictly host-side after CSRF + owner-lease verification.
+        const effectiveRequestedLevel = maxPermissionLevel(actionLevel, requiredLevel)
+        const allowlistRoots = this.store.getSettings().allowlistRoots
+
+        // Pre-evaluate WITHOUT any confirmation or approval token so effective level reflects
+        // commandPreview / flags and we NEVER issue an L3 token for an L4 operation.
+        const preDecision = this.sentinel.evaluateTieredExecution({
+          level: effectiveRequestedLevel,
+          turnOrigin: 'user',
+          targetWorkspace: cleanWs,
+          allowlistRoots,
+          command,
+          explicitlyConfirmed: false,
+          isDestructive: card.payload.isDestructive === true,
+          isExternalSend: card.payload.isExternalSend === true,
+          env: sentinelEnv,
+        })
+
+        if (preDecision.action === 'deny' || preDecision.level === 'L4') {
+          throw new CardActionError(
+            403,
+            preDecision.code ?? 'L4_DENIED',
+            preDecision.reason ?? `Action "${body.action}" denied at ${preDecision.level}`,
+            { level: preDecision.level },
+          )
+        }
+
+        // Generate one-shot approval token strictly host-side after CSRF + owner-lease + non-L4 check.
         const hostOneShotToken = body.action === 'approve_l3' ? createId('apr') : undefined
 
         const decision = this.sentinel.evaluateTieredExecution({
-          level: requestedLevel,
+          level: effectiveRequestedLevel,
           turnOrigin: 'user',
           targetWorkspace: cleanWs,
-          allowlistRoots: this.store.getSettings().allowlistRoots,
+          allowlistRoots,
           command,
           explicitlyConfirmed: body.action === 'approve_l2' || body.action === 'approve_l3',
           perActionApprovalToken: hostOneShotToken,
           isDestructive: card.payload.isDestructive === true,
           isExternalSend: card.payload.isExternalSend === true,
-          env: this.adapter.getSentinelEnv(),
+          env: sentinelEnv,
         })
 
-        if (decision.action !== 'allow') {
+        if (decision.action !== 'allow' || decision.level === 'L4') {
           throw new CardActionError(
             403,
             decision.code ?? 'sentinel_denied',
@@ -3038,13 +3225,6 @@ export default class DafeiyuService extends Service {
         let dispatchResult: unknown
         let resolvedTaskCardId = card.taskCardId
         let resolvedTaskRunId = card.taskRunId
-        const attentionId =
-          typeof card.payload.attentionId === 'string' && card.payload.attentionId.trim()
-            ? card.payload.attentionId.trim()
-            : undefined
-        const existingAttention = attentionId
-          ? this.store.table('attention_items').get(attentionId)
-          : undefined
 
         if (existingAttention && existingAttention.status === 'open') {
           const item = await this.tasks.resolveAttention(existingAttention.id, {
@@ -3054,6 +3234,9 @@ export default class DafeiyuService extends Service {
         } else {
           const rawEngine = typeof card.payload.engine === 'string' ? card.payload.engine : 'dsh'
           const engine = VALID_DISPATCH_ENGINES.has(rawEngine) ? rawEngine : 'dsh'
+          const permissionTier =
+            body.action === 'dispatch_readonly' ? 'readonly' : 'workspace-write'
+          const accessMode = permissionTier === 'workspace-write' ? 'workspace-write' : 'readonly'
           const res = await this.dispatchTask({
             taskCardId: card.taskCardId,
             title: card.title,
@@ -3065,9 +3248,9 @@ export default class DafeiyuService extends Service {
                 : card.summary || card.title),
             engine,
             cwd: cleanWs,
-            permissionTier: body.action === 'dispatch_readonly' ? 'readonly' : 'workspace-write',
+            permissionTier,
             origin: 'user',
-            accessMode: 'workspace-write',
+            accessMode,
             matterId: card.matterId,
             commitmentId: card.commitmentId,
             permissionLevel: decision.level,

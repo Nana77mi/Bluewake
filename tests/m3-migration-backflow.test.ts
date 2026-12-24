@@ -1368,4 +1368,309 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
     mini.unmount()
     store.dispose()
   })
+
+  it('Fix Round 1: hard-denies L4 on approve_l3, prevents L2/L3 tier downgrades and attention workspace mismatches, preserves readonly accessMode, and resolves cwd_allowlist attentions on pick_workspace', async () => {
+    const dshHome = await makeTempDir('dfy-r1-')
+    const allowedWs = await makeTempDir('dfy-r1-allowed-')
+    const outsideWs = await makeTempDir('dfy-r1-outside-')
+
+    const ctx = new Context()
+    const createdAgents = new Map<string, any>()
+    const injects: Array<{ sessionId: string; msg: any }> = []
+    const fakeWeb = createFakeWebServer()
+
+    ctx.provide('storageDomain', makeMockStorageDomain() as any)
+    ctx.provide('homePaths', { resolveDshHome: () => dshHome } as any)
+    ctx.provide('webServer', fakeWeb.service as any)
+    ctx.provide('agents', {
+      async create(opts: any) {
+        const sessionId = opts.sessionId
+        const agentCtx = new Context()
+        const agent = {
+          id: sessionId,
+          status: 'idle',
+          session: { id: sessionId, header: { origin: opts.meta?.origin, cwd: opts.meta?.cwd } },
+          async followup() {},
+          async inject(msg: any) {
+            injects.push({ sessionId, msg })
+          },
+          async dispose() {},
+        }
+        createdAgents.set(sessionId, agent)
+        await opts.setup?.(agentCtx)
+        return {
+          agent,
+          dispose: async () => {
+            createdAgents.delete(sessionId)
+          },
+        }
+      },
+      async resume(opts: any) {
+        return this.create(opts)
+      },
+      get: (id: string) => createdAgents.get(id),
+    } as any)
+
+    const svc = new DafeiyuService(ctx)
+    await (svc as any)[Symbol.for('cordis.init')]()
+
+    try {
+      await svc.updateSettings({ allowlistRoots: [allowedWs], language: 'zh' })
+      const ensured = await svc.companion.ensureActiveSession()
+      const cmpSessionId = ensured.segment!.sessionId
+      const csrfHeaders = { 'x-dafeiyu-csrf': '1' }
+
+      const nowIso = new Date().toISOString()
+      const stubTaskCard: TaskCard = {
+        id: 'tc_r1',
+        title: 'R1 Task',
+        description: '',
+        status: 'blocked',
+        priority: 'normal',
+        engine: 'dsh',
+        cwd: allowedWs,
+        origin: 'manual',
+        isCandidate: false,
+        followUpCount: 0,
+        tags: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }
+      await svc.store.table('task_cards').put(stubTaskCard.id, stubTaskCard)
+
+      const dispatchSpy = vi.spyOn(svc, 'dispatchTask').mockResolvedValue({
+        card: stubTaskCard,
+        status: 'queued',
+      })
+      const resolveSpy = vi.spyOn(svc.tasks, 'resolveAttention').mockImplementation(async (id, input) => {
+        const cur = svc.store.table('attention_items').get(id)!
+        const resolved = {
+          ...cur,
+          status: 'resolved' as const,
+          resolvedAt: new Date().toISOString(),
+          resolution: input.decision,
+        }
+        await svc.store.table('attention_items').put(id, resolved)
+        return resolved
+      })
+
+      const putCard = async (partial: Partial<CompanionCard> & { id: string; kind: string }) => {
+        const card: CompanionCard = {
+          sessionId: cmpSessionId,
+          title: partial.id,
+          summary: `summary ${partial.id}`,
+          status: 'open',
+          payload: {},
+          createdAt: new Date().toISOString(),
+          ...partial,
+        }
+        await svc.m3Store.table('companion_cards').put(card.id, card)
+      }
+
+      // Critical #1: approve_l3 hard-denies non-destructive L4 (isExternalSend: true and permissionLevel: 'L4')
+      await putCard({
+        id: 'c_l4_ext_send',
+        kind: 'l3_confirm',
+        targetWorkspace: allowedWs,
+        payload: { isExternalSend: true, prompt: 'Send external email' },
+      })
+      await putCard({
+        id: 'c_l4_explicit_level',
+        kind: 'l3_confirm',
+        permissionLevel: 'L4',
+        targetWorkspace: allowedWs,
+        payload: { prompt: 'Run L4 operation' },
+      })
+      let r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_l4_ext_send/act', {
+        headers: csrfHeaders,
+        body: { action: 'approve_l3' },
+      })
+      expect(r.status).toBe(403)
+      expect(svc.m3Store.table('companion_cards').get('c_l4_ext_send')?.status).toBe('open')
+
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_l4_explicit_level/act', {
+        headers: csrfHeaders,
+        body: { action: 'approve_l3' },
+      })
+      expect(r.status).toBe(403)
+      expect(svc.m3Store.table('companion_cards').get('c_l4_explicit_level')?.status).toBe('open')
+      expect(dispatchSpy).not.toHaveBeenCalled()
+
+      // Critical #2a: approve_l2 and dispatch_readonly on l3_confirm card without commandPreview MUST return 403
+      await putCard({
+        id: 'c_l3_no_cmd',
+        kind: 'l3_confirm',
+        targetWorkspace: allowedWs,
+        payload: { prompt: 'Protected L3 action' },
+      })
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_l3_no_cmd/act', {
+        headers: csrfHeaders,
+        body: { action: 'approve_l2' },
+      })
+      expect(r.status).toBe(403)
+      expect(r.json.code).toBe('tier_downgrade_denied')
+
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_l3_no_cmd/act', {
+        headers: csrfHeaders,
+        body: { action: 'dispatch_readonly' },
+      })
+      expect(r.status).toBe(403)
+      expect(r.json.code).toBe('tier_downgrade_denied')
+      expect(svc.m3Store.table('companion_cards').get('c_l3_no_cmd')?.status).toBe('open')
+      expect(dispatchSpy).not.toHaveBeenCalled()
+
+      // Critical #2b: approval attention validates kind and dispatchReq.cwd match
+      await svc.store.table('attention_items').put('att_appr_1', {
+        id: 'att_appr_1',
+        kind: 'approval',
+        title: 'Approve workspace-write',
+        summary: 'Confirm write in allowedWs',
+        relatedId: stubTaskCard.id,
+        payload: {
+          dispatchReq: {
+            taskCardId: stubTaskCard.id,
+            prompt: 'Write patch',
+            engine: 'agy',
+            cwd: allowedWs,
+            permissionTier: 'workspace-write',
+            origin: 'user',
+            accessMode: 'workspace-write',
+          },
+        },
+        status: 'open',
+        createdAt: nowIso,
+      })
+      await putCard({
+        id: 'c_appr_ws',
+        kind: 'l2_confirm',
+        targetWorkspace: allowedWs,
+        payload: { attentionId: 'att_appr_1' },
+      })
+
+      // Mismatched body.targetWorkspace -> HTTP 400, attention stays open
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_appr_ws/act', {
+        headers: csrfHeaders,
+        body: { action: 'approve_l2', targetWorkspace: outsideWs },
+      })
+      expect(r.status).toBe(400)
+      expect(r.json.code).toBe('workspace_mismatch')
+      expect(svc.store.table('attention_items').get('att_appr_1')?.status).toBe('open')
+      expect(resolveSpy).not.toHaveBeenCalled()
+
+      // Matching workspace resolves real approval attention
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_appr_ws/act', {
+        headers: csrfHeaders,
+        body: { action: 'approve_l2', targetWorkspace: allowedWs },
+      })
+      expect(r.status).toBe(200)
+      expect(resolveSpy).toHaveBeenCalledWith('att_appr_1', { decision: 'allow_once' })
+      expect(svc.store.table('attention_items').get('att_appr_1')?.status).toBe('resolved')
+      expect(svc.m3Store.table('companion_cards').get('c_appr_ws')?.status).toBe('resolved')
+
+      // approve_l2 MUST refuse to resolve a cwd_allowlist attention item
+      await svc.store.table('attention_items').put('att_cwd_deny', {
+        id: 'att_cwd_deny',
+        kind: 'cwd_allowlist',
+        title: 'Allow outside dir',
+        summary: 'Outside allowlist',
+        relatedId: stubTaskCard.id,
+        payload: {
+          cwd: outsideWs,
+          dispatchReq: {
+            taskCardId: stubTaskCard.id,
+            prompt: 'Inspect outside',
+            engine: 'dsh',
+            cwd: outsideWs,
+            permissionTier: 'readonly',
+            origin: 'user',
+            accessMode: 'readonly',
+          },
+        },
+        status: 'open',
+        createdAt: nowIso,
+      })
+      await putCard({
+        id: 'c_wrong_kind',
+        kind: 'l2_confirm',
+        targetWorkspace: outsideWs,
+        payload: { attentionId: 'att_cwd_deny' },
+      })
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_wrong_kind/act', {
+        headers: csrfHeaders,
+        body: { action: 'approve_l2' },
+      })
+      expect(r.status).toBe(400)
+      expect(r.json.code).toBe('invalid_attention_kind')
+      expect(svc.store.table('attention_items').get('att_cwd_deny')?.status).toBe('open')
+
+      // Important #3: dispatch_readonly and L0/L1 pick_workspace pass accessMode: 'readonly'
+      dispatchSpy.mockClear()
+      await putCard({
+        id: 'c_ro_dispatch',
+        kind: 'task_result',
+        targetWorkspace: allowedWs,
+        payload: { prompt: 'Read logs' },
+      })
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_ro_dispatch/act', {
+        headers: csrfHeaders,
+        body: { action: 'dispatch_readonly' },
+      })
+      expect(r.status).toBe(200)
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionTier: 'readonly', accessMode: 'readonly' }),
+      )
+
+      dispatchSpy.mockClear()
+      await putCard({
+        id: 'c_pick_ro',
+        kind: 'workspace_confirm',
+        payload: {
+          pendingDispatch: {
+            permissionLevel: 'L0',
+            prompt: 'Inspect repo',
+            engine: 'dsh',
+          },
+        },
+      })
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_pick_ro/act', {
+        headers: csrfHeaders,
+        body: { action: 'pick_workspace', targetWorkspace: allowedWs },
+      })
+      expect(r.status).toBe(200)
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionTier: 'readonly', accessMode: 'readonly' }),
+      )
+
+      // Important #4: pick_workspace validates and resolves open cwd_allowlist attention
+      resolveSpy.mockClear()
+      await putCard({
+        id: 'c_pick_cwd_att',
+        kind: 'workspace_confirm',
+        targetWorkspace: outsideWs,
+        payload: { attentionId: 'att_cwd_deny' },
+      })
+      // Mismatched workspace -> HTTP 400, attention & card remain open
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_pick_cwd_att/act', {
+        headers: csrfHeaders,
+        body: { action: 'pick_workspace', targetWorkspace: allowedWs },
+      })
+      expect(r.status).toBe(400)
+      expect(r.json.code).toBe('workspace_mismatch')
+      expect(svc.store.table('attention_items').get('att_cwd_deny')?.status).toBe('open')
+      expect(svc.m3Store.table('companion_cards').get('c_pick_cwd_att')?.status).toBe('open')
+      expect(resolveSpy).not.toHaveBeenCalled()
+
+      // Matching workspace resolves cwd_allowlist attention cleanly
+      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/cards/c_pick_cwd_att/act', {
+        headers: csrfHeaders,
+        body: { action: 'pick_workspace', targetWorkspace: outsideWs },
+      })
+      expect(r.status).toBe(200)
+      expect(resolveSpy).toHaveBeenCalledWith('att_cwd_deny', { decision: 'allow_once' })
+      expect(svc.store.table('attention_items').get('att_cwd_deny')?.status).toBe('resolved')
+      expect(svc.m3Store.table('companion_cards').get('c_pick_cwd_att')?.status).toBe('resolved')
+    } finally {
+      await svc.stop()
+    }
+  })
 })
