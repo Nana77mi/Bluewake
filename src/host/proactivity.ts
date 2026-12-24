@@ -645,8 +645,9 @@ export class ProactivityEngine {
       }
     }
 
-    // Stage 1: 0-Token Observe
-    const observed = await this.observe(trigger, nowMs, nowIso)
+    // Stage 1: 0-Token Observe (defer cursor commits until signals are actually handled by Stage 2–5)
+    const deferredCommits = new Map<string, () => Promise<void>>()
+    const observed = await this.observe(trigger, nowMs, nowIso, deferredCommits)
     if (observed.length === 0) {
       return {
         outcome: 'silent',
@@ -658,19 +659,43 @@ export class ProactivityEngine {
       }
     }
 
+    const commitSignals = async (signals: readonly ObservedSignal[]): Promise<void> => {
+      for (const sig of signals) {
+        const fn = deferredCommits.get(sig.id)
+        if (fn) {
+          deferredCommits.delete(sig.id)
+          await fn()
+        }
+      }
+    }
+
+    const state = this.deps.m3Store.getProactivityState()
+    const recentHashes = pruneRecentHashes(state.recentSignalHashes, nowMs)
+
     // Stage 2: 0-Token 6-Gate Triage
-    // Gate 2: quietHours
+    // Gate 2: quietHours (with 24h dedup so repeated cycles never double-defer the same signal)
     if (isInQuietHours(this.deps.getQuietHours(), this.deps.getTimezone(), nowMs)) {
-      const urgent = observed.filter((s) => s.urgency === 'high')
-      if (urgent.length > 0 && this.deps.deferNotification) {
-        for (const sig of urgent) {
-          await this.deps.deferNotification({
-            kind: sig.kind,
-            title: sig.title,
-            summary: sig.summary,
-            relatedId: sig.matterId ?? sig.commitmentId,
-            wakeSteward: true,
-          })
+      const urgentNew = observed.filter(
+        (s) => s.urgency === 'high' && recentHashes[makeSignalDedupKey(s)] === undefined,
+      )
+      if (urgentNew.length > 0) {
+        if (this.deps.deferNotification) {
+          const redactor = this.getRedactor()
+          for (const sig of urgentNew) {
+            await this.deps.deferNotification({
+              kind: sig.kind,
+              title: redactor.redactText(sig.title),
+              summary: redactor.redactText(sig.summary),
+              relatedId: sig.matterId ?? sig.commitmentId,
+              wakeSteward: true,
+            })
+          }
+          const nextHashes = this.markSignalHashes(recentHashes, urgentNew, nowIso)
+          await this.deps.m3Store.updateProactivityState((cur) => ({
+            ...cur,
+            recentSignalHashes: nextHashes,
+          }))
+          await commitSignals(urgentNew)
         }
       }
       return {
@@ -683,7 +708,7 @@ export class ProactivityEngine {
       }
     }
 
-    // Gate 3: user actively typing / companion generating
+    // Gate 3: user actively typing / companion generating (do NOT commit probe cursors!)
     if (this.deps.isUserActive()) {
       return {
         outcome: 'silent',
@@ -695,13 +720,12 @@ export class ProactivityEngine {
       }
     }
 
-    const state = this.deps.m3Store.getProactivityState()
-    const recentHashes = pruneRecentHashes(state.recentSignalHashes, nowMs)
     const mattersById = new Map(
       this.deps.m3Store.table('matters').list().map((m) => [m.id, m]),
     )
 
     // Gate 6 (dedup 24h) + snoozed matter drop
+    const alreadyDup: ObservedSignal[] = []
     const nonDup = observed.filter((sig) => {
       if (sig.matterId) {
         const matter = mattersById.get(sig.matterId)
@@ -711,8 +735,15 @@ export class ProactivityEngine {
         }
       }
       const key = makeSignalDedupKey(sig)
-      return recentHashes[key] === undefined
+      if (recentHashes[key] !== undefined) {
+        alreadyDup.push(sig)
+        return false
+      }
+      return true
     })
+    if (alreadyDup.length > 0) {
+      await commitSignals(alreadyDup)
+    }
     if (nonDup.length === 0) {
       return {
         outcome: 'silent',
@@ -724,7 +755,7 @@ export class ProactivityEngine {
       }
     }
 
-    // Gate 4: global cooldown (20m) & exponential per-matter cooldown
+    // Gate 4: global cooldown (20m) & exponential per-matter cooldown (do NOT commit blocked cursors!)
     const lastProactiveMs = state.lastProactiveAt ? Date.parse(state.lastProactiveAt) : NaN
     const globalCooldownMs = this.getGlobalCooldownMs()
     const antiSpamFloorMs = this.getAntiSpamFloorMs()
@@ -766,10 +797,18 @@ export class ProactivityEngine {
       }
     }
 
-    // Fast path: direct high-signal task events & exact commitment probe hits skip Stage 3 Think (0 LLM tokens!)
-    const fastPathSignal = cooledPassed.find((s) => s.fastPath)
-    if (fastPathSignal) {
-      return this.handleFastPathSignal(fastPathSignal, recentHashes, observed.length, cooledPassed.length, nowMs, nowIso)
+    // Fast path: process ALL eligible direct high-signal alerts (0 LLM tokens!) without dropping concurrent hits
+    const fastPathSignals = cooledPassed.filter((s) => s.fastPath)
+    if (fastPathSignals.length > 0) {
+      return this.handleFastPathSignals(
+        fastPathSignals,
+        recentHashes,
+        observed.length,
+        cooledPassed.length,
+        nowMs,
+        nowIso,
+        commitSignals,
+      )
     }
 
     // Gate 5: proactive daily token budget
@@ -839,7 +878,9 @@ export class ProactivityEngine {
     const primarySignal = budgetCandidates[0]!
 
     if (thinkOutput.decision === 'silent') {
-      await this.recordSilentThinkCycle()
+      const nextHashes = this.markSignalHashes(recentHashes, budgetCandidates, nowIso)
+      await this.recordSilentThinkCycle(nextHashes)
+      await commitSignals(budgetCandidates)
       return {
         outcome: 'silent',
         reason: 'think_silent',
@@ -870,6 +911,7 @@ export class ProactivityEngine {
         ...cur,
         recentSignalHashes: nextHashes,
       }))
+      await commitSignals(budgetCandidates)
       return {
         outcome: 'memory_updated',
         reason: 'memory_update_only',
@@ -896,6 +938,7 @@ export class ProactivityEngine {
           ...cur,
           recentSignalHashes: nextHashes,
         }))
+        await commitSignals([primarySignal])
         return {
           outcome: 'silent',
           reason: 'verify_false_alarm',
@@ -921,6 +964,7 @@ export class ProactivityEngine {
       recentHashes,
       nowIso,
     )
+    await commitSignals([primarySignal])
 
     return {
       outcome: 'notified',
@@ -933,59 +977,85 @@ export class ProactivityEngine {
     }
   }
 
-  private async handleFastPathSignal(
-    signal: ObservedSignal,
-    recentHashes: Record<string, string>,
+  private async handleFastPathSignals(
+    signals: readonly ObservedSignal[],
+    initialHashes: Record<string, string>,
     signalsObserved: number,
     signalsPassedTriage: number,
     _nowMs: number,
     nowIso: string,
+    commitSignals: (sigs: readonly ObservedSignal[]) => Promise<void>,
   ): Promise<ProactivityCycleResult> {
-    let resolved = signal
-    const needsVerify =
-      signal.kind === 'commitment_file_tail' &&
-      signal.actionPolicy !== 'notify_only'
+    let workingHashes = { ...initialHashes }
+    let notifiedCount = 0
+    let sawVerifyFalseAlarm = false
+    let sawVerifiedNotify = false
+    let lastUnreadCount: number | undefined
 
-    if (needsVerify) {
-      const verify = await this.verifyReadonly(signal)
-      if (!verify.confirmed) {
-        const nextHashes = this.markSignalHashes(recentHashes, [signal], nowIso)
-        await this.deps.m3Store.updateProactivityState((cur) => ({
-          ...cur,
-          recentSignalHashes: nextHashes,
-        }))
-        return {
-          outcome: 'silent',
-          reason: 'verify_false_alarm',
-          thinkCalled: false,
-          tokensUsed: 0,
-          signalsObserved,
-          signalsPassedTriage,
+    for (const signal of signals) {
+      const dedupKey = makeSignalDedupKey(signal)
+      if (workingHashes[dedupKey] !== undefined) {
+        await commitSignals([signal])
+        continue
+      }
+
+      let resolved = signal
+      const needsVerify =
+        signal.kind === 'commitment_file_tail' &&
+        signal.actionPolicy !== 'notify_only'
+
+      if (needsVerify) {
+        const verify = await this.verifyReadonly(signal)
+        if (!verify.confirmed) {
+          sawVerifyFalseAlarm = true
+          workingHashes = this.markSignalHashes(workingHashes, [signal], nowIso)
+          await this.deps.m3Store.updateProactivityState((cur) => ({
+            ...cur,
+            recentSignalHashes: workingHashes,
+          }))
+          await commitSignals([signal])
+          continue
+        }
+        sawVerifiedNotify = true
+        if (verify.evidence) {
+          resolved = { ...resolved, matchedEvidence: verify.evidence }
         }
       }
-      if (verify.evidence) {
-        resolved = { ...resolved, matchedEvidence: verify.evidence }
+
+      const { summary, text } = formatSignalNotice(resolved)
+      const delivered = await this.deliverAndRecord(
+        resolved,
+        summary,
+        text,
+        workingHashes,
+        nowIso,
+        signal.kind === 'task_event' ? 'dafeiyu-task-result' : 'dafeiyu-proactive',
+      )
+      workingHashes = this.markSignalHashes(workingHashes, [resolved], nowIso)
+      notifiedCount += 1
+      lastUnreadCount = delivered.unreadCount
+      await commitSignals([signal])
+    }
+
+    if (notifiedCount === 0) {
+      return {
+        outcome: 'silent',
+        reason: sawVerifyFalseAlarm ? 'verify_false_alarm' : 'duplicate_signal',
+        thinkCalled: false,
+        tokensUsed: 0,
+        signalsObserved,
+        signalsPassedTriage,
       }
     }
 
-    const { summary, text } = formatSignalNotice(resolved)
-    const delivered = await this.deliverAndRecord(
-      resolved,
-      summary,
-      text,
-      recentHashes,
-      nowIso,
-      signal.kind === 'task_event' ? 'dafeiyu-task-result' : 'dafeiyu-proactive',
-    )
-
     return {
       outcome: 'notified',
-      reason: needsVerify ? 'fast_path_verified' : 'fast_path_notify',
+      reason: sawVerifiedNotify ? 'fast_path_verified' : 'fast_path_notify',
       thinkCalled: false,
       tokensUsed: 0,
       signalsObserved,
       signalsPassedTriage,
-      unreadCount: delivered.unreadCount,
+      unreadCount: lastUnreadCount,
     }
   }
 
@@ -1134,6 +1204,7 @@ export class ProactivityEngine {
     trigger: ProactivityTrigger,
     nowMs: number,
     nowIso: string,
+    deferredCommits: Map<string, () => Promise<void>>,
   ): Promise<ObservedSignal[]> {
     const signals: ObservedSignal[] = []
     const redactor = this.getRedactor()
@@ -1172,7 +1243,13 @@ export class ProactivityEngine {
       )
 
     for (const cmt of commitments) {
-      const cmtSignals = await this.observeCommitment(cmt, meta.sourceConsent, nowMs, nowIso)
+      const cmtSignals = await this.observeCommitment(
+        cmt,
+        meta.sourceConsent,
+        nowMs,
+        nowIso,
+        deferredCommits,
+      )
       signals.push(...cmtSignals)
     }
 
@@ -1251,6 +1328,7 @@ export class ProactivityEngine {
     consent: ReturnType<M3Store['getCompanionMeta']>['sourceConsent'],
     nowMs: number,
     nowIso: string,
+    deferredCommits: Map<string, () => Promise<void>>,
   ): Promise<ObservedSignal[]> {
     const signals: ObservedSignal[] = []
     const redactor = this.getRedactor()
@@ -1278,8 +1356,18 @@ export class ProactivityEngine {
 
     const probe = cmt.triggerSpec.probe
     if (probe?.kind === 'workspace_file_tail') {
-      const tailSignal = await this.probeCommitmentFileTail(cmt, nowIso, M3_DEFAULTS.probeFileTailBytes)
-      if (tailSignal) signals.push(tailSignal)
+      const res = await this.probeCommitmentFileTailInternal(
+        cmt,
+        nowIso,
+        M3_DEFAULTS.probeFileTailBytes,
+        true,
+      )
+      if (res.signal) {
+        signals.push(res.signal)
+        if (res.commit) {
+          deferredCommits.set(res.signal.id, res.commit)
+        }
+      }
     } else if (
       (probe?.kind === 'activity_sources' || (cmt.triggerSpec.sourceIds?.length ?? 0) > 0) &&
       this.deps.collectConsentedSources
@@ -1294,10 +1382,11 @@ export class ProactivityEngine {
           limit: M3_DEFAULTS.catchupMaxItemsPerSource,
         })
         const kw = (cmt.triggerSpec.keywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean)
+        const matchedSignals: ObservedSignal[] = []
         for (const item of res.items) {
           const hay = `${item.title}\n${item.summary}`.toLowerCase()
           if (kw.length > 0 && !kw.some((k) => hay.includes(k))) continue
-          signals.push({
+          matchedSignals.push({
             id: `sig_cmt_src_${cmt.id}_${item.id}`,
             kind: 'commitment_source',
             commitmentId: cmt.id,
@@ -1312,11 +1401,21 @@ export class ProactivityEngine {
             observedAt: nowIso,
           })
         }
-        await this.deps.m3Store.table('commitments').update(cmt.id, (cur) => ({
-          ...cur,
-          lastCheckedAt: nowIso,
-          updatedAt: nowIso,
-        }))
+        const commitCheckedAt = async (): Promise<void> => {
+          await this.deps.m3Store.table('commitments').update(cmt.id, (cur) => ({
+            ...cur,
+            lastCheckedAt: nowIso,
+            updatedAt: nowIso,
+          }))
+        }
+        if (matchedSignals.length === 0) {
+          await commitCheckedAt()
+        } else {
+          for (const ms of matchedSignals) {
+            signals.push(ms)
+            deferredCommits.set(ms.id, commitCheckedAt)
+          }
+        }
       }
     }
 
@@ -1332,8 +1431,18 @@ export class ProactivityEngine {
     nowIso: string,
     maxBytes: number = M3_DEFAULTS.probeFileTailBytes,
   ): Promise<ObservedSignal | null> {
+    const res = await this.probeCommitmentFileTailInternal(cmt, nowIso, maxBytes, false)
+    return res.signal
+  }
+
+  private async probeCommitmentFileTailInternal(
+    cmt: CommitmentItem,
+    nowIso: string,
+    maxBytes: number,
+    deferCursorOnMatch: boolean,
+  ): Promise<{ signal: ObservedSignal | null; commit?: () => Promise<void> }> {
     const probe = cmt.triggerSpec.probe
-    if (!probe || probe.kind !== 'workspace_file_tail') return null
+    if (!probe || probe.kind !== 'workspace_file_tail') return { signal: null }
 
     const env = this.deps.getSentinelEnv()
     const platform = env.platform ?? process.platform
@@ -1344,12 +1453,12 @@ export class ProactivityEngine {
       env,
     )
     if (!wsCheck.ok) {
-      return null
+      return { signal: null }
     }
 
     const globCheck = validateProbeFileGlobs(probe.fileGlobs)
     if (!globCheck.ok) {
-      return null
+      return { signal: null }
     }
 
     const files = await collectSafeMatchedFiles(
@@ -1364,7 +1473,7 @@ export class ProactivityEngine {
         lastCheckedAt: nowIso,
         updatedAt: nowIso,
       }))
-      return null
+      return { signal: null }
     }
 
     const effectiveMax = Math.max(
@@ -1375,12 +1484,13 @@ export class ProactivityEngine {
     const matchedLines: string[] = []
     let matchedFile: string | undefined
     let maxOffset = probe.lastByteOffset ?? 0
+    const nextFileOffsets = new Map<string, number>()
 
     for (const file of files) {
       const fileKey = `${cmt.id}:${normalizeFsPath(file, platform)}`
       const priorOffset = this.perFileOffsets.get(fileKey) ?? (files.length === 1 ? probe.lastByteOffset : undefined)
       const tail = await readFileTailBounded(file, priorOffset, effectiveMax)
-      this.perFileOffsets.set(fileKey, tail.nextOffset)
+      nextFileOffsets.set(fileKey, tail.nextOffset)
       if (tail.nextOffset > maxOffset) maxOffset = tail.nextOffset
       if (files.length === 1) maxOffset = tail.nextOffset
 
@@ -1394,20 +1504,30 @@ export class ProactivityEngine {
       }
     }
 
-    await this.deps.m3Store.table('commitments').update(cmt.id, (cur) => ({
-      ...cur,
-      lastCheckedAt: nowIso,
-      updatedAt: nowIso,
-      triggerSpec: {
-        ...cur.triggerSpec,
-        probe: cur.triggerSpec.probe
-          ? { ...cur.triggerSpec.probe, lastByteOffset: maxOffset }
-          : undefined,
-      },
-    }))
+    const commitCursor = async (): Promise<void> => {
+      for (const [k, v] of nextFileOffsets.entries()) {
+        this.perFileOffsets.set(k, v)
+      }
+      await this.deps.m3Store.table('commitments').update(cmt.id, (cur) => ({
+        ...cur,
+        lastCheckedAt: nowIso,
+        updatedAt: nowIso,
+        triggerSpec: {
+          ...cur.triggerSpec,
+          probe: cur.triggerSpec.probe
+            ? { ...cur.triggerSpec.probe, lastByteOffset: maxOffset }
+            : undefined,
+        },
+      }))
+    }
 
     if (matchedLines.length === 0) {
-      return null
+      await commitCursor()
+      return { signal: null }
+    }
+
+    if (!deferCursorOnMatch) {
+      await commitCursor()
     }
 
     const evidence = matchedLines.slice(-3).join('\n').slice(0, 600)
@@ -1415,26 +1535,31 @@ export class ProactivityEngine {
       ? path.relative(wsCheck.realWorkspace, matchedFile).replaceAll('\\', '/')
       : 'log'
     return {
-      id: `sig_probe_${cmt.id}_${maxOffset}`,
-      kind: 'commitment_file_tail',
-      commitmentId: cmt.id,
-      matterId: cmt.matterId,
-      targetWorkspace: wsCheck.realWorkspace,
-      fileGlobs: globCheck.globs,
-      keywords: cmt.triggerSpec.keywords,
-      matchedFile,
-      matchedEvidence: evidence,
-      actionPolicy: cmt.actionPolicy,
-      signalHash: hashSignal(`probe:${cmt.id}:${relMatched}:${matchedLines[0]}`),
-      title: `监控命中：${redactor.redactText(cmt.statement).slice(0, 100)}`,
-      summary: `在 ${relMatched} 检测到 ${matchedLines.length} 条匹配日志`,
-      urgency: 'high',
-      fastPath: true,
-      observedAt: nowIso,
+      signal: {
+        id: `sig_probe_${cmt.id}_${maxOffset}`,
+        kind: 'commitment_file_tail',
+        commitmentId: cmt.id,
+        matterId: cmt.matterId,
+        targetWorkspace: wsCheck.realWorkspace,
+        fileGlobs: globCheck.globs,
+        keywords: cmt.triggerSpec.keywords,
+        matchedFile,
+        matchedEvidence: evidence,
+        actionPolicy: cmt.actionPolicy,
+        signalHash: hashSignal(`probe:${cmt.id}:${relMatched}:${matchedLines[0]}`),
+        title: `监控命中：${redactor.redactText(cmt.statement).slice(0, 100)}`,
+        summary: `在 ${relMatched} 检测到 ${matchedLines.length} 条匹配日志`,
+        urgency: 'high',
+        fastPath: true,
+        observedAt: nowIso,
+      },
+      ...(deferCursorOnMatch ? { commit: commitCursor } : {}),
     }
   }
 
-  private async recordSilentThinkCycle(): Promise<ProactivityState> {
+  private async recordSilentThinkCycle(
+    nextHashes?: Record<string, string>,
+  ): Promise<ProactivityState> {
     const threshold = M3_DEFAULTS.proactiveSilentCircuitThreshold
     const maxMinutes = this.getMaxHeartbeatMinutes()
     return this.deps.m3Store.updateProactivityState((cur) => {
@@ -1447,6 +1572,7 @@ export class ProactivityEngine {
         ...cur,
         consecutiveSilentCount: nextCount,
         currentHeartbeatMinutes: nextHeartbeat,
+        ...(nextHashes ? { recentSignalHashes: nextHashes } : {}),
       }
     })
   }

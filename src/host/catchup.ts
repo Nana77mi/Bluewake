@@ -8,6 +8,7 @@ import {
   type CompanionNoticeSink,
   type ProactivityEngine,
 } from './proactivity.js'
+import { compileRedactor } from './redaction.js'
 import type { SentinelEnv } from './sentinel.js'
 
 export interface CatchupFinding {
@@ -57,6 +58,7 @@ export interface CatchupManagerDeps {
   isLeaseOwner: () => boolean
   getAllowlistRoots: () => readonly string[]
   getSentinelEnv: () => SentinelEnv
+  getCustomRedactionPatterns?: () => readonly string[] | undefined
   collectConsentedSources?: (opts: {
     sourceIds: readonly string[]
     since?: string
@@ -159,6 +161,24 @@ function extractStoredFindings(checkpoint: CatchupCheckpoint): CatchupFinding[] 
   return out
 }
 
+function extractStoredDeferredIds(checkpoint: CatchupCheckpoint): string[] {
+  const ids = new Set<string>()
+  for (const item of checkpoint.items) {
+    if (
+      item.kind === 'deferred_notices' &&
+      item.status === 'done' &&
+      item.cursor &&
+      typeof item.cursor === 'object' &&
+      Array.isArray((item.cursor as { deferredIds?: unknown }).deferredIds)
+    ) {
+      for (const raw of (item.cursor as { deferredIds: unknown[] }).deferredIds) {
+        if (typeof raw === 'string' && raw.length > 0) ids.add(raw)
+      }
+    }
+  }
+  return Array.from(ids)
+}
+
 /**
  * Manages sleep/wake wall-clock drift detection, cold-restart gap detection,
  * per-item persisted checkpoint resumption, and honest aggregated catch-up reporting.
@@ -175,6 +195,11 @@ export class CatchupManager {
   constructor(deps: CatchupManagerDeps) {
     this.deps = deps
     this.now = deps.now ?? (() => Date.now())
+  }
+
+  private getRedactor() {
+    const custom = this.deps.getCustomRedactionPatterns?.()
+    return compileRedactor(custom ? [...custom] : undefined)
   }
 
   /** Start 30s sleep/wake wall-clock drift monitoring and 60s `lastCleanActiveAt` heartbeats. */
@@ -334,7 +359,12 @@ export class CatchupManager {
       await this.persistCheckpoint(checkpoint)
     }
 
-    const findings: CatchupFinding[] = extractStoredFindings(checkpoint)
+    const redactor = this.getRedactor()
+    const findings: CatchupFinding[] = extractStoredFindings(checkpoint).map((f) => ({
+      ...f,
+      label: redactor.redactText(f.label),
+      summary: redactor.redactText(f.summary),
+    }))
     let interrupted = false
 
     for (let i = 0; i < checkpoint.items.length; i += 1) {
@@ -360,33 +390,38 @@ export class CatchupManager {
           checkpoint.items[i] = {
             ...item,
             status: 'skipped',
-            error: res.skippedReason,
+            error: redactor.redactText(res.skippedReason),
             findingCount: 0,
           }
         } else {
-          if (res.findings.length > 0) {
-            findings.push(...res.findings)
+          const redactedFindings = res.findings.map((f) => ({
+            ...f,
+            label: redactor.redactText(f.label),
+            summary: redactor.redactText(f.summary),
+          }))
+          if (redactedFindings.length > 0) {
+            findings.push(...redactedFindings)
           }
           const cursorObj =
-            res.findings.length > 0
+            redactedFindings.length > 0
               ? {
                   ...(res.cursor && typeof res.cursor === 'object' ? res.cursor : { value: res.cursor }),
-                  findings: res.findings,
+                  findings: redactedFindings,
                 }
               : res.cursor
           checkpoint.items[i] = {
             ...item,
             status: 'done',
             cursor: cursorObj,
-            findingCount: res.findings.length,
+            findingCount: redactedFindings.length,
           }
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
+        const rawMessage = err instanceof Error ? err.message : String(err)
         checkpoint.items[i] = {
           ...item,
           status: 'failed',
-          error: message,
+          error: redactor.redactText(rawMessage),
         }
       }
 
@@ -407,7 +442,8 @@ export class CatchupManager {
       checkpoint.completed = false
       checkpoint.updatedAt = new Date(this.now()).toISOString()
       await this.persistCheckpoint(checkpoint)
-      const noticeText = formatCatchupSummary(checkpoint, findings)
+      const rawNotice = formatCatchupSummary(checkpoint, findings)
+      const noticeText = rawNotice !== null ? redactor.redactText(rawNotice) : null
       return {
         status: 'interrupted',
         checkpoint,
@@ -416,16 +452,21 @@ export class CatchupManager {
       }
     }
 
-    checkpoint.completed = true
-    checkpoint.updatedAt = new Date(this.now()).toISOString()
-    await this.deps.m3Store.updateProactivityState((cur) => ({
-      ...cur,
-      activeCatchupCheckpoint: checkpoint,
-      lastCleanActiveAt: checkpoint.updatedAt,
-    }))
+    const rawNotice = formatCatchupSummary(checkpoint, findings)
+    const noticeText = rawNotice !== null ? redactor.redactText(rawNotice) : null
+    const deferredIds = extractStoredDeferredIds(checkpoint)
 
-    const noticeText = formatCatchupSummary(checkpoint, findings)
     if (noticeText === null) {
+      if (deferredIds.length > 0) {
+        await this.deps.markDeferredDelivered?.(deferredIds)
+      }
+      checkpoint.completed = true
+      checkpoint.updatedAt = new Date(this.now()).toISOString()
+      await this.deps.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        activeCatchupCheckpoint: checkpoint,
+        lastCleanActiveAt: checkpoint.updatedAt,
+      }))
       return {
         status: 'completed_silent',
         checkpoint,
@@ -438,12 +479,27 @@ export class CatchupManager {
       checkpoint.items.some((i) => i.status === 'failed' || i.status === 'skipped')
         ? '补查部分未完成'
         : `补查发现 ${findings.length} 项更新`
+
+    // Deliver BEFORE marking checkpoint completed or deferred notifications delivered,
+    // so delivery failures preserve the checkpoint and undelivered items for retry.
     await this.deps.companion.deliverProactiveNotice({
       kind: 'dafeiyu-proactive',
       summary,
       text: noticeText,
       incrementUnread: true,
     })
+
+    if (deferredIds.length > 0) {
+      await this.deps.markDeferredDelivered?.(deferredIds)
+    }
+
+    checkpoint.completed = true
+    checkpoint.updatedAt = new Date(this.now()).toISOString()
+    await this.deps.m3Store.updateProactivityState((cur) => ({
+      ...cur,
+      activeCatchupCheckpoint: checkpoint,
+      lastCleanActiveAt: checkpoint.updatedAt,
+    }))
 
     return {
       status: 'completed_notified',
@@ -676,13 +732,14 @@ export class CatchupManager {
     if (item.kind === 'deferred_notices') {
       const notices = this.deps.peekDeferredNotifications?.() ?? []
       if (notices.length === 0) return { findings: [] }
-      await this.deps.markDeferredDelivered?.(notices.map((n) => n.id))
+      const redactor = this.getRedactor()
       return {
+        cursor: { deferredIds: notices.map((n) => n.id) },
         findings: notices.map((n) => ({
           key: `deferred:${n.id}`,
           kind: 'deferred_notice',
-          label: n.title,
-          summary: n.summary.slice(0, 200),
+          label: redactor.redactText(n.title),
+          summary: redactor.redactText(n.summary).slice(0, 200),
           urgency: 'normal',
         })),
       }

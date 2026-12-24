@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   getProactiveBudgetStatus,
@@ -11,6 +12,7 @@ import {
   formatCatchupSummary,
   type CatchupFinding,
 } from '../src/host/catchup.js'
+import DafeiyuService from '../src/host/index.js'
 import { M3Store, createInMemoryM3Domain } from '../src/host/m3-storage.js'
 import { MemoryEngine } from '../src/host/memory-engine.js'
 import {
@@ -22,6 +24,7 @@ import {
 } from '../src/host/proactivity.js'
 import { DafeiyuPaths, DafeiyuStore, createInMemoryDomain } from '../src/host/storage.js'
 import type { SubprocessRunner } from '../src/host/subprocess.js'
+import { SEEDED_WATCHER_IDS } from '../src/host/templates.js'
 import { M3_DEFAULTS } from '../src/shared/constants.js'
 import {
   createDefaultProactivityState,
@@ -1021,5 +1024,474 @@ describe('CatchupManager sleep/restart detection, checkpoint resume, and honesty
       { sourceIds: ['dsh'], limit: 50 },
       { sourceIds: ['github'], limit: 50 },
     ])
+  })
+})
+
+describe('Fix Round 1 regressions', () => {
+  const baseNowMs = Date.parse('2026-12-24T04:00:00.000Z') // 12:00 Asia/Shanghai
+
+  it('Fix #2a: defers workspace_file_tail cursor commit when blocked by isUserActive so errors are never lost', async () => {
+    const tmp = await makeTempEnv()
+    const logFile = path.join(tmp.projectDir, 'logs', 'active.log')
+    await fs.writeFile(logFile, 'INFO boot ok\n', 'utf8')
+
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const companion = makeFakeCompanion(m3Store)
+    let userActive = false
+    const cmt = makeCommitment({
+      id: 'cmt_defer',
+      targetWorkspace: tmp.projectDir,
+      triggerSpec: {
+        conditionSummary: 'Watch active.log errors',
+        keywords: ['FATAL'],
+        probe: { kind: 'workspace_file_tail', targetWorkspace: tmp.projectDir, fileGlobs: ['logs/active.log'] },
+      },
+    })
+    await m3Store.table('commitments').put(cmt.id, cmt)
+
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => userActive,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => ({ start: '23:00', end: '08:00' }),
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      now: () => baseNowMs,
+    })
+
+    // Baseline clean scan advances cursor past 'INFO boot ok\n'
+    expect((await engine.runCycle({ kind: 'heartbeat' })).reason).toBe('no_signal')
+    const baselineOffset = m3Store.table('commitments').get(cmt.id)!.triggerSpec.probe!.lastByteOffset!
+
+    // Append FATAL while user is actively typing -> blocked, cursor MUST NOT advance!
+    userActive = true
+    await fs.appendFile(logFile, 'FATAL db connection dropped\n', 'utf8')
+    const blocked = await engine.runCycle({ kind: 'heartbeat' })
+    expect(blocked.reason).toBe('user_active')
+    expect(companion.delivered).toHaveLength(0)
+    expect(m3Store.table('commitments').get(cmt.id)!.triggerSpec.probe!.lastByteOffset).toBe(baselineOffset)
+
+    // User becomes idle -> next cycle re-reads the FATAL line, delivers notice, and advances cursor
+    userActive = false
+    const delivered = await engine.runCycle({ kind: 'heartbeat' })
+    expect(delivered.outcome).toBe('notified')
+    expect(companion.delivered).toHaveLength(1)
+    expect(companion.delivered[0]!.text).toContain('FATAL')
+    expect(m3Store.table('commitments').get(cmt.id)!.triggerSpec.probe!.lastByteOffset!).toBeGreaterThan(
+      baselineOffset,
+    )
+  })
+
+  it('Fix #2b: delivers all concurrent fast-path commitment alerts without dropping the 2nd', async () => {
+    const tmp = await makeTempEnv()
+    const log1 = path.join(tmp.projectDir, 'logs', 'one.log')
+    const log2 = path.join(tmp.projectDir, 'logs', 'two.log')
+    await fs.writeFile(log1, 'ERROR first failure\n', 'utf8')
+    await fs.writeFile(log2, 'ERROR second failure\n', 'utf8')
+
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const companion = makeFakeCompanion(m3Store)
+    await m3Store.table('commitments').put(
+      'cmt_fp_1',
+      makeCommitment({
+        id: 'cmt_fp_1',
+        statement: 'Watch one.log',
+        targetWorkspace: tmp.projectDir,
+        triggerSpec: {
+          conditionSummary: 'one.log errors',
+          keywords: ['ERROR'],
+          probe: { kind: 'workspace_file_tail', targetWorkspace: tmp.projectDir, fileGlobs: ['logs/one.log'] },
+        },
+      }),
+    )
+    await m3Store.table('commitments').put(
+      'cmt_fp_2',
+      makeCommitment({
+        id: 'cmt_fp_2',
+        statement: 'Watch two.log',
+        targetWorkspace: tmp.projectDir,
+        triggerSpec: {
+          conditionSummary: 'two.log errors',
+          keywords: ['ERROR'],
+          probe: { kind: 'workspace_file_tail', targetWorkspace: tmp.projectDir, fileGlobs: ['logs/two.log'] },
+        },
+      }),
+    )
+
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => ({ start: '23:00', end: '08:00' }),
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      now: () => baseNowMs,
+    })
+
+    const res = await engine.runCycle({ kind: 'heartbeat' })
+    expect(res.outcome).toBe('notified')
+    expect(companion.delivered).toHaveLength(2)
+    expect(companion.delivered.map((d) => d.text).join('\n')).toContain('first failure')
+    expect(companion.delivered.map((d) => d.text).join('\n')).toContain('second failure')
+    expect(m3Store.getProactivityState().unreadCount).toBe(2)
+  })
+
+  it('Fix #6: records recentSignalHashes when think() returns silent so identical signals do not re-burn tokens', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const companion = makeFakeCompanion(m3Store)
+    const think = vi.fn<() => Promise<ThinkOutput>>(async () => ({
+      decision: 'silent',
+      tokensUsed: 150,
+    }))
+    const signal: ObservedSignal = {
+      id: 'sig_same',
+      kind: 'global_source',
+      signalHash: 'same_hash_1',
+      title: 'Unchanged item',
+      summary: 'Nothing new',
+      urgency: 'normal',
+      fastPath: false,
+      observedAt: new Date(baseNowMs).toISOString(),
+    }
+
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => ({ start: '23:00', end: '08:00' }),
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      now: () => baseNowMs,
+      think,
+    })
+
+    expect((await engine.runCycle({ kind: 'manual_check', signals: [signal] })).reason).toBe('think_silent')
+    expect(think).toHaveBeenCalledTimes(1)
+    const second = await engine.runCycle({ kind: 'manual_check', signals: [signal] })
+    expect(second.reason).toBe('duplicate_signal')
+    expect(second.thinkCalled).toBe(false)
+    expect(think).toHaveBeenCalledTimes(1)
+  })
+
+  it('Fix #8: deduplicates repeated quiet-hour deferNotification calls for the same signal', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const companion = makeFakeCompanion(m3Store)
+    const deferNotification = vi.fn(async () => {})
+    const quietNowMs = Date.parse('2026-12-23T17:00:00.000Z') // 01:00 Asia/Shanghai
+
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => ({ start: '23:00', end: '08:00' }),
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      deferNotification,
+      now: () => quietNowMs,
+    })
+
+    const trigger = {
+      kind: 'task_event' as const,
+      cardId: 'tc_q1',
+      status: 'failed' as const,
+      summary: 'Nightly build failed',
+    }
+    expect((await engine.runCycle(trigger)).outcome).toBe('deferred')
+    expect((await engine.runCycle(trigger)).outcome).toBe('deferred')
+    expect(deferNotification).toHaveBeenCalledTimes(1)
+  })
+
+  it('Fix #4 & #7: preserves checkpoint/deferred items when delivery fails, retries cleanly without re-running done items, and redacts secrets in findings and errors', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const companion = makeFakeCompanion(m3Store)
+    const markDeferredDelivered = vi.fn(async () => {})
+    let shouldFailDelivery = true
+    companion.deliverProactiveNotice.mockImplementation(async (opts) => {
+      if (shouldFailDelivery) {
+        throw new Error('companion session not live')
+      }
+      companion.delivered.push(opts)
+      return { sessionId: 'cmp_test', unreadCount: 1 }
+    })
+
+    const secretToken = 'sk-proj-1234567890abcdefghijklmnop'
+    const runSpy = vi.fn(async () => ({
+      findings: [],
+      cursor: { done: true },
+    }))
+
+    const manager = new CatchupManager({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getSentinelEnv: () => tmp.env,
+      now: () => baseNowMs,
+      peekDeferredNotifications: () => [
+        {
+          id: 'dfn_1',
+          kind: 'companion:task_event',
+          title: 'Alert',
+          summary: `Token leaked ${secretToken}`,
+        },
+      ],
+      markDeferredDelivered,
+      buildItems: () => [
+        { key: 'deferred_1', kind: 'deferred_notices', label: '积压通知', status: 'pending' },
+        { key: 'fail_1', kind: 'custom_err', label: '异常项', status: 'pending' },
+      ],
+      executeItem: async (item) => {
+        if (item.key === 'deferred_1') {
+          await runSpy()
+          return {
+            cursor: { deferredIds: ['dfn_1'] },
+            findings: [
+              {
+                key: 'f_1',
+                kind: 'deferred_notice',
+                label: 'Alert',
+                summary: `Detected secret ${secretToken}`,
+              },
+            ],
+          }
+        }
+        throw new Error(`upstream rejected ${secretToken}`)
+      },
+    })
+
+    await expect(manager.runOrResumeCatchup('cold_restart')).rejects.toThrow('companion session not live')
+    expect(markDeferredDelivered).not.toHaveBeenCalled()
+    const afterFail = m3Store.getProactivityState().activeCatchupCheckpoint!
+    expect(afterFail.completed).toBe(false)
+    expect(JSON.stringify(afterFail)).not.toContain(secretToken)
+    expect(afterFail.items[1]!.error).not.toContain(secretToken)
+
+    // Retry succeeds without re-running completed deferred_1 item
+    shouldFailDelivery = false
+    const retried = await manager.runOrResumeCatchup('cold_restart')
+    expect(retried.status).toBe('completed_notified')
+    expect(runSpy).toHaveBeenCalledTimes(1)
+    expect(markDeferredDelivered).toHaveBeenCalledWith(['dfn_1'])
+    expect(m3Store.getProactivityState().activeCatchupCheckpoint!.completed).toBe(true)
+    expect(companion.delivered).toHaveLength(1)
+    expect(companion.delivered[0]!.text).not.toContain(secretToken)
+    expect(retried.noticeText).not.toContain(secretToken)
+  })
+
+  it('Fix #1, #3 & #5: wires companion heartbeat scheduler respecting currentHeartbeatMinutes, toggles cleanly on mode switch, and isolates M2/M3 events & deferred notifications', async () => {
+    const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'dafeiyu-m3-svc-'))
+    tempDirs.push(tempHome)
+    const dshHome = path.join(tempHome, '.dsh')
+    await fs.mkdir(dshHome, { recursive: true })
+
+    const makeMockStorageDomain = () => ({
+      async open(spec: any) {
+        const tables = new Map<string, Map<string, unknown>>()
+        return {
+          table(name: string) {
+            let map = tables.get(name)
+            if (!map) {
+              map = new Map()
+              tables.set(name, map)
+            }
+            const schema = spec.tables?.[name]?.valueSchema
+            return {
+              get: (k: string) => (map!.has(k) ? structuredClone(map!.get(k)) : undefined),
+              entries: () => Array.from(map!.entries(), ([k, v]) => [k, structuredClone(v)]),
+              async put(k: string, v: unknown) {
+                const parsed = schema ? schema.parse(structuredClone(v)) : structuredClone(v)
+                map!.set(k, structuredClone(parsed))
+              },
+              async update(k: string, fn: (cur: unknown) => unknown) {
+                const cur = map!.get(k)
+                if (cur === undefined) throw new Error(`Missing ${k}`)
+                const next = fn(structuredClone(cur))
+                const parsed = schema ? schema.parse(structuredClone(next)) : structuredClone(next)
+                map!.set(k, structuredClone(parsed))
+                return structuredClone(parsed)
+              },
+              async delete(k: string) {
+                return map!.delete(k)
+              },
+            }
+          },
+          async close() {},
+        }
+      },
+    })
+
+    const ctx = new Context()
+    const createdAgents = new Map<string, any>()
+    const followups: Array<{ sessionId: string; msg: any }> = []
+    ctx.provide('storageDomain', makeMockStorageDomain() as any)
+    ctx.provide('homePaths', { resolveDshHome: () => dshHome } as any)
+    ctx.provide('agents', {
+      async create(opts: any) {
+        const sessionId = opts.sessionId
+        const agentCtx = new Context()
+        const agent = {
+          id: sessionId,
+          status: 'idle',
+          session: { id: sessionId, header: { origin: opts.meta?.origin, cwd: opts.meta?.cwd } },
+          async followup(msg: any) {
+            followups.push({ sessionId, msg })
+          },
+          async inject() {},
+          async dispose() {},
+        }
+        createdAgents.set(sessionId, agent)
+        await opts.setup?.(agentCtx)
+        return { agent, dispose: async () => { createdAgents.delete(sessionId) } }
+      },
+      async resume(opts: any) {
+        return this.create(opts)
+      },
+      get: (id: string) => createdAgents.get(id),
+    } as any)
+
+    const svc = new DafeiyuService(ctx)
+    await (svc as any)[Symbol.for('cordis.init')]()
+    try {
+      // Activate a companion segment so companion runtime owns notifications
+      const ensured = await svc.companion.ensureActiveSession()
+      expect(ensured.segment).not.toBeNull()
+
+      // Fix #1: periodic heartbeat honors currentHeartbeatMinutes & due commitments
+      await svc.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        currentHeartbeatMinutes: 30,
+      }))
+      const dueCmt = makeCommitment({
+        id: 'cmt_sched',
+        statement: 'Check scheduled commitment',
+        triggerSpec: {
+          conditionSummary: 'Due now',
+          checkIntervalMinutes: 5,
+          dueAt: new Date(baseNowMs - 1000).toISOString(),
+        },
+      })
+      await svc.m3Store.table('commitments').put(dueCmt.id, dueCmt)
+      const cycleSpy = vi.spyOn(svc.proactivity, 'runCycle').mockResolvedValue({
+        outcome: 'silent',
+        reason: 'no_signal',
+        thinkCalled: false,
+        tokensUsed: 0,
+        signalsObserved: 0,
+        signalsPassedTriage: 0,
+      })
+
+      ;(svc as any).lastCompanionHeartbeatAt = baseNowMs
+      await svc.tickCompanionProactivity(baseNowMs + 29 * 60_000)
+      expect(cycleSpy).toHaveBeenCalledWith({ kind: 'commitment_check', commitmentId: 'cmt_sched' })
+      expect(cycleSpy).not.toHaveBeenCalledWith({ kind: 'heartbeat' })
+
+      cycleSpy.mockClear()
+      await svc.tickCompanionProactivity(baseNowMs + 30 * 60_000)
+      expect(cycleSpy).toHaveBeenCalledWith({ kind: 'heartbeat' })
+
+      // Backoff to 60m -> +30m does NOT trigger heartbeat, +60m DOES
+      await svc.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        currentHeartbeatMinutes: 60,
+      }))
+      cycleSpy.mockClear()
+      ;(svc as any).lastCompanionHeartbeatAt = baseNowMs
+      await svc.tickCompanionProactivity(baseNowMs + 30 * 60_000)
+      expect(cycleSpy).not.toHaveBeenCalledWith({ kind: 'heartbeat' })
+      await svc.tickCompanionProactivity(baseNowMs + 60 * 60_000)
+      expect(cycleSpy).toHaveBeenCalledWith({ kind: 'heartbeat' })
+
+      // Fix #3: Trigger skips dot-companion watcher in companion mode, routes to proactivity
+      const launchSpy = vi.spyOn(svc as any, 'launchWatcherRun')
+      await svc.watcherStore.update(SEEDED_WATCHER_IDS.dotCompanion, {
+        mode: 'auto',
+        triggers: ['agent_idle'],
+      })
+      await svc.updateSettings({ proactive: { enabled: true } })
+      cycleSpy.mockClear()
+      ;(svc as any).handleTriggerEvent({ kind: 'agent_idle', sourceId: 'dsh', refId: 'ext_1' })
+      expect(cycleSpy).toHaveBeenCalledWith({
+        kind: 'event',
+        event: { kind: 'agent_idle', sourceId: 'dsh', refId: 'ext_1' },
+      })
+      expect(launchSpy).not.toHaveBeenCalled()
+
+      // Fix #3: task.completed suppresses legacy panel sink in companion mode
+      const sinkSpy = vi
+        .spyOn(svc.sinkDispatcher, 'dispatch')
+        .mockResolvedValue({ delivered: [], errors: [] })
+      await (svc as any).handleTaskManagerEvent({
+        kind: 'task.completed',
+        card: {
+          id: 'tc_iso',
+          title: 'Iso Task',
+          description: '',
+          status: 'done',
+          priority: 'normal',
+          engine: 'dsh',
+          origin: 'manual',
+          isCandidate: false,
+          followUpCount: 0,
+          createdAt: new Date(baseNowMs).toISOString(),
+          updatedAt: new Date(baseNowMs).toISOString(),
+          tags: [],
+        },
+        run: { origin: 'user', resultSummary: 'ok' },
+      })
+      expect(sinkSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'task.completed' }),
+        expect.objectContaining({ includePanel: false }),
+      )
+
+      // Fix #3: flushDeferred skips companion-prefixed deferrals while draining legacy M2 deferrals
+      const seg = await svc.segments.ensureActiveSegment()
+      await svc.store.table('deferred_notifications').put('dfn_m3', {
+        id: 'dfn_m3',
+        kind: 'companion:task_event',
+        title: 'M3 deferred',
+        summary: 'Should stay for CatchupManager',
+        wakeSteward: true,
+        createdAt: new Date(baseNowMs).toISOString(),
+      })
+      await svc.store.table('deferred_notifications').put('dfn_m2', {
+        id: 'dfn_m2',
+        kind: 'task.completed',
+        title: 'M2 deferred',
+        summary: 'Legacy steward summary',
+        wakeSteward: true,
+        createdAt: new Date(baseNowMs).toISOString(),
+      })
+      await svc.flushDeferred()
+      expect(svc.store.table('deferred_notifications').get('dfn_m3')!.deliveredAt).toBeUndefined()
+      expect(svc.store.table('deferred_notifications').get('dfn_m2')!.deliveredAt).toBeDefined()
+      expect(followups.some((f) => f.sessionId === seg.sessionId && JSON.stringify(f.msg).includes('M3 deferred'))).toBe(false)
+
+      // Fix #5: setCompanionMode toggles catchup monitor & companion heartbeat timer
+      const stopCatchupSpy = vi.spyOn(svc.catchup, 'stopMonitor')
+      const startCatchupSpy = vi.spyOn(svc.catchup, 'startMonitor')
+      await svc.setCompanionMode('legacy_m2')
+      expect(stopCatchupSpy).toHaveBeenCalledTimes(1)
+      expect((svc as any).companionHeartbeatTimer).toBeNull()
+      cycleSpy.mockClear()
+      await svc.tickCompanionProactivity(baseNowMs + 120 * 60_000)
+      expect(cycleSpy).not.toHaveBeenCalled()
+
+      await svc.setCompanionMode('companion')
+      expect(startCatchupSpy).toHaveBeenCalledTimes(1)
+      expect((svc as any).companionHeartbeatTimer).not.toBeNull()
+    } finally {
+      await svc.stop()
+    }
   })
 })

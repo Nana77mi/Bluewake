@@ -46,7 +46,7 @@ import { CatchupManager } from './catchup.js'
 import type { CompanionMode, SourceConsentState } from '../shared/m3-schemas.js'
 import { M3Store, type M3StorageHandle } from './m3-storage.js'
 import { MemoryEngine } from './memory-engine.js'
-import { ProactivityEngine, type ThinkDecision, type ThinkOutput } from './proactivity.js'
+import { ProactivityEngine, hashSignal, type ThinkDecision, type ThinkOutput } from './proactivity.js'
 import { WikiKnowledgeBridge } from './wiki-bridge.js'
 import { BudgetTracker, formatDateInTimezone } from './budget.js'
 import { CredentialHelper, toSinkCredentialRef, type DshCredentialsService } from './credentials.js'
@@ -117,6 +117,8 @@ const SEARCH_MAX_HITS = 10
 const SEARCH_MAX_SNIPPET_CHARS = 300
 const RUN_OUTPUT_DEFAULT_MAX_CHARS = 12_000
 const MAINTENANCE_INTERVAL_MS = 60_000
+const COMPANION_HEARTBEAT_CHECK_MS = 30_000
+const COMPANION_DEFERRED_KIND_PREFIX = 'companion:'
 const MAX_DEFERRED_FLUSH_ITEMS = 10
 const MAX_DEFERRED_FLUSH_CHARS = 2000
 const MAX_TURN_DEDUP_KEYS = 256
@@ -345,6 +347,9 @@ export default class DafeiyuService extends Service {
   private disposeHttpRoutes: (() => void) | null = null
   private maintenanceTimer: ReturnType<typeof globalThis.setInterval> | null = null
   private maintenanceInFlight: Promise<void> | null = null
+  private companionHeartbeatTimer: ReturnType<typeof globalThis.setInterval> | null = null
+  private lastCompanionHeartbeatAt: number | null = null
+  private companionHeartbeatInFlight: Promise<void> | null = null
   private ownerReconcilePromise: Promise<void> | null = null
   private ownerReconcileEpoch: number | null = null
   private flushDeferredPromise: Promise<void> | null = null
@@ -506,7 +511,7 @@ export default class DafeiyuService extends Service {
         const id = createId('dfn')
         await this.store.table('deferred_notifications').put(id, {
           id,
-          kind: notice.kind,
+          kind: `${COMPANION_DEFERRED_KIND_PREFIX}${notice.kind}`,
           title: notice.title,
           summary: notice.summary,
           ...(notice.relatedId ? { relatedId: notice.relatedId } : {}),
@@ -524,6 +529,7 @@ export default class DafeiyuService extends Service {
       isLeaseOwner: () => Boolean(this.lease?.status().isOwner),
       getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
       getSentinelEnv: () => this.adapter.getSentinelEnv(),
+      getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
       collectConsentedSources: (opts) => this.collectConsentedSources(opts),
       listInterruptedRuns: (windowStartIso) => {
         const startMs = Date.parse(windowStartIso)
@@ -551,7 +557,7 @@ export default class DafeiyuService extends Service {
         this.store
           .table('deferred_notifications')
           .list()
-          .filter((d) => !d.deliveredAt)
+          .filter((d) => !d.deliveredAt && d.kind.startsWith(COMPANION_DEFERRED_KIND_PREFIX))
           .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
           .map((d) => ({
             id: d.id,
@@ -925,7 +931,8 @@ export default class DafeiyuService extends Service {
 
   private handleTriggerEvent(evt: TriggerEvent): void {
     if (this.stopped || !this.lease?.status().isOwner) return
-    if (this.getCompanionMode() === 'companion' && this.companion?.getActiveSegment()) {
+    const companionActive = this.isCompanionRuntimeActive()
+    if (companionActive) {
       void this.proactivity?.runCycle({ kind: 'event', event: evt }).catch(() => {})
     }
     const m2 = resolveM2Settings(this.store.getSettings())
@@ -934,7 +941,7 @@ export default class DafeiyuService extends Service {
       const isDot =
         watcher.id === SEEDED_WATCHER_IDS.dotCompanion ||
         watcher.templateId === SEEDED_WATCHER_IDS.dotCompanion
-      if (isDot && !m2.proactive.enabled) continue
+      if (isDot && (companionActive || !m2.proactive.enabled)) continue
       const triggers = watcher.triggers ?? ['schedule']
       if (!triggers.includes(evt.kind)) continue
       if (this.watcherRunner.isRunning(watcher.id)) continue
@@ -1013,7 +1020,7 @@ export default class DafeiyuService extends Service {
     const pending = this.store
       .table('deferred_notifications')
       .list()
-      .filter((item) => !item.deliveredAt)
+      .filter((item) => !item.deliveredAt && !item.kind.startsWith(COMPANION_DEFERRED_KIND_PREFIX))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 
     if (pending.length === 0) return
@@ -1066,6 +1073,102 @@ export default class DafeiyuService extends Service {
     }
   }
 
+  private startCompanionHeartbeatTimer(): void {
+    if (
+      this.stopped ||
+      this.companionHeartbeatTimer ||
+      !this.lease?.status().isOwner ||
+      this.getCompanionMode() !== 'companion'
+    ) {
+      return
+    }
+    if (this.lastCompanionHeartbeatAt === null) {
+      this.lastCompanionHeartbeatAt = Date.now()
+    }
+    this.companionHeartbeatTimer = globalThis.setInterval(() => {
+      if (
+        this.stopped ||
+        !this.lease?.status().isOwner ||
+        this.getCompanionMode() !== 'companion'
+      ) {
+        return
+      }
+      void this.tickCompanionProactivity().catch(() => {})
+    }, COMPANION_HEARTBEAT_CHECK_MS)
+    this.companionHeartbeatTimer.unref?.()
+  }
+
+  private stopCompanionHeartbeatTimer(): void {
+    if (this.companionHeartbeatTimer) {
+      globalThis.clearInterval(this.companionHeartbeatTimer)
+      this.companionHeartbeatTimer = null
+    }
+    this.lastCompanionHeartbeatAt = null
+  }
+
+  /**
+   * Periodic companion scheduler tick: evaluates active commitment intervals/dueAt timestamps
+   * and triggers `proactivity.runCycle({ kind: 'heartbeat' })` according to `currentHeartbeatMinutes`.
+   */
+  async tickCompanionProactivity(nowMs: number = Date.now()): Promise<void> {
+    if (
+      this.stopped ||
+      !this.lease?.status().isOwner ||
+      this.getCompanionMode() !== 'companion' ||
+      !this.proactivity
+    ) {
+      return
+    }
+    if (this.companionHeartbeatInFlight) {
+      return this.companionHeartbeatInFlight
+    }
+
+    const run = (async () => {
+      const commitments = this.m3Store
+        .table('commitments')
+        .list()
+        .filter((c) => c.state === 'active')
+
+      for (const cmt of commitments) {
+        if (this.stopped || !this.lease?.status().isOwner || this.getCompanionMode() !== 'companion') {
+          return
+        }
+        const dueAtMs = cmt.triggerSpec.dueAt ? Date.parse(cmt.triggerSpec.dueAt) : NaN
+        const dueAtReady = Number.isFinite(dueAtMs) && dueAtMs <= nowMs
+        const intervalMin = cmt.triggerSpec.checkIntervalMinutes
+        const lastCheckedMs = cmt.lastCheckedAt ? Date.parse(cmt.lastCheckedAt) : NaN
+        const intervalReady =
+          typeof intervalMin === 'number' &&
+          intervalMin > 0 &&
+          (!Number.isFinite(lastCheckedMs) || nowMs - lastCheckedMs >= intervalMin * 60_000)
+
+        if (dueAtReady || intervalReady) {
+          await this.proactivity.runCycle({ kind: 'commitment_check', commitmentId: cmt.id }).catch(() => {})
+        }
+      }
+
+      if (this.stopped || !this.lease?.status().isOwner || this.getCompanionMode() !== 'companion') {
+        return
+      }
+      const state = this.m3Store.getProactivityState()
+      const heartbeatMs = Math.max(1, state.currentHeartbeatMinutes) * 60_000
+      if (this.lastCompanionHeartbeatAt === null) {
+        this.lastCompanionHeartbeatAt = nowMs
+      }
+      if (nowMs - this.lastCompanionHeartbeatAt >= heartbeatMs) {
+        this.lastCompanionHeartbeatAt = nowMs
+        await this.proactivity.runCycle({ kind: 'heartbeat' }).catch(() => {})
+      }
+    })().finally(() => {
+      if (this.companionHeartbeatInFlight === run) {
+        this.companionHeartbeatInFlight = null
+      }
+    })
+
+    this.companionHeartbeatInFlight = run
+    return run
+  }
+
   private enqueueLeaseTransition(fn: () => Promise<void>): Promise<void> {
     const next = this.leaseTransitionChain.then(fn, fn)
     this.leaseTransitionChain = next.catch(() => {})
@@ -1085,6 +1188,7 @@ export default class DafeiyuService extends Service {
   private handleLeaseDemoted(): void {
     this.leaseTransitionEpoch += 1
     this.stopMaintenanceTimer()
+    this.stopCompanionHeartbeatTimer()
     this.scheduler?.stop()
     this.triggers?.stop()
     this.catchup?.stopMonitor()
@@ -1099,6 +1203,7 @@ export default class DafeiyuService extends Service {
     void this.enqueueLeaseTransition(async () => {
       await suspendPromise.catch(() => {})
       this.stopMaintenanceTimer()
+      this.stopCompanionHeartbeatTimer()
       this.scheduler?.stop()
       this.triggers?.stop()
       this.catchup?.stopMonitor()
@@ -1195,12 +1300,14 @@ export default class DafeiyuService extends Service {
     if (!this.isCurrentAcquireEpoch(epoch)) {
       this.scheduler.stop()
       this.triggers.stop()
+      this.stopCompanionHeartbeatTimer()
       this.catchup?.stopMonitor()
       this.watcherRunner.abortAll()
       return
     }
     if (companionMeta.mode === 'companion') {
       this.catchup?.startMonitor()
+      this.startCompanionHeartbeatTimer()
       void this.catchup?.checkRestartGapOnBoot().catch(() => {})
     }
   }
@@ -1219,8 +1326,31 @@ export default class DafeiyuService extends Service {
 
     const nowIso = new Date().toISOString()
     const text = formatTaskEventNotice(evt)
+    const companionActive = this.isCompanionRuntimeActive()
 
     if (evt.kind === 'followup.due') {
+      if (companionActive) {
+        if (!this.isCurrentAcquireEpoch(epoch)) return
+        await this.proactivity
+          ?.runCycle({
+            kind: 'manual_check',
+            signals: [
+              {
+                id: `sig_followup_${evt.card.id}`,
+                kind: 'task_event',
+                targetWorkspace: evt.card.cwd,
+                signalHash: hashSignal(`followup:${evt.card.id}:${evt.card.followUpCount}`),
+                title: `任务跟进到期：${evt.card.title}`,
+                summary: text,
+                urgency: 'high',
+                fastPath: true,
+                observedAt: nowIso,
+              },
+            ],
+          })
+          .catch(() => {})
+        return
+      }
       if (this.segments.isQuietHours()) {
         if (!this.isCurrentAcquireEpoch(epoch)) return
         const notice: DeferredNotification = {
@@ -1242,7 +1372,7 @@ export default class DafeiyuService extends Service {
 
     if (evt.kind === 'task.completed') {
       if (!this.isCurrentAcquireEpoch(epoch)) return
-      if (this.getCompanionMode() === 'companion' && this.companion?.getActiveSegment()) {
+      if (companionActive) {
         void this.proactivity
           ?.runCycle({
             kind: 'task_event',
@@ -1264,7 +1394,10 @@ export default class DafeiyuService extends Service {
             summary: text,
             taskCardId: evt.card.id,
           },
-          { isUserTaskCompletion: evt.run?.origin === 'user' },
+          {
+            isUserTaskCompletion: evt.run?.origin === 'user',
+            includePanel: !companionActive,
+          },
         )
         .catch(() => {})
       return
@@ -1272,7 +1405,7 @@ export default class DafeiyuService extends Service {
 
     if (evt.kind === 'task.failed') {
       if (!this.isCurrentAcquireEpoch(epoch)) return
-      if (this.getCompanionMode() === 'companion' && this.companion?.getActiveSegment()) {
+      if (companionActive) {
         void this.proactivity
           ?.runCycle({
             kind: 'task_event',
@@ -1285,14 +1418,17 @@ export default class DafeiyuService extends Service {
           .catch(() => {})
       }
       await this.sinkDispatcher
-        .dispatch({
-          id: createId('evt'),
-          kind: 'task.failed',
-          timestamp: nowIso,
-          title: evt.card.title,
-          summary: text,
-          taskCardId: evt.card.id,
-        })
+        .dispatch(
+          {
+            id: createId('evt'),
+            kind: 'task.failed',
+            timestamp: nowIso,
+            title: evt.card.title,
+            summary: text,
+            taskCardId: evt.card.id,
+          },
+          { includePanel: !companionActive },
+        )
         .catch(() => {})
       return
     }
@@ -1311,7 +1447,7 @@ export default class DafeiyuService extends Service {
             ...(evt.attention?.id ? { attentionId: evt.attention.id } : {}),
             ...(evt.attention?.kind ? { metadata: { kind: evt.attention.kind } } : {}),
           },
-          { includePanel: evt.attention?.kind !== 'watcher_actionable' },
+          { includePanel: !companionActive && evt.attention?.kind !== 'watcher_actionable' },
         )
         .catch(() => {})
     }
@@ -2325,6 +2461,10 @@ export default class DafeiyuService extends Service {
     return this.m3Store?.getCompanionMeta().mode ?? 'companion'
   }
 
+  private isCompanionRuntimeActive(): boolean {
+    return this.getCompanionMode() === 'companion' && Boolean(this.companion?.getActiveSegment())
+  }
+
   private shouldSyncLegacyStewardWorkspace(): boolean {
     if (this.getCompanionMode() === 'legacy_m2') return true
     return (
@@ -2439,8 +2579,15 @@ export default class DafeiyuService extends Service {
       ...cur,
       mode,
     }))
-    if (mode === 'legacy_m2' && !this.stopped && this.lease?.status().isOwner) {
-      await this.adapter.syncStewardWorkspace().catch(() => {})
+    if (mode === 'legacy_m2') {
+      this.catchup?.stopMonitor()
+      this.stopCompanionHeartbeatTimer()
+      if (!this.stopped && this.lease?.status().isOwner) {
+        await this.adapter.syncStewardWorkspace().catch(() => {})
+      }
+    } else if (!this.stopped && this.lease?.status().isOwner) {
+      this.catchup?.startMonitor()
+      this.startCompanionHeartbeatTimer()
     }
     return this.companion.getPublicState()
   }
@@ -2472,6 +2619,7 @@ export default class DafeiyuService extends Service {
     this.leaseTransitionEpoch += 1
 
     this.stopMaintenanceTimer()
+    this.stopCompanionHeartbeatTimer()
     this.scheduler?.stop()
     this.triggers?.stop()
     this.catchup?.stopMonitor()
