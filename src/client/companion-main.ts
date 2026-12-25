@@ -170,6 +170,16 @@ function cancelRetainedSession(
   return false
 }
 
+export type DoubleEscHandler = ((evt: {
+  key: string
+  defaultPrevented?: boolean
+  repeat?: boolean
+  target?: unknown
+  preventDefault?: () => void
+}) => void) & {
+  reset: () => void
+}
+
 /**
  * Create a debounced double-`Escape` listener that cancels only when two `Escape` presses arrive
  * within `windowMs` (default 400ms) while the companion session is actively running.
@@ -180,18 +190,12 @@ export function createDoubleEscHandler(opts: {
   isBusy: () => boolean
   onCancel: () => void
   now?: () => number
-}): (evt: {
-  key: string
-  defaultPrevented?: boolean
-  repeat?: boolean
-  target?: unknown
-  preventDefault?: () => void
-}) => void {
+}): DoubleEscHandler {
   const windowMs = opts.windowMs ?? M3_DEFAULTS.doubleEscWindowMs
   const now = opts.now ?? (() => Date.now())
   let lastEscAt = -Infinity
 
-  return (evt) => {
+  const handler: DoubleEscHandler = (evt) => {
     if (evt.key !== 'Escape' || evt.defaultPrevented || evt.repeat) return
     if (opts.isBlocked?.(evt.target)) {
       lastEscAt = -Infinity
@@ -210,6 +214,10 @@ export function createDoubleEscHandler(opts: {
       lastEscAt = ts
     }
   }
+  handler.reset = () => {
+    lastEscAt = -Infinity
+  }
+  return handler
 }
 
 /**
@@ -342,6 +350,7 @@ export function createCompanionMain(
     React.useEffect(() => {
       void store.refreshCompanionState()
       void store.refreshCompanionCards()
+      void store.refreshCompanionActivityView()
     }, [store])
 
     React.useEffect(() => {
@@ -558,11 +567,17 @@ export function createCompanionMain(
           if (evt.key === 'Escape' && !evt.defaultPrevented && !evt.repeat) {
             if (menuOpenRef.current) {
               evt.preventDefault?.()
+              doubleEscHandler.reset()
               setMenuOpen(false)
+              return
+            }
+            if (store.getSnapshot().activeDrawer !== null || isTargetInsideOverlay(evt.target)) {
+              doubleEscHandler.reset()
               return
             }
             if (isNarrowRef.current && panelOpenRef.current) {
               evt.preventDefault?.()
+              doubleEscHandler.reset()
               store.setPanelOpen(false)
               return
             }
@@ -684,7 +699,7 @@ export function createCompanionMain(
                   onClick: () => {
                     if (checkBusy || isPassiveLease) return
                     setMenuOpen(false)
-                    void store.triggerCompanionCheckNow()
+                    void store.triggerCompanionCheckNow().catch(() => {})
                   },
                 },
                 checkBusy ? t('companion.menu.checkingNow') : t('companion.menu.checkNow'),
@@ -699,9 +714,11 @@ export function createCompanionMain(
                   disabled: isPassiveLease,
                   onClick: () => {
                     setMenuOpen(false)
-                    void store.patchCompanionPreferences({
-                      globalBgProactiveEnabled: !bgActive,
-                    })
+                    void store
+                      .patchCompanionPreferences({
+                        globalBgProactiveEnabled: !bgActive,
+                      })
+                      .catch(() => {})
                   },
                 },
                 bgActive ? t('companion.menu.pauseBgWatch') : t('companion.menu.resumeBgWatch'),
@@ -716,9 +733,11 @@ export function createCompanionMain(
                   disabled: isPassiveLease,
                   onClick: () => {
                     setMenuOpen(false)
-                    void store.patchCompanionPreferences({
-                      uiPrefs: { showTechDetails: !showTechDetails },
-                    })
+                    void store
+                      .patchCompanionPreferences({
+                        uiPrefs: { showTechDetails: !showTechDetails },
+                      })
+                      .catch(() => {})
                   },
                 },
                 showTechDetails
@@ -753,7 +772,7 @@ export function createCompanionMain(
                   disabled: isPassiveLease,
                   onClick: () => {
                     setMenuOpen(false)
-                    void store.setCompanionMode('legacy_m2')
+                    void store.setCompanionMode('legacy_m2').catch(() => {})
                   },
                 },
                 t('companion.menu.switchLegacyView'),

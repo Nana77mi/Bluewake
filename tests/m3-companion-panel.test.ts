@@ -832,4 +832,325 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
       )
     }
   })
+
+  it('Fix R1 #1: catches rejected menu mutations without unhandled promise rejections while keeping store methods rejecting', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+        const url = String(input)
+        if (url.endsWith('/__dafeiyu/companion/check-now') && init.method === 'POST') {
+          return new Response(
+            JSON.stringify({ error: 'passive_mode', code: 'passive_mode', message: 'Read-only' }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (url.endsWith('/__dafeiyu/companion/preferences') && init.method === 'PATCH') {
+          return new Response(
+            JSON.stringify({ error: 'server_error', code: 'server_error', message: 'Boom' }),
+            { status: 500, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (url.endsWith('/__dafeiyu/companion/mode') && init.method === 'POST') {
+          return new Response(
+            JSON.stringify({ error: 'unavailable', code: 'unavailable', message: 'Down' }),
+            { status: 503, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (url.endsWith('/__dafeiyu/companion/state')) {
+          return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+        }
+        if (url.endsWith('/__dafeiyu/state')) {
+          return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      })
+
+      const store = createDafeiyuClientStore({
+        api: new DafeiyuApiClient(fetchStub as any),
+        locale: { current: 'zh' },
+      })
+      await store.refresh()
+      await store.refreshCompanionState()
+
+      const Main = createCompanionMain(store, { getOptionalService: () => undefined })
+      miniHost.mount(Main, {})
+      await flushAsync()
+
+      for (const testId of [
+        'dfy-menu-check-now',
+        'dfy-menu-toggle-bg',
+        'dfy-menu-toggle-tech',
+        'dfy-menu-switch-legacy',
+      ]) {
+        miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-stage-more-btn')[0]!.props.onClick()
+        miniHost.findAll((n) => n.props?.['data-testid'] === testId)[0]!.props.onClick()
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+
+      expect(unhandled).toHaveLength(0)
+
+      // Store methods themselves still reject for explicit callers
+      await expect(store.triggerCompanionCheckNow()).rejects.toThrow()
+      await expect(store.patchCompanionPreferences({ globalBgProactiveEnabled: true })).rejects.toThrow()
+      await expect(store.setCompanionMode('legacy_m2')).rejects.toThrow()
+
+      miniHost.unmount()
+      store.dispose()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('Fix R1 #2: skips uiPrefs sync on passive lease and preserves in-flight refreshCompanionState when PATCH fails', async () => {
+    vi.useFakeTimers()
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+
+    let patchCalls = 0
+    let resolveGetState!: (res: Response) => void
+    let failPatch = true
+    let isOwner = false
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/preferences') && init.method === 'PATCH') {
+        patchCalls += 1
+        if (failPatch) {
+          return new Response(
+            JSON.stringify({ error: 'server_error', code: 'server_error', message: 'Failed' }),
+            { status: 500, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            state: createCompanionStateResponse({ unreadCount: 0 }),
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return await new Promise<Response>((resolve) => {
+          resolveGetState = resolve
+        })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(
+          JSON.stringify(
+            createBootstrap({
+              lease: { isOwner, instanceId: 'inst_1' },
+            }),
+          ),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+
+    // Passive window: uiPrefs sync must NOT fire PATCH
+    store.setPanelWidth(410)
+    store.setPanelOpen(false)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(patchCalls).toBe(0)
+
+    // Active owner window: failed PATCH must NOT discard concurrent GET /companion/state
+    isOwner = true
+    store.applyBootstrap(createBootstrap({ lease: { isOwner: true, instanceId: 'inst_1' } }))
+    const getPromise = store.refreshCompanionState()
+    await expect(store.patchCompanionPreferences({ globalBgProactiveEnabled: true })).rejects.toThrow()
+    expect(patchCalls).toBe(1)
+
+    resolveGetState(
+      new Response(
+        JSON.stringify(
+          createCompanionStateResponse({
+            unreadCount: 4,
+            recoveryError: 'temp_disconnect',
+            checkTelemetry: { notifiedToday: 2, activeChecking: true },
+          }),
+        ),
+        { status: 200 },
+      ),
+    )
+    await getPromise
+
+    expect(store.getSnapshot().companionState?.unreadCount).toBe(4)
+    expect(store.getSnapshot().companionState?.recoveryError).toBe('temp_disconnect')
+    expect(store.getSnapshot().companionState?.checkTelemetry?.activeChecking).toBe(true)
+
+    store.dispose()
+  })
+
+  it('Fix R1 #3: fetches activity-view on mount and switches avatar status to watching when active follow-ups exist', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    let activityViewCalls = 0
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        activityViewCalls += 1
+        return new Response(
+          JSON.stringify({
+            followUps: [
+              {
+                id: 'cmt_1',
+                kind: 'commitment',
+                title: '关注工作进展',
+                status: 'active',
+                checkIntervalMinutes: 60,
+                scopeLabel: 'Codex',
+                conditionSummary: '有新异常时提醒',
+                nextCheckInQuietHours: false,
+              },
+            ],
+            standaloneMatters: [],
+            globalCheck: {
+              enabled: false,
+              intervalMinutes: 60,
+              nextCheckInQuietHours: false,
+              notifiedToday: 0,
+              dailyMessageCap: 5,
+            },
+            timelineGroups: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(
+          JSON.stringify(
+            createCompanionStateResponse({
+              globalBgProactiveEnabled: false,
+              unreadCount: 0,
+              quietHoursEnabled: false,
+            }),
+          ),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    const Main = createCompanionMain(store, { getOptionalService: () => undefined })
+    miniHost.mount(Main, {})
+    await flushAsync()
+
+    expect(activityViewCalls).toBe(1)
+    const statusEl = miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel-status')[0]!
+    expect(statusEl.props['data-status-tone']).toBe('watching')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('Fix R1 #4: resets double-Esc timestamp when consumed by menu/drawer and respects [role="dialog"] overlay over narrow drawer', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const cancelSpy = vi.fn()
+    const sessionHandle = {
+      id: 'cmp_1',
+      isRunning: true,
+      cancel: cancelSpy,
+      release: vi.fn(),
+    }
+
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    mockContainerWidth = 760
+    const Main = createCompanionMain(store, {
+      getOptionalService: (<T,>(name: string): T | undefined =>
+        (name === 'sessions' ? { retain: () => sessionHandle } : undefined) as T | undefined),
+    })
+    miniHost.mount(Main, {})
+    await flushAsync()
+
+    const root = miniHost.findAll((n) => n.props?.['data-dfy-companion-main'] === 'true')[0]!
+    let now = 0
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+
+    const fireEsc = (target: unknown = null) =>
+      root.props.onKeyDown({
+        key: 'Escape',
+        defaultPrevented: false,
+        repeat: false,
+        target,
+        preventDefault: vi.fn(),
+      })
+
+    // 1. Esc inside [role="dialog"] over open narrow drawer must NOT close drawer or cancel session
+    const dialogTarget = {
+      closest: (sel: string) => (sel.includes('[role="dialog"]') ? {} : null),
+    }
+    expect(store.getSnapshot().panelOpen).toBe(true)
+    fireEsc(dialogTarget)
+    expect(store.getSnapshot().panelOpen).toBe(true)
+    expect(cancelSpy).toHaveBeenCalledTimes(0)
+
+    // Close drawer cleanly with normal Esc
+    now = 100
+    fireEsc()
+    expect(store.getSnapshot().panelOpen).toBe(false)
+    expect(cancelSpy).toHaveBeenCalledTimes(0)
+
+    // 2. Esc(t=0) -> open menu -> Esc(t=200) closes menu -> Esc(t=350) must NOT cancel on single post-menu Esc
+    now = 1000
+    fireEsc()
+    expect(cancelSpy).toHaveBeenCalledTimes(0)
+
+    miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-stage-more-btn')[0]!.props.onClick()
+    now = 1200
+    fireEsc()
+    expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-stage-menu')).toHaveLength(0)
+    expect(cancelSpy).toHaveBeenCalledTimes(0)
+
+    now = 1350
+    fireEsc()
+    expect(cancelSpy).toHaveBeenCalledTimes(0)
+
+    // A second Esc within 400ms of t=1350 DOES cancel
+    now = 1500
+    fireEsc()
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+
+    miniHost.unmount()
+    store.dispose()
+  })
 })

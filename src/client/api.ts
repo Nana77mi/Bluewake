@@ -3016,7 +3016,7 @@ export function createDafeiyuClientStore(opts: {
       try {
         const view = await opts.api.getCompanionActivityView(signal)
         if (disposed) return snapshot.activityView
-        if (view && typeof view === 'object') {
+        if (view && typeof view === 'object' && Array.isArray((view as ActivityViewPayload).followUps)) {
           update({ activityView: view })
           return view
         }
@@ -3034,8 +3034,14 @@ export function createDafeiyuClientStore(opts: {
     return op
   }
 
+  function isPassiveLease(): boolean {
+    return Boolean(snapshot.bootstrap?.lease && !snapshot.bootstrap.lease.isOwner)
+  }
+
   function scheduleUiPrefsSync(patch: Partial<CompanionUiPrefs>): void {
-    if (disposed || typeof opts.api.patchCompanionPreferences !== 'function') return
+    if (disposed || isPassiveLease() || typeof opts.api.patchCompanionPreferences !== 'function') {
+      return
+    }
     pendingUiPrefsPatch = { ...pendingUiPrefsPatch, ...patch }
     if (uiPrefsSyncTimer !== null) {
       globalThis.clearTimeout(uiPrefsSyncTimer)
@@ -3043,16 +3049,20 @@ export function createDafeiyuClientStore(opts: {
     uiPrefsSyncTimer = globalThis.setTimeout(() => {
       uiPrefsSyncTimer = null
       if (disposed) return
+      if (isPassiveLease()) {
+        pendingUiPrefsPatch = {}
+        return
+      }
       const payload = pendingUiPrefsPatch
       pendingUiPrefsPatch = {}
       if (Object.keys(payload).length === 0) return
-      const gen = ++companionGeneration
-      inFlightCompanionRefresh = null
       void opts.api
         .patchCompanionPreferences({ uiPrefs: payload })
         .then((res) => {
-          if (disposed || gen !== companionGeneration) return
+          if (disposed) return
           if (isValidCompanionPublicState(res?.state)) {
+            companionGeneration += 1
+            inFlightCompanionRefresh = null
             update({ companionState: res.state, companionUnavailable: false })
           }
         })
@@ -3263,11 +3273,11 @@ export function createDafeiyuClientStore(opts: {
     },
     async patchCompanionPreferences(patch) {
       if (disposed || typeof opts.api.patchCompanionPreferences !== 'function') return null
-      companionGeneration += 1
-      inFlightCompanionRefresh = null
       const res = await opts.api.patchCompanionPreferences(patch)
       if (disposed) return null
       if (isValidCompanionPublicState(res?.state)) {
+        companionGeneration += 1
+        inFlightCompanionRefresh = null
         commitCompanionState(res.state)
         return res.state
       }

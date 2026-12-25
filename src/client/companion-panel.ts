@@ -233,7 +233,7 @@ export function createCompanionPanel(
       snap.checkingInFlight || Boolean(state?.checkTelemetry?.activeChecking)
     const isPassiveLease = snap.bootstrap?.lease ? !snap.bootstrap.lease.isOwner : false
     const hasActiveFollowUps = Boolean(
-      snap.activityView?.followUps.some((item) => item.status === 'active'),
+      snap.activityView?.followUps?.some((item) => item.status === 'active'),
     )
     const globalBgEnabled = Boolean(state?.globalBgProactiveEnabled)
     const inQuietHours = isInQuietHoursNow(state?.quietHours, state?.quietHoursEnabled)
