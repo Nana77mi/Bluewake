@@ -27,6 +27,15 @@ export const NON_PROJECT_PATH_PATTERNS: readonly RegExp[] = [
   /\.(?:log|logs|jsonl|ndjson|out|err|trace|tmp)$/i,
 ]
 
+const TRANSCRIPT_OR_LOG_PATH_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\\/])transcript\.jsonl$/i,
+  /(?:^|[\\/])rollout-.*\.jsonl$/i,
+  /\.system_generated(?:[\\/]|$)/i,
+  /\.codex[\\/]sessions(?:[\\/]|$)/i,
+  /\.gemini[\\/]antigravity[\\/]brain(?:[\\/]|$)/i,
+  /(?:^|[\\/])session\.v4\.jsonl(?:\.zstd)?$/i,
+  /\.(?:log|logs|jsonl|ndjson|out|err|trace|tmp)$/i,
+]
 const SLUGIFIED_NON_PROJECT_RE = /^(?:transcript-jsonl|rollout-.*-jsonl|session-v4-jsonl)$/i
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//
 const WIN_ABS_PATH_RE = /^[a-zA-Z]:[\\/]|^\\\\/
@@ -40,22 +49,37 @@ const WIN_PATH_INLINE_RE = /[a-zA-Z]:[\\/](?:[^\s"'`<>|;,()[\]{}，。；：！�
 const UNC_PATH_INLINE_RE = /\\\\[^\s"'`<>|;,()[\]{}，。；：！？、“”‘’（）【】]+/g
 const POSIX_PATH_INLINE_RE = /(?<![A-Za-z0-9:/._-])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*/g
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
-const JS_STACK_FRAME_RE = /^[ \t]*at[ \t]+\S[^\r\n]*$/gm
+const JS_STACK_FRAME_SOURCE =
+  '^[ \\t]*at[ \\t]+(?:async[ \\t]+)?(?:[^\\r\\n()]+\\([^\\r\\n()]*?(?::\\d+(?::\\d+)?|<anonymous>)\\)|(?:file:\\/\\/|[a-zA-Z]:[\\\\/]|\\/)[^\\s]+:\\d+(?::\\d+)?)[ \\t]*$'
+const JS_STACK_FRAME_RE = new RegExp(JS_STACK_FRAME_SOURCE, 'gm')
+const JS_STACK_FRAME_DETECT_RE = new RegExp(JS_STACK_FRAME_SOURCE, 'm')
 const PY_TRACEBACK_HEADER_RE = /^[ \t]*Traceback \(most recent call last\):[^\r\n]*$/gm
 const PY_STACK_FRAME_RE = /^[ \t]*File "[^"]+", line \d+[^\r\n]*$/gm
 const RAW_ARTIFACT_DETECT_RE =
-  /```|^[ \t]*(?:user|assistant|tool|system|用户|助手|工具)[ \t]*[:：]|[a-zA-Z]:[\\/]|(?<![A-Za-z0-9:/._-])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|^[ \t]*at[ \t]+\S/im
+  /```|^[ \t]*(?:user|assistant|tool|system|用户|助手|工具)[ \t]*[:：]|[a-zA-Z]:[\\/]|(?<![A-Za-z0-9:/._-])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|^[ \t]*Traceback \(most recent call last\):|^[ \t]*File "[^"]+", line \d+/im
 
 const NEGATION_INTENT_RE =
-  /别改|不要改|不要把[\s\S]*?改|别把[\s\S]*?改|不用改|先别改|不许改|别动|不要动|保持原样|不用换|别换|不要换|别更正|不要更正|别重新记住|不要重新记住|don't\s+change|do\s+not\s+change|never\s+change|don't\s+update|do\s+not\s+update|don't\s+switch|do\s+not\s+switch|don't\s+remember|do\s+not\s+remember|keep\s+.*\s+as\b/i
+  /别改|不要改|不要再把[\s\S]*?(?:改|换)|别再把[\s\S]*?(?:改|换)|先不要把[\s\S]*?(?:改|换)|不要把[\s\S]*?(?:改|换)|别把[\s\S]*?(?:改|换)|不想(?:把[\s\S]*?)?(?:改|换)|不必(?:把[\s\S]*?)?(?:改|换)|不用(?:把[\s\S]*?)?(?:改|换)|先别(?:把[\s\S]*?)?(?:改|换)|不许(?:把[\s\S]*?)?(?:改|换)|别动|不要动|保持原样|别更正|不要更正|别重新记住|不要重新记住|don't\s+(?:want\s+to\s+)?(?:change|update|switch|rename|correct|call\s+me|remember)|do\s+not\s+(?:want\s+to\s+)?(?:change|update|switch|rename|correct|call\s+me|remember)|never\s+(?:change|update|switch|rename|correct|call\s+me|remember)|keep\s+.*\s+as\b/i
 const HYPOTHETICAL_INTENT_RE =
-  /如果|假如|要是|万一|会不会|要不试试|假设|说不定|what\s+if|suppose|hypothetically|if\s+i\s+changed|if\s+we\s+changed|would\s+it\s+be\s+weird\s+if/i
+  /如果|假如|要是|万一|会不会|要不试试|假设|说不定|(?:改成|改叫|换成|改为)[^。！]{0,20}(?:怎么样|好不好|行不行|合适吗|可以吗|怪不怪)|what\s+if|suppose|hypothetically|if\s+(?:i|we)\s+(?:change|changed|switch|switched|rename|renamed|update|updated)|would\s+it\s+be\s+.*\s+if/i
 const THIRD_PARTY_QUOTE_RE =
-  /同事让我|别人让我|老板让我|他让我|她让我|朋友让我|客户让我|文档里写|里面写着|文章里说|笔记里写|消息里说|有人说|someone\s+told\s+me|colleague\s+asked|boss\s+asked|doc\s+says|document\s+says|quoted|「[^」]*(?:改叫|改成|换成|改为|更正|记住)[^」]*」|“[^”]*(?:改叫|改成|换成|改为|更正|记住)[^”]*”|"[^"]*(?:change\s+.*\s+to|call\s+me\s+.*\s+instead|switch\s+.*\s+to|update\s+.*\s+preference|remember\s+again)[^"]*"/i
+  /(?:同事|别人|老板|他|她|朋友|客户|领导|管理员)\s*(?:让我|叫我|要我|要求我|说让我)|(?:文档|文章|笔记|消息|readme|例子|示例|原文)\s*里?\s*(?:写着?|说|是|提到)|里面写着|有人说|\b(?:someone|he|she|they|colleague|boss|friend|client|manager)\s+(?:told|asked|wants?)\s+me\b|\b(?:doc|document|readme|note|article|example|message)\s+says\b|\bquoted\b|「[^」]*(?:改叫|改成|换成|改为|更正|记住|叫我)[^」]*」|"[^"]*(?:改叫|改成|换成|改为|更正|记住|叫我|change\s+.*\s+to|call\s+me\s+.*\s+instead|switch\s+.*\s+to|rename\s+.*\s+to|update\s+.*\s+preference|remember\s+again)[^"]*"/i
 const EXPLICIT_EDIT_INTENT_RE =
   /改叫|改成|换成|更正|改为|别叫.*叫|别再叫|称呼.*改|以后叫我|叫我.*别叫|记住我叫|change\s+.*\s+to|call\s+me\s+.*\s+instead|update\s+.*\s+preference|switch\s+.*\s+to|rename\s+.*\s+to|correct\s+.*\s+to/i
 const EXPLICIT_TOMBSTONE_OVERRIDE_RE =
-  /重新记住|恢复.*记忆|再次记住|别忘了|重新记录|remember\s+again|restore\s+memory|re-?add/i
+  /重新记住|恢复.*记忆|再次记住|重新记录|remember\s+again|restore\s+memory|re-?add/i
+
+const TOMBSTONE_ASCII_STOPWORDS = new Set([
+  'the', 'and', 'but', 'not', 'are', 'was', 'has', 'had', 'for', 'with', 'from', 'into',
+  'will', 'your', 'this', 'that', 'use', 'uses', 'used', 'user', 'like', 'likes', 'want',
+  'wants', 'again', 'remember', 'restore', 'memory', 'read', 'add', 'please', 'about',
+  'buy', 'keep', 'note', 'info', 'item', 'true', 'false', 'that', 'here', 'there',
+])
+const TOMBSTONE_HAN_GENERIC_TOKENS = new Set([
+  '偏好', '记住', '重新', '恢复', '记忆', '再次', '记录', '喜欢', '使用', '用户',
+  '默认', '设置', '习惯', '请重', '新记', '我喜', '的记', '把这', '这个', '这条',
+  '一下', '帮我', '请你', '住我', '欢这',
+])
 
 const CATEGORY_SYNONYM_GROUPS: readonly (readonly string[])[] = [
   ['称呼', '昵称', '名字', '叫我', '改叫', '别叫', 'nickname', 'name', 'call'],
@@ -190,6 +214,8 @@ interface UndoBatchSnapshotItem {
   expectedTitle: string
   expectedSummary: string
   expectedStatus: MemoryRecord['status']
+  expectedLayer: MemoryLayer
+  expectedProjectId?: string
   expectedUserLocked: boolean
   expectedHash: string
 }
@@ -311,14 +337,40 @@ export function stripRawArtifacts(text: string): string {
     .trim()
 }
 
+function isTranscriptOrSessionLogPath(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return true
+  const base = trimmed.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? trimmed
+  if (SLUGIFIED_NON_PROJECT_RE.test(base)) {
+    return true
+  }
+  return TRANSCRIPT_OR_LOG_PATH_PATTERNS.some((re) => re.test(trimmed) || re.test(base))
+}
+
 function hasRawArtifacts(text: string): boolean {
-  return RAW_ARTIFACT_DETECT_RE.test(text)
+  return RAW_ARTIFACT_DETECT_RE.test(text) || JS_STACK_FRAME_DETECT_RE.test(text)
 }
 
 function hasNonProjectCanonicalKey(canonicalKey: string): boolean {
-  const parts = canonicalKey.split(':')
-  const candidate = parts.length > 1 ? parts[1]! : parts[0]!
-  return isNonProjectPathOrLabel(candidate)
+  const colonIdx = canonicalKey.indexOf(':')
+  const afterPrefix = colonIdx >= 0 ? canonicalKey.slice(colonIdx + 1) : canonicalKey
+  if (isNonProjectPathOrLabel(afterPrefix)) {
+    return true
+  }
+  if (!WIN_ABS_PATH_RE.test(afterPrefix)) {
+    const subIdx = afterPrefix.indexOf(':')
+    if (subIdx >= 0 && isNonProjectPathOrLabel(afterPrefix.slice(0, subIdx))) {
+      return true
+    }
+  }
+  return false
+}
+
+function normalizeUtteranceForGuard(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[\u2018\u2019\u02bc]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
 }
 
 function parseLegacySpeakerLines(
@@ -444,7 +496,7 @@ function resolveProjectForTier1(
   const pushValidPath = (p: string, skipIfTranscriptFlag: boolean) => {
     if (!p || !ABS_PATH_RE.test(p)) return
     if (skipIfTranscriptFlag && isTranscriptLog) return
-    if (isNonProjectPathOrLabel(p)) return
+    if (isTranscriptOrSessionLogPath(p)) return
     candidatePaths.push(p)
   }
   pushValidPath(rawWorkspacePath, false)
@@ -685,7 +737,7 @@ export function verifyNaturalLanguageLockedEdit(opts: {
     }
   }
 
-  const utterance = opts.latestUserUtterance?.trim() ?? ''
+  const utterance = normalizeUtteranceForGuard(opts.latestUserUtterance ?? '')
   if (!utterance || isDisallowedUtterance(utterance) || !EXPLICIT_EDIT_INTENT_RE.test(utterance)) {
     return {
       allowed: false,
@@ -761,6 +813,13 @@ export function verifyNaturalLanguageLockedEdit(opts: {
   }
 }
 
+function isMeaningfulTombstoneToken(tok: string): boolean {
+  if (/^[a-z0-9]+$/i.test(tok)) {
+    return tok.length >= 3 && !TOMBSTONE_ASCII_STOPWORDS.has(tok.toLowerCase())
+  }
+  return tok.length >= 2 && !TOMBSTONE_HAN_GENERIC_TOKENS.has(tok)
+}
+
 /** Strictly verify that a user explicitly asked to restore/re-remember a tombstoned memory. */
 export function verifyNaturalLanguageTombstoneOverride(opts: {
   latestUserUtterance?: string
@@ -769,19 +828,24 @@ export function verifyNaturalLanguageTombstoneOverride(opts: {
   summary: string
 }): boolean {
   if (opts.turnOrigin !== 'user') return false
-  const utterance = opts.latestUserUtterance?.trim() ?? ''
+  const utterance = normalizeUtteranceForGuard(opts.latestUserUtterance ?? '')
   if (!utterance || isDisallowedUtterance(utterance)) return false
   if (!EXPLICIT_TOMBSTONE_OVERRIDE_RE.test(utterance)) return false
 
   const lowerUtterance = utterance.toLowerCase()
-  if (opts.title.trim().length >= 2 && lowerUtterance.includes(opts.title.toLowerCase())) {
+  const trimmedTitle = opts.title.trim()
+  if (trimmedTitle.length >= 2 && lowerUtterance.includes(trimmedTitle.toLowerCase())) {
     return true
   }
   const utteranceTokens = tokenizeForMatching(utterance)
   const targetTokens = tokenizeForMatching(`${opts.title} ${opts.summary}`)
+  let meaningfulOverlap = 0
   for (const tok of utteranceTokens) {
-    if (tok.length >= 2 && targetTokens.has(tok)) {
-      return true
+    if (isMeaningfulTombstoneToken(tok) && targetTokens.has(tok)) {
+      meaningfulOverlap += 1
+      if (meaningfulOverlap >= 2) {
+        return true
+      }
     }
   }
   return false
@@ -818,6 +882,7 @@ function planTier1Remediation(
   redactor: { redactText(s: string): string },
 ): {
   action: 'clean' | 'archive' | 'none'
+  afterCanonicalKey: string
   afterTitle: string
   afterSummary: string
   afterContent: string
@@ -832,6 +897,7 @@ function planTier1Remediation(
   if (!dirtyProject && !externalAi && !dirtyArtifacts) {
     return {
       action: 'none',
+      afterCanonicalKey: rec.canonicalKey,
       afterTitle: rec.title,
       afterSummary: rec.summary,
       afterContent: rec.content,
@@ -856,7 +922,7 @@ function planTier1Remediation(
   if (dirtyProject) {
     let recovered: ResolvedProject | null = null
     for (const rootPath of rec.rootPaths ?? []) {
-      if (isNonProjectPathOrLabel(rootPath)) continue
+      if (isTranscriptOrSessionLogPath(rootPath)) continue
       for (const allowed of allowlistRoots) {
         const plat: NodeJS.Platform =
           WIN_ABS_PATH_RE.test(rootPath) || WIN_ABS_PATH_RE.test(allowed) ? 'win32' : 'linux'
@@ -876,6 +942,7 @@ function planTier1Remediation(
             : 'Archived session note'
       return {
         action: 'archive',
+        afterCanonicalKey: rec.canonicalKey,
         afterTitle: archivedTitle,
         afterSummary: cleanedSummary || archivedTitle,
         afterContent: cleanedContent,
@@ -886,6 +953,7 @@ function planTier1Remediation(
     }
     return {
       action: 'clean',
+      afterCanonicalKey: `project:${recovered.projectId}`,
       afterTitle:
         cleanedTitleBase && !isNonProjectPathOrLabel(cleanedTitleBase)
           ? truncateText(cleanedTitleBase, MAX_TITLE_CHARS)
@@ -901,6 +969,7 @@ function planTier1Remediation(
   if (!isMeaningfulText(cleanedSummary)) {
     return {
       action: 'archive',
+      afterCanonicalKey: rec.canonicalKey,
       afterTitle:
         cleanedTitleBase && !isNonProjectPathOrLabel(cleanedTitleBase)
           ? truncateText(cleanedTitleBase, MAX_TITLE_CHARS)
@@ -915,6 +984,7 @@ function planTier1Remediation(
 
   return {
     action: 'clean',
+    afterCanonicalKey: rec.canonicalKey,
     afterTitle:
       cleanedTitleBase && !isNonProjectPathOrLabel(cleanedTitleBase)
         ? truncateText(cleanedTitleBase, MAX_TITLE_CHARS)
@@ -977,6 +1047,7 @@ export async function remediateLegacyDirtyMemories(
     const next: MemoryRecord = {
       ...rec,
       layer: plan.afterLayer,
+      canonicalKey: plan.afterCanonicalKey,
       status: plan.action === 'archive' ? 'archived' : rec.status,
       title: plan.afterTitle,
       summary: plan.afterSummary,
@@ -1194,6 +1265,14 @@ export class MemoryDistillCoordinator {
       { title: string; summary: string; action: 'polish' | 'archive' }
     >()
 
+    const preCallVersions = new Map<string, { updatedAt: string; hash: string }>()
+    for (const rec of batchForModel) {
+      preCallVersions.set(rec.id, {
+        updatedAt: rec.updatedAt,
+        hash: computeMemoryContentHash(rec),
+      })
+    }
+
     if (req.useModel && this.callDistillLlm && batchForModel.length > 0) {
       const reserved = await this.budgetCoordinator.reserve({
         bucket: 'memory_distill',
@@ -1268,19 +1347,24 @@ export class MemoryDistillCoordinator {
       if (!live || live.status !== 'active' || live.userLocked === true || live.tombstone === true) {
         continue
       }
+      const preVersion = preCallVersions.get(id)
+      if (
+        preVersion &&
+        (live.updatedAt !== preVersion.updatedAt || computeMemoryContentHash(live) !== preVersion.hash)
+      ) {
+        continue
+      }
 
       const plan = tier1Plans.get(id)
       const override = modelOverrides.get(id)
-      const action: 'clean' | 'archive' | 'polish' = override
-        ? override.action
-        : plan?.action === 'archive'
-          ? 'archive'
-          : 'clean'
+      const action: 'clean' | 'archive' | 'polish' =
+        plan?.action === 'archive' ? 'archive' : override ? override.action : 'clean'
 
       const nextTitle = override?.title ?? plan?.afterTitle ?? live.title
       const nextSummary = override?.summary ?? plan?.afterSummary ?? live.summary
       const nextContent = plan?.afterContent ?? live.content
       const nextLayer = plan?.afterLayer ?? live.layer
+      const nextCanonicalKey = plan?.afterCanonicalKey ?? live.canonicalKey
       const nextStatus: MemoryRecord['status'] = action === 'archive' ? 'archived' : live.status
       const postHash = computeMemoryContentHash({
         title: nextTitle,
@@ -1291,6 +1375,7 @@ export class MemoryDistillCoordinator {
       const nextRecord: MemoryRecord = {
         ...live,
         layer: nextLayer,
+        canonicalKey: nextCanonicalKey,
         status: nextStatus,
         title: nextTitle,
         summary: nextSummary,
@@ -1317,6 +1402,8 @@ export class MemoryDistillCoordinator {
         expectedTitle: nextRecord.title,
         expectedSummary: nextRecord.summary,
         expectedStatus: nextRecord.status,
+        expectedLayer: nextRecord.layer,
+        expectedProjectId: nextRecord.projectId,
         expectedUserLocked: Boolean(nextRecord.userLocked),
         expectedHash: postHash,
       })
@@ -1409,7 +1496,10 @@ export class MemoryDistillCoordinator {
         live.title !== snap.expectedTitle ||
         live.summary !== snap.expectedSummary ||
         live.status !== snap.expectedStatus ||
-        Boolean(live.userLocked) !== snap.expectedUserLocked
+        live.layer !== snap.expectedLayer ||
+        live.projectId !== snap.expectedProjectId ||
+        Boolean(live.userLocked) !== snap.expectedUserLocked ||
+        computeMemoryContentHash(live) !== snap.expectedHash
       ) {
         skippedConflicts.push({
           memoryId: snap.memoryId,
@@ -1522,6 +1612,15 @@ export class MemoryDistillCoordinator {
       }
     }
 
+    const preCallVersions = new Map<string, { updatedAt: string; hash: string }>()
+    for (const rec of batch) {
+      const live = this.m3Store.table('memories').get(rec.id) ?? rec
+      preCallVersions.set(rec.id, {
+        updatedAt: live.updatedAt,
+        hash: computeMemoryContentHash(live),
+      })
+    }
+
     const prompt = buildDistillPrompt(batch, M3_DEFAULTS.memoryDistillMaxInputTokens)
     let llmResult: DistillLlmResult
     try {
@@ -1555,6 +1654,20 @@ export class MemoryDistillCoordinator {
       if (!allowedIds.has(entry.id)) continue
       const live = this.m3Store.table('memories').get(entry.id)
       if (!live || live.status !== 'active' || live.userLocked === true || live.tombstone === true) {
+        continue
+      }
+      const preVersion = preCallVersions.get(entry.id)
+      if (
+        preVersion &&
+        (live.updatedAt !== preVersion.updatedAt || computeMemoryContentHash(live) !== preVersion.hash)
+      ) {
+        continue
+      }
+      const liveMaxConfidence = live.provenance.reduce(
+        (max, p) => (p.confidence > max ? p.confidence : max),
+        0,
+      )
+      if (liveMaxConfidence >= 0.7) {
         continue
       }
 

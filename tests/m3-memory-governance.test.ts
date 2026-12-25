@@ -302,9 +302,18 @@ describe('verifyNaturalLanguageLockedEdit (Review Focus #1)', () => {
     for (const utterance of [
       '别改我的称呼',
       '不要把称呼改成小鲸',
+      '不要再把称呼改成小鲸',
+      '别再把称呼改成小鲸',
+      '我不想把称呼改成小鲸',
+      '不必改成小鲸',
+      '先不要把称呼改成小鲸',
       '先别改这个偏好',
       "don't change my nickname",
       'do not change my nickname to Whale',
+      "don't call me Whale instead",
+      "don't rename my nickname to Whale",
+      "I don't want to change my nickname to Whale",
+      'don’t change my nickname to Whale',
     ]) {
       const res = verifyNaturalLanguageLockedEdit({
         turnOrigin: 'user',
@@ -321,8 +330,11 @@ describe('verifyNaturalLanguageLockedEdit (Review Focus #1)', () => {
     for (const utterance of [
       '如果以后改成小鲸会不会怪怪的？',
       '假如我换成叫阿飞呢',
+      '改成小鲸怎么样？',
       'what if I changed my name to X?',
       'suppose we switch the nickname to Nova',
+      'if I change my nickname to X',
+      'if we switch my nickname to X',
     ]) {
       const res = verifyNaturalLanguageLockedEdit({
         turnOrigin: 'user',
@@ -338,8 +350,14 @@ describe('verifyNaturalLanguageLockedEdit (Review Focus #1)', () => {
   it('5) rejects third-party quotes and indirect speech', () => {
     for (const utterance of [
       '同事让我把称呼改成经理，但我不想改',
+      '同事叫我把称呼改成经理',
       '文档里写着「改叫管理员」',
+      '例子是「以后叫我管理员」',
+      'README 里写着改叫管理员',
+      '"rename my nickname to admin"',
       'someone told me to change my nickname to Boss',
+      'he told me to change my nickname to Boss',
+      'she asked me to change my nickname to Boss',
       'doc says "call me admin instead"',
     ]) {
       const res = verifyNaturalLanguageLockedEdit({
@@ -441,6 +459,43 @@ describe('verifyNaturalLanguageLockedEdit (Review Focus #1)', () => {
         summary: 'UI 使用深色模式',
       }),
     ).toBe(false)
+
+    // Fix Round 1 regressions: reject stopword overlap, generic terms, and non-restore "别忘了"
+    expect(
+      verifyNaturalLanguageTombstoneOverride({
+        turnOrigin: 'user',
+        latestUserUtterance: 'remember again to buy milk',
+        title: 'Dark theme',
+        summary: 'User likes to use dark theme',
+      }),
+    ).toBe(false)
+
+    expect(
+      verifyNaturalLanguageTombstoneOverride({
+        turnOrigin: 'user',
+        latestUserUtterance: '别忘了深色主题偏好',
+        title: '深色主题偏好',
+        summary: 'UI 使用深色模式',
+      }),
+    ).toBe(false)
+
+    expect(
+      verifyNaturalLanguageTombstoneOverride({
+        turnOrigin: 'user',
+        latestUserUtterance: '请重新记住偏好',
+        title: '深色主题偏好',
+        summary: 'UI 使用深色模式',
+      }),
+    ).toBe(false)
+
+    expect(
+      verifyNaturalLanguageTombstoneOverride({
+        turnOrigin: 'user',
+        latestUserUtterance: 'please restore memory about dark mode preference',
+        title: 'Theme preference',
+        summary: 'Prefers dark mode in editor',
+      }),
+    ).toBe(true)
   })
 })
 
@@ -860,6 +915,283 @@ describe('MemoryDistillCoordinator', () => {
     const newest = await coordinator.undoBatch(batchIds[5]!)
     expect(newest.undone).toBe(true)
     expect(newest.restoredCount).toBe(1)
+  })
+
+  it('Fix Round 1 regressions: stack-frame precision, Windows canonicalKey, allowlisted generic subdir, unrecoverable archive lock, canonicalKey recovery, undo hash/layer/projectId check, and TOCTOU safety', async () => {
+    const redactor = compileRedactor()
+
+    // #5: Legitimate "At ..." prose must not be stripped or flagged dirty
+    expect(stripRawArtifacts('At 10am we deployed v2\nAt least 3 tests failed')).toBe(
+      'At 10am we deployed v2\nAt least 3 tests failed',
+    )
+    const cleanAtStore = makeM3Store()
+    await cleanAtStore.table('memories').put(
+      'mem-at-prose',
+      makeMemory({
+        id: 'mem-at-prose',
+        layer: 'episodic',
+        canonicalKey: 'episodic:deploy-log',
+        title: 'Deploy update',
+        summary: 'At 10am we deployed v2',
+      }),
+    )
+    const cleanAtCoord = new MemoryDistillCoordinator({
+      m3Store: cleanAtStore,
+      now: () => FIXED_NOW_MS,
+      formatDate: () => FIXED_DATE,
+    })
+    const cleanAtPreview = await cleanAtCoord.runDistill({
+      mode: 'preview',
+      scope: 'dirty_only',
+      useModel: false,
+    })
+    expect(cleanAtPreview.ruleCleanableCount).toBe(0)
+    expect(cleanAtPreview.diffs).toEqual([])
+
+    // #7: Generic subdir (src/logs/tmp/temp) inside allowlist root resolves to allowlist root
+    const subDirCandidate = classifyActivityForTier1(
+      makeActivity({
+        id: 'act-src-sub',
+        sourceId: 'codex',
+        sourceRef: 'codex:src-sub',
+        title: 'Edit index',
+        metadata: {
+          workspacePath: 'C:\\Users\\demo\\dshplugin\\src',
+          speakerSegments: [{ speaker: 'user', text: 'Update governance rules cleanly' }],
+        },
+      }),
+      {
+        allowlistRoots: ['C:\\Users\\demo\\dshplugin'],
+        existingProjects: [],
+        redactor,
+      },
+    )
+    expect(subDirCandidate?.layer).toBe('project')
+    expect(subDirCandidate?.projectId).toBe('dshplugin')
+
+    // #6 & #8 (recovery): Windows-path canonicalKey is caught, and recoverable project updates canonicalKey
+    const remStore = makeM3Store()
+    await remStore.table('memories').put(
+      'mem-win-key',
+      makeMemory({
+        id: 'mem-win-key',
+        layer: 'project',
+        canonicalKey: 'project:C:\\Users\\demo\\.gemini\\antigravity\\brain\\abc\\transcript.jsonl',
+        projectId: 'valid-looking-id',
+        title: 'Valid title',
+        summary: 'Unrecoverable log path entry',
+      }),
+    )
+    await remStore.table('memories').put(
+      'mem-recoverable',
+      makeMemory({
+        id: 'mem-recoverable',
+        layer: 'project',
+        canonicalKey: 'project:transcript-jsonl',
+        projectId: 'transcript-jsonl',
+        title: 'transcript.jsonl',
+        summary: 'Assistant: Refined parser behavior',
+        rootPaths: ['C:\\Users\\demo\\dshplugin\\src'],
+      }),
+    )
+    const remRes = await remediateLegacyDirtyMemories(remStore, {
+      allowlistRoots: ['C:\\Users\\demo\\dshplugin'],
+      redactor,
+      nowIso: FIXED_NOW_ISO,
+    })
+    expect(remRes.archivedCount).toBe(1)
+    expect(remRes.cleanedCount).toBe(1)
+    expect(remStore.table('memories').get('mem-win-key')?.status).toBe('archived')
+    const recovered = remStore.table('memories').get('mem-recoverable')
+    expect(recovered?.status).toBe('active')
+    expect(recovered?.projectId).toBe('dshplugin')
+    expect(recovered?.canonicalKey).toBe('project:dshplugin')
+
+    const remCoord = new MemoryDistillCoordinator({
+      m3Store: remStore,
+      now: () => FIXED_NOW_MS,
+      formatDate: () => FIXED_DATE,
+    })
+    const afterRecoveryPreview = await remCoord.runDistill({
+      mode: 'preview',
+      scope: 'dirty_only',
+      useModel: false,
+    })
+    expect(afterRecoveryPreview.ruleCleanableCount).toBe(0)
+
+    // #8 (archive lock): LLM omitting action or returning polish must NOT un-archive an unrecoverable dirty project
+    const archStore = makeM3Store()
+    await archStore.table('memories').put(
+      'mem-unrec',
+      makeMemory({
+        id: 'mem-unrec',
+        layer: 'project',
+        canonicalKey: 'project:transcript-jsonl',
+        projectId: 'transcript-jsonl',
+        title: 'transcript.jsonl',
+        summary: 'Assistant: old session log summary',
+      }),
+    )
+    const archCoord = new MemoryDistillCoordinator({
+      m3Store: archStore,
+      callDistillLlm: vi.fn(async () => ({
+        text: JSON.stringify({
+          items: [{ id: 'mem-unrec', title: 'Polished note', summary: 'Should stay archived' }],
+        }),
+        usage: { totalTokens: 200 },
+      })),
+      now: () => FIXED_NOW_MS,
+      formatDate: () => FIXED_DATE,
+    })
+    const archRes = await archCoord.runDistill({
+      mode: 'apply',
+      scope: 'dirty_only',
+      useModel: true,
+    })
+    expect(archRes.diffs[0]?.action).toBe('archive')
+    expect(archStore.table('memories').get('mem-unrec')?.status).toBe('archived')
+
+    // #3: undoBatch checks expectedHash (content mutation without updatedAt change) and expectedLayer/expectedProjectId
+    const undoStore = makeM3Store()
+    await undoStore.table('memories').put(
+      'mem-content-mut',
+      makeMemory({
+        id: 'mem-content-mut',
+        layer: 'project',
+        canonicalKey: 'project:alpha',
+        projectId: 'alpha',
+        title: 'Alpha',
+        summary: 'Assistant: Cleaned C:\\Users\\demo\\alpha\\a.ts',
+        content: 'original content',
+      }),
+    )
+    await undoStore.table('memories').put(
+      'mem-layer-mut',
+      makeMemory({
+        id: 'mem-layer-mut',
+        layer: 'project',
+        canonicalKey: 'project:beta',
+        projectId: 'beta',
+        title: 'Beta',
+        summary: 'Assistant: Cleaned C:\\Users\\demo\\beta\\b.ts',
+      }),
+    )
+    const undoCoord = new MemoryDistillCoordinator({
+      m3Store: undoStore,
+      now: () => FIXED_NOW_MS,
+      formatDate: () => FIXED_DATE,
+    })
+    const undoApplied = await undoCoord.runDistill({
+      mode: 'apply',
+      scope: 'dirty_only',
+      useModel: false,
+    })
+    // Mutate content without changing updatedAt, title, or summary
+    await undoStore.table('memories').update('mem-content-mut', (cur) => ({
+      ...cur,
+      content: 'changed content silently',
+    }))
+    // Mutate projectId without changing updatedAt, title, or summary
+    await undoStore.table('memories').update('mem-layer-mut', (cur) => ({
+      ...cur,
+      projectId: 'gamma',
+    }))
+    const undoConflictRes = await undoCoord.undoBatch(undoApplied.batchId!)
+    expect(undoConflictRes.undone).toBe(false)
+    expect(undoConflictRes.restoredCount).toBe(0)
+    expect(undoConflictRes.skippedConflicts.map((c) => [c.memoryId, c.reason])).toEqual([
+      ['mem-content-mut', 'modified_after_batch'],
+      ['mem-layer-mut', 'modified_after_batch'],
+    ])
+    expect(undoStore.table('memories').get('mem-content-mut')?.content).toBe('changed content silently')
+    expect(undoStore.table('memories').get('mem-layer-mut')?.projectId).toBe('gamma')
+
+    // #4: TOCTOU race across await callDistillLlm in both runDistill and flushAutoDistillQueue
+    const raceStore = makeM3Store()
+    await raceStore.updateCompanionMeta((cur) => ({
+      ...cur,
+      memoryDistill: { enabled: true, dailyTokenCap: 100_000 },
+    }))
+    await raceStore.table('memories').put(
+      'mem-race-manual',
+      makeMemory({
+        id: 'mem-race-manual',
+        layer: 'episodic',
+        canonicalKey: 'episodic:race-manual',
+        title: 'Race manual',
+        summary: 'Assistant: old text to polish',
+      }),
+    )
+    const manualRaceCoord = new MemoryDistillCoordinator({
+      m3Store: raceStore,
+      callDistillLlm: vi.fn(async () => {
+        await raceStore.table('memories').update('mem-race-manual', (cur) => ({
+          ...cur,
+          summary: 'Concurrent edit during LLM call',
+          updatedAt: '2026-12-25T10:00:05.000Z',
+        }))
+        return {
+          text: JSON.stringify({
+            items: [{ id: 'mem-race-manual', title: 'Stale LLM', summary: 'Should NOT overwrite', action: 'polish' }],
+          }),
+          usage: { totalTokens: 300 },
+        }
+      }),
+      now: () => FIXED_NOW_MS,
+      formatDate: () => FIXED_DATE,
+    })
+    await manualRaceCoord.runDistill({ mode: 'apply', scope: 'dirty_only', useModel: true })
+    expect(raceStore.table('memories').get('mem-race-manual')?.summary).toBe(
+      'Concurrent edit during LLM call',
+    )
+
+    const autoRaceItem = makeMemory({
+      id: 'mem-race-auto',
+      layer: 'episodic',
+      canonicalKey: 'episodic:race-auto',
+      title: 'Race auto',
+      summary: 'Low confidence note',
+      provenance: [
+        {
+          sourceKind: 'dsh_session',
+          sourceRef: 'dsh:race-auto',
+          observedAt: FIXED_NOW_ISO,
+          confidence: 0.4,
+          userConfirmed: false,
+        },
+      ],
+    })
+    await raceStore.table('memories').put(autoRaceItem.id, autoRaceItem)
+    const autoRaceCoord = new MemoryDistillCoordinator({
+      m3Store: raceStore,
+      callDistillLlm: vi.fn(async () => {
+        await raceStore.table('memories').update('mem-race-auto', (cur) => ({
+          ...cur,
+          provenance: [
+            {
+              sourceKind: 'user_edit',
+              sourceRef: 'user:confirm',
+              observedAt: '2026-12-25T10:00:05.000Z',
+              confidence: 0.9,
+              userConfirmed: true,
+            },
+          ],
+          summary: 'User upgraded note',
+          updatedAt: '2026-12-25T10:00:05.000Z',
+        }))
+        return {
+          text: JSON.stringify({
+            items: [{ id: 'mem-race-auto', title: 'Stale Auto', summary: 'Should NOT overwrite', action: 'polish' }],
+          }),
+          usage: { totalTokens: 250 },
+        }
+      }),
+      now: () => FIXED_NOW_MS,
+      formatDate: () => FIXED_DATE,
+    })
+    const autoRaceRes = await autoRaceCoord.flushAutoDistillQueue([autoRaceItem], { date: FIXED_DATE })
+    expect(autoRaceRes.processedCount).toBe(0)
+    expect(raceStore.table('memories').get('mem-race-auto')?.summary).toBe('User upgraded note')
   })
 
   it('flushAutoDistillQueue respects disabled flag, 80% soft cap (while manual stays allowed up to 100%), confidence >= 0.7 skip, hash skip, and max batch size 8', async () => {
