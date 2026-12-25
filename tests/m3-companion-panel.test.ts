@@ -1154,3 +1154,593 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
     store.dispose()
   })
 })
+
+describe('M3.5 Task 11: Activity tab, aggregated timeline & commitment_receipt pill', () => {
+  const STRICT_FORBIDDEN_JARGON = [
+    '0 Token',
+    '本地预筛',
+    'Stage',
+    'Tier',
+    'SHA-256',
+    'Jaccard',
+    '五层记忆',
+    '分段',
+    'Watcher',
+    'AgentKB',
+  ]
+
+  function textExcludingDetails(node: any): string {
+    if (node === null || node === undefined || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textExcludingDetails).join('')
+    if (node && typeof node === 'object') {
+      if (node.type === 'details') return ''
+      return textExcludingDetails(node.props?.children)
+    }
+    return ''
+  }
+
+  function createSampleActivityView(overrides?: Record<string, unknown>) {
+    return {
+      followUps: [
+        {
+          id: 'cmt_1',
+          kind: 'commitment' as const,
+          linkedMatterId: 'mtr_1',
+          title: '关注 CMCC 爬虫修复进展',
+          status: 'active' as const,
+          checkIntervalMinutes: 60,
+          scopeLabel: 'cmcc-crawler',
+          conditionSummary: '有新报错或 PR 更新时提醒',
+          lastCheckedAt: '2026-12-25T07:00:00.000Z',
+          nextCheckAt: '2026-12-25T08:00:00.000Z',
+          nextCheckInQuietHours: true,
+          lastCheckOutcome: '已查看，暂无需要打扰的新变化',
+          lastSilentReason: 'quiet_hours' as const,
+          reminderPolicy: {
+            checkIntervalMinutes: 60,
+            contactLevelOverride: 'inherit' as const,
+            bypassQuietHours: false,
+          },
+          technicalDetails: {
+            lastDurationMs: 42,
+            thinkCalled: false,
+            tokensUsed: 0,
+            gateCode: 'QUIET_HOURS_SUPPRESS',
+          },
+        },
+      ],
+      standaloneMatters: [],
+      globalCheck: {
+        enabled: true,
+        intervalMinutes: 60,
+        lastCheckedAt: '2026-12-25T07:10:00.000Z',
+        nextCheckAt: '2026-12-25T08:10:00.000Z',
+        nextCheckInQuietHours: false,
+        lastOutcome: '例行查看完成',
+        lastSilentReason: 'no_new_signals' as const,
+        notifiedToday: 1,
+        dailyMessageCap: 5,
+      },
+      timelineGroups: [
+        {
+          dayKey: 'today' as const,
+          items: [
+            {
+              id: 'quiet_agg_2026-12-25',
+              kind: 'quiet_check_aggregate' as const,
+              title: '已例行查看 6 次，均无异常',
+              sourceLabel: '例行查看',
+              createdAt: '2026-12-25T07:00:00.000Z',
+              notifiedUser: false,
+              silentReason: 'no_new_signals' as const,
+              aggregatedCount: 6,
+              aggregatedTimes: [
+                '2026-12-25T07:00:00.000Z',
+                '2026-12-25T06:00:00.000Z',
+                '2026-12-25T05:00:00.000Z',
+                '2026-12-25T04:00:00.000Z',
+                '2026-12-25T03:00:00.000Z',
+                '2026-12-25T02:00:00.000Z',
+              ],
+            },
+            {
+              id: 'ev_finding_1',
+              kind: 'proactive_finding' as const,
+              title: '发现测试偶发超时',
+              detail: '重试一次后通过',
+              sourceLabel: 'Codex',
+              createdAt: '2026-12-25T06:30:00.000Z',
+              notifiedUser: true,
+            },
+          ],
+        },
+        {
+          dayKey: 'yesterday' as const,
+          items: [
+            {
+              id: 'ev_yest_1',
+              kind: 'commitment_created' as const,
+              title: '已开始跟进 CMCC 爬虫修复进展',
+              sourceLabel: '来自这段对话',
+              createdAt: '2026-12-24T12:00:00.000Z',
+              notifiedUser: true,
+            },
+          ],
+        },
+        {
+          dayKey: 'earlier' as const,
+          items: [
+            {
+              id: 'ev_early_1',
+              kind: 'task_finished' as const,
+              title: '日志检查已完成',
+              sourceLabel: 'DSH',
+              createdAt: '2026-12-20T09:00:00.000Z',
+              notifiedUser: true,
+            },
+          ],
+        },
+      ],
+      ...overrides,
+    }
+  }
+
+  it('renders deduplicated collapsed follow-up with zero permanent action buttons, natural silent reason, collapsed <details> telemetry, and aggregated routine checks', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionActivityTab } = await import('../src/client/companion-activity-tab.js')
+
+    const activityView = createSampleActivityView()
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(JSON.stringify(activityView), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    await store.refreshCompanionActivityView()
+
+    const ActivityTab = createCompanionActivityTab(store)
+    miniHost.mount(ActivityTab, {})
+
+    // Merged follow-up appears once; standaloneMatters hidden when empty
+    const followUpRows = miniHost.findAll((n) => n.props?.['data-followup-id'] === 'cmt_1')
+    expect(followUpRows).toHaveLength(1)
+    expect(followUpRows[0]!.props['data-expanded']).toBe('false')
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-activity-standalone-matters'),
+    ).toHaveLength(0)
+
+    // Zero permanent action buttons in collapsed state
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-toggle-pause-cmt_1'),
+    ).toHaveLength(0)
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-check-cmt_1'),
+    ).toHaveLength(0)
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-end-cmt_1'),
+    ).toHaveLength(0)
+
+    // Global status strip visible when enabled & timeline groups rendered
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-activity-global-check'),
+    ).toHaveLength(1)
+    const initialText = textExcludingDetails(miniHost.getTree())
+    expect(initialText).toContain('关注 CMCC 爬虫修复进展')
+    expect(initialText).toContain('今天已例行查看 6 次，均无异常')
+    expect(initialText).toContain('今天')
+    expect(initialText).toContain('昨天')
+    expect(initialText).toContain('更早')
+    for (const term of STRICT_FORBIDDEN_JARGON) {
+      expect(initialText, `Forbidden jargon "${term}" leaked in collapsed Activity tab`).not.toContain(
+        term,
+      )
+    }
+    expect(initialText).not.toContain('QUIET_HOURS_SUPPRESS')
+    expect(initialText).not.toContain('Token')
+
+    // Click aggregated routine check summary to expand timestamps
+    const aggBtn = miniHost.findAll(
+      (n) => n.props?.['data-testid'] === 'dfy-timeline-agg-quiet_agg_2026-12-25',
+    )[0]!
+    expect(aggBtn.props['aria-expanded']).toBe(false)
+    aggBtn.props.onClick()
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-timeline-agg-times-quiet_agg_2026-12-25'),
+    ).toHaveLength(1)
+
+    // Expand follow-up row -> natural prose silent reason + quiet hours note + collapsed <details>
+    const headerBtn = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.className === 'dfy-activity-row-head',
+    )[0]!
+    headerBtn.props.onClick()
+
+    const expandedVisibleText = textExcludingDetails(miniHost.getTree())
+    expect(expandedVisibleText).toContain('cmcc-crawler')
+    expect(expandedVisibleText).toContain('有新报错或 PR 更新时提醒')
+    expect(expandedVisibleText).toContain('已查看，暂无需要打扰的新变化')
+    expect(expandedVisibleText).toContain('免打扰时段内，仅静默记录')
+    expect(expandedVisibleText).toContain('处于免打扰时段')
+    expect(expandedVisibleText).not.toContain('QUIET_HOURS_SUPPRESS')
+    expect(expandedVisibleText).not.toContain('42 ms')
+    expect(expandedVisibleText).not.toContain('Token')
+    for (const term of STRICT_FORBIDDEN_JARGON) {
+      expect(
+        expandedVisibleText,
+        `Forbidden jargon "${term}" leaked outside <details>`,
+      ).not.toContain(term)
+    }
+
+    const detailsNodes = miniHost.findAll((n) => n.type === 'details')
+    expect(detailsNodes).toHaveLength(1)
+    expect(detailsNodes[0]!.props.open).toBeFalsy()
+    const detailsText = miniHost.textOf(detailsNodes[0]!)
+    expect(detailsText).toContain('查看技术详情')
+    expect(detailsText).toContain('42 ms')
+    expect(detailsText).toContain('QUIET_HOURS_SUPPRESS')
+    expect(detailsText).toContain('0')
+
+    // Action buttons appear only once expanded
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-toggle-pause-cmt_1'),
+    ).toHaveLength(1)
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-check-cmt_1'),
+    ).toHaveLength(1)
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-end-cmt_1'),
+    ).toHaveLength(1)
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('supports ending a follow-up with cascadeLinkedMatter and 5s Undo toast restoring state: active', async () => {
+    vi.useFakeTimers()
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionActivityTab } = await import('../src/client/companion-activity-tab.js')
+
+    const patchCalls: Array<{ url: string; body: any }> = []
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.includes('/__dafeiyu/companion/commitments/') && init.method === 'PATCH') {
+        const body = JSON.parse(String(init.body ?? '{}'))
+        patchCalls.push({ url, body })
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            commitment: { id: 'cmt_1', state: body.state },
+            cascadedMatterId: 'mtr_1',
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(JSON.stringify(createSampleActivityView()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    await store.refreshCompanionActivityView()
+
+    const ActivityTab = createCompanionActivityTab(store)
+    miniHost.mount(ActivityTab, {})
+
+    // Expand row & click 结束跟进
+    miniHost.findAll((n) => n.props?.className === 'dfy-activity-row-head')[0]!.props.onClick()
+    await miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-end-cmt_1')[0]!.props.onClick()
+    await flushAsync()
+
+    expect(patchCalls).toHaveLength(1)
+    expect(patchCalls[0]!.url).toContain('/__dafeiyu/companion/commitments/cmt_1')
+    expect(patchCalls[0]!.body).toEqual({ state: 'cancelled', cascadeLinkedMatter: true })
+
+    // 5s Undo toast is shown -> click 撤销 restores active state
+    const undoToast = miniHost.findAll(
+      (n) => n.props?.['data-testid'] === 'dfy-activity-undo-toast',
+    )[0]
+    expect(undoToast).toBeDefined()
+    expect(miniHost.textOf(undoToast)).toContain('撤销')
+
+    await miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-activity-undo-btn')[0]!.props.onClick()
+    await flushAsync()
+
+    expect(patchCalls).toHaveLength(2)
+    expect(patchCalls[1]!.body).toEqual({ state: 'active', cascadeLinkedMatter: true })
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-activity-undo-toast'),
+    ).toHaveLength(0)
+
+    // Ending again then waiting 5s auto-dismisses the toast
+    await miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-end-cmt_1')[0]!.props.onClick()
+    await flushAsync()
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-activity-undo-toast'),
+    ).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-activity-undo-toast'),
+    ).toHaveLength(0)
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('patches per-item reminderPolicy, toggles pause/resume, and triggers single-item check-now', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionActivityTab } = await import('../src/client/companion-activity-tab.js')
+
+    const patchCalls: any[] = []
+    const checkCalls: any[] = []
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.includes('/__dafeiyu/companion/commitments/') && init.method === 'PATCH') {
+        const body = JSON.parse(String(init.body ?? '{}'))
+        patchCalls.push(body)
+        return new Response(
+          JSON.stringify({ ok: true, commitment: { id: 'cmt_1', state: body.state ?? 'active' } }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/check-now') && init.method === 'POST') {
+        checkCalls.push(JSON.parse(String(init.body ?? '{}')))
+        return new Response(
+          JSON.stringify({
+            scope: 'commitment',
+            checkedCommitmentIds: ['cmt_1'],
+            checkedGlobal: false,
+            thinkCalled: false,
+            tokensUsed: 0,
+            findings: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(JSON.stringify(createSampleActivityView()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    await store.refreshCompanionActivityView()
+
+    const ActivityTab = createCompanionActivityTab(store)
+    miniHost.mount(ActivityTab, {})
+
+    // Expand follow-up row & open reminder policy editor
+    miniHost.findAll((n) => n.props?.className === 'dfy-activity-row-head')[0]!.props.onClick()
+    miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-policy-toggle-cmt_1')[0]!.props.onClick()
+
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-policy-interval-cmt_1')[0]!
+      .props.onChange({ target: { value: '120' } })
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-policy-contact-cmt_1')[0]!
+      .props.onChange({ target: { value: 'priority' } })
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-policy-bypass-cmt_1')[0]!
+      .props.onChange({ target: { checked: true } })
+
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-policy-save-cmt_1')[0]!
+      .props.onClick()
+    await flushAsync()
+
+    expect(patchCalls[0]).toEqual({
+      reminderPolicy: {
+        checkIntervalMinutes: 120,
+        contactLevelOverride: 'priority',
+        bypassQuietHours: true,
+      },
+    })
+
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-followup-toggle-pause-cmt_1')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(patchCalls[1]).toEqual({ state: 'paused' })
+
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-followup-check-cmt_1')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(checkCalls[0]).toEqual({ commitmentId: 'cmt_1' })
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('navigates on commitment_receipt pill click with 0 network POSTs and auto-expands target row in CompanionPanel', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { ACTIONABLE_CARD_KINDS, createCompanionTurnTail } = await import(
+      '../src/client/companion-cards.js'
+    )
+    const { createCompanionPanel } = await import('../src/client/companion-panel.js')
+
+    expect(ACTIONABLE_CARD_KINDS.has('commitment_receipt')).toBe(true)
+
+    const postRequests: string[] = []
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if ((init.method ?? 'GET').toUpperCase() === 'POST') {
+        postRequests.push(url)
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(JSON.stringify(createSampleActivityView()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    await store.refreshCompanionActivityView()
+
+    store.setPanelOpen(false)
+    store.setActivePanelTab('memory')
+    store.setCompanionCards([
+      {
+        id: 'card_rcpt_1',
+        kind: 'commitment_receipt',
+        sessionId: 'cmp_1',
+        turn: 3,
+        commitmentId: 'cmt_1',
+        title: '已开始跟进：CMCC 爬虫',
+        summary: '每小时查看',
+        status: 'open',
+      },
+      {
+        id: 'card_l2_1',
+        kind: 'l2_confirm',
+        sessionId: 'cmp_1',
+        turn: 3,
+        title: '修改代码',
+        summary: '需要确认',
+        permissionLevel: 'L2',
+        targetWorkspace: '/workspace/cmcc-crawler',
+        status: 'open',
+      },
+      {
+        id: 'card_fw_1',
+        kind: 'followup',
+        sessionId: 'cmp_1',
+        turn: 3,
+        title: '后续确认',
+        summary: '要继续吗？',
+        status: 'open',
+      },
+    ])
+
+    const TurnTail = createCompanionTurnTail(store)
+    const tree = TurnTail({ sessionId: 'cmp_1', turn: 3 })
+    expect(tree).not.toBeNull()
+
+    const pill = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.className === 'dfy-companion-receipt-pill',
+      tree,
+    )[0]!
+    expect(pill).toBeDefined()
+    expect(pill.props['data-card-kind']).toBe('commitment_receipt')
+    expect(miniHost.textOf(pill)).toContain('已开始跟进：CMCC 爬虫')
+
+    // l2_confirm retains workspace & level tags; followup gets --light modifier
+    const l2Card = miniHost.findAll((n) => n.props?.['data-card-id'] === 'card_l2_1', tree)[0]!
+    expect(miniHost.textOf(l2Card)).toContain('L2')
+    expect(miniHost.textOf(l2Card)).toContain('cmcc-crawler')
+    const fwCard = miniHost.findAll((n) => n.props?.['data-card-id'] === 'card_fw_1', tree)[0]!
+    expect(String(fwCard.props.className)).toContain('dfy-companion-turn-card--light')
+
+    // Click pill -> pure frontend navigation, zero POST requests!
+    pill.props.onClick()
+    expect(store.getSnapshot().panelOpen).toBe(true)
+    expect(store.getSnapshot().activePanelTab).toBe('activity')
+    expect(store.getSnapshot().focusedCommitmentId).toBe('cmt_1')
+    expect(postRequests).toHaveLength(0)
+
+    // Mounting CompanionPanel auto-expands focusedCommitmentId in default Activity tab
+    const Panel = createCompanionPanel(store, {
+      isSessionBusy: () => false,
+      isNarrow: false,
+      onClose: () => {},
+    })
+    miniHost.mount(Panel, {})
+    const focusedRow = miniHost.findAll((n) => n.props?.['data-followup-id'] === 'cmt_1')[0]!
+    expect(focusedRow.props['data-expanded']).toBe('true')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('maintains 4-way locale parity for companion.activity.* keys without jargon', async () => {
+    const { FALLBACK_EN, FALLBACK_ZH } = await import('../src/client/api.js')
+    const enJson = JSON.parse(
+      await fs.readFile(path.resolve(process.cwd(), 'locale/en.json'), 'utf8'),
+    )
+    const zhJson = JSON.parse(
+      await fs.readFile(path.resolve(process.cwd(), 'locale/zh.json'), 'utf8'),
+    )
+
+    function flatten(obj: Record<string, unknown>, prefix: string, out: Record<string, string>) {
+      for (const [k, v] of Object.entries(obj)) {
+        const key = `${prefix}.${k}`
+        if (typeof v === 'string') out[key] = v
+        else if (v && typeof v === 'object') flatten(v as Record<string, unknown>, key, out)
+      }
+      return out
+    }
+
+    const enAct = flatten(enJson.companion.activity ?? {}, 'companion.activity', {})
+    const zhAct = flatten(zhJson.companion.activity ?? {}, 'companion.activity', {})
+    const fbEnAct = Object.fromEntries(
+      Object.entries(FALLBACK_EN).filter(([k]) => k.startsWith('companion.activity.')),
+    )
+    const fbZhAct = Object.fromEntries(
+      Object.entries(FALLBACK_ZH).filter(([k]) => k.startsWith('companion.activity.')),
+    )
+
+    expect(Object.keys(enAct).length).toBeGreaterThan(20)
+    expect(Object.keys(enAct).sort()).toEqual(Object.keys(zhAct).sort())
+    expect(Object.keys(enAct).sort()).toEqual(Object.keys(fbEnAct).sort())
+    expect(Object.keys(zhAct).sort()).toEqual(Object.keys(fbZhAct).sort())
+
+    for (const [key, val] of Object.entries(enAct)) {
+      expect(fbEnAct[key]).toBe(val)
+      for (const term of STRICT_FORBIDDEN_JARGON) {
+        expect(val, `${key} contains forbidden jargon`).not.toContain(term)
+      }
+    }
+    for (const [key, val] of Object.entries(zhAct)) {
+      expect(fbZhAct[key]).toBe(val)
+      for (const term of STRICT_FORBIDDEN_JARGON) {
+        expect(val, `${key} contains forbidden jargon`).not.toContain(term)
+      }
+    }
+  })
+})

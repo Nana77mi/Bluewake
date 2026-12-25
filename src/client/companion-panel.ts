@@ -5,6 +5,7 @@ import {
   type CompanionPanelTab,
   type DafeiyuClientStore,
 } from './api.js'
+import { createCompanionActivityTab } from './companion-activity-tab.js'
 import { WhaleBrandIcon, type WhaleBrandIconProps } from './icons.js'
 
 const h = React.createElement
@@ -221,6 +222,8 @@ export function createCompanionPanel(
   store: DafeiyuClientStore,
   opts: CreateCompanionPanelOptions,
 ): React.FC<CompanionPanelProps> {
+  const defaultActivityTab = createCompanionActivityTab(store)
+
   return function CompanionPanel(props: CompanionPanelProps = {}): React.ReactElement {
     const snap = useDafeiyuStore(store)
     const { t } = store
@@ -249,7 +252,10 @@ export function createCompanionPanel(
     })
 
     const activeTab = snap.activePanelTab
-    const ActiveTabComponent = opts.tabs?.[activeTab]
+    const ActiveTabComponent =
+      activeTab === 'activity'
+        ? (opts.tabs?.activity ?? defaultActivityTab)
+        : opts.tabs?.[activeTab]
 
     return h(
       'aside',

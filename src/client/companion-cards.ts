@@ -15,6 +15,7 @@ const h = React.createElement
 export const ACTIONABLE_CARD_KINDS: ReadonlySet<CompanionActionableCardKind> = new Set([
   'consent',
   'followup',
+  'commitment_receipt',
   'l2_confirm',
   'l3_confirm',
   'workspace_confirm',
@@ -429,6 +430,42 @@ export function createCompanionTurnTail(
       'div',
       { className: 'dfy-companion-turn-cards' },
       ...cards.map((card) => {
+        if (card.kind === 'commitment_receipt') {
+          const payloadMinutes = card.payload?.checkIntervalMinutes
+          const fallbackInterval =
+            typeof payloadMinutes === 'number' && Number.isFinite(payloadMinutes) && payloadMinutes > 0
+              ? payloadMinutes === 60
+                ? t('companion.activity.intervalHourly')
+                : payloadMinutes === 1440
+                  ? t('companion.activity.intervalDaily')
+                  : payloadMinutes > 60 && payloadMinutes % 60 === 0
+                    ? t('companion.activity.intervalHours', { hours: payloadMinutes / 60 })
+                    : t('companion.activity.intervalMinutes', { minutes: Math.round(payloadMinutes) })
+              : null
+          const pillMeta = card.summary?.trim() || fallbackInterval
+          return h(
+            'button',
+            {
+              key: card.id,
+              type: 'button',
+              className: 'dfy-companion-receipt-pill',
+              'data-card-id': card.id,
+              'data-card-kind': 'commitment_receipt',
+              onClick: () => {
+                store.setPanelOpen(true)
+                store.setActivePanelTab('activity', card.commitmentId ?? null)
+              },
+            },
+            h('span', { className: 'dfy-companion-receipt-icon', 'aria-hidden': true }, '◷'),
+            h('span', { className: 'dfy-companion-receipt-title' }, card.title),
+            pillMeta
+              ? h('span', { className: 'dfy-companion-receipt-meta' }, ` · ${pillMeta}`)
+              : null,
+            h('span', { className: 'dfy-companion-receipt-chevron', 'aria-hidden': true }, '›'),
+          )
+        }
+
+        const isLightCard = card.kind === 'followup' || card.kind === 'workspace_confirm'
         const wsTag = formatWorkspaceTag(card.targetWorkspace)
         const kbVaultDir =
           card.kind === 'kb_auth'
@@ -454,7 +491,9 @@ export function createCompanionTurnTail(
           'div',
           {
             key: card.id,
-            className: 'dfy-companion-turn-card',
+            className: isLightCard
+              ? 'dfy-companion-turn-card dfy-companion-turn-card--light'
+              : 'dfy-companion-turn-card',
             'data-card-id': card.id,
             'data-card-kind': card.kind,
           },

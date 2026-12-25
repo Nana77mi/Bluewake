@@ -856,8 +856,12 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     miniHost.mount(mainComp, {})
     await flushAsync()
 
+    const customTab = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.['data-tab'] === 'custom',
+    )[0]!
+    customTab.props.onClick()
     const settingsBtn = miniHost.findAll(
-      (n) => n.type === 'button' && miniHost.textOf(n) === '设置',
+      (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-open-drawer-settings',
     )[0]!
     settingsBtn.props.onClick()
 
@@ -1133,7 +1137,7 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     expect(mainText).toContain('重新连接对话')
 
     // Matters drawer
-    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === '事项')[0]!.props.onClick()
+    store.setActiveDrawer('matters')
     const mattersText = miniHost.textOf(
       miniHost.findAll((n) => n.props?.className === 'dfy-companion-drawer')[0],
     )
@@ -1141,7 +1145,7 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     assertNoForbiddenJargon(mattersText, 'matters drawer')
 
     // Memory drawer
-    miniHost.findAll((n) => n.type === 'button' && n.props?.role !== 'tab' && miniHost.textOf(n) === '记忆')[0]!.props.onClick()
+    store.setActiveDrawer('memory')
     const memoryText = miniHost.textOf(
       miniHost.findAll((n) => n.props?.className === 'dfy-companion-drawer')[0],
     )
