@@ -1132,7 +1132,7 @@ describe('Task 4 Fix Round 1 regressions', () => {
     })
     await engine.forgetMemory(original.record!.id)
 
-    // Explicit user_edit overrides the tombstone and recreates the active record
+    // Explicit user_edit overrides the tombstone and recreates the active record (unlocked for merge test)
     const recreated = await engine.writeMemory({
       layer: 'user',
       canonicalKey: 'user:editor-theme',
@@ -1141,6 +1141,7 @@ describe('Task 4 Fix Round 1 regressions', () => {
       sourceKind: 'user_edit',
       sourceRef: 'ui:recreate',
       allowOverrideTombstone: true,
+      userLocked: false,
     })
     expect(recreated.action).toBe('created')
     expect(m3Store.table('memories').get(original.record!.id)?.tombstone).toBe(false)
@@ -1274,5 +1275,323 @@ describe('Task 4 Fix Round 1 regressions', () => {
     })
     expect(commitment.statement).toBe('Watch for [REDACTED] leaks')
     expect(commitment.triggerSpec.conditionSummary).toBe('Pattern [REDACTED] matched')
+  })
+})
+
+describe('M3.5 Task 5 — memory governance invariants and replyStyle prompts', () => {
+  it('ingestActivities cleans agy transcript.jsonl activities, strips Assistant: prefix, never creates project:transcript-jsonl or user memories, and preserves redacted excerpt in content', async () => {
+    const m3Store = createTestM3Store()
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { dsh: true, codex: true, agy: true, github: true, folder: false },
+    }))
+    const engine = new MemoryEngine({
+      m3Store,
+      getAllowlistRoots: () => ['C:\\Users\\demo\\dshplugin'],
+    })
+
+    const res = await engine.ingestActivities([
+      createActivityItem({
+        id: 'agy-1',
+        sourceId: 'agy',
+        sourceRef: 'agy:conv-99',
+        title: 'transcript.jsonl',
+        project: 'transcript.jsonl',
+        urlOrPath: 'C:\\Users\\demo\\.gemini\\antigravity\\brain\\conv-99\\transcript.jsonl',
+        summary: 'Assistant: I think the user prefers formal replies after inspecting C:\\Users\\demo\\dshplugin\\src\\index.ts with sk-secret1234567890abcd',
+        rawExcerpt: 'Assistant: I think the user prefers formal replies after inspecting C:\\Users\\demo\\dshplugin\\src\\index.ts with sk-secret1234567890abcd',
+      }),
+    ])
+
+    expect(res.indexed).toBe(1)
+    expect(res.skippedUnconsented).toBe(0)
+
+    const all = m3Store.table('memories').list()
+    expect(all.some((r) => r.canonicalKey === 'project:transcript-jsonl')).toBe(false)
+    expect(all.some((r) => r.projectId === 'transcript-jsonl')).toBe(false)
+    expect(all.some((r) => r.layer === 'user')).toBe(false)
+
+    const rec = all[0]!
+    expect(['project', 'episodic']).toContain(rec.layer)
+    expect(rec.distillTier).toBe('rule_v1')
+    expect(rec.speakerAttribution).toBe('assistant_inference')
+    expect(rec.summary).not.toContain('Assistant:')
+    expect(rec.summary).not.toContain('C:\\Users\\demo')
+    expect(rec.summary).not.toContain('sk-secret1234567890abcd')
+    expect(rec.content).toContain('[REDACTED]')
+    expect(rec.content).not.toContain('sk-secret1234567890abcd')
+  })
+
+  it('rejects writing assistant_inference into the user layer', async () => {
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store })
+
+    const res = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:style-guess',
+      title: '语气偏好猜测',
+      summary: '可能喜欢非常正式的汇报腔',
+      speakerAttribution: 'assistant_inference',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t3',
+    })
+
+    expect(res).toEqual({ action: 'rejected_attribution', record: null })
+    expect(m3Store.table('memories').list()).toHaveLength(0)
+  })
+
+  it('enforces userLocked across UI user_edit, automatic writes, verified NL supersede chains, and ambiguous clarification', async () => {
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store })
+
+    const created = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname',
+      category: 'nickname',
+      title: '称呼偏好',
+      summary: '平时叫我老板',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t1',
+    })
+    expect(created.record?.userLocked).toBeUndefined()
+
+    const { current: lockedNick } = await engine.correctMemory(created.record!.id, {
+      summary: '平时叫我少爷',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:edit_1',
+    })
+    expect(lockedNick.userLocked).toBe(true)
+    expect(lockedNick.provenance[0]?.userConfirmed).toBe(true)
+
+    // Automatic external write with same canonicalKey is blocked without altering title/summary
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { ...cur.sourceConsent, codex: true },
+    }))
+    const autoAttempt = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname',
+      category: 'nickname',
+      title: 'Overwritten Title',
+      summary: 'Call me Dude',
+      sourceKind: 'codex_session',
+      sourceRef: 'codex:sess_1',
+    })
+    expect(autoAttempt.action).toBe('skipped_user_locked')
+    expect(m3Store.table('memories').get(lockedNick.id)?.title).toBe('称呼偏好')
+    expect(m3Store.table('memories').get(lockedNick.id)?.summary).toBe('平时叫我少爷')
+
+    // System turn companion_chat write is silently skipped
+    const sysAttempt = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname',
+      category: 'nickname',
+      title: '称呼偏好',
+      summary: '平时叫我阿飞',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_sys:1',
+      turnOrigin: 'system',
+      latestUserUtterance: '以后改叫我阿飞',
+    })
+    expect(sysAttempt.action).toBe('skipped_user_locked')
+    expect(m3Store.table('memories').get(lockedNick.id)?.summary).toBe('平时叫我少爷')
+
+    // User turn without explicit edit intent asks for clarification
+    const implicitAttempt = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname',
+      category: 'nickname',
+      title: '称呼偏好',
+      summary: '平时叫我阿飞',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t2',
+      turnOrigin: 'user',
+      latestUserUtterance: '今天好累啊',
+    })
+    expect(implicitAttempt.action).toBe('needs_clarification')
+    expect(implicitAttempt.record).toBeNull()
+    expect(implicitAttempt.lockedCandidates?.map((c) => c.id)).toEqual([lockedNick.id])
+
+    // Verified explicit natural-language user edit supersedes and preserves userLocked: true
+    const verifiedEdit = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname',
+      category: 'nickname',
+      title: '称呼偏好',
+      summary: '以后叫我小鲸',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t3',
+      turnOrigin: 'user',
+      latestUserUtterance: '以后改叫我小鲸，别叫少爷了',
+    })
+    expect(verifiedEdit.action).toBe('superseded')
+    expect(verifiedEdit.record?.status).toBe('active')
+    expect(verifiedEdit.record?.supersedesId).toBe(lockedNick.id)
+    expect(verifiedEdit.record?.userLocked).toBe(true)
+    expect(verifiedEdit.record?.summary).toBe('以后叫我小鲸')
+    expect(m3Store.table('memories').get(lockedNick.id)?.status).toBe('superseded')
+
+    // Ambiguous match across two locked nickname records returns needs_clarification
+    const workNick = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname-work',
+      category: 'nickname',
+      title: '工作称呼',
+      summary: '开会时叫我张总',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:work_nick',
+    })
+    expect(workNick.record?.userLocked).toBe(true)
+
+    const ambiguousAttempt = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname-work',
+      category: 'nickname',
+      title: '工作称呼',
+      summary: '叫我小张',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t4',
+      turnOrigin: 'user',
+      latestUserUtterance: '以后改叫我小张',
+    })
+    expect(ambiguousAttempt.action).toBe('needs_clarification')
+    expect(ambiguousAttempt.record).toBeNull()
+    expect(ambiguousAttempt.lockedCandidates?.map((c) => c.id)).toEqual(
+      expect.arrayContaining([verifiedEdit.record!.id, workNick.record!.id]),
+    )
+  })
+
+  it('blocks tombstone resurrection by canonicalKey, normalized title, and content hash; allows only verified user override', async () => {
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store })
+
+    const created = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:dark-theme',
+      title: '深色主题偏好',
+      summary: '界面默认使用深色模式',
+      content: 'Dark palette for late-night coding sessions',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t1',
+    })
+    await engine.forgetMemory(created.record!.id)
+
+    const tomb = m3Store.table('memories').get(created.record!.id)!
+    expect(tomb.tombstone).toBe(true)
+    expect(tomb.tombstoneNormalizedTitle).toBe('深色主题偏好')
+    expect(tomb.tombstoneContentHashes?.length).toBeGreaterThanOrEqual(2)
+
+    // 1) Match by canonicalKey
+    const byKey = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:dark-theme',
+      title: 'Completely new title',
+      summary: 'Completely new summary',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_2:t1',
+    })
+    expect(byKey.action).toBe('rejected_tombstone')
+
+    // 2) Match by normalized title even with different canonicalKey and summary
+    const byTitle = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:ui-palette-new',
+      title: '  深色主题偏好  ',
+      summary: 'Different summary text',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_2:t2',
+    })
+    expect(byTitle.action).toBe('rejected_tombstone')
+
+    // 3) Match by content hash even with different canonicalKey and title
+    const byHash = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:other-key',
+      title: 'Another label',
+      summary: '  界面默认使用深色模式 ',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_2:t3',
+    })
+    expect(byHash.action).toBe('rejected_tombstone')
+
+    // allowOverrideTombstone without verified NL utterance is still rejected
+    const unverifiedOverride = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:dark-theme',
+      title: '深色主题偏好',
+      summary: '界面默认使用深色模式',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_2:t4',
+      turnOrigin: 'user',
+      allowOverrideTombstone: true,
+      latestUserUtterance: '今天天气不错',
+    })
+    expect(unverifiedOverride.action).toBe('rejected_tombstone')
+
+    // Verified NL override on system turn is still rejected
+    const systemOverride = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:dark-theme',
+      title: '深色主题偏好',
+      summary: '界面默认使用深色模式',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_2:t5',
+      turnOrigin: 'system',
+      allowOverrideTombstone: true,
+      latestUserUtterance: '请重新记住我喜欢深色主题偏好',
+    })
+    expect(systemOverride.action).toBe('rejected_tombstone')
+
+    // Verified NL override on user turn succeeds
+    const allowedOverride = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:dark-theme',
+      title: '深色主题偏好',
+      summary: '界面默认使用深色模式',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_2:t6',
+      turnOrigin: 'user',
+      allowOverrideTombstone: true,
+      latestUserUtterance: '请重新记住我喜欢深色主题偏好',
+    })
+    expect(allowedOverride.action).toBe('created')
+    expect(allowedOverride.record?.status).toBe('active')
+  })
+
+  it('invalidates cached prompt snapshot immediately when meta.replyStyle changes and injects preset tone, customNote, hygiene, and clarification rules', async () => {
+    const m3Store = createTestM3Store()
+    let language: 'zh' | 'en' = 'zh'
+    const engine = new MemoryEngine({ m3Store, getLanguage: () => language })
+
+    const warmPrompt = engine.getCachedPromptSnapshot()
+    expect(warmPrompt).toContain('温暖简洁')
+    expect(warmPrompt).toContain('transcript.jsonl')
+    expect(warmPrompt).toContain('needs_clarification')
+
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      replyStyle: { preset: 'direct_calm', customNote: '先给三点\n不要表情包' },
+    }))
+    const directPrompt = engine.getCachedPromptSnapshot()
+    expect(directPrompt).not.toBe(warmPrompt)
+    expect(directPrompt).toContain('沉稳直接')
+    expect(directPrompt).toContain('先给三点 不要表情包')
+    expect(directPrompt).not.toContain('温暖简洁')
+
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      replyStyle: { preset: 'lively_companion', customNote: '结尾加一句打气' },
+    }))
+    const livelyPrompt = engine.getCachedPromptSnapshot()
+    expect(livelyPrompt).toContain('活泼陪伴')
+    expect(livelyPrompt).toContain('结尾加一句打气')
+    expect(livelyPrompt).not.toContain('沉稳直接')
+
+    language = 'en'
+    const enPrompt = engine.getCachedPromptSnapshot()
+    expect(enPrompt).toContain('Lively companion')
+    expect(enPrompt).toContain('结尾加一句打气')
+    expect(enPrompt).toContain('needs_clarification')
+    expect(enPrompt).toContain('transcript.jsonl')
   })
 })
