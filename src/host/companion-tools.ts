@@ -16,7 +16,9 @@ import {
   kbSuggestedTargetSchema,
   matterStateSchema,
   memoryLayerSchema,
+  memorySpeakerAttributionSchema,
   permissionLevelSchema,
+  type CommitmentItem,
   type CompanionCard,
   type MatterItem,
   type PermissionLevel,
@@ -32,6 +34,7 @@ import type {
   TurnOrigin,
 } from '../shared/schemas.js'
 import type { CollectSourcesResult } from './activity-pool.js'
+import { appendTimelineEvent } from './activity-view.js'
 import {
   getOptionalService,
   type DshAgent,
@@ -41,7 +44,11 @@ import {
 } from './adapter.js'
 import { formatDateInTimezone } from './budget.js'
 import type { M3Store } from './m3-storage.js'
-import type { MemoryEngine } from './memory-engine.js'
+import {
+  MemoryLockedError,
+  MemoryTombstoneError,
+  type MemoryEngine,
+} from './memory-engine.js'
 import type { Sentinel, SentinelEnv, SessionAccessMode, SessionOwnership } from './sentinel.js'
 import type { DispatchTaskRequest, DispatchTaskResult } from './tasks.js'
 import type { WikiKnowledgeBridge } from './wiki-bridge.js'
@@ -55,6 +62,7 @@ export const SUPPORTED_COMPANION_CARD_KINDS = [
   'l2_confirm',
   'l3_confirm',
   'consent',
+  'commitment_receipt',
 ] as const
 
 export type CompanionCardKind = (typeof SUPPORTED_COMPANION_CARD_KINDS)[number]
@@ -95,6 +103,8 @@ export interface CompanionToolsHost {
   waitForTaskRun?(runId: string, timeoutMs: number, signal?: AbortSignal): Promise<void>
   probeExecutor?(engine: 'dsh' | 'codex' | 'agy'): Promise<ExecutorProbeResult>
   getCurrentTurnEpoch?(sessionId: string): { seq: number; startedAtMs: number }
+  getLatestUserUtterance?(sessionId: string): string | undefined
+  getCurrentTurnNumber?(sessionId: string): number | undefined
   readRecap(date: string): Promise<{
     recap: DailyRecap | null
     markdown: string
@@ -138,7 +148,7 @@ const manageMatterArgsSchema = z.object({
 })
 
 const manageCommitmentArgsSchema = z.object({
-  action: z.enum(['create', 'list', 'pause', 'resume', 'cancel', 'fulfill']),
+  action: z.enum(['create', 'update', 'list', 'pause', 'resume', 'cancel', 'fulfill']),
   id: z.string().trim().min(1).optional(),
   actor: commitmentActorSchema.optional(),
   statement: z.string().trim().min(1).optional(),
@@ -168,6 +178,11 @@ const memoryRecallArgsSchema = z.object({
 const memoryWriteArgsSchema = z.object({
   action: z.enum(['write', 'correct', 'forget']),
   layer: memoryLayerSchema.optional(),
+  category: z.enum(['identity', 'preference', 'project', 'experience']).optional(),
+  speakerAttribution: memorySpeakerAttributionSchema.optional(),
+  contradictsMemoryId: z.string().trim().min(1).optional(),
+  sourceExcerpt: z.string().optional(),
+  allowOverrideTombstone: z.boolean().optional(),
   key: z.string().trim().min(1).optional(),
   title: z.string().trim().min(1).optional(),
   summary: z.string().trim().min(1).optional(),
@@ -430,6 +445,91 @@ async function persistCompanionCard(
   }
   await host.m3Store.table('companion_cards').put(card.id, card)
   return card
+}
+
+function extractScopeLabel(commitment: CommitmentItem): string {
+  const rawWs = commitment.targetWorkspace ?? commitment.triggerSpec.probe?.targetWorkspace
+  if (rawWs) {
+    const cleaned = rawWs.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    if (cleaned) {
+      const idx = cleaned.lastIndexOf('/')
+      return idx >= 0 ? cleaned.slice(idx + 1) || cleaned : cleaned
+    }
+  }
+  const project = commitment.projectId?.trim()
+  if (project) return project
+  return '当前工作区'
+}
+
+function formatIntervalLabel(intervalMinutes: number): string {
+  if (intervalMinutes >= 60 && intervalMinutes % 60 === 0) {
+    return `每 ${intervalMinutes / 60} 小时查看一次`
+  }
+  return `每 ${intervalMinutes} 分钟查看一次`
+}
+
+function validateWorkspaceFileTailProbe<
+  T extends { kind: 'activity_sources' | 'workspace_file_tail'; targetWorkspace?: string },
+>(host: CompanionToolsHost, probe: T | undefined, fallbackWorkspace?: string): T | undefined {
+  if (probe?.kind !== 'workspace_file_tail') return probe
+  const probeWs = probe.targetWorkspace ?? fallbackWorkspace
+  if (!probeWs) {
+    throw new Error('workspace_file_tail probe requires targetWorkspace inside allowlistRoots')
+  }
+  const env = host.getSentinelEnv()
+  const platform = env.platform ?? process.platform
+  if (isSensitivePath(probeWs, env)) {
+    throw new Error(`workspace_file_tail targetWorkspace is a sensitive path: ${probeWs}`)
+  }
+  if (!isPathWithinAnyRoot(probeWs, host.getAllowlistRoots(), platform)) {
+    throw new Error(`workspace_file_tail targetWorkspace "${probeWs}" is outside allowlistRoots`)
+  }
+  return { ...probe, targetWorkspace: probeWs }
+}
+
+async function emitCommitmentReceipt(
+  host: CompanionToolsHost,
+  sessionId: string,
+  commitment: CommitmentItem,
+  action: 'create' | 'update',
+): Promise<CompanionCard> {
+  const checkIntervalMinutes =
+    commitment.triggerSpec.checkIntervalMinutes ??
+    host.m3Store.getCompanionMeta().checkIntervalMinutes
+  const scopeLabel = extractScopeLabel(commitment)
+  const intervalLabel = formatIntervalLabel(checkIntervalMinutes)
+  const rawStatement = commitment.statement.replace(/\s+/g, ' ').trim()
+  const shortStatement = rawStatement.length > 60 ? `${rawStatement.slice(0, 60)}…` : rawStatement
+  const title = action === 'update' ? `已更新跟进：${shortStatement}` : `已开始跟进：${shortStatement}`
+  const summary = `范围：${scopeLabel} · ${intervalLabel}`
+  const turn = host.getCurrentTurnNumber?.(sessionId)
+
+  const receiptCard = await persistCompanionCard(host, sessionId, {
+    kind: 'commitment_receipt',
+    commitmentId: commitment.id,
+    ...(commitment.matterId ? { matterId: commitment.matterId } : {}),
+    ...(turn !== undefined ? { turn } : {}),
+    title,
+    summary,
+    ...(commitment.targetWorkspace ? { targetWorkspace: commitment.targetWorkspace } : {}),
+    payload: {
+      checkIntervalMinutes,
+      scopeLabel,
+    },
+  })
+
+  await appendTimelineEvent(host.m3Store, {
+    kind: 'commitment_created',
+    title,
+    detail: summary,
+    sourceLabel: '来自这段对话',
+    commitmentId: commitment.id,
+    ...(commitment.matterId ? { matterId: commitment.matterId } : {}),
+    notifiedUser: true,
+    createdAt: commitment.updatedAt,
+  })
+
+  return receiptCard
 }
 
 async function linkTaskCardToMatter(
@@ -751,13 +851,13 @@ function buildCompanionToolDefinitions(
     {
       name: 'dafeiyu_manage_commitment',
       description:
-        'Create, list, pause, resume, cancel, or fulfill scoped user commitments and watch conditions. When watching project log files, set probe={ kind: "workspace_file_tail", targetWorkspace, fileGlobs } and checkIntervalMinutes. Never enables global background proactive monitoring.',
+        'Create, update, list, pause, resume, cancel, or fulfill scoped user commitments and watch conditions. When watching project log files, set probe={ kind: "workspace_file_tail", targetWorkspace, fileGlobs } and checkIntervalMinutes. Never enables global background proactive monitoring.',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['create', 'list', 'pause', 'resume', 'cancel', 'fulfill'],
+            enum: ['create', 'update', 'list', 'pause', 'resume', 'cancel', 'fulfill'],
           },
           id: { type: 'string' },
           actor: { type: 'string', enum: ['user_asked', 'companion_promised'] },
@@ -805,7 +905,7 @@ function buildCompanionToolDefinitions(
       },
       output,
       execute: async (rawArgs, exec) => {
-        assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
+        const caller = assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
         const args = manageCommitmentArgsSchema.parse(rawArgs)
 
         // Single-delegation invariant: NEVER mutate companion_meta.globalBgProactiveEnabled.
@@ -827,26 +927,7 @@ function buildCompanionToolDefinitions(
             throw new Error(`Invalid dueAt ISO timestamp: "${args.dueAt}"`)
           }
 
-          let probe = args.probe
-          if (probe?.kind === 'workspace_file_tail') {
-            const probeWs = probe.targetWorkspace ?? args.targetWorkspace
-            if (!probeWs) {
-              throw new Error(
-                'workspace_file_tail probe requires targetWorkspace inside allowlistRoots',
-              )
-            }
-            const env = host.getSentinelEnv()
-            const platform = env.platform ?? process.platform
-            if (isSensitivePath(probeWs, env)) {
-              throw new Error(`workspace_file_tail targetWorkspace is a sensitive path: ${probeWs}`)
-            }
-            if (!isPathWithinAnyRoot(probeWs, host.getAllowlistRoots(), platform)) {
-              throw new Error(
-                `workspace_file_tail targetWorkspace "${probeWs}" is outside allowlistRoots`,
-              )
-            }
-            probe = { ...probe, targetWorkspace: probeWs }
-          }
+          const probe = validateWorkspaceFileTailProbe(host, args.probe, args.targetWorkspace)
 
           const commitment = await host.memory.upsertCommitment({
             id: args.id,
@@ -872,9 +953,64 @@ function buildCompanionToolDefinitions(
           if (args.matterId) {
             await linkCommitmentToMatter(host, args.matterId, commitment.id)
           }
+          const receiptCard = await emitCommitmentReceipt(host, caller.sessionId, commitment, 'create')
 
           return {
             commitment,
+            receiptCard,
+            globalBgProactiveEnabled: host.m3Store.getCompanionMeta().globalBgProactiveEnabled,
+          }
+        }
+
+        if (args.action === 'update') {
+          if (!args.id) {
+            throw new Error('id is required for dafeiyu_manage_commitment(update)')
+          }
+          const existing = host.m3Store.table('commitments').get(args.id)
+          if (!existing) {
+            throw new Error(`Commitment "${args.id}" not found`)
+          }
+          if (args.dueAt && Number.isNaN(Date.parse(args.dueAt))) {
+            throw new Error(`Invalid dueAt ISO timestamp: "${args.dueAt}"`)
+          }
+
+          const fallbackWs = args.targetWorkspace ?? existing.targetWorkspace
+          const probe = args.probe
+            ? validateWorkspaceFileTailProbe(host, args.probe, fallbackWs)
+            : existing.triggerSpec.probe
+
+          const commitment = await host.memory.upsertCommitment({
+            id: existing.id,
+            actor: args.actor ?? existing.actor,
+            statement: args.statement ?? existing.statement,
+            kind: args.kind ?? existing.kind,
+            projectId: args.projectId ?? existing.projectId,
+            targetWorkspace: args.targetWorkspace ?? probe?.targetWorkspace ?? existing.targetWorkspace,
+            matterId: args.matterId ?? existing.matterId,
+            actionPolicy: args.actionPolicy ?? existing.actionPolicy,
+            state: existing.state,
+            lastCheckedAt: existing.lastCheckedAt,
+            triggerSpec: {
+              ...existing.triggerSpec,
+              conditionSummary: args.conditionSummary ?? existing.triggerSpec.conditionSummary,
+              ...(args.keywords !== undefined ? { keywords: args.keywords } : {}),
+              ...(args.sourceIds !== undefined ? { sourceIds: args.sourceIds } : {}),
+              ...(args.checkIntervalMinutes !== undefined
+                ? { checkIntervalMinutes: args.checkIntervalMinutes }
+                : {}),
+              ...(args.dueAt !== undefined ? { dueAt: args.dueAt } : {}),
+              ...(probe ? { probe } : {}),
+            },
+          })
+
+          if (commitment.matterId) {
+            await linkCommitmentToMatter(host, commitment.matterId, commitment.id)
+          }
+          const receiptCard = await emitCommitmentReceipt(host, caller.sessionId, commitment, 'update')
+
+          return {
+            commitment,
+            receiptCard,
             globalBgProactiveEnabled: host.m3Store.getCompanionMeta().globalBgProactiveEnabled,
           }
         }
@@ -894,6 +1030,31 @@ function buildCompanionToolDefinitions(
         if (!commitment) {
           throw new Error(`Commitment "${args.id}" not found`)
         }
+
+        const timelineKind =
+          args.action === 'pause'
+            ? 'commitment_paused'
+            : args.action === 'resume'
+              ? 'commitment_resumed'
+              : 'commitment_ended'
+        const verb =
+          args.action === 'pause'
+            ? '已暂停跟进'
+            : args.action === 'resume'
+              ? '已恢复跟进'
+              : args.action === 'cancel'
+                ? '已取消跟进'
+                : '已完成跟进'
+        await appendTimelineEvent(host.m3Store, {
+          kind: timelineKind,
+          title: `${verb}：${commitment.statement}`,
+          sourceLabel: '来自这段对话',
+          commitmentId: commitment.id,
+          ...(commitment.matterId ? { matterId: commitment.matterId } : {}),
+          notifiedUser: true,
+          createdAt: commitment.updatedAt,
+        })
+
         return {
           commitment,
           globalBgProactiveEnabled: host.m3Store.getCompanionMeta().globalBgProactiveEnabled,
@@ -940,12 +1101,20 @@ function buildCompanionToolDefinitions(
     {
       name: 'dafeiyu_memory_write',
       description:
-        'Write, correct (supersede), or forget companion memories. Optionally stages a candidate in the external Wiki bridge only after explicit write authorization.',
+        'Write, correct (supersede), or forget companion memories. Live-chat writes are always attributed as companion_chat; locked memories and tombstones are host-verified against the current user turn utterance and may return needs_clarification with lockedCandidates. Use sourceExcerpt to store raw quotes separately from summary. Optionally stages a candidate in the external Wiki bridge only after explicit write authorization.',
       parameters: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['write', 'correct', 'forget'] },
           layer: { type: 'string', enum: ['user', 'project', 'matter', 'commitment', 'episodic'] },
+          category: { type: 'string', enum: ['identity', 'preference', 'project', 'experience'] },
+          speakerAttribution: {
+            type: 'string',
+            enum: ['user_explicit', 'observed_work', 'assistant_inference'],
+          },
+          contradictsMemoryId: { type: 'string' },
+          sourceExcerpt: { type: 'string' },
+          allowOverrideTombstone: { type: 'boolean' },
           key: { type: 'string' },
           title: { type: 'string' },
           summary: { type: 'string' },
@@ -971,6 +1140,8 @@ function buildCompanionToolDefinitions(
       execute: async (rawArgs, exec) => {
         const caller = assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
         const args = memoryWriteArgsSchema.parse(rawArgs)
+        const effectiveContent = args.sourceExcerpt?.trim() ? args.sourceExcerpt : args.content
+        const latestUserUtterance = host.getLatestUserUtterance?.(caller.sessionId)
 
         if (args.action === 'forget') {
           const targetId = args.oldId ?? args.id
@@ -993,13 +1164,39 @@ function buildCompanionToolDefinitions(
           if (!args.summary) {
             throw new Error('summary is required for dafeiyu_memory_write(correct)')
           }
-          const corrected = await host.memory.correctMemory(targetId, {
-            title: args.title,
-            summary: args.summary,
-            content: args.content,
-            sourceRef: `companion:${caller.sessionId}`,
-            sourceKind: caller.turnOrigin === 'user' ? 'user_edit' : 'companion_chat',
-          })
+          let corrected: Awaited<ReturnType<MemoryEngine['correctMemory']>>
+          try {
+            corrected = await host.memory.correctMemory(targetId, {
+              title: args.title,
+              summary: args.summary,
+              content: effectiveContent,
+              speakerAttribution: args.speakerAttribution,
+              allowOverrideTombstone: args.allowOverrideTombstone,
+              sourceRef: `companion:${caller.sessionId}`,
+              sourceKind: 'companion_chat',
+              latestUserUtterance,
+              turnOrigin: caller.turnOrigin,
+            })
+          } catch (err) {
+            if (err instanceof MemoryLockedError) {
+              return {
+                status: err.action,
+                action: err.action,
+                record: null,
+                ...(err.lockedCandidates.length > 0
+                  ? { lockedCandidates: err.lockedCandidates }
+                  : {}),
+              }
+            }
+            if (err instanceof MemoryTombstoneError) {
+              return {
+                status: err.action,
+                action: err.action,
+                record: null,
+              }
+            }
+            throw err
+          }
           const kbRes = await syncMemoryToKbIfRequested(host, caller.sessionId, corrected.current, {
             syncToKb: args.syncToKb,
             suggestedTarget: args.suggestedTarget,
@@ -1024,20 +1221,33 @@ function buildCompanionToolDefinitions(
         const writeRes = await host.memory.writeMemory({
           layer: args.layer,
           canonicalKey: args.key,
+          category: args.category,
+          speakerAttribution: args.speakerAttribution,
+          contradictsMemoryId: args.contradictsMemoryId,
+          allowOverrideTombstone: args.allowOverrideTombstone,
           title: args.title ?? args.summary.slice(0, 60),
           summary: args.summary,
-          content: args.content,
+          content: effectiveContent,
           projectId: args.projectId,
           aliases: args.aliases,
           rootPaths: args.rootPaths,
           importance: args.importance,
-          sourceKind: caller.turnOrigin === 'user' ? 'user_edit' : 'companion_chat',
+          sourceKind: 'companion_chat',
           sourceRef: `companion:${caller.sessionId}`,
-          userConfirmed: caller.turnOrigin === 'user',
+          userConfirmed: false,
+          latestUserUtterance,
+          turnOrigin: caller.turnOrigin,
         })
 
         if (!writeRes.record) {
-          return { status: writeRes.action, action: writeRes.action, record: null }
+          return {
+            status: writeRes.action,
+            action: writeRes.action,
+            record: null,
+            ...(writeRes.lockedCandidates && writeRes.lockedCandidates.length > 0
+              ? { lockedCandidates: writeRes.lockedCandidates }
+              : {}),
+          }
         }
 
         const kbRes = await syncMemoryToKbIfRequested(host, caller.sessionId, writeRes.record, {

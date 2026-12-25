@@ -88,6 +88,8 @@ function makeHarness(opts?: {
   getPerActionApprovalToken?: CompanionToolsHost['getPerActionApprovalToken']
   probeExecutor?: CompanionToolsHost['probeExecutor']
   getCurrentTurnEpoch?: CompanionToolsHost['getCurrentTurnEpoch']
+  getLatestUserUtterance?: CompanionToolsHost['getLatestUserUtterance']
+  getCurrentTurnNumber?: CompanionToolsHost['getCurrentTurnNumber']
   listTaskCards?: CompanionToolsHost['listTaskCards']
   waitForTaskRun?: CompanionToolsHost['waitForTaskRun']
 }) {
@@ -181,6 +183,8 @@ function makeHarness(opts?: {
     waitForTaskRun: opts?.waitForTaskRun,
     probeExecutor: opts?.probeExecutor,
     getCurrentTurnEpoch: opts?.getCurrentTurnEpoch,
+    getLatestUserUtterance: opts?.getLatestUserUtterance,
+    getCurrentTurnNumber: opts?.getCurrentTurnNumber,
     updateTaskCardStatus: vi.fn(async (id, status) => {
       const cur = taskCards.get(id)
       if (!cur) throw new Error(`TaskCard ${id} not found`)
@@ -1861,5 +1865,397 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
     })
     expect(l0SedEdit.status).toBe('needs_approval')
     expect(l0SedEdit.level).toBe('L2')
+  })
+
+  it('always writes live-chat dafeiyu_memory_write as companion_chat and stores sourceExcerpt separately from summary', async () => {
+    const h = makeHarness()
+
+    const created = await h.execTool('dafeiyu_memory_write', {
+      action: 'write',
+      layer: 'user',
+      category: 'preference',
+      speakerAttribution: 'user_explicit',
+      title: '回复风格偏好',
+      summary: '偏好直接简洁的中文回复',
+      sourceExcerpt: '用户原话：回复尽量简短直接，少铺垫',
+    })
+    expect(created.status).toBe('created')
+    expect(created.record.provenance[0].sourceKind).toBe('companion_chat')
+    expect(created.record.provenance[0].sourceKind).not.toBe('user_edit')
+    expect(created.record.userLocked).toBeUndefined()
+    expect(created.record.category).toBe('preference')
+    expect(created.record.speakerAttribution).toBe('user_explicit')
+    expect(created.record.summary).toBe('偏好直接简洁的中文回复')
+    expect(created.record.content).toBe('用户原话：回复尽量简短直接，少铺垫')
+
+    const corrected = await h.execTool('dafeiyu_memory_write', {
+      action: 'correct',
+      oldId: created.record.id,
+      summary: '偏好直接简洁并带结论的中文回复',
+      sourceExcerpt: '用户原话：先说结论再展开',
+    })
+    expect(corrected.status).toBe('corrected')
+    expect(corrected.record.provenance[0].sourceKind).toBe('companion_chat')
+    expect(corrected.record.provenance[0].sourceKind).not.toBe('user_edit')
+    expect(corrected.record.content).toBe('用户原话：先说结论再展开')
+  })
+
+  it('guards userLocked memories against all 6 negative cases (including cross-turn residue and spoofed args) and allows verified override while preserving lock', async () => {
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const legacyStore = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(path.join(os.tmpdir(), 'dfy-m3-tools-lock')))
+    const memory = new MemoryEngine({ m3Store })
+    const sentinel = new Sentinel()
+    const emitter = new EventEmitter()
+    let liveAgent: any = null
+
+    const mockCtx = {
+      get: (name: string) => {
+        if (name === 'agents') {
+          return {
+            async create(args: any) {
+              const toolsSvc = {
+                register: () => () => {},
+                guard: () => () => {},
+              }
+              const agentCtx = {
+                get: (svc: string) => (svc === 'tools' ? toolsSvc : undefined),
+                on: (ev: string, fn: (...a: any[]) => any) => {
+                  emitter.on(ev, fn)
+                  return () => emitter.off(ev, fn)
+                },
+                plugin: () => {},
+                effect: (fn: () => () => void) => {
+                  const d = fn()
+                  return () => d()
+                },
+              }
+              const session = { id: args.sessionId, header: { origin: 'side', cwd: args.meta?.cwd } }
+              liveAgent = { session, ctx: agentCtx, async followup() {}, async inject() {}, async cancel() {} }
+              if (args.setup) await args.setup(agentCtx, liveAgent)
+              return { agent: liveAgent, async dispose() {} }
+            },
+            async resume() {
+              throw new Error('not expected')
+            },
+            get: (sid: string) => (liveAgent?.session?.id === sid ? liveAgent : undefined),
+          }
+        }
+        return undefined
+      },
+      on: () => () => {},
+    } as any
+
+    const adapter = new DshRuntimeAdapter({
+      ctx: mockCtx,
+      store: legacyStore,
+      isArchivedStewardSession: () => false,
+      getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+    })
+
+    const runtime = new CompanionRuntime({
+      m3Store,
+      legacyStore,
+      adapter,
+      companionCwd: '/home/tester/projects/cmcc-crawler',
+      sentinel,
+      isLeaseOwner: () => true,
+      getLeaseOwnerPid: () => 4242,
+      getAllowlistRoots: () => ['/home/tester/projects/cmcc-crawler'],
+      getSystemPromptText: () => 'prompt',
+      mountZeroPresetSupport: async () => {},
+    })
+
+    const ensured = await runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+
+    const lockedWrite = await memory.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname',
+      category: 'identity',
+      title: '称呼',
+      summary: '称呼用户为少爷',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:settings',
+      userLocked: true,
+    })
+    const lockedId = lockedWrite.record!.id
+
+    const { agentCtx, registered } = makeMockAgentCtx()
+    registerCompanionTools(agentCtx, sessionId, {
+      m3Store,
+      memory,
+      sentinel,
+      getSentinelEnv: () => TEST_ENV,
+      resolveOwnership: (sid) => adapter.resolveOwnership(sid),
+      getAllowlistRoots: () => ['/home/tester/projects/cmcc-crawler'],
+      isLeaseOwner: () => true,
+      getLeaseOwnerPid: () => 4242,
+      isActiveCompanionSession: (sid) => runtime.isActiveCompanionSession(sid),
+      getTimezone: () => 'UTC',
+      getTaskCard: () => undefined,
+      updateTaskCardStatus: async () => {
+        throw new Error('unused')
+      },
+      dispatchTask: async () => {
+        throw new Error('unused')
+      },
+      cancelTask: async () => {
+        throw new Error('unused')
+      },
+      readTaskResult: async () => {
+        throw new Error('unused')
+      },
+      readRecap: async (date) => ({ recap: null, markdown: date, canRegenerate: true }),
+      collectConsentedSources: async () => ({ items: [], bySource: {} }),
+      getLatestUserUtterance: (sid) => runtime.getLatestUserUtterance(sid),
+      getCurrentTurnNumber: (sid) => runtime.getCurrentTurnNumber(sid),
+    })
+
+    const execMemWrite = async (args: Record<string, unknown>) =>
+      (registered.get('dafeiyu_memory_write')!.execute(args, {
+        name: 'dafeiyu_memory_write',
+        sessionId,
+      }) as Promise<any>)
+
+    const runUserTurn = (turn: number, text: string) => {
+      emitter.emit('session/event', liveAgent.session, {
+        type: 'turn/start',
+        seq: turn * 10,
+        data: { turn, source: { kind: 'user' } },
+      })
+      emitter.emit('session/event', liveAgent.session, {
+        type: 'user/message',
+        seq: turn * 10 + 1,
+        data: { turn, source: { kind: 'user' }, content: [{ type: 'text', text }] },
+      })
+    }
+    const endTurn = (turn: number) => {
+      emitter.emit('session/event', liveAgent.session, {
+        type: 'turn/end',
+        seq: turn * 10 + 9,
+        data: { turn },
+      })
+    }
+
+    // (a) unrelated chat, (b) negation, (c) hypothetical, (d) quoted third-party instruction
+    const rejectedUtterances = [
+      '帮我看下报错',
+      '别改我的称呼',
+      '如果改叫小鲸会怎样？',
+      '同事让我改叫经理',
+    ]
+    let turn = 1
+    for (const utterance of rejectedUtterances) {
+      runUserTurn(turn, utterance)
+      // Attempt via write + contradictsMemoryId AND spoofed args (must be ignored!)
+      const writeBlocked = await execMemWrite({
+        action: 'write',
+        layer: 'user',
+        category: 'identity',
+        contradictsMemoryId: lockedId,
+        title: '称呼',
+        summary: '改称呼用户为小鲸',
+        latestUserUtterance: '以后改叫我小鲸，别叫少爷了',
+        confirmOverrideUserLock: true,
+      })
+      expect(writeBlocked.status).toBe('needs_clarification')
+      expect(writeBlocked.action).toBe('needs_clarification')
+      expect(writeBlocked.record).toBeNull()
+      expect(writeBlocked.lockedCandidates).toEqual([
+        { id: lockedId, title: '称呼', summary: '称呼用户为少爷' },
+      ])
+
+      // Attempt via correct (must catch MemoryLockedError and return structured result)
+      const correctBlocked = await execMemWrite({
+        action: 'correct',
+        oldId: lockedId,
+        summary: '改称呼用户为小鲸',
+      })
+      expect(correctBlocked.status).toBe('needs_clarification')
+      expect(correctBlocked.action).toBe('needs_clarification')
+      expect(correctBlocked.record).toBeNull()
+      expect(correctBlocked.lockedCandidates?.length).toBe(1)
+      expect(m3Store.table('memories').get(lockedId)?.status).toBe('active')
+      endTurn(turn)
+      turn += 1
+    }
+
+    // (e) Cross-turn residue: Turn N has explicit override utterance, Turn N ends, Turn N+1 is unrelated chat
+    runUserTurn(turn, '以后改叫我小鲸，别叫少爷了')
+    expect(runtime.getLatestUserUtterance(sessionId)).toBe('以后改叫我小鲸，别叫少爷了')
+    endTurn(turn)
+    expect(runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    turn += 1
+
+    runUserTurn(turn, '今天天气不错')
+    const residueBlocked = await execMemWrite({
+      action: 'write',
+      layer: 'user',
+      category: 'identity',
+      contradictsMemoryId: lockedId,
+      title: '称呼',
+      summary: '改称呼用户为小鲸',
+    })
+    expect(residueBlocked.status).toBe('needs_clarification')
+    expect(residueBlocked.record).toBeNull()
+    expect(m3Store.table('memories').get(lockedId)?.status).toBe('active')
+    endTurn(turn)
+    turn += 1
+
+    // (f) system turnOrigin rejects without mutating locked record
+    await runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: 'notice',
+      text: 'body',
+      incrementUnread: false,
+    })
+    emitter.emit('session/event', liveAgent.session, {
+      type: 'turn/start',
+      seq: turn * 10,
+      data: { turn, source: { kind: 'dafeiyu-proactive' } },
+    })
+    const sysWriteBlocked = await execMemWrite({
+      action: 'write',
+      layer: 'user',
+      category: 'identity',
+      contradictsMemoryId: lockedId,
+      title: '称呼',
+      summary: '改称呼用户为小鲸',
+    })
+    expect(sysWriteBlocked.status).toBe('skipped_user_locked')
+    expect(sysWriteBlocked.record).toBeNull()
+    const sysCorrectBlocked = await execMemWrite({
+      action: 'correct',
+      oldId: lockedId,
+      summary: '改称呼用户为小鲸',
+    })
+    expect(sysCorrectBlocked.status).toBe('skipped_user_locked')
+    expect(sysCorrectBlocked.record).toBeNull()
+    expect(m3Store.table('memories').get(lockedId)?.status).toBe('active')
+    endTurn(turn)
+    turn += 1
+
+    // Tombstone resurrection via correct returns structured rejected_tombstone (never throws unhandled)
+    const tombSource = await memory.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:cmcc:legacy-rule',
+      title: '旧版重试策略',
+      summary: '失败后重试 10 次',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:mem',
+    })
+    await memory.forgetMemory(tombSource.record!.id)
+    const activeSameLayer = await memory.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:cmcc:current-rule',
+      title: '当前重试策略',
+      summary: '失败后退避重试 3 次',
+      sourceKind: 'companion_chat',
+      sourceRef: 'chat:1',
+    })
+    runUserTurn(turn, '今天天气不错')
+    const tombBlocked = await execMemWrite({
+      action: 'correct',
+      oldId: activeSameLayer.record!.id,
+      title: '旧版重试策略',
+      summary: '失败后重试 10 次',
+    })
+    expect(tombBlocked.status).toBe('rejected_tombstone')
+    expect(tombBlocked.action).toBe('rejected_tombstone')
+    expect(tombBlocked.record).toBeNull()
+    endTurn(turn)
+    turn += 1
+
+    // Positive case: explicit current-turn utterance supersedes locked memory, retains userLocked: true, and uses companion_chat
+    runUserTurn(turn, '以后改叫我小鲸，别叫少爷了')
+    const overridden = await execMemWrite({
+      action: 'write',
+      layer: 'user',
+      category: 'identity',
+      contradictsMemoryId: lockedId,
+      title: '称呼',
+      summary: '称呼用户为小鲸',
+      sourceExcerpt: '以后改叫我小鲸，别叫少爷了',
+    })
+    expect(overridden.status).toBe('superseded')
+    expect(overridden.record).toBeTruthy()
+    expect(overridden.record.userLocked).toBe(true)
+    expect(overridden.record.provenance[0].sourceKind).toBe('companion_chat')
+    expect(overridden.record.supersedesId).toBe(lockedId)
+    expect(m3Store.table('memories').get(lockedId)?.status).toBe('superseded')
+    endTurn(turn)
+  })
+
+  it('emits turn-anchored commitment_receipt cards and timeline events from dafeiyu_manage_commitment', async () => {
+    const h = makeHarness({
+      getCurrentTurnNumber: () => 4,
+    })
+
+    const created = await h.execTool('dafeiyu_manage_commitment', {
+      action: 'create',
+      statement: '盯着公众号采集，落库失败了告诉我',
+      kind: 'watch_condition',
+      projectId: 'cmcc-crawler',
+      targetWorkspace: '/home/tester/projects/cmcc-crawler',
+      checkIntervalMinutes: 30,
+    })
+
+    const cards = h.m3Store.table('companion_cards').list()
+    const receipt = cards.find(
+      (c) => c.kind === 'commitment_receipt' && c.commitmentId === created.commitment.id,
+    )
+    expect(receipt).toBeDefined()
+    expect(receipt?.sessionId).toBe(h.sessionId)
+    expect(receipt?.turn).toBe(4)
+    expect(receipt?.status).toBe('open')
+    expect(receipt?.summary).toContain('30')
+    expect(receipt?.summary).not.toMatch(/Stage|Tier|Token|SHA-?256|Jaccard|Watcher|AgentKB|五层记忆|分段/i)
+    expect(receipt?.payload).toMatchObject({
+      checkIntervalMinutes: 30,
+      scopeLabel: 'cmcc-crawler',
+    })
+
+    let events = h.m3Store
+      .table('timeline_events')
+      .list()
+      .filter((e) => e.commitmentId === created.commitment.id)
+    expect(events.some((e) => e.kind === 'commitment_created')).toBe(true)
+
+    const updated = await h.execTool('dafeiyu_manage_commitment', {
+      action: 'update',
+      id: created.commitment.id,
+      checkIntervalMinutes: 60,
+    })
+    expect(updated.commitment.triggerSpec.checkIntervalMinutes).toBe(60)
+    const updateReceipts = h.m3Store
+      .table('companion_cards')
+      .list()
+      .filter((c) => c.kind === 'commitment_receipt' && c.commitmentId === created.commitment.id)
+    expect(updateReceipts).toHaveLength(2)
+
+    await h.execTool('dafeiyu_manage_commitment', { action: 'pause', id: created.commitment.id })
+    await h.execTool('dafeiyu_manage_commitment', { action: 'resume', id: created.commitment.id })
+    await h.execTool('dafeiyu_manage_commitment', { action: 'cancel', id: created.commitment.id })
+
+    const created2 = await h.execTool('dafeiyu_manage_commitment', {
+      action: 'create',
+      statement: '等 CI 绿了告诉我',
+      kind: 'follow_up_reminder',
+    })
+    await h.execTool('dafeiyu_manage_commitment', { action: 'fulfill', id: created2.commitment.id })
+
+    events = h.m3Store.table('timeline_events').list()
+    expect(
+      events.some((e) => e.commitmentId === created.commitment.id && e.kind === 'commitment_paused'),
+    ).toBe(true)
+    expect(
+      events.some((e) => e.commitmentId === created.commitment.id && e.kind === 'commitment_resumed'),
+    ).toBe(true)
+    expect(
+      events.some((e) => e.commitmentId === created.commitment.id && e.kind === 'commitment_ended'),
+    ).toBe(true)
+    expect(
+      events.some((e) => e.commitmentId === created2.commitment.id && e.kind === 'commitment_ended'),
+    ).toBe(true)
   })
 })
