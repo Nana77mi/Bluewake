@@ -14,6 +14,7 @@ import {
   parseSinceMs,
   readAllJsonlIncremental,
   resolveConfiguredRootDir,
+  sanitizeWorkspacePath,
   toIsoTimestamp,
   truncateText,
 } from './index.js'
@@ -311,10 +312,7 @@ export function createCodexSource(deps: {
           (firstUserText ? firstNonEmptyLine(firstUserText) : undefined) ||
           path.basename(file.filePath, '.jsonl')
         const timestamp = latestTs ?? indexed?.updatedAt ?? new Date(inc.mtimeMs).toISOString()
-        const safeWorkspacePath =
-          cwd && !/(?:^|[\\/])(?:transcript\.jsonl|rollout-[^\\/]*\.jsonl)$/i.test(cwd)
-            ? cwd
-            : undefined
+        const safeWorkspacePath = sanitizeWorkspacePath(cwd)
 
         items.push({
           id: createId('act'),

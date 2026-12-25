@@ -1174,4 +1174,105 @@ describe('Task 3 (M3.5): source speakerSegments, workspacePath, and summary attr
     expect(fbWithCwd.metadata?.workspacePath).toBe('/proj/dsh-app')
     expect(fbNoCwd.metadata?.workspacePath).toBeUndefined()
   })
+
+  it('guards workspacePath against transcript, rollout, and .system_generated paths and prioritizes tool event types over user/assistant role', async () => {
+    // 1. Codex: reject transcript.jsonl, rollout-*.jsonl, and .system_generated paths in cwd
+    const codexRoot = await makeTempDir('dafeiyu-codex-guard-')
+    const sessionsDir = path.join(codexRoot, 'sessions', '2026', '12', '25')
+    await fs.mkdir(sessionsDir, { recursive: true })
+
+    const badCwds = [
+      { file: 'rollout-t.jsonl', id: 's-t', cwd: '/brain/abc/transcript.jsonl/' },
+      { file: 'rollout-r.jsonl', id: 's-r', cwd: '/sessions/rollout-2026-12-25.jsonl' },
+      { file: 'rollout-sg1.jsonl', id: 's-sg1', cwd: '/brain/abc/.system_generated' },
+      { file: 'rollout-sg2.jsonl', id: 's-sg2', cwd: 'C:\\brain\\abc\\.system_generated\\logs\\custom.jsonl' },
+    ]
+    for (const item of badCwds) {
+      await fs.writeFile(
+        path.join(sessionsDir, item.file),
+        [
+          JSON.stringify({ type: 'session_meta', payload: { id: item.id, cwd: item.cwd } }),
+          JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: `Prompt ${item.id}` } }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+    }
+
+    const codex = createCodexSource({
+      getExcludedIds: () => new Set(),
+      defaultRootDir: codexRoot,
+    })
+    const codexRes = await codex.collect({ cursor: undefined })
+    expect(codexRes.items).toHaveLength(4)
+    for (const item of codexRes.items) {
+      expect(item.metadata?.workspacePath).toBeUndefined()
+      expect(item.metadata?.isTranscriptLogPath).toBe(true)
+    }
+
+    // 2. DSH: reject transcript/rollout/.system_generated paths in both sessionQuery and fallback modes,
+    //    and ensure tool_result(role:'user') / tool_call(role:'assistant') classify as 'tool'
+    const dshSessions = [
+      { id: 'dsh-sg', origin: 'user', cwd: '/brain/abc/.system_generated/logs', updatedAt: '2026-12-25T03:00:00.000Z' },
+      { id: 'dsh-tr', origin: 'user', cwd: '/logs/transcript.jsonl', updatedAt: '2026-12-25T02:59:00.000Z', title: 'Tr' },
+      { id: 'dsh-ro', origin: 'user', cwd: 'C:\\logs\\rollout-123.jsonl', updatedAt: '2026-12-25T02:58:00.000Z', title: 'Ro' },
+    ]
+    const dshEvents: Record<string, Array<{ seq: number; time: number; type: string; role?: string; text?: string }>> = {
+      'dsh-sg': [
+        { seq: 1, time: Date.parse('2026-12-25T03:00:00.000Z'), type: 'tool_result', role: 'user', text: 'Hijack attempt tool output' },
+        { seq: 2, time: Date.parse('2026-12-25T03:00:01.000Z'), type: 'tool_call', role: 'assistant', text: 'Tool call payload' },
+        { seq: 3, time: Date.parse('2026-12-25T03:00:02.000Z'), type: 'assistant', text: 'Assistant real reply' },
+      ],
+      'dsh-tr': [
+        { seq: 1, time: Date.parse('2026-12-25T02:59:00.000Z'), type: 'user', text: 'Real user msg' },
+      ],
+      'dsh-ro': [
+        { seq: 1, time: Date.parse('2026-12-25T02:58:00.000Z'), type: 'user', text: 'Another user msg' },
+      ],
+    }
+
+    let useQuery = true
+    const dsh = createDshSource({
+      getSessionQuery: () =>
+        useQuery
+          ? {
+              async filterSessions() {
+                return dshSessions
+              },
+              async readSession(id) {
+                return { session: dshSessions.find((s) => s.id === id)!, events: dshEvents[id] ?? [] }
+              },
+            }
+          : undefined,
+      getSessionPersistence: () => ({
+        list() {
+          return dshSessions
+        },
+      }),
+      getExcludedSessionIds: () => new Set(),
+    })
+
+    const dshQueryRes = await dsh.collect({ cursor: undefined })
+    expect(dshQueryRes.items).toHaveLength(3)
+    for (const item of dshQueryRes.items) {
+      expect(item.metadata?.workspacePath).toBeUndefined()
+    }
+
+    const sgItem = dshQueryRes.items.find((i) => i.sourceRef === 'dsh:dsh-sg')!
+    expect(sgItem.title).toBe('DSH session dsh-sg')
+    expect(sgItem.summary).toBe('Assistant: Assistant real reply')
+    expect(sgItem.rawExcerpt).not.toContain('Hijack attempt tool output')
+    expect(sgItem.rawExcerpt).not.toContain('Tool call payload')
+    expect(sgItem.metadata?.speakerSegments).toEqual([
+      { speaker: 'tool', text: 'Hijack attempt tool output' },
+      { speaker: 'tool', text: 'Tool call payload' },
+      { speaker: 'assistant', text: 'Assistant real reply' },
+    ])
+
+    useQuery = false
+    const dshFallbackRes = await dsh.collect({ cursor: undefined })
+    expect(dshFallbackRes.items).toHaveLength(3)
+    for (const item of dshFallbackRes.items) {
+      expect(item.metadata?.workspacePath).toBeUndefined()
+    }
+  })
 })

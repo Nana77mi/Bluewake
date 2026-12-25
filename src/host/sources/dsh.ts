@@ -7,6 +7,7 @@ import {
   isTimestampBeforeCutoff,
   MAX_SOURCE_EXCERPT_CHARS,
   parseSinceMs,
+  sanitizeWorkspacePath,
   toIsoTimestamp,
   truncateText,
 } from './index.js'
@@ -77,7 +78,9 @@ function resolveEventRoleAndText(
     msgObj && typeof msgObj.role === 'string' ? msgObj.role.toLowerCase() : ''
 
   let role: 'user' | 'assistant' | 'tool' | null = null
-  if (rawRole === 'user' || msgRole === 'user' || USER_EVENT_TYPES.has(rawType)) {
+  if (rawRole === 'tool' || msgRole === 'tool' || TOOL_EVENT_TYPES.has(rawType)) {
+    role = 'tool'
+  } else if (rawRole === 'user' || msgRole === 'user' || USER_EVENT_TYPES.has(rawType)) {
     role = 'user'
   } else if (
     rawRole === 'assistant' ||
@@ -85,8 +88,6 @@ function resolveEventRoleAndText(
     ASSISTANT_EVENT_TYPES.has(rawType)
   ) {
     role = 'assistant'
-  } else if (rawRole === 'tool' || msgRole === 'tool' || TOOL_EVENT_TYPES.has(rawType)) {
-    role = 'tool'
   }
 
   if (!role) return null
@@ -107,8 +108,8 @@ function isExcludedOrigin(origin: string | undefined): boolean {
 function resolveWorkspacePath(rawCwd: unknown): { cwd?: string; workspacePath?: string } {
   const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? rawCwd.trim() : undefined
   if (!cwd) return {}
-  const isTranscriptLog = /(?:^|[\\/])(?:transcript\.jsonl|rollout-[^\\/]*\.jsonl)$/i.test(cwd)
-  return isTranscriptLog ? { cwd } : { cwd, workspacePath: cwd }
+  const workspacePath = sanitizeWorkspacePath(cwd)
+  return workspacePath ? { cwd, workspacePath } : { cwd }
 }
 
 /**
