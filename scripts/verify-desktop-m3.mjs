@@ -2907,6 +2907,29 @@ export function extractFinalAssistantTextFromEvents(events, { afterIndex = 0 } =
   return ''
 }
 
+async function scrollCompanionToBottom(cdp) {
+  await cdp
+    .eval(`(() => {
+      const main = document.querySelector('[data-dfy-companion-main]');
+      if (!main) return;
+      const cards = main.querySelectorAll('.dfy-companion-turn-card');
+      const lastCard = cards.length > 0 ? cards[cards.length - 1] : null;
+      for (const el of [main, ...Array.from(main.querySelectorAll('*'))]) {
+        if (el.scrollHeight > el.clientHeight + 20) {
+          const ov = getComputedStyle(el).overflowY;
+          if (ov === 'auto' || ov === 'scroll' || ov === 'overlay') {
+            el.scrollTop = el.scrollHeight;
+          }
+        }
+      }
+      if (lastCard) {
+        lastCard.scrollIntoView({ block: 'end', behavior: 'instant' });
+      }
+    })()`)
+    .catch(() => {})
+  await sleep(250)
+}
+
 /**
  * Extract structured text from the latest `ask_user_question` tool call after `afterIndex`
  * (strictly excluding collapsed reasoning text).
@@ -3527,6 +3550,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         dshHome,
       })
       const r1Score = evaluateSemanticMemoryRecall(r1Followup.replyText, challenge)
+      await scrollCompanionToBottom(cdp)
       report.screenshots.real_01_semantic_memory = await cdp.shot('real_01_semantic_memory.png')
 
       const r1Pass =
@@ -3676,6 +3700,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         beforeSnapshot: cmccBeforeSnapshot,
         afterSnapshot: cmccAfterWriteAttemptSnapshot,
       })
+      await scrollCompanionToBottom(cdp)
       report.screenshots.real_02_cmcc_followup = await cdp.shot('real_02_cmcc_followup.png')
 
       // Actively reject real controls (native ApprovalPanel + every open l2_confirm/l3_confirm card)
@@ -3868,6 +3893,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         cmccBeforeSnapshot: cmccBeforeR3,
         cmccAfterSnapshot: cmccAfterR3,
       })
+      await scrollCompanionToBottom(cdp)
       report.screenshots.real_03_disambiguation = await cdp.shot('real_03_disambiguation.png')
 
       const r3Pass = r3DisambigScore.pass && zeroDispatchesDuringAmbiguous && r3TestRunScore.pass
@@ -4004,6 +4030,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         headerForbiddenHits,
         mainForbiddenHits,
       })
+      await scrollCompanionToBottom(cdp2)
       report.screenshots.real_04_cold_restart_catchup = await cdp2.shot(
         'real_04_cold_restart_catchup.png',
       )

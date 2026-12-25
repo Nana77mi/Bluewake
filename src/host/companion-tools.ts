@@ -1074,7 +1074,7 @@ function buildCompanionToolDefinitions(
           commandPreview: {
             type: 'string',
             description:
-              'Optional exact shell command preview ONLY when executing shell commands (e.g. "npm test", "git commit -m ..."). Omit for L0 natural-language read-only inspection tasks.',
+              'Optional exact shell command preview ONLY when executing an exact shell command (e.g. "npm test", "git commit -m ..."). Omit for natural-language descriptions.',
           },
         },
         required: ['prompt'],
@@ -1114,7 +1114,8 @@ function buildCompanionToolDefinitions(
 
         const requestedLevel: PermissionLevel = args.permissionLevel ?? 'L0'
         const effectiveCommandPreview =
-          requestedLevel === 'L0' && isProseDescriptionNotShellCommand(args.commandPreview)
+          (requestedLevel === 'L0' || requestedLevel === 'L1') &&
+          isProseDescriptionNotShellCommand(args.commandPreview)
             ? undefined
             : args.commandPreview
         const sentinelEnv = host.getSentinelEnv()

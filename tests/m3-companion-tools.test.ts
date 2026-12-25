@@ -1800,7 +1800,7 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
     }
   })
 
-  it('ignores non-shell Chinese prose in commandPreview for L0 readonly dispatches while still escalating real shell commands and tolerating empty optional IDs', async () => {
+  it('ignores non-shell Chinese prose in commandPreview for L0/L1 dispatches while still escalating real shell commands and tolerating empty optional IDs', async () => {
     const h = makeHarness()
     const cwd = '/home/tester/projects/cmcc-crawler'
 
@@ -1815,7 +1815,26 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
     expect(l0Prose.status).toBe('dispatched')
     expect(l0Prose.permissionLevel).toBe('L0')
 
-    // Real shell commands on L0 MUST still escalate/deny
+    // Chinese prose commandPreview on L1 verification -> stays L1 (verificationOnly) and dispatches cleanly
+    const l1Prose = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Run project unit tests without editing code',
+      cwd,
+      permissionLevel: 'L1',
+      commandPreview: '查看 package.json 后运行项目自带的单测命令',
+    })
+    expect(l1Prose.status).toBe('dispatched')
+    expect(l1Prose.permissionLevel).toBe('L1')
+
+    // Real shell commands on L0/L1 MUST still escalate/deny
+    const l1GitPush = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Run tests and push',
+      cwd,
+      permissionLevel: 'L1',
+      commandPreview: 'git push origin main',
+    })
+    expect(l1GitPush.status).toBe('needs_approval')
+    expect(l1GitPush.level).toBe('L3')
+
     const l0GitPush = await h.execTool('dafeiyu_dispatch_task', {
       prompt: 'Check repo',
       cwd,
