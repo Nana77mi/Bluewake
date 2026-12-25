@@ -1174,14 +1174,28 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     store.dispose()
   })
 
-  it('bounds and makes .dfy-companion-history and .dfy-companion-welcome scrollable inside overflow-hidden body', async () => {
+  it('lets .dfy-companion-views expand inside DSH [data-conversation-scroll] so chat scrolls while locking only on composer overlay', async () => {
     const stylesSource = await fs.readFile(path.join(process.cwd(), 'src/client/styles.ts'), 'utf8')
     const viewsBlock = stylesSource.match(/\.dfy-companion-views\s*\{[^}]*\}/)?.[0] ?? ''
+    const overlayBlock =
+      stylesSource.match(
+        /\.dfy-companion-views:has\(\[data-conversation-composer-overlay\]\)\s*\{[^}]*\}/,
+      )?.[0] ?? ''
     const welcomeBlock = stylesSource.match(/\.dfy-companion-welcome\s*\{[^}]*\}/)?.[0] ?? ''
     const historyBlock = stylesSource.match(/\.dfy-companion-history\s*\{[^}]*\}/)?.[0] ?? ''
 
-    expect(viewsBlock).toContain('min-height: 0')
-    expect(viewsBlock).toContain('overflow: hidden')
+    // Inside DSH's [data-conversation-scroll] (.an3WzG_scrollBody), ChatView disables inner scroll
+    // (overflow: clip visible) and relies on the outer scrollBody growing vertically. Shrinking or
+    // clipping .dfy-companion-views traps messages behind the sticky composer and disables scrolling.
+    expect(viewsBlock).toContain('flex: 1 0 auto')
+    expect(viewsBlock).toContain('min-height: auto')
+    expect(viewsBlock).not.toContain('min-height: 0')
+    expect(viewsBlock).not.toContain('overflow: hidden')
+
+    // Match DSH's native overlay rule only when a composer overlay is active
+    expect(overlayBlock).toContain('flex: 1 1 0')
+    expect(overlayBlock).toContain('min-height: 0')
+    expect(overlayBlock).toContain('overflow: hidden')
 
     expect(welcomeBlock).toContain('overflow-y: auto')
     expect(welcomeBlock).toContain('max-height:')

@@ -1324,12 +1324,19 @@ const DAFEIYU_CSS = `
   font-size: 13px;
 }
 
+/* Mounted inside DSH's [data-conversation-scroll] (.an3WzG_scrollBody), where ChatView disables
+   inner scroll and expects vertical growth; match DSH's active viewArea flex contract. */
 .dfy-companion-views {
   display: flex;
   flex-direction: column;
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
+  min-height: auto;
   width: 100%;
+}
+
+.dfy-companion-views:has([data-conversation-composer-overlay]) {
+  flex: 1 1 0;
+  min-height: 0;
   overflow: hidden;
 }
 
