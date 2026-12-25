@@ -62,11 +62,22 @@ export interface MemoryEngineOptions {
 
 /** Raised when an operation requires an `active` memory record but encounters another status. */
 export class MemoryConflictError extends Error {
-  readonly code = 'memory_not_active'
+  readonly code: string
 
-  constructor(message: string) {
+  constructor(message: string, code: string = 'memory_not_active') {
     super(message)
     this.name = 'MemoryConflictError'
+    this.code = code
+  }
+}
+
+/** Raised when a non-`user_edit` correction attempts to resurrect tombstoned memory content. */
+export class MemoryTombstoneError extends MemoryConflictError {
+  readonly action = 'rejected_tombstone' as const
+
+  constructor(message: string) {
+    super(message, 'memory_tombstoned')
+    this.name = 'MemoryTombstoneError'
   }
 }
 
@@ -411,6 +422,56 @@ function computeRecordContentHashes(fields: {
   return Array.from(hashes)
 }
 
+function findMatchingTombstones(
+  allRecords: readonly MemoryRecord[],
+  layer: MemoryLayer,
+  incoming: {
+    canonicalKeys: ReadonlySet<string>
+    title: string
+    summary: string
+    content: string
+  },
+): MemoryRecord[] {
+  const normalizedTitle = normalizeTitleForFingerprint(incoming.title)
+  const contentHashSet = new Set(
+    computeRecordContentHashes({
+      title: incoming.title,
+      summary: incoming.summary,
+      content: incoming.content,
+    }),
+  )
+  return allRecords.filter((rec) => {
+    if (rec.status !== 'forgotten' || rec.tombstone !== true || rec.layer !== layer) {
+      return false
+    }
+    if (incoming.canonicalKeys.has(rec.canonicalKey)) return true
+    if (rec.tombstoneNormalizedTitle && rec.tombstoneNormalizedTitle === normalizedTitle) {
+      return true
+    }
+    if (rec.tombstoneContentHashes?.some((h) => contentHashSet.has(h))) {
+      return true
+    }
+    return false
+  })
+}
+
+function projectLockedCandidate(rec: MemoryRecord): LockedMemoryCandidate {
+  return { id: rec.id, title: rec.title, summary: rec.summary }
+}
+
+function narrowLockedCandidatesForTarget(
+  target: MemoryRecord,
+  allLockedInLayer: readonly MemoryRecord[],
+): LockedMemoryCandidate[] {
+  const targetCategory = target.category?.trim().toLowerCase()
+  if (targetCategory) {
+    return allLockedInLayer
+      .filter((rec) => (rec.category?.trim().toLowerCase() ?? '') === targetCategory)
+      .map(projectLockedCandidate)
+  }
+  return [projectLockedCandidate(target)]
+}
+
 function normalizeActivityForTier1(item: ActivityItem): ActivityItem {
   const rawProject = item.project?.trim() ?? ''
   const hasWorkspacePath =
@@ -540,6 +601,7 @@ export class MemoryEngine {
   private async writeMemoryWithConsent(
     input: WriteMemoryInput,
     consent: SourceConsentState,
+    internalOpts?: { trustedUserEdit?: boolean },
   ): Promise<WriteMemoryResult> {
     if (!isSourceKindConsented(input.sourceKind, consent)) {
       return { action: 'rejected_unconsented', record: null }
@@ -565,27 +627,29 @@ export class MemoryEngine {
 
     const allRecords = this.m3Store.table('memories').list()
 
-    const incomingNormalizedTitle = normalizeTitleForFingerprint(title)
-    const incomingContentHashSet = new Set(computeRecordContentHashes({ title, summary, content }))
-    const matchingTombstones = allRecords.filter((rec) => {
-      if (rec.status !== 'forgotten' || rec.tombstone !== true || rec.layer !== input.layer) {
-        return false
-      }
-      if (rec.canonicalKey === canonicalKey) return true
-      if (
-        rec.tombstoneNormalizedTitle &&
-        rec.tombstoneNormalizedTitle === incomingNormalizedTitle
-      ) {
-        return true
-      }
-      if (rec.tombstoneContentHashes?.some((h) => incomingContentHashSet.has(h))) {
-        return true
-      }
-      return false
+    const rawContradicts = input.contradictsMemoryId
+      ? allRecords.find((rec) => rec.id === input.contradictsMemoryId && rec.status === 'active')
+      : undefined
+    if (rawContradicts && rawContradicts.layer !== input.layer) {
+      return { action: 'rejected_attribution', record: null }
+    }
+    const contradictsTarget = rawContradicts
+
+    // Only direct UI/API calls carry trusted `user_edit` authority; automated ingestion passes false.
+    const isUserEdit = (internalOpts?.trustedUserEdit ?? true) && input.sourceKind === 'user_edit'
+    const canonicalKeysToCheck = new Set<string>([canonicalKey])
+    if (contradictsTarget) {
+      canonicalKeysToCheck.add(contradictsTarget.canonicalKey)
+    }
+    const matchingTombstones = findMatchingTombstones(allRecords, input.layer, {
+      canonicalKeys: canonicalKeysToCheck,
+      title,
+      summary,
+      content,
     })
     const canOverrideTombstone =
       input.allowOverrideTombstone === true &&
-      (input.sourceKind === 'user_edit' ||
+      (isUserEdit ||
         (input.turnOrigin === 'user' &&
           verifyNaturalLanguageTombstoneOverride({
             latestUserUtterance: input.latestUserUtterance,
@@ -597,7 +661,6 @@ export class MemoryEngine {
       return { action: 'rejected_tombstone', record: null }
     }
 
-    const isUserEdit = input.sourceKind === 'user_edit'
     const incomingProv: MemoryProvenance = {
       sourceKind: input.sourceKind,
       sourceRef: input.sourceRef,
@@ -705,10 +768,6 @@ export class MemoryEngine {
       (rec) => rec.status === 'active' && rec.layer === input.layer,
     )
 
-    const contradictsTarget = input.contradictsMemoryId
-      ? allRecords.find((rec) => rec.id === input.contradictsMemoryId && rec.status === 'active')
-      : undefined
-
     let duplicate = contradictsTarget
       ? undefined
       : activeSameLayer.find((rec) => rec.canonicalKey === canonicalKey)
@@ -747,7 +806,7 @@ export class MemoryEngine {
           lockedCandidates,
           targetId: input.contradictsMemoryId ?? hit.id,
           targetLayer: input.layer,
-          targetCategory: input.category,
+          targetCategory: input.category ?? hit.category,
         })
         if (verification.allowed) {
           const replacement = await supersedeAndCreate(verification.target, {
@@ -756,15 +815,21 @@ export class MemoryEngine {
           })
           return { action: 'superseded', record: replacement }
         }
-        if (
-          verification.reason === 'ambiguous_locked_target' ||
-          ((input.turnOrigin ?? 'system') === 'user' &&
-            verification.reason === 'no_explicit_edit_intent')
-        ) {
+        if (verification.reason === 'ambiguous_locked_target') {
           return {
             action: 'needs_clarification',
             record: null,
             lockedCandidates: verification.lockedCandidates,
+          }
+        }
+        if (
+          (input.turnOrigin ?? 'system') === 'user' &&
+          verification.reason === 'no_explicit_edit_intent'
+        ) {
+          return {
+            action: 'needs_clarification',
+            record: null,
+            lockedCandidates: narrowLockedCandidatesForTarget(hit, lockedCandidates),
           }
         }
         return { action: 'skipped_user_locked', record: null }
@@ -871,6 +936,7 @@ export class MemoryEngine {
       userLocked?: boolean
       speakerAttribution?: MemorySpeakerAttribution
       distillTier?: MemoryDistillTier
+      allowOverrideTombstone?: boolean
       latestUserUtterance?: string
       turnOrigin?: 'user' | 'system'
     },
@@ -893,13 +959,18 @@ export class MemoryEngine {
       throw new MemoryConflictError('Cannot write assistant_inference into the user memory layer')
     }
 
+    const redactor = this.getRedactor()
+    const nextTitle = redactor.redactText((patch.title ?? old.title).trim())
+    const nextSummary = redactor.redactText(patch.summary.trim())
+    const nextContent = redactor.redactText((patch.content ?? patch.summary).trim())
+
+    const allRecords = this.m3Store.table('memories').list()
     const isUserEdit = sourceKind === 'user_edit'
     if (old.userLocked === true && !isUserEdit) {
       if (sourceKind === 'companion_chat') {
-        const lockedCandidates = this.m3Store
-          .table('memories')
-          .list()
-          .filter((rec) => rec.status === 'active' && rec.userLocked === true && rec.layer === old.layer)
+        const lockedCandidates = allRecords.filter(
+          (rec) => rec.status === 'active' && rec.userLocked === true && rec.layer === old.layer,
+        )
         const verification = verifyNaturalLanguageLockedEdit({
           latestUserUtterance: patch.latestUserUtterance,
           turnOrigin: patch.turnOrigin ?? 'system',
@@ -909,16 +980,18 @@ export class MemoryEngine {
           targetCategory: old.category,
         })
         if (!verification.allowed) {
-          const action =
-            verification.reason === 'ambiguous_locked_target' ||
-            ((patch.turnOrigin ?? 'system') === 'user' &&
-              verification.reason === 'no_explicit_edit_intent')
-              ? 'needs_clarification'
-              : 'skipped_user_locked'
+          const isAmbiguous = verification.reason === 'ambiguous_locked_target'
+          const isImplicitUserTurn =
+            (patch.turnOrigin ?? 'system') === 'user' &&
+            verification.reason === 'no_explicit_edit_intent'
+          const action = isAmbiguous || isImplicitUserTurn ? 'needs_clarification' : 'skipped_user_locked'
+          const candidates = isImplicitUserTurn
+            ? narrowLockedCandidatesForTarget(old, lockedCandidates)
+            : verification.lockedCandidates
           throw new MemoryLockedError(
             action,
             `Locked memory "${oldId}" cannot be overwritten without verified user intent (${verification.reason})`,
-            verification.lockedCandidates,
+            candidates,
           )
         }
       } else {
@@ -929,13 +1002,31 @@ export class MemoryEngine {
       }
     }
 
+    const matchingTombstones = isUserEdit
+      ? []
+      : findMatchingTombstones(allRecords, old.layer, {
+          canonicalKeys: new Set([old.canonicalKey]),
+          title: nextTitle,
+          summary: nextSummary,
+          content: nextContent,
+        })
+    const canOverrideTombstone =
+      patch.allowOverrideTombstone === true &&
+      patch.turnOrigin === 'user' &&
+      verifyNaturalLanguageTombstoneOverride({
+        latestUserUtterance: patch.latestUserUtterance,
+        turnOrigin: patch.turnOrigin,
+        title: nextTitle,
+        summary: nextSummary,
+      })
+    if (matchingTombstones.length > 0 && !canOverrideTombstone) {
+      throw new MemoryTombstoneError(
+        `Cannot write tombstoned memory content onto "${oldId}" without verified user override`,
+      )
+    }
+
     const nowMs = this.now()
     const nowIso = new Date(nowMs).toISOString()
-
-    const redactor = this.getRedactor()
-    const nextTitle = redactor.redactText((patch.title ?? old.title).trim())
-    const nextSummary = redactor.redactText(patch.summary.trim())
-    const nextContent = redactor.redactText((patch.content ?? patch.summary).trim())
 
     const superseded = await this.m3Store.table('memories').update(oldId, (cur) => ({
       ...cur,
@@ -993,6 +1084,15 @@ export class MemoryEngine {
     }
 
     await this.m3Store.table('memories').put(current.id, current)
+    if (matchingTombstones.length > 0 && canOverrideTombstone) {
+      for (const tomb of matchingTombstones) {
+        await this.m3Store.table('memories').update(tomb.id, (cur) => ({
+          ...cur,
+          tombstone: false,
+          updatedAt: nowIso,
+        }))
+      }
+    }
     this.refreshPromptCacheSync()
     return { superseded, current }
   }
@@ -1650,7 +1750,9 @@ export class MemoryEngine {
         }
       }
 
-      const res = await this.writeMemoryWithConsent(writeInput, consent)
+      const res = await this.writeMemoryWithConsent(writeInput, consent, {
+        trustedUserEdit: false,
+      })
       if (res.action === 'created' || res.action === 'merged' || res.action === 'superseded') {
         indexed += 1
       } else if (res.action === 'skipped_user_locked') {

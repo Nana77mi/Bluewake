@@ -1595,3 +1595,254 @@ describe('M3.5 Task 5 — memory governance invariants and replyStyle prompts', 
     expect(enPrompt).toContain('transcript.jsonl')
   })
 })
+
+describe('M3.5 Task 5 Fix Round 1 regressions', () => {
+  it('blocks cross-layer contradictsMemoryId from bypassing rejected_attribution or tombstones', async () => {
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store })
+
+    const activeUser = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:tone',
+      title: '语气偏好',
+      summary: '简洁直接',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t1',
+    })
+
+    // Cross-layer contradictsMemoryId with assistant_inference must fail closed
+    const crossLayer = await engine.writeMemory({
+      layer: 'episodic',
+      canonicalKey: 'episodic:sneaky',
+      title: 'Guessed tone',
+      summary: 'Be overly formal',
+      speakerAttribution: 'assistant_inference',
+      contradictsMemoryId: activeUser.record!.id,
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t2',
+    })
+    expect(crossLayer.action).toBe('rejected_attribution')
+    expect(crossLayer.record).toBeNull()
+    expect(m3Store.table('memories').get(activeUser.record!.id)?.status).toBe('active')
+    expect(m3Store.table('memories').list()).toHaveLength(1)
+
+    // Same-layer contradictsMemoryId must still honor tombstones on target.canonicalKey
+    await engine.forgetMemory(activeUser.record!.id)
+    const activeSameKey = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:tone',
+      title: 'Temp tone',
+      summary: 'Recreated temp',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:temp',
+      allowOverrideTombstone: true,
+      userLocked: false,
+    })
+    // Seed a separate forgotten tombstone sharing target.canonicalKey (simulating legacy/imported tombstone)
+    await m3Store.table('memories').put('mem_tomb_tone', {
+      id: 'mem_tomb_tone',
+      layer: 'user',
+      canonicalKey: 'user:tone',
+      status: 'forgotten',
+      tombstone: true,
+      provenance: [],
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      title: 'Legacy tone',
+      summary: 'Legacy tone summary',
+      content: 'Legacy tone summary',
+    })
+
+    const blockedContradict = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:brand-new-key',
+      title: 'Brand new title',
+      summary: 'Brand new summary',
+      contradictsMemoryId: activeSameKey.record!.id,
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t3',
+    })
+    expect(blockedContradict.action).toBe('rejected_tombstone')
+    expect(blockedContradict.record).toBeNull()
+    expect(m3Store.table('memories').get(activeSameKey.record!.id)?.status).toBe('active')
+  })
+
+  it('prevents consented folder ingestion from bypassing userLocked or auto-locking new records', async () => {
+    const m3Store = createTestM3Store()
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { dsh: false, codex: false, agy: false, github: false, folder: true },
+    }))
+    const engine = new MemoryEngine({
+      m3Store,
+      getAllowlistRoots: () => ['C:\\Users\\demo\\alpha-app'],
+    })
+
+    const lockedProj = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:alpha-app',
+      projectId: 'alpha-app',
+      title: 'Alpha App',
+      summary: 'User-curated summary',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:lock_alpha',
+    })
+    expect(lockedProj.record?.userLocked).toBe(true)
+
+    const res = await engine.ingestActivities([
+      createActivityItem({
+        id: 'folder-1',
+        sourceId: 'folder',
+        sourceRef: 'folder:alpha-app:1',
+        project: 'C:\\Users\\demo\\alpha-app',
+        title: 'Alpha App',
+        summary: 'Automated folder scan overwrite attempt',
+      }),
+      createActivityItem({
+        id: 'folder-2',
+        sourceId: 'folder',
+        sourceRef: 'folder:beta-app:1',
+        project: 'C:\\Users\\demo\\beta-app',
+        title: 'Beta App',
+        summary: 'Observed folder activity in beta app',
+      }),
+    ])
+
+    expect(res.skippedLocked).toBe(1)
+    expect(res.indexed).toBe(1)
+
+    const afterAlpha = m3Store.table('memories').get(lockedProj.record!.id)!
+    expect(afterAlpha.title).toBe('Alpha App')
+    expect(afterAlpha.summary).toBe('User-curated summary')
+    expect(afterAlpha.userLocked).toBe(true)
+
+    const beta = (await engine.listMemories({ layer: 'project' })).find(
+      (r) => r.projectId === 'beta-app',
+    )
+    expect(beta).toBeDefined()
+    expect(beta?.userLocked).not.toBe(true)
+    expect(beta?.provenance[0]?.userConfirmed).toBe(false)
+  })
+
+  it('does not leak unrelated locked memories in lockedCandidates on no_explicit_edit_intent', async () => {
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store })
+
+    const lockedNick = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname',
+      category: 'nickname',
+      title: '称呼偏好',
+      summary: '平时叫我少爷',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:nick',
+    })
+    const lockedLang = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:language',
+      category: 'language',
+      title: '语言偏好',
+      summary: '默认用中文回复',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:lang',
+    })
+    const lockedTheme = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:theme',
+      category: 'theme',
+      title: '主题偏好',
+      summary: '深色模式',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:theme',
+    })
+
+    const writeAttempt = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname',
+      category: 'nickname',
+      title: '称呼偏好',
+      summary: '平时叫我小鲸',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t1',
+      turnOrigin: 'user',
+      latestUserUtterance: '今天有点累',
+    })
+    expect(writeAttempt.action).toBe('needs_clarification')
+    expect(writeAttempt.lockedCandidates?.map((c) => c.id)).toEqual([lockedNick.record!.id])
+    expect(writeAttempt.lockedCandidates?.some((c) => c.id === lockedLang.record!.id)).toBe(false)
+    expect(writeAttempt.lockedCandidates?.some((c) => c.id === lockedTheme.record!.id)).toBe(false)
+
+    // Same scoping rule applies to correctMemory
+    let caught: any
+    try {
+      await engine.correctMemory(lockedNick.record!.id, {
+        summary: '平时叫我小鲸',
+        sourceKind: 'companion_chat',
+        sourceRef: 'cmp_1:t2',
+        turnOrigin: 'user',
+        latestUserUtterance: '今天有点累',
+      })
+    } catch (err) {
+      caught = err
+    }
+    expect(caught?.action).toBe('needs_clarification')
+    expect(caught?.lockedCandidates?.map((c: any) => c.id)).toEqual([lockedNick.record!.id])
+    expect(caught?.lockedCandidates?.some((c: any) => c.id === lockedLang.record!.id)).toBe(false)
+    expect(caught?.lockedCandidates?.some((c: any) => c.id === lockedTheme.record!.id)).toBe(false)
+  })
+
+  it('blocks non-user_edit correctMemory from resurrecting tombstoned content onto another active record', async () => {
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store })
+
+    const forgottenRec = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:forgotten-secret',
+      title: '深色主题偏好',
+      summary: '界面默认使用深色模式',
+      content: 'Dark palette for late-night coding sessions',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t1',
+    })
+    await engine.forgetMemory(forgottenRec.record!.id)
+
+    const otherActive = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:other-pref',
+      title: '常规偏好',
+      summary: '保持简短回复',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t2',
+    })
+
+    // Non-user_edit correctMemory trying to overwrite active record with tombstoned summary must fail
+    await expect(
+      engine.correctMemory(otherActive.record!.id, {
+        title: '常规偏好',
+        summary: '界面默认使用深色模式',
+        sourceKind: 'companion_chat',
+        sourceRef: 'cmp_1:t3',
+        turnOrigin: 'user',
+        latestUserUtterance: '帮我看下代码',
+      }),
+    ).rejects.toThrow(/tombston/i)
+
+    expect(m3Store.table('memories').get(otherActive.record!.id)?.status).toBe('active')
+    expect(m3Store.table('memories').get(otherActive.record!.id)?.summary).toBe('保持简短回复')
+    expect(await engine.listMemories({ layer: 'user' })).toHaveLength(1)
+
+    // Verified NL override with allowOverrideTombstone succeeds
+    const overridden = await engine.correctMemory(otherActive.record!.id, {
+      title: '深色主题偏好',
+      summary: '界面默认使用深色模式',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp_1:t4',
+      turnOrigin: 'user',
+      allowOverrideTombstone: true,
+      latestUserUtterance: '请重新记住我喜欢深色主题偏好',
+    })
+    expect(overridden.superseded.status).toBe('superseded')
+    expect(overridden.current.status).toBe('active')
+    expect(overridden.current.summary).toBe('界面默认使用深色模式')
+  })
+})
