@@ -157,6 +157,8 @@ export function createAgySource(deps: {
         let title = inc.truncated ? undefined : prev?.title
 
         const extractedLines: string[] = []
+        const speakerSegments: Array<{ speaker: 'user' | 'assistant' | 'tool'; text: string }> = []
+        let latestUserText: string | undefined
         let latestTs: string | undefined
 
         for (const rawLine of inc.lines) {
@@ -179,6 +181,8 @@ export function createAgySource(deps: {
               }
               if (!isTimestampBeforeCutoff(entryTs, sinceMs)) {
                 extractedLines.push(`User: ${text}`)
+                speakerSegments.push({ speaker: 'user', text: truncateText(text, 400) })
+                latestUserText = text
                 if (entryTs) latestTs = entryTs
               }
             }
@@ -190,6 +194,7 @@ export function createAgySource(deps: {
             const text = entry.content.trim()
             if (text && !isTimestampBeforeCutoff(entryTs, sinceMs)) {
               extractedLines.push(`Assistant: ${text}`)
+              speakerSegments.push({ speaker: 'assistant', text: truncateText(text, 400) })
               if (entryTs) latestTs = entryTs
             }
           }
@@ -215,7 +220,7 @@ export function createAgySource(deps: {
           sourceRef: `agy:${convId}`,
           timestamp: itemTs,
           title: title ?? `Antigravity ${convId}`,
-          summary: truncateText(extractedLines[extractedLines.length - 1]!, 200),
+          summary: truncateText(latestUserText ?? extractedLines[extractedLines.length - 1]!, 200),
           rawExcerpt,
           urlOrPath: transcriptPath,
           kind: 'session',
@@ -223,6 +228,8 @@ export function createAgySource(deps: {
             sessionId: convId,
             conversationId: convId,
             offset: inc.nextOffset,
+            speakerSegments: speakerSegments.slice(-20),
+            isTranscriptLogPath: true,
           },
         })
       }
