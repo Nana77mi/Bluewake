@@ -31,9 +31,9 @@
 
 ## Review Focus
 
-1. **LLM-forged or ambiguous locked-memory overwrite:** Model calls `dafeiyu_memory_write` targeting a `userLocked: true` memory on a `system` turn, or on a `user` turn where the user did not explicitly request changing that fact (or matched 2 locked records) — host MUST reject the overwrite, keep the locked record untouched, and return `{ action: 'needs_clarification', lockedCandidates }` -> pinned by **Task 4** (`tests/m3-memory-governance.test.ts`) & **Task 8** (`tests/m3-companion-tools.test.ts`).
-2. **Global `立即检查` double-click & concurrent heartbeat race:** User rapidly clicks global `立即检查` twice (or clicks during an active heartbeat) while 2 active commitments exist and Stage 3 returns a finding — host MUST serialize via single-flight lock + `5s` debounce (at most 1 Stage 3 pass), write `recentSignalHashes` so the next scheduled heartbeat does NOT duplicate-notify, and respect hard token caps & unconsented source exclusions -> pinned by **Task 7** (`tests/m3-proactivity-decoupled.test.ts`) & **Task 9** (`tests/m3-http-preferences.test.ts`).
-3. **Mixed legacy `dafeiyu_m3_v1` migration on startup:** Existing DB contains dirty `project:transcript-jsonl` (`Assistant: ...` + Windows path), a `userLocked: true` manual edit, and a `tombstone: true` forgotten record — startup `remediateLegacyDirtyMemories()` MUST clean/archive the dirty record idempotently (`memoryGovernanceVersion: 2`) while leaving locked and tombstone records bit-for-bit untouched -> pinned by **Task 4** (`tests/m3-memory-governance.test.ts`).
+1. **LLM-forged, ambiguous, or negative locked-memory overwrite:** Model calls `dafeiyu_memory_write` targeting a `userLocked: true` memory on a `system` turn, external session ingest, cross-turn residue after Turn 1 ended, or on a `user` turn containing negation (`别改我的称呼`), hypothetical (`如果以后改成…`), third-party quote (`同事让我改成…`), or matching multiple locked records — host MUST reject the overwrite, keep the locked record untouched, and return `{ action: 'needs_clarification', lockedCandidates }` (or `not_user_turn` / `no_explicit_edit_intent`) -> pinned by **Task 4** (`tests/m3-memory-governance.test.ts`), **Task 5** (`tests/m3-memory-engine.test.ts`), & **Task 8** (`tests/m3-companion-tools.test.ts`).
+2. **Global vs per-commitment manual check & concurrent heartbeat race + atomic token budget reservation:** Concurrent LLM calls race near `proactiveDailyTokenCap` / `memoryDistill.dailyTokenCap` / global `2_000_000` cap (or fail/abort/omit token usage), OR user rapidly clicks global `立即检查` / single-commitment `立即检查` while another scope or background heartbeat is running — host MUST serialize budget reservation atomically and settle on completion/failure/missing usage, isolate check scopes (`global` vs `commitment:<id>` vs `heartbeat`) without leaking `commitment:A` results as `global`, skipping `commitment:B`, or double-charging Stage 3, and record `recentSignalHashes` so subsequent heartbeats do NOT duplicate-notify -> pinned by **Task 2** (`tests/m3-proactivity-catchup.test.ts`), **Task 7** (`tests/m3-proactivity-decoupled.test.ts`), & **Task 9** (`tests/m3-http-preferences.test.ts`).
+3. **Mixed legacy `dafeiyu_m3_v1` migration & post-distill undo conflicts:** (a) Existing DB contains dirty `project:transcript-jsonl` (`Assistant: ...` + Windows path), a `userLocked: true` manual edit, and a `tombstone: true` forgotten record — startup `remediateLegacyDirtyMemories()` MUST clean/archive the dirty record idempotently (`memoryGovernanceVersion: 2`) while leaving locked and tombstone records bit-for-bit untouched; (b) After batch distill `apply`, user manually edits, locks, or forgets one record and then clicks `撤销` — `undoBatch(batchId)` MUST verify per-record version/state, skip conflicted records with structured conflict reasons, NEVER resurrect a forgotten tombstone, and still restore untouched records -> pinned by **Task 4** (`tests/m3-memory-governance.test.ts`), **Task 9** (`tests/m3-http-preferences.test.ts`), & **Task 12** (`tests/m3-companion-panel.test.ts`).
 4. **Viewport resize across `820px` breakpoint & narrow-stage drag clamp:** User drags right panel to `460px` on a `1440px` window, then shrinks window to `900px` (panel clamps to `<= 480px` leaving `>= 420px` center stage) and further to `760px` (panel switches to slide-over drawer with transparent backdrop, `Esc` closes drawer before double-`Esc` cancel) -> pinned by **Task 10** (`tests/m3-companion-panel.test.ts`).
 5. **Harness DOM attribute churn & active/error/approval visibility under `quiet-chrome`:** When `data-dfy-quiet-chrome="true"` is enabled, completed quiet `turn-process` and `[data-composer-stat]` collapse, while running `[data-chat-running]`, `[data-chat-flow-kind="turn-error"]`, `[data-conversation-composer-overlay]`, `[role="alert"]`, and L2/L3 approval cards remain 100% visible; if all Harness `data-*` attributes disappear, UI renders with zero thrown errors -> pinned by **Task 13** (`tests/m3-companion-client.test.ts`) & **Task 14** (`scripts/verify-desktop-m3.mjs`).
 
@@ -142,25 +142,35 @@ git commit -m "feat(m3.5): extend M3 schemas, defaults, and timeline_events tabl
 
 ---
 
-### Task 2: Add Isolated Tier 3 Memory Distill Budget & Global Read-Only Cap Check
+### Task 2: Add Isolated Atomic Token Budget Reservation & Global Read-Only Cap Check
 
 **Files:**
 - Modify: `src/host/budget.ts:235-293`
 - Test: `tests/m3-proactivity-catchup.test.ts`
 
 **Interfaces:**
-- Consumes: `ProactivityState.memoryDistillTokensByDate`, `M3Store`, `M3_DEFAULTS.memoryDistillDailyTokenCap`, `DEFAULTS.autonomousDailyTokenCap`.
+- Consumes: `ProactivityState.memoryDistillTokensByDate`, `ProactivityState.proactiveTokensByDate`, `M3Store`, `M3_DEFAULTS.memoryDistillDailyTokenCap`, `M3_DEFAULTS.proactiveDailyTokenCap`, `DEFAULTS.autonomousDailyTokenCap`.
 - Produces in `src/host/budget.ts`:
   - `export interface MemoryDistillBudgetStatus { date: string; usedTokens: number; capTokens: number; ratio: number; manualOnly: boolean; paused: boolean }`
   - `export function getMemoryDistillBudgetStatus(state: ProactivityState, date: string, capTokens?: number): MemoryDistillBudgetStatus` (`manualOnly: ratio >= 0.8`, `paused: ratio >= 1`)
   - `export async function recordMemoryDistillTokens(m3Store: M3Store, tokens: number, date: string): Promise<ProactivityState>` (writes ONLY to `dafeiyu_m3_v1.proactivity_state.memoryDistillTokensByDate`)
   - `export function getGlobalAutonomousTokenUsage(opts: { legacyAutonomousTokens: number; proactivityState: ProactivityState; date: string; globalCap?: number }): { usedTokens: number; capTokens: number; paused: boolean }` (read-only summation of legacy + proactive + distill against `2_000_000`).
+  - `export interface TokenBudgetReservation { readonly bucket: 'proactive' | 'memory_distill'; readonly date: string; readonly reservedTokens: number; settle(opts?: { actualTokens?: number; fallbackEstimateTokens?: number; failed?: boolean; partialUsageTokens?: number }): Promise<{ chargedTokens: number; releasedTokens: number }>; release(): Promise<void> }`
+  - `export class AutonomousTokenBudgetCoordinator` — atomic check-and-reserve mutex serialized per process (strictly writes ONLY to `dafeiyu_m3_v1.proactivity_state`, reads `legacyAutonomousTokens` read-only via callback):
+    - `reserve(opts: { bucket: 'proactive' | 'memory_distill'; date: string; estimatedMaxTokens: number; bucketCap: number; globalCap?: number; requireBelowSoftCap?: boolean; urgency?: 'low' | 'normal' | 'high' }): Promise<{ ok: true; reservation: TokenBudgetReservation } | { ok: false; reason: 'bucket_paused' | 'bucket_soft_cap' | 'global_cap_paused' }>`
+    - Holds `inFlightReserved` per `(bucket, date)` inside the atomic mutex so two concurrent calls racing right below a cap can NEVER both pass!
+    - On `settle(...)`: idempotent (calling twice is a no-op); releases `reservedTokens` from `inFlightReserved` and persists actual usage to `proactiveTokensByDate` or `memoryDistillTokensByDate`; when provider omits usage (`actualTokens === undefined` or `0` on non-failed call), charges deterministic `fallbackEstimateTokens` (clamped `>= 1`, defaulting to `reservedTokens`); when `failed === true` or `release()` is called on abort/exception, charges `partialUsageTokens ?? 0` and releases the full in-flight reservation cleanly.
 
-- [ ] **Step 1: Write failing budget isolation & soft/hard cap tests in `tests/m3-proactivity-catchup.test.ts`**
+- [ ] **Step 1: Write failing atomic budget reservation, settlement, failure, missing-usage, and isolation tests in `tests/m3-proactivity-catchup.test.ts`**
 
 Add tests asserting:
 1. `recordMemoryDistillTokens(m3Store, 80_000, '2026-12-25')` sets `manualOnly === true, paused === false` at 80% of `100_000`, and `paused === true` at `100_000`, while `dafeiyu_v1.daily_budgets` remains completely untouched.
-2. `getGlobalAutonomousTokenUsage({ legacyAutonomousTokens: 1_750_000, proactivityState: { proactiveTokensByDate: { '2026-12-25': 200_000 }, memoryDistillTokensByDate: { '2026-12-25': 60_000 } }, date: '2026-12-25' })` returns `usedTokens === 2_010_000, paused === true` (read-only cross-domain cap).
+2. `getGlobalAutonomousTokenUsage({ legacyAutonomousTokens: 1_750_000, proactivityState: { proactiveTokensByDate: { '2026-12-25': 200_000 }, memoryDistillTokensByDate: { '2026-12-25': 60_000 } }, date: '2026-12-25' })` returns `usedTokens === 2_010_000, paused === true`.
+3. **Concurrent atomic reservation**: with `proactiveDailyTokenCap = 10_000` and `4_000` already used, two parallel `Promise.all([coordinator.reserve({ ..., estimatedMaxTokens: 5_000 }), coordinator.reserve({ ..., estimatedMaxTokens: 5_000 })])` calls admit **exactly one** (`ok: true`) and reject the second (`ok: false, reason: 'bucket_paused'`); same atomic race protection holds against `globalCap = 2_000_000`.
+4. **Settlement & failure/abort/missing-usage**:
+   - Normal settle with `actualTokens: 1_200` on a `5_000` reservation charges `1_200` and frees `3_800` so a subsequent `5_000` reservation succeeds.
+   - Missing usage (`actualTokens: undefined`, `fallbackEstimateTokens: 2_400`, `failed: false`) charges `2_400` deterministically (never silently 0!).
+   - Failure/abort (`release()` or `settle({ failed: true })`) releases full `5_000` reservation (or charges only `partialUsageTokens` if provided) and calling `settle`/`release` a second time is idempotent.
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -245,31 +255,36 @@ git commit -m "feat(m3.5): emit speakerSegments and workspacePath metadata from 
   - `export function computeNormalizedContentHash(text: string): string` (SHA-256 hex of whitespace/case-normalized text)
   - `export function stripRawArtifacts(text: string): string` (strips `User:`/`Assistant:` prefixes, fenced code blocks, Windows/POSIX absolute paths `C:\...`/`/Users/...`, UUIDs, long stack traces)
   - `export function classifyActivityForTier1(item: ActivityItem, ctx: { allowlistRoots: readonly string[]; existingProjects: readonly MemoryRecord[]; redactor: { redactText(s: string): string } }): Tier1MemoryCandidate | null` — resolves real project via strict 4-step precedence (allowlistRoots -> `workspacePath` -> existing project aliases -> `episodic` or `null`), isolates `user_utterance` / `other_ai_reply` / `tool_log`, NEVER produces `layer: 'user'`, keeps cleaned prose in `summary` and redacted excerpt in `content`.
-  - `export function verifyNaturalLanguageLockedEdit(opts: { latestUserUtterance?: string; turnOrigin: 'user' | 'system'; lockedCandidates: readonly MemoryRecord[]; targetId?: string; targetLayer?: MemoryLayer; targetCategory?: string }): { allowed: true; target: MemoryRecord } | { allowed: false; reason: 'not_user_turn' | 'no_explicit_edit_intent' | 'ambiguous_locked_target'; lockedCandidates: Array<{ id: string; title: string; summary: string }> }` — **Review Focus #1**: strictly verifies explicit modification/correction intent in host-captured `latestUserUtterance` (e.g., `改叫|改成|换成|更正|别叫|别再.*改|改为|change.*to|call me.*instead|update.*preference`) AND unambiguous match to a single locked record; NEVER accepts a model-supplied boolean override!
+  - `export function verifyNaturalLanguageLockedEdit(opts: { latestUserUtterance?: string; turnOrigin: 'user' | 'system'; lockedCandidates: readonly MemoryRecord[]; targetId?: string; targetLayer?: MemoryLayer; targetCategory?: string }): { allowed: true; target: MemoryRecord } | { allowed: false; reason: 'not_user_turn' | 'no_explicit_edit_intent' | 'ambiguous_locked_target'; lockedCandidates: Array<{ id: string; title: string; summary: string }> }` — **Review Focus #1**: strictly verifies explicit modification/correction intent in host-captured `latestUserUtterance` (e.g., `改叫|改成|换成|更正|别叫|别再.*改|改为|change.*to|call me.*instead|update.*preference`), explicitly rejects negations (`别改|不要改|别把.*改|don't change|do not change`), hypotheticals (`如果|假如|要是|会不会|what if|suppose`), and third-party quotes (`同事让我|别人让我|文档里写|他让我|someone told me|quoted`), AND verifies unambiguous match to a single locked record; NEVER accepts a model-supplied boolean override!
   - `export function verifyNaturalLanguageTombstoneOverride(opts: { latestUserUtterance?: string; turnOrigin: 'user' | 'system'; title: string; summary: string }): boolean`
   - `export async function remediateLegacyDirtyMemories(m3Store: M3Store, opts: { allowlistRoots: readonly string[]; redactor: { redactText(s: string): string }; nowIso: string }): Promise<{ ran: boolean; cleanedCount: number; archivedCount: number; skippedLockedCount: number; skippedTombstoneCount: number }>` — **Review Focus #3**: idempotent via `memoryGovernanceVersion: 2`; cleans/archives `transcript.jsonl` / raw-path / external-AI-polluted legacy records without ever mutating `userLocked: true` or `tombstone: true`.
   - `export interface DistillMemoriesRequest { mode: 'preview' | 'apply'; scope: 'dirty_only' | 'all_active'; useModel: boolean }`
   - `export interface DistillMemoriesResult { mode: 'preview' | 'apply'; batchId?: string; ruleCleanableCount: number; modelCandidateCount: number; skippedHashCount: number; skippedLockedCount: number; skippedTombstoneCount: number; estimatedMaxTokens: number; actualTokensUsed: number; fallbackReason?: string; diffs: Array<{ memoryId: string; beforeTitle: string; beforeSummary: string; afterTitle: string; afterSummary: string; action: 'clean' | 'archive' | 'polish' }> }`
-  - `export class MemoryDistillCoordinator` with:
-    - `runDistill(req: DistillMemoriesRequest): Promise<DistillMemoriesResult>` and `undoBatch(batchId: string): Promise<{ undone: boolean; restoredCount: number }>` (stores pre-apply snapshots bounded to last 5 batches; `preview` ALWAYS uses 0 tokens and NEVER calls the LLM callback; `apply` enforces SHA-256 idempotency, `memoryDistill.dailyTokenCap`, global cap, and automatic fallback to Tier 1 on error/cap).
-    - `flushAutoDistillQueue(candidates: readonly MemoryRecord[], opts: { date: string; signal?: AbortSignal }): Promise<{ processedCount: number; skippedHashCount: number; tokensUsed: number; pausedReason?: 'disabled' | 'manual_only_soft_cap' | 'budget_paused' }>` — runs ONLY when `memoryDistill.enabled === true`, skips items with Tier 1 confidence `>= 0.7` or matching `distilledContentHash`, pauses auto-distill at the 80% `manualOnly` soft cap (while manual `runDistill` still works up to 100%), and caps each batch to `<= 8` items (`4,000` in / `600` out).
+  - `export interface UndoDistillConflict { memoryId: string; title: string; reason: 'user_edited' | 'user_locked' | 'forgotten_tombstone' | 'modified_after_batch' }`
+  - `export interface UndoDistillResult { undone: boolean; restoredCount: number; skippedConflicts: UndoDistillConflict[] }`
+  - `export class MemoryDistillCoordinator` (accepting `AutonomousTokenBudgetCoordinator`) with:
+    - `runDistill(req: DistillMemoriesRequest): Promise<DistillMemoriesResult>` and `undoBatch(batchId: string): Promise<UndoDistillResult>` — `preview` ALWAYS uses 0 tokens and NEVER calls the LLM callback; `apply` reserves tokens atomically via `AutonomousTokenBudgetCoordinator` (`4_600` per batch, settled with actual/fallback usage, released on failure/abort), enforces SHA-256 idempotency, falls back to Tier 1 on error/cap, and stores per-record pre-distill snapshots + post-distill version markers (`expectedUpdatedAt`, `expectedHash`, bounded to last 5 batches). On `undoBatch(batchId)`, verifies every affected record against live state: **SKIPS** any record that was subsequently manually edited (`sourceKind === 'user_edit'`), newly locked (`userLocked === true`), forgotten (`status === 'forgotten'` / `tombstone === true` — NEVER resurrects a tombstone!), or modified after the batch (`updatedAt !== expectedUpdatedAt`), returning structured `skippedConflicts` while restoring non-conflicted records cleanly.
+    - `flushAutoDistillQueue(candidates: readonly MemoryRecord[], opts: { date: string; signal?: AbortSignal }): Promise<{ processedCount: number; skippedHashCount: number; tokensUsed: number; pausedReason?: 'disabled' | 'manual_only_soft_cap' | 'budget_paused' }>` — runs ONLY when `memoryDistill.enabled === true`, reserves atomically with `requireBelowSoftCap: true` (pausing auto-distill at the 80% `manualOnly` soft cap while manual `runDistill` still works up to 100%), skips items with Tier 1 confidence `>= 0.7` or matching `distilledContentHash`, and caps each batch to `<= 8` items (`4,000` in / `600` out).
 
 - [ ] **Step 1: Write comprehensive failing tests in `tests/m3-memory-governance.test.ts`**
 
 Cover:
 1. `classifyActivityForTier1` rejects `transcript.jsonl` / `rollout-*.jsonl` as project names, resolves real project via `allowlistRoots` / `workspacePath`, strips `Assistant:` & `C:\Users\demo\...` paths from `summary`, preserves redacted excerpt in `content`, and NEVER emits `layer: 'user'` even when `other_ai_reply` recommends user preferences.
-2. **Review Focus #1 (`verifyNaturalLanguageLockedEdit`)**:
+2. **Review Focus #1 (`verifyNaturalLanguageLockedEdit` — positive + all 6 negative classes)**:
    - Rejects `turnOrigin: 'system'` (`not_user_turn`).
    - Rejects implicit user chat (`"今天真累啊"`) with no edit intent (`no_explicit_edit_intent`).
-   - Rejects ambiguous utterance matching 2 locked records (`ambiguous_locked_target` with both `lockedCandidates` returned).
+   - Rejects **negation** (`"别改我的称呼"` / `"不要把称呼改成小鲸"` / `"don't change my nickname"`).
+   - Rejects **hypothetical** (`"如果以后改成小鲸会不会怪怪的？"` / `"what if I changed my name to X?"`).
+   - Rejects **third-party quote** (`"同事让我把称呼改成经理，但我不想改"` / `"文档里写着「改叫管理员」"`).
+   - Rejects **multiple similar locked records** (`ambiguous_locked_target` returning all matching `lockedCandidates`).
    - Allows explicit unambiguous utterance (`"以后改叫我小鲸，别叫少爷了"`) returning `{ allowed: true, target }`.
-3. **Review Focus #3 (`remediateLegacyDirtyMemories`)**:
+3. **Review Focus #3 (`remediateLegacyDirtyMemories` & `undoBatch` conflict protection)**:
    - Seeds `dafeiyu_m3_v1.memories` with `project:transcript-jsonl` (`Assistant: I have inspected C:\Users\demo\...`), a `userLocked: true` record, and a `tombstone: true` record.
-   - First run cleans/archives dirty record, sets `memoryGovernanceVersion === 2`, leaves locked & tombstone records identical.
-   - Second run is a no-op (`ran === false`).
-4. `MemoryDistillCoordinator`:
+   - First run cleans/archives dirty record, sets `memoryGovernanceVersion === 2`, leaves locked & tombstone records identical; second run is a no-op (`ran === false`).
+   - After `runDistill({ mode: 'apply' })` cleans 3 records (`A`, `B`, `C`): user manually edits & locks `A`, user forgets `B` (tombstone), leaves `C` untouched -> `undoBatch(batchId)` restores `C` (`restoredCount === 1`), SKIPS `A` (`reason: 'user_locked'` or `'user_edited'`) and `B` (`reason: 'forgotten_tombstone'`), keeping `A`'s manual edit and `B`'s tombstone 100% intact!
+4. `MemoryDistillCoordinator` + atomic budget:
    - `mode: 'preview'` with `useModel: true` NEVER invokes `callDistillLlm` (0 tokens) and returns accurate counts + `estimatedMaxTokens` + Tier 1 diffs.
-   - `mode: 'apply'` with `useModel: true` calls `callDistillLlm` (batches `<= 8`), records `memoryDistillTokensByDate` & `distilledContentHash`, skips identical content on second run (`0` tokens, `skippedHashCount > 0`), falls back cleanly to Tier 1 when over budget, and `undoBatch(batchId)` restores exact pre-apply records.
+   - `mode: 'apply'` with `useModel: true` reserves atomically via `AutonomousTokenBudgetCoordinator`, settles actual/fallback usage (and releases on LLM throw), records `distilledContentHash`, skips identical content on second run (`0` tokens, `skippedHashCount > 0`), and falls back cleanly to Tier 1 when over budget.
    - `flushAutoDistillQueue` is a 0-Token no-op when `memoryDistill.enabled === false` OR when usage reaches 80% (`manualOnly` soft cap), while manual `runDistill({ mode: 'apply', useModel: true })` remains permitted between 80% and 100% cap.
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -411,13 +426,19 @@ git commit -m "feat(m3.5): add deduplicated activity view, timeline events, and 
   - **Post-notify `matterCooldowns`**: writes `contactLevelCooldownMinutes[level]` (`6h` / `2h` / `45m`) on every proactive delivery.
   - **Decoupled silent backoff**: `recordSilentThinkCycle` sets `thinkCooldownUntil` for Stage 3 LLM cooldown ONLY — it NEVER mutates `checkIntervalMinutes` or stretches 0-Token check cadence.
   - **Quiet-hours continuous check**: when `quietHoursEnabled && isInQuietHours(...)`, Stage 1/2 check still runs, updates `lastCheckedAt / nextCheckAt / lastCheckOutcome / lastSilentReason: 'quiet_hours'`, logs `check_completed_quiet` or `proactive_deferred`, and defers high-urgency findings (unless `commitment.triggerSpec.reminderPolicy?.bypassQuietHours === true`).
-  - `export interface ManualCheckResult { checkedCommitmentIds: string[]; checkedGlobal: boolean; thinkCalled: boolean; tokensUsed: number; findings: Array<{ title: string; summary: string; commitmentId?: string; sourceLabel: string }>; silentReason?: SilentReason; debounced?: boolean; inFlightReused?: boolean }`
-  - `ProactivityEngine.runManualCheck(opts?: { commitmentId?: string }): Promise<ManualCheckResult>` — **Review Focus #2**:
-    - When `commitmentId` is omitted, checks ALL `active` commitments (plus consented global sources if enabled).
+  - `export interface ManualCheckResult { scope: 'global' | 'commitment'; checkedCommitmentIds: string[]; checkedGlobal: boolean; thinkCalled: boolean; tokensUsed: number; findings: Array<{ title: string; summary: string; commitmentId?: string; sourceLabel: string }>; silentReason?: SilentReason; debounced?: boolean; inFlightReused?: boolean }`
+  - `ProactivityEngine.runManualCheck(opts?: { commitmentId?: string }): Promise<ManualCheckResult>` — **Review Focus #2 (Scope-Isolated Coordination + Atomic Budget)**:
+    - Uses `AutonomousTokenBudgetCoordinator` for atomic reservation/settlement/release on Stage 3 Think calls (both scheduled and manual).
+    - When `commitmentId` is omitted (`scope: 'global'`), checks ALL `active` commitments (plus consented global sources if enabled).
     - Bypasses cooldowns and quiet-hours execution limits; allows bounded Stage 3 LLM evaluation on demand when signals warrant it.
     - Strictly enforces `sourceConsent`, `allowlistRoots`, `proactiveDailyTokenCap`, and global `autonomousDailyTokenCap = 2_000_000`.
     - Returns results directly to caller (does NOT double-post a separate unsolicited notice), records `recentSignalHashes` so the next scheduled heartbeat won't repeat-notify the same finding, and logs a `timeline_events` entry.
-    - Enforces host single-flight lock + `manualCheckDebounceMs` (`5s`) debounce against rapid double-clicks.
+    - **Scope-isolated single-flight & coordination**:
+      1. Identical-scope rapid calls (`global`+`global` or `commitment:A`+`commitment:A`) reuse in-flight run / return `debounced: true` within `5s` (zero double-charge).
+      2. Disjoint single-commitment calls (`commitment:A` while `commitment:B` is running) execute independently for their own target — NEVER reuse `B`'s result for `A` and NEVER drop `A`.
+      3. `global` arriving while `commitment:A` is running awaits `A` and checks all remaining uncovered targets (`B`, `C`, global sources) without returning `A`-only results as global and without double-charging `A`!
+      4. `commitment:A` arriving while `global` is running awaits `global` and returns `A`'s filtered slice (`inFlightReused: true`), avoiding duplicate Stage 3 charge.
+      5. Background `heartbeat` serializes against active manual checks so cursors, `recentSignalHashes`, and Stage 3 token reservations never race.
 
 - [ ] **Step 1: Write failing tests in `tests/m3-proactivity-decoupled.test.ts`**
 
@@ -426,10 +447,12 @@ Cover:
 2. Gate 7 `daily_message_cap`: with `dailyProactiveMessageCap: 2`, 1st & 2nd proactive alerts deliver (`proactiveNotificationsByDate[date] === 2`), 3rd non-priority alert is silenced with `reason: 'daily_message_cap'` and logged to `timeline_events`, while a `task_event` completion and a `priority` high-urgency commitment still deliver.
 3. Quiet hours: during `23:30` (`quietHoursEnabled: true`), scheduled check still executes, updates `lastCheckedAt` & `nextCheckAt` (`+checkIntervalMinutes`), records `lastSilentReason: 'quiet_hours'`, and defers high-urgency alert without sending live notification.
 4. Post-notify cooldown writes `matterCooldowns` (`6h` for `quiet`, `2h` for `balanced`, `45m` for `active`).
-5. **Review Focus #2 (`runManualCheck`)**:
+5. **Review Focus #2 (`runManualCheck` scope isolation + atomic budget)**:
    - Calling `runManualCheck()` with no `commitmentId` checks BOTH active commitments (`cmt_1`, `cmt_2`) and skips paused ones (`cmt_paused`).
-   - Runs during quiet hours & active cooldown, invokes Stage 3 on demand, honors unconsented source block & hard token cap, writes `recentSignalHashes` so an immediate follow-up heartbeat returns `duplicate_signal` (zero duplicate notification).
-   - Concurrent/rapid second call within `5s` reuses single-flight / returns `debounced: true` with `thinkCalled: false` (zero duplicate LLM call).
+   - Runs during quiet hours & active cooldown, invokes Stage 3 on demand via atomic budget coordinator (settling actual usage, charging deterministic fallback if usage omitted, releasing on throw), honors unconsented source block & hard cap, writes `recentSignalHashes` so an immediate follow-up heartbeat returns `duplicate_signal` (zero duplicate notification).
+   - Identical-scope rapid second call within `5s` reuses single-flight / returns `debounced: true` with `thinkCalled: false`.
+   - `commitment:A` + `commitment:B` concurrent calls check BOTH `A` and `B` with separate scoped results (neither reuses the other's result).
+   - `global` arriving while `commitment:A` is in-flight checks remaining `commitment:B` + global sources (zero missed targets, zero double-charge on `A`); `commitment:A` arriving while `global` is in-flight awaits `global` and returns `A`'s slice without extra Stage 3 call; concurrent `heartbeat` serializes cleanly behind manual check and observes its dedup hashes.
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -482,9 +505,9 @@ git commit -m "feat(m3.5): decouple check frequency from proactive contact level
 
 Cover:
 1. `CompanionRuntime` captures `latestUserUtterance` only on user turns, clears it when the user turn ends, and returns the extended `CompanionPublicState` with `replyStyle`, `checkTelemetry`, and `budgetStatus`.
-2. **Review Focus #1 (tool trust boundary)**:
+2. **Review Focus #1 (tool trust boundary & negative cases)**:
    - `dafeiyu_memory_write` in live chat writes `sourceKind: 'companion_chat'` (never `'user_edit'`).
-   - Calling `dafeiyu_memory_write` to overwrite a `userLocked: true` memory when `latestUserUtterance` is `"帮我看下报错"` (even if extra bogus args are supplied) returns `status: 'needs_clarification'` with `lockedCandidates` and leaves the locked memory untouched.
+   - Calling `dafeiyu_memory_write` to overwrite a `userLocked: true` memory rejects: (a) unrelated chat `"帮我看下报错"`, (b) negation `"别改我的称呼"`, (c) hypothetical `"如果改叫小鲸会怎样？"`, (d) quoted third-party instruction `"同事让我改叫经理"`, (e) **cross-turn residue** (Turn 1 user says `"以后改叫我小鲸"`, Turn 1 ends, Turn 2 user says `"今天天气不错"`, model attempts locked edit -> rejected because Turn 1 utterance was cleared!), and (f) `turnOrigin: 'system'`, returning `needs_clarification` / `not_user_turn` without mutating the locked record.
    - Calling `dafeiyu_memory_write` when `latestUserUtterance` is `"以后改叫我小鲸，别叫少爷了"` supersedes the locked memory and retains `userLocked: true` on the new record.
 3. `dafeiyu_manage_commitment(create)` persists a turn-anchored `commitment_receipt` card and a `commitment_created` timeline event.
 
@@ -542,9 +565,9 @@ git commit -m "feat(m3.5): capture host latestUserUtterance, guard locked memory
 Cover:
 1. `PATCH /__dafeiyu/companion/preferences` requires CSRF + owner lease (rejects missing header with 403 and passive lease with 409), atomically persists `userDisplayName`, `replyStyle`, `checkIntervalMinutes: 15`, `proactiveContactLevel: 'quiet'`, `dailyProactiveMessageCap: 2`, `quietHours`, `memoryDistill`, and `uiPrefs`, refreshes prompt snapshot immediately, and survives simulated cold restart (re-opening store on same underlying tables).
 2. `GET /__dafeiyu/companion/activity-view` returns deduplicated `followUps`, `globalCheck`, and aggregated `timelineGroups`.
-3. **Review Focus #2**: `POST /__dafeiyu/companion/check-now` with `{}` checks all active commitments; immediate second POST within 5s returns `debounced: true, thinkCalled: false`.
+3. **Review Focus #2**: `POST /__dafeiyu/companion/check-now` with `{}` checks all active commitments; immediate identical-scope POST within 5s returns `debounced: true, thinkCalled: false`; concurrent `{ commitmentId: 'cmt_a' }` + `{ commitmentId: 'cmt_b' }` return isolated results for each target without dropping either.
 4. `PATCH /__dafeiyu/companion/commitments/:id` updates `reminderPolicy` and cascades end/restore to linked `Matter`.
-5. `POST /__dafeiyu/companion/memories/distill` `preview` (0 tokens) -> `apply` -> `POST .../undo` restores exact pre-distill memories.
+5. **Review Focus #3**: `POST /__dafeiyu/companion/memories/distill` `preview` (0 tokens) -> `apply` -> user manually edits/forgets one affected record -> `POST .../undo` skips conflicted records (`skippedConflicts` returned with exact reasons, forgotten tombstone NOT resurrected) and restores untouched records.
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -689,7 +712,7 @@ git commit -m "feat(m3.5): implement deduplicated Activity tab, aggregated timel
   - Groups active memories into 4 natural sections (`关于你` / `你的偏好` / `你的项目` / `最近的经历`, excluding `matter`/`commitment` layers).
   - Hover/click lightweight actions (`查看来源` / `纠正` / `忘记`); `查看来源` shows human-friendly source label + time +整理方式 (`对话记住`/`自动整理`/`深度整理`/`本人确认`) with a secondary `<details>` fold for redacted `sourceRef`/`content` and technical tier code.
   - One-time dismissible banner when `legacyRemediationSummary` reports cleaned legacy items.
-  - 2-step `整理历史记忆` modal: Step 1 calls `distillCompanionMemories({ mode: 'preview', ... })` (displays free rule-clean count + optional model estimated cap inside details); Step 2 confirms `mode: 'apply'` and offers instant `撤销本次整理` (`undoCompanionMemoryDistill(batchId)`).
+  - 2-step `整理历史记忆` modal: Step 1 calls `distillCompanionMemories({ mode: 'preview', ... })` (displays free rule-clean count + optional model estimated cap inside details); Step 2 confirms `mode: 'apply'` and offers instant `撤销本次整理` (`undoCompanionMemoryDistill(batchId)`), surfacing any `skippedConflicts` (e.g. skipped manually edited/locked/forgotten records) clearly in the result toast.
 - Produces in `src/client/companion-custom-tab.ts`:
   - `export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC`
   - Instant-save system-settings rows (optimistic update + error rollback toast, 500ms/blur debounce for text inputs, zero redundant save buttons): `如何称呼你`, `性格与回复风格` (3 presets + `customNote`), `后台检查频率` (`15m`/`30m`/`1h`/自定义), `主动联系程度` (`安静`/`适中`/`积极`), `每日主动消息上限` (`1–30`), `免打扰时段` (toggle + start/end `HH:MM`), `数据来源授权`, `外部知识库`, `智能记忆提炼` (Tier 3 toggle default OFF + daily token cap), and collapsed `高级设置` (`显示执行过程与用量` toggle, technical budget breakdown, `遗留工作区可见性`, `切换兼容视图 (M2)`).
@@ -826,11 +849,11 @@ git commit -m "test(m3.5): add isolated Desktop E2E checks for Dot panel, memory
 | Layer | Suite / Script | Key Scenarios Verified | Gate |
 | :--- | :--- | :--- | :--- |
 | **Schema & Storage** | `tests/m3-storage-and-guards.test.ts` | Legacy M3 backward-compatible defaults; Zod range bounds; `timeline_events` table isolation; `dafeiyu_v1` zero mutation | Automated (`pnpm test`) |
-| **Token Budget Isolation** | `tests/m3-proactivity-catchup.test.ts` | `memoryDistillTokensByDate` 80% soft / 100% hard cap; `dafeiyu_v1.daily_budgets` untouched; read-only `2_000_000` global cap | Automated (`pnpm test`) |
+| **Token Budget Isolation & Concurrency** | `tests/m3-proactivity-catchup.test.ts` | `memoryDistillTokensByDate` 80% soft / 100% hard cap; `dafeiyu_v1.daily_budgets` untouched; read-only `2_000_000` global cap; atomic `AutonomousTokenBudgetCoordinator` concurrent reservation race, actual settlement, missing-usage fallback charge, and failure/abort release (**RF #2**) | Automated (`pnpm test`) |
 | **Source Attribution** | `tests/m2-sources.test.ts` | `agy`/`codex`/`dsh` `speakerSegments` separation; `workspacePath` vs `isTranscriptLogPath`; user-first summary | Automated (`pnpm test`) |
-| **3-Tier Memory Governance** | `tests/m3-memory-governance.test.ts` | Log-path blacklist (`transcript.jsonl`/`rollout-*.jsonl`); external AI `user`-layer block; host-side `latestUserUtterance` locked-memory edit + ambiguity rejection (**RF #1**); multi-fingerprint tombstones; idempotent `memoryGovernanceVersion: 2` legacy cleanup (**RF #3**); Tier 3 `preview` (0 Token) / `apply` (SHA-256 dedup & cap fallback) / `undo` | Automated (`pnpm test`) |
+| **3-Tier Memory Governance** | `tests/m3-memory-governance.test.ts` | Log-path blacklist (`transcript.jsonl`/`rollout-*.jsonl`); external AI `user`-layer block; host-side `latestUserUtterance` locked-memory edit + all 6 negative classes (negation, hypothetical, third-party quote, multiple similar records, cross-turn residue, non-user origin) (**RF #1**); multi-fingerprint tombstones; idempotent `memoryGovernanceVersion: 2` legacy cleanup + `undoBatch` version/conflict check never overwriting manual edits or resurrecting tombstones (**RF #3**); Tier 3 `preview` (0 Token) / `apply` (SHA-256 dedup & atomic budget fallback) / `undo` | Automated (`pnpm test`) |
 | **Memory Engine & Prompt** | `tests/m3-memory-engine.test.ts` | End-to-end `ingestActivities` hygiene; `superseded` chain retaining `userLocked`; `replyStyle` instant prompt cache invalidation | Automated (`pnpm test`) |
-| **Decoupled Proactivity & Activity View** | `tests/m3-proactivity-decoupled.test.ts` | 3-tier urgency; `checkIntervalMinutes` independent of silent backoff; `quiet`/`balanced`/`active` Stage 2+3 gating; Gate 7 `daily_message_cap`; post-notify `6h/2h/45m` cooldowns; continuous checks during quiet hours; `Commitment`+`Matter` dedup; quiet-check aggregation; global `runManualCheck` multi-commitment + Stage 3 + anti-double-click + dedup hash (**RF #2**) | Automated (`pnpm test`) |
+| **Decoupled Proactivity & Activity View** | `tests/m3-proactivity-decoupled.test.ts` | 3-tier urgency; `checkIntervalMinutes` independent of silent backoff; `quiet`/`balanced`/`active` Stage 2+3 gating; Gate 7 `daily_message_cap`; post-notify `6h/2h/45m` cooldowns; continuous checks during quiet hours; `Commitment`+`Matter` dedup; quiet-check aggregation; scope-isolated `runManualCheck` (`global` vs `commitment:A` vs `commitment:B` vs `heartbeat`) + Stage 3 + anti-double-click + dedup hash (**RF #2**) | Automated (`pnpm test`) |
 | **Runtime & Tool Security** | `tests/m3-companion-runtime.test.ts`, `tests/m3-companion-tools.test.ts` | Host-only `latestUserUtterance` capture & turn-end clear; live chat `sourceKind: 'companion_chat'`; LLM cannot forge locked override (**RF #1**); `commitment_receipt` turn-anchored card | Automated (`pnpm test`) |
 | **HTTP API & Cold Restart** | `tests/m3-http-preferences.test.ts`, `tests/http-tools.test.ts` | CSRF + owner lease + Zod on all new/extended routes; `PATCH /preferences` atomic sync + restart retention; `POST /check-now` debounce; `PATCH /commitments/:id` cascade + undo; `distill` preview/apply/undo | Automated (`pnpm test`) |
 | **Client Panel & CSS Degradation** | `tests/m3-companion-panel.test.ts`, `tests/m3-companion-client.test.ts`, `tests/build-manifest.test.ts` | 3-column drag-resize clamp + `820px` drawer (**RF #4**); dynamic avatar status; `动态`/`记忆`/`自定义` UX; `commitment_receipt` 0-Token jump; zero literal colors; `.dfy-companion-views` scroll contract; `quiet-chrome` excludes running/error/overlay/alert + missing `data-*` safe fallback (**RF #5**); 4-way locale parity & sentence case; `logo-whale.png` WebP `<= 64 KiB`; zero third-party pet references | Automated (`pnpm check`) |
