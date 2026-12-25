@@ -1426,6 +1426,10 @@ const DAFEIYU_CSS = `
   background: var(--dsw-alias-bg-layer-1);
 }
 
+[data-panel-mode="drawer"] .dfy-companion-panel:has(.dfy-memory-distill-backdrop) {
+  z-index: 1000;
+}
+
 .dfy-companion-panel-head {
   position: relative;
   display: flex;
@@ -2603,7 +2607,7 @@ const DAFEIYU_CSS = `
 .dfy-memory-distill-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 1000;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2874,6 +2878,11 @@ const DAFEIYU_CSS = `
   background: var(--dsw-alias-bg-module-platform);
 }
 
+.dfy-custom-stepper:focus-within {
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary),
+    0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent);
+}
+
 .dfy-custom-stepper .dfy-custom-num-input {
   width: 56px;
   height: 26px;
@@ -3076,6 +3085,7 @@ const DAFEIYU_CSS = `
   .dfy-companion-menu,
   .dfy-companion-avatar-img,
   .dfy-companion-panel-status-dot,
+  .dfy-companion-panel-status[data-status-tone="working"] .dfy-companion-panel-status-dot,
   .dfy-companion-consent,
   .dfy-memory-distill-backdrop,
   .dfy-custom-saved-badge {

@@ -1609,6 +1609,36 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     expect(reducedMotionMatch![1]).toContain('animation: none')
   })
 
+  it('Fix R1: lifts distill modal above drawer stacking context, stops reduced-motion working dot pulse, and restores stepper focus-within ring', async () => {
+    const stylesSource = await fs.readFile(path.join(process.cwd(), 'src/client/styles.ts'), 'utf8')
+
+    // 1. .dfy-memory-distill-backdrop uses z-index: 1000 and drawer elevates stacking context when modal is open
+    const distillBackdropBlock =
+      stylesSource.match(/\.dfy-memory-distill-backdrop\s*\{[^}]*position:\s*fixed[^}]*\}/)?.[0] ??
+      ''
+    expect(distillBackdropBlock).toMatch(/z-index:\s*1000\b/)
+    expect(distillBackdropBlock).not.toMatch(/z-index:\s*60\b/)
+    expect(stylesSource).toMatch(
+      /\[data-panel-mode="drawer"\]\s+\.dfy-companion-panel:has\(\.dfy-memory-distill-backdrop\)\s*\{[^}]*z-index:\s*1000\b/,
+    )
+
+    // 2. prefers-reduced-motion matches full (0,3,0) working status dot selector
+    const reducedMotionMatch = stylesSource.match(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/,
+    )
+    expect(reducedMotionMatch).not.toBeNull()
+    expect(reducedMotionMatch![1]).toContain(
+      '.dfy-companion-panel-status[data-status-tone="working"] .dfy-companion-panel-status-dot',
+    )
+    expect(reducedMotionMatch![1]).toContain('animation: none')
+
+    // 3. .dfy-custom-stepper:focus-within provides a visible token-based focus indicator
+    const stepperFocusBlock =
+      stylesSource.match(/\.dfy-custom-stepper:focus-within\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(stepperFocusBlock).toContain('var(--dsw-alias-state-business-primary)')
+    expect(stepperFocusBlock).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\(/i)
+  })
+
   it('Review Focus #5: degrades cleanly when conversation.content renders plain DOM with zero data-* attributes', async () => {
     const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
     const { createCompanionMain } = await import('../src/client/companion-main.js')
