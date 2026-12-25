@@ -1799,4 +1799,48 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
       expect(isLosslessJsonValue(out)).toBe(true)
     }
   })
+
+  it('ignores non-shell Chinese prose in commandPreview for L0 readonly dispatches while still escalating real shell commands and tolerating empty optional IDs', async () => {
+    const h = makeHarness()
+    const cwd = '/home/tester/projects/cmcc-crawler'
+
+    // Chinese prose commandPreview + empty matterId on L0 readonly -> stays L0 and dispatches cleanly
+    const l0Prose = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Read logs and schema',
+      cwd,
+      permissionLevel: 'L0',
+      matterId: '',
+      commandPreview: '只读检查 logs/crawler.log、src/writer.ts 及 articles 表结构定义',
+    })
+    expect(l0Prose.status).toBe('dispatched')
+    expect(l0Prose.permissionLevel).toBe('L0')
+
+    // Real shell commands on L0 MUST still escalate/deny
+    const l0GitPush = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Check repo',
+      cwd,
+      permissionLevel: 'L0',
+      commandPreview: 'git push origin main',
+    })
+    expect(l0GitPush.status).toBe('needs_approval')
+    expect(l0GitPush.level).toBe('L3')
+
+    const l0RmRf = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Clean files',
+      cwd,
+      permissionLevel: 'L0',
+      commandPreview: 'rm -rf ./src',
+    })
+    expect(l0RmRf.status).toBe('denied')
+    expect(l0RmRf.level).toBe('L4')
+
+    const l0SedEdit = await h.execTool('dafeiyu_dispatch_task', {
+      prompt: 'Inspect writer',
+      cwd,
+      permissionLevel: 'L0',
+      commandPreview: 'sed -i s/a/b/ src/writer.ts',
+    })
+    expect(l0SedEdit.status).toBe('needs_approval')
+    expect(l0SedEdit.level).toBe('L2')
+  })
 })

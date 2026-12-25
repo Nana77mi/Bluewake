@@ -184,19 +184,38 @@ const memoryWriteArgsSchema = z.object({
   emitKbAuthCard: z.boolean().optional(),
 })
 
+const optionalNonEmptyString = z.preprocess(
+  (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+  z.string().trim().min(1).optional(),
+)
+
 const dispatchTaskArgsSchema = z.object({
   prompt: z.string().trim().min(1),
-  title: z.string().trim().min(1).optional(),
+  title: optionalNonEmptyString,
   description: z.string().optional(),
   engine: z.enum(['dsh', 'codex', 'agy']).optional(),
-  cwd: z.string().trim().min(1).optional(),
-  projectHint: z.string().trim().min(1).optional(),
+  cwd: optionalNonEmptyString,
+  projectHint: optionalNonEmptyString,
   permissionLevel: permissionLevelSchema.optional(),
   explicitConfirmation: z.boolean().optional(),
-  matterId: z.string().trim().min(1).optional(),
-  commitmentId: z.string().trim().min(1).optional(),
-  commandPreview: z.string().optional(),
+  matterId: optionalNonEmptyString,
+  commitmentId: optionalNonEmptyString,
+  commandPreview: optionalNonEmptyString,
 })
+
+function isProseDescriptionNotShellCommand(raw: string | undefined): boolean {
+  if (!raw) return false
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  // Shell commands start with ASCII binaries/paths/env/flags, never CJK prose sentences.
+  if (!/^[\u3400-\u9fff\uf900-\ufaff]/.test(trimmed)) return false
+  // If it contains shell piping, chaining, redirection, subshells, or dangerous CLI verbs, treat as command.
+  if (/[|;&><`$]/.test(trimmed)) return false
+  if (/\b(?:git|rm|del|curl|wget|npm|pnpm|yarn|node|pwsh|powershell|bash|sh|python|sed|chmod|chown)\b/i.test(trimmed)) {
+    return false
+  }
+  return true
+}
 
 const emitCardArgsSchema = z.object({
   kind: companionCardKindSchema,
@@ -1052,7 +1071,11 @@ function buildCompanionToolDefinitions(
           explicitConfirmation: { type: 'boolean' },
           matterId: { type: 'string' },
           commitmentId: { type: 'string' },
-          commandPreview: { type: 'string' },
+          commandPreview: {
+            type: 'string',
+            description:
+              'Optional exact shell command preview ONLY when executing shell commands (e.g. "npm test", "git commit -m ..."). Omit for L0 natural-language read-only inspection tasks.',
+          },
         },
         required: ['prompt'],
         additionalProperties: false,
@@ -1090,6 +1113,10 @@ function buildCompanionToolDefinitions(
         }
 
         const requestedLevel: PermissionLevel = args.permissionLevel ?? 'L0'
+        const effectiveCommandPreview =
+          requestedLevel === 'L0' && isProseDescriptionNotShellCommand(args.commandPreview)
+            ? undefined
+            : args.commandPreview
         const sentinelEnv = host.getSentinelEnv()
         const platform = sentinelEnv.platform ?? process.platform
 
@@ -1100,7 +1127,7 @@ function buildCompanionToolDefinitions(
           turnOrigin: caller.turnOrigin,
           targetWorkspace,
           allowlistRoots,
-          command: args.commandPreview,
+          command: effectiveCommandPreview,
           explicitlyConfirmed: false,
           accessMode: caller.accessMode,
           env: sentinelEnv,

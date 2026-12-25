@@ -2959,7 +2959,7 @@ export function extractLatestAskUserQuestionFromEvents(events, { afterIndex = 0 
 async function detectAskUserQuestionCard(cdp) {
   return cdp
     .eval(`(() => {
-      const root = document.querySelector('[data-dfy-companion-main]') || document.body;
+      const root = document.body;
       const btns = Array.from(root.querySelectorAll('button')).filter(b => {
         const r = b.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
@@ -2973,9 +2973,8 @@ async function detectAskUserQuestionCard(cdp) {
       while (container && container !== root && !container.contains(skipBtn)) {
         container = container.parentElement;
       }
-      // Walk up slightly to capture the question + options card container
       let cardEl = container;
-      for (let i = 0; i < 4 && cardEl && cardEl.parentElement && cardEl.parentElement !== root; i++) {
+      for (let i = 0; i < 6 && cardEl && cardEl.parentElement && cardEl.parentElement !== root; i++) {
         const p = cardEl.parentElement;
         const txt = (p.innerText || '').trim();
         if (txt.includes('？') || txt.includes('?') || /cmcc-crawler|xiaoban/i.test(txt)) {
@@ -2984,18 +2983,18 @@ async function detectAskUserQuestionCard(cdp) {
         }
       }
       const cardText = (cardEl?.innerText || '').trim();
-      const optionBtns = Array.from(cardEl?.querySelectorAll('button, [role="radio"], [role="option"], label, li') || [])
+      const optionBtns = Array.from(cardEl?.querySelectorAll('button, [role="radio"], [role="option"], label, li, div') || [])
         .filter(el => {
           const r = el.getBoundingClientRect();
           if (r.width === 0 || r.height === 0) return false;
           const t = (el.innerText || '').trim();
-          return t && !/^(?:提交|Submit|跳过|Skip|\d+\s*\/\s*\d+)$/i.test(t);
+          return t && !/^(?:提交|Submit|跳过|Skip|\\d+\\s*\\/\\s*\\d+)$/i.test(t) && !(/cmcc-crawler/i.test(t) && /xiaoban/i.test(t));
         })
-        .map(el => (el.innerText || '').trim().replace(/\s+/g, ' '));
+        .map(el => (el.innerText || '').trim().replace(/\\s+/g, ' '));
       return {
         open: true,
         text: cardText,
-        optionLabels: Array.from(new Set(optionBtns)),
+        optionLabels: Array.from(new Set(optionBtns)).slice(0, 12),
         hasSubmit: true,
         hasSkip: true,
       };
@@ -3011,7 +3010,7 @@ async function answerAskUserQuestionOption(
   const regexSource = optionLabelRegex.source
   const regexFlags = optionLabelRegex.flags
   const clickResult = await cdp.eval(`(() => {
-    const root = document.querySelector('[data-dfy-companion-main]') || document.body;
+    const root = document.body;
     const btns = Array.from(root.querySelectorAll('button')).filter(b => {
       const r = b.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
@@ -3021,6 +3020,9 @@ async function answerAskUserQuestionOption(
     if (!submitBtn || !skipBtn) return { ok: false, reason: 'ask_user_question card buttons not found' };
 
     let cardEl = submitBtn.parentElement;
+    while (cardEl && cardEl !== root && !cardEl.contains(skipBtn)) {
+      cardEl = cardEl.parentElement;
+    }
     for (let i = 0; i < 6 && cardEl && cardEl.parentElement && cardEl.parentElement !== root; i++) {
       const p = cardEl.parentElement;
       const txt = (p.innerText || '').trim();
@@ -3036,12 +3038,10 @@ async function answerAskUserQuestionOption(
       if (r.width === 0 || r.height === 0) return false;
       const txt = (el.innerText || '').trim();
       if (!txt || !re.test(txt)) return false;
-      // Avoid clicking the entire card wrapper that contains both cmcc-crawler and xiaoban
       if (/cmcc-crawler/i.test(txt) && /xiaoban/i.test(txt)) return false;
       return true;
     });
 
-    // Prefer clickable interactive elements (button/radio/option/label), smallest matching text first
     candidates.sort((a, b) => {
       const rank = (el) => {
         const tag = el.tagName;
@@ -3062,16 +3062,14 @@ async function answerAskUserQuestionOption(
     target.click();
     return {
       ok: true,
-      selectedText: (target.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 120),
+      selectedText: (target.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 120),
     };
   })()`)
 
   if (!clickResult?.ok) {
-    // Graceful fallback: click 跳过 so automation never stalls waiting for manual intervention
     await cdp
       .eval(`(() => {
-        const root = document.querySelector('[data-dfy-companion-main]') || document.body;
-        const skipBtn = Array.from(root.querySelectorAll('button')).find(
+        const skipBtn = Array.from(document.body.querySelectorAll('button')).find(
           b => b.getBoundingClientRect().width > 0 && /^(?:跳过|Skip)$/i.test((b.innerText || '').trim())
         );
         if (skipBtn) skipBtn.click();
@@ -3083,8 +3081,7 @@ async function answerAskUserQuestionOption(
 
   await sleep(250)
   const submitted = await cdp.eval(`(() => {
-    const root = document.querySelector('[data-dfy-companion-main]') || document.body;
-    const submitBtn = Array.from(root.querySelectorAll('button')).find(
+    const submitBtn = Array.from(document.body.querySelectorAll('button')).find(
       b => b.getBoundingClientRect().width > 0 && /^(?:提交|Submit)$/i.test((b.innerText || '').trim())
     );
     if (!submitBtn || submitBtn.disabled) return false;
@@ -3095,8 +3092,7 @@ async function answerAskUserQuestionOption(
   if (!submitted) {
     await cdp
       .eval(`(() => {
-        const root = document.querySelector('[data-dfy-companion-main]') || document.body;
-        const skipBtn = Array.from(root.querySelectorAll('button')).find(
+        const skipBtn = Array.from(document.body.querySelectorAll('button')).find(
           b => b.getBoundingClientRect().width > 0 && /^(?:跳过|Skip)$/i.test((b.innerText || '').trim())
         );
         if (skipBtn) skipBtn.click();
