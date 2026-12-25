@@ -370,6 +370,28 @@ function extractEventTurnNumber(eventObj: unknown): number | undefined {
   return undefined
 }
 
+function isReminderSource(obj: unknown): boolean {
+  if (!obj || typeof obj !== 'object') return false
+  const source = (obj as Record<string, unknown>).source
+  if (!source || typeof source !== 'object') return false
+  return (source as Record<string, unknown>).form === 'reminder'
+}
+
+function isReminderEvent(eventObj: unknown): boolean {
+  if (!eventObj || typeof eventObj !== 'object') return false
+  const rec = eventObj as Record<string, unknown>
+  return (
+    isReminderSource(rec) ||
+    isReminderSource(rec.data) ||
+    isReminderSource(rec.trigger) ||
+    isReminderSource(rec.message) ||
+    (rec.data && typeof rec.data === 'object'
+      ? isReminderSource((rec.data as Record<string, unknown>).trigger) ||
+        isReminderSource((rec.data as Record<string, unknown>).message)
+      : false)
+  )
+}
+
 function extractUserMessageSource(eventObj: unknown): Record<string, unknown> | undefined {
   if (!eventObj || typeof eventObj !== 'object') return undefined
   const rec = eventObj as Record<string, unknown>
@@ -566,7 +588,9 @@ export class CompanionRuntime {
 
   /** Return the active interactive turn number for anchoring chat cards such as commitment receipts. */
   getCurrentTurnNumber(sessionId: string): number | undefined {
-    return this.turnStates.get(sessionId)?.currentTurnNumber
+    const state = this.turnStates.get(sessionId)
+    if (!state || state.activeTurnOrigin !== 'user') return undefined
+    return state.currentTurnNumber
   }
 
   /** Capture or clear `latestUserUtterance` from a real host `user/message` event. */
@@ -617,6 +641,7 @@ export class CompanionRuntime {
     state.pendingNotices.push(token)
     if (state.activeTurnOrigin === 'idle') {
       this.clearUserUtterance(state)
+      state.currentTurnNumber = undefined
       state.preFlippedSystem = true
       this.deps.adapter.setTurnOrigin(sessionId, 'system')
     }
@@ -657,6 +682,12 @@ export class CompanionRuntime {
       return
     }
 
+    if (isReminderEvent(eventObj)) {
+      this.clearUserUtterance(state)
+      state.currentTurnNumber = undefined
+      return
+    }
+
     const sourceKind = extractTurnSourceKind(eventObj)
     const eventTurn = extractEventTurnNumber(eventObj)
     const canKeepPreStartUtterance =
@@ -686,6 +717,7 @@ export class CompanionRuntime {
     }
     if (isSystemNoticeSourceKind(sourceKind)) {
       this.clearUserUtterance(state)
+      state.currentTurnNumber = undefined
       const nextToken = state.pendingNotices.shift()
       if (nextToken) nextToken.consumed = true
       state.activeTurnOrigin = 'system'
@@ -695,6 +727,7 @@ export class CompanionRuntime {
     }
     if (state.activeTurnOrigin === 'idle' && state.pendingNotices.length > 0) {
       this.clearUserUtterance(state)
+      state.currentTurnNumber = undefined
       const nextToken = state.pendingNotices.shift()
       if (nextToken) nextToken.consumed = true
       state.activeTurnOrigin = 'system'
@@ -733,8 +766,9 @@ export class CompanionRuntime {
       return
     }
 
-    // Always clear host-captured user utterance on turn end to prevent cross-turn residue.
+    // Always clear host-captured user utterance and turnNumber on turn end to prevent cross-turn residue.
     this.clearUserUtterance(state)
+    state.currentTurnNumber = undefined
 
     if (state.activeTurnOrigin === 'user') {
       state.activeTurnOrigin = 'idle'
@@ -1352,18 +1386,20 @@ export class CompanionRuntime {
       latestMeta.memoryDistill.dailyTokenCap,
     )
 
-    let nextGlobalCheckAt = proactivity.nextGlobalCheckAt
+    let nextGlobalCheckAt: string | undefined
     if (latestMeta.globalBgProactiveEnabled) {
       const computedNext = computeNextCheckAt({
         lastCheckedAt: proactivity.lastGlobalCheckAt,
         intervalMinutes: latestMeta.checkIntervalMinutes,
         nowMs,
       })
-      const storedMs = nextGlobalCheckAt ? Date.parse(nextGlobalCheckAt) : Number.NaN
+      const storedNext = proactivity.nextGlobalCheckAt
+      const storedMs = storedNext ? Date.parse(storedNext) : Number.NaN
       const computedMs = Date.parse(computedNext)
-      if (!Number.isFinite(storedMs) || storedMs <= nowMs || storedMs > computedMs) {
-        nextGlobalCheckAt = computedNext
-      }
+      nextGlobalCheckAt =
+        Number.isFinite(storedMs) && storedMs > nowMs && storedMs <= computedMs
+          ? storedNext
+          : computedNext
     }
 
     const checkTelemetry: CompanionCheckTelemetry = {

@@ -1924,4 +1924,95 @@ describe('M3 Companion Runtime (Task 2)', () => {
     })
     expect(state.legacyRemediationSummary).toEqual(remediation)
   })
+
+  it('ignores reminder turn/start payloads, clears currentTurnNumber outside active user turns, and omits stale nextGlobalCheckAt when disabled', async () => {
+    const h = createHarness()
+    const ensured = await h.runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+
+    // Active user turn sets turnNumber and utterance
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 1,
+      data: { turn: 7, source: { kind: 'user' } },
+    })
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 2,
+      data: { turn: 7, source: { kind: 'user' }, content: '正常用户消息' },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(7)
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('正常用户消息')
+
+    // Reminder turn/start must NEVER capture reminder text and must clear pending utterance/turnNumber
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 3,
+      data: {
+        turn: 8,
+        source: { kind: 'user', form: 'reminder' },
+        content: [{ type: 'text', text: '以后改叫我小鲸，别叫少爷了' }],
+      },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    // Start a fresh real user turn, then end it -> currentTurnNumber must be undefined outside active user turn
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 4,
+      data: { turn: 9, source: { kind: 'user' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(9)
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 5,
+      data: { turn: 9 },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    // Pre-start user/message while idle must NOT expose turnNumber before turn/start flips activeTurnOrigin to 'user'
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 6,
+      data: { turn: 10, source: { kind: 'user' }, content: '待开始消息' },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    // System turn/start clears turnNumber even without prior turn/end
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 7,
+      data: { turn: 10, source: { kind: 'user' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(10)
+
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: 'bg',
+      text: 'bg body',
+      incrementUnread: false,
+    })
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 8,
+      data: { turn: 11, source: { kind: 'dafeiyu-proactive' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    // Disabled global monitoring must NOT expose stale persisted nextGlobalCheckAt
+    const staleNext = new Date(Date.now() + 30 * 60_000).toISOString()
+    await h.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      globalBgProactiveEnabled: false,
+    }))
+    await h.m3Store.updateProactivityState((cur) => ({
+      ...cur,
+      nextGlobalCheckAt: staleNext,
+    }))
+    const state = await h.runtime.getPublicState()
+    expect(state.checkTelemetry.nextGlobalCheckAt).toBeUndefined()
+  })
 })

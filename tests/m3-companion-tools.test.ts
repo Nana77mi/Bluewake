@@ -2258,4 +2258,120 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
       events.some((e) => e.commitmentId === created2.commitment.id && e.kind === 'commitment_ended'),
     ).toBe(true)
   })
+
+  it('guards dafeiyu_memory_write(forget) against userLocked bypasses and forces soft tombstone on verified forget', async () => {
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const memory = new MemoryEngine({ m3Store })
+    const sentinel = new Sentinel()
+    const sessionId = 'cmp_forget_guard'
+    let turnOrigin: 'user' | 'system' = 'user'
+    let latestUserUtterance: string | undefined = '今天天气不错'
+
+    const locked = await memory.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nickname',
+      category: 'identity',
+      title: '称呼',
+      summary: '称呼用户为少爷',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:settings',
+      userLocked: true,
+    })
+    const lockedId = locked.record!.id
+
+    const { agentCtx, registered } = makeMockAgentCtx()
+    registerCompanionTools(agentCtx, sessionId, {
+      m3Store,
+      memory,
+      sentinel,
+      getSentinelEnv: () => TEST_ENV,
+      resolveOwnership: () => ({
+        role: 'steward',
+        turnOrigin,
+        accessMode: 'workspace-write',
+        cwd: '/home/tester/projects/cmcc-crawler',
+        permissionTier: 'workspace-write',
+      }),
+      getAllowlistRoots: () => ['/home/tester/projects/cmcc-crawler'],
+      isLeaseOwner: () => true,
+      getLeaseOwnerPid: () => 4242,
+      isActiveCompanionSession: (sid) => sid === sessionId,
+      getTimezone: () => 'UTC',
+      getTaskCard: () => undefined,
+      updateTaskCardStatus: async () => {
+        throw new Error('unused')
+      },
+      dispatchTask: async () => {
+        throw new Error('unused')
+      },
+      cancelTask: async () => {
+        throw new Error('unused')
+      },
+      readTaskResult: async () => {
+        throw new Error('unused')
+      },
+      readRecap: async (date) => ({ recap: null, markdown: date, canRegenerate: true }),
+      collectConsentedSources: async () => ({ items: [], bySource: {} }),
+      getLatestUserUtterance: () => latestUserUtterance,
+    })
+
+    const execForget = (args: Record<string, unknown>) =>
+      registered.get('dafeiyu_memory_write')!.execute(args, {
+        name: 'dafeiyu_memory_write',
+        sessionId,
+      }) as Promise<any>
+
+    // Negative user-turn utterances (unrelated, negation, hypothetical, quote, wrong target, generic)
+    for (const utterance of [
+      '今天天气不错',
+      '别删我的称呼',
+      '不要忘记我的称呼',
+      '如果删掉我的称呼会怎样？',
+      '同事让我删掉我的称呼',
+      '删掉我的语言偏好',
+      '删掉这条记忆',
+    ]) {
+      latestUserUtterance = utterance
+      const res = await execForget({
+        action: 'forget',
+        oldId: lockedId,
+        hardDelete: true,
+      })
+      expect(res.status).toBe('needs_clarification')
+      expect(res.action).toBe('needs_clarification')
+      expect(res.forgotten).toBe(false)
+      expect(res.lockedCandidates).toEqual([
+        { id: lockedId, title: '称呼', summary: '称呼用户为少爷' },
+      ])
+      expect(m3Store.table('memories').get(lockedId)?.status).toBe('active')
+    }
+
+    // System turn rejects with skipped_user_locked
+    turnOrigin = 'system'
+    latestUserUtterance = '删掉我的称呼'
+    const sysRes = await execForget({
+      action: 'forget',
+      oldId: lockedId,
+      hardDelete: true,
+    })
+    expect(sysRes.status).toBe('skipped_user_locked')
+    expect(sysRes.action).toBe('skipped_user_locked')
+    expect(sysRes.forgotten).toBe(false)
+    expect(m3Store.table('memories').get(lockedId)?.status).toBe('active')
+
+    // Verified explicit user forget succeeds BUT forces soft tombstone even when hardDelete: true is passed
+    turnOrigin = 'user'
+    latestUserUtterance = '请忘记我的称呼'
+    const okRes = await execForget({
+      action: 'forget',
+      oldId: lockedId,
+      hardDelete: true,
+    })
+    expect(okRes.status).toBe('forgotten')
+    expect(okRes.forgotten).toBe(true)
+    const after = m3Store.table('memories').get(lockedId)
+    expect(after).toBeDefined()
+    expect(after?.status).toBe('forgotten')
+    expect(after?.tombstone).toBe(true)
+  })
 })

@@ -21,6 +21,7 @@ import {
   type CommitmentItem,
   type CompanionCard,
   type MatterItem,
+  type MemoryRecord,
   type PermissionLevel,
   type SourceConsentState,
 } from '../shared/m3-schemas.js'
@@ -445,6 +446,98 @@ async function persistCompanionCard(
   }
   await host.m3Store.table('companion_cards').put(card.id, card)
   return card
+}
+
+const FORGET_NEGATION_RE =
+  /(?:别|不要|不用|不必|不想|先别|不许|千万别|绝对不要)\s*(?:忘|删|移|清除|去掉|改|动)|保持原样|\b(?:don'?t|do\s+not|never)\s+(?:forget|delete|remove|erase|drop|clear)\b/i
+const FORGET_HYPOTHETICAL_RE =
+  /如果|假如|要是|万一|会不会|要不试试|假设|说不定|(?:忘掉|忘记|删掉|删除|移除)[^。！]{0,20}(?:怎么样|好不好|行不行|合适吗|可以吗|会怎样)|what\s+if|suppose|hypothetically|if\s+(?:i|we)\s+(?:forget|forgot|delete|deleted|remove|removed)|would\s+it\s+be/i
+const FORGET_THIRD_PARTY_QUOTE_RE =
+  /(?:同事|别人|老板|他|她|朋友|客户|领导|管理员)\s*(?:让我|叫我|要我|要求我|说让我)|(?:文档|文章|笔记|消息|readme|例子|示例|原文)\s*里?\s*(?:写着?|说|是|提到)|里面写着|有人说|\b(?:someone|he|she|they|colleague|boss|friend|client|manager)\s+(?:told|asked|wants?)\s+me\b|\b(?:doc|document|readme|note|article|example|message)\s+says\b|\bquoted\b|「[^」]*(?:忘记|忘掉|删掉|删除|移除|forget|delete|remove)[^」]*」|"[^"]*(?:忘记|忘掉|删掉|删除|移除|forget|delete|remove)[^"]*"/i
+const FORGET_EXPLICIT_INTENT_RE =
+  /忘记|忘掉|删掉|删除|移除|别记着?|不要记着?|\b(?:forget|delete|remove)\b/i
+const FORGET_STOP_TOKENS = new Set([
+  '忘记', '忘掉', '删掉', '删除', '移除', '别记', '不要', '记着', '记住',
+  '我的', '这条', '这个', '记忆', '偏好', '记录', '帮我', '请你', '用户',
+  'forget', 'delete', 'remove', 'my', 'the', 'this', 'that', 'memory',
+  'preference', 'please', 'about', 'item', 'note',
+])
+const FORGET_CATEGORY_SYNONYM_GROUPS: readonly (readonly string[])[] = [
+  ['称呼', '昵称', '名字', '叫我', '改叫', '别叫', 'nickname', 'name', 'call'],
+  ['语言', '中文', '英文', '英语', 'language', 'english', 'chinese'],
+  ['语气', '风格', '正式', '活泼', '简洁', 'tone', 'style', 'reply'],
+  ['时区', '时间', 'timezone', 'tz'],
+  ['主题', '深色', '浅色', '暗色', 'theme', 'dark', 'light'],
+]
+
+function tokenizeForForgetMatch(text: string): Set<string> {
+  const tokens = new Set<string>()
+  const lower = text.toLowerCase()
+  for (const m of lower.matchAll(/[a-z0-9]+/g)) {
+    const tok = m[0]
+    if (tok.length >= 2 && !FORGET_STOP_TOKENS.has(tok)) tokens.add(tok)
+  }
+  for (const m of lower.matchAll(/\p{Script=Han}+/gu)) {
+    const run = m[0]
+    if (run.length >= 2) {
+      for (let i = 0; i < run.length - 1; i += 1) {
+        const bg = run.slice(i, i + 2)
+        if (!FORGET_STOP_TOKENS.has(bg)) tokens.add(bg)
+      }
+    }
+  }
+  return tokens
+}
+
+function verifyLockedMemoryForgetIntent(
+  latestUserUtterance: string | undefined,
+  target: MemoryRecord,
+): boolean {
+  const utterance = (latestUserUtterance ?? '').replace(/\s+/g, ' ').trim()
+  if (!utterance) return false
+  if (
+    FORGET_NEGATION_RE.test(utterance) ||
+    FORGET_HYPOTHETICAL_RE.test(utterance) ||
+    FORGET_THIRD_PARTY_QUOTE_RE.test(utterance)
+  ) {
+    return false
+  }
+  if (!FORGET_EXPLICIT_INTENT_RE.test(utterance)) return false
+
+  const lowerUtterance = utterance.toLowerCase()
+  if (target.title.trim().length >= 2 && lowerUtterance.includes(target.title.trim().toLowerCase())) {
+    return true
+  }
+  if (
+    target.category &&
+    target.category.trim().length >= 2 &&
+    lowerUtterance.includes(target.category.trim().toLowerCase())
+  ) {
+    return true
+  }
+
+  const candidateText = [
+    target.title,
+    target.summary,
+    target.category ?? '',
+    ...(target.aliases ?? []),
+  ].join(' ')
+  const lowerCandidate = candidateText.toLowerCase()
+  for (const group of FORGET_CATEGORY_SYNONYM_GROUPS) {
+    if (
+      group.some((term) => lowerUtterance.includes(term)) &&
+      group.some((term) => lowerCandidate.includes(term))
+    ) {
+      return true
+    }
+  }
+
+  const utteranceTokens = tokenizeForForgetMatch(utterance)
+  const candidateTokens = tokenizeForForgetMatch(candidateText)
+  for (const tok of utteranceTokens) {
+    if (candidateTokens.has(tok)) return true
+  }
+  return false
 }
 
 function extractScopeLabel(commitment: CommitmentItem): string {
@@ -1148,7 +1241,30 @@ function buildCompanionToolDefinitions(
           if (!targetId) {
             throw new Error('oldId is required for dafeiyu_memory_write(forget)')
           }
-          const res = await host.memory.forgetMemory(targetId, { hardDelete: args.hardDelete })
+          const target = host.m3Store.table('memories').get(targetId)
+          if (target?.status === 'active' && target.userLocked === true) {
+            if (caller.turnOrigin !== 'user') {
+              return {
+                status: 'skipped_user_locked',
+                action: 'skipped_user_locked',
+                forgotten: false,
+                id: targetId,
+              }
+            }
+            if (!verifyLockedMemoryForgetIntent(latestUserUtterance, target)) {
+              return {
+                status: 'needs_clarification',
+                action: 'needs_clarification',
+                forgotten: false,
+                id: targetId,
+                lockedCandidates: [
+                  { id: target.id, title: target.title, summary: target.summary },
+                ],
+              }
+            }
+          }
+          const effectiveHardDelete = target?.userLocked === true ? false : args.hardDelete
+          const res = await host.memory.forgetMemory(targetId, { hardDelete: effectiveHardDelete })
           return {
             status: res.forgotten ? 'forgotten' : 'not_found',
             forgotten: res.forgotten,
