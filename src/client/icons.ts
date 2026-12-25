@@ -8,9 +8,10 @@ export interface WhaleIconProps extends Omit<React.SVGProps<SVGSVGElement>, 'chi
 }
 
 /**
- * Monochrome 24x24 sidebar icon depicting Dafeiyu's original chibi whale-girl.
- * Uses optically balanced stroke weights (1.4 outer / 1.15 inner) and evenodd
- * eye-highlight cutouts so it stays crisp at 16–24px in both light and dark themes.
+ * Monochrome 24x24 sidebar icon depicting Dafeiyu's tilted chibi whale-girl.
+ * Faithfully matches the scalloped headband, tilted ahoge, open fin-ears, parted bangs,
+ * expressive hollow-sparkle eyes, and twin lower tufts so it stays crisp at 16–24px
+ * in both light and dark themes.
  */
 export function WhaleSidebarIcon(props: WhaleIconProps = {}): React.ReactElement {
   const { size = 24, className, width, height, ...rest } = props
@@ -28,42 +29,59 @@ export function WhaleSidebarIcon(props: WhaleIconProps = {}): React.ReactElement
       strokeLinejoin: 'round',
       ...(className ? { className } : {}),
     },
-    // Ahoge
-    h('path', { d: 'M 11.4 5.2 C 11.1 3.0, 13.7 2.2, 15.6 3.2' }),
-    // Scalloped maid headband (outer & inner rim)
+    // Tilted top ahoge
+    h('path', { d: 'M 9.4 1.8 C 11.4 1.2, 13.7 1.6, 14.2 3.1', strokeWidth: 1.25 }),
+    // Scalloped maid cap outer contour (slightly tilted right)
     h('path', {
-      d: 'M 4.4 10.9 C 4.3 8.3, 6.0 6.8, 8.1 6.5 C 9.2 5.4, 10.6 5.0, 12.0 5.0 C 13.4 5.0, 14.8 5.4, 15.9 6.5 C 18.0 6.8, 19.7 8.3, 19.6 10.9',
+      d: 'M 5.6 7.4 C 5.0 5.4, 5.7 4.2, 7.6 4.0 C 9.3 2.9, 13.6 2.8, 15.8 4.1 C 18.4 4.2, 20.1 5.3, 20.1 7.6 C 20.1 8.5, 19.9 9.3, 19.6 10.0',
+      strokeWidth: 1.3,
     }),
+    // Headband inner arch
     h('path', {
-      d: 'M 5.3 11.1 C 6.9 8.7, 9.2 7.8, 12.0 7.8 C 14.8 7.8, 17.1 8.7, 18.7 11.1',
+      d: 'M 6.0 7.5 C 8.6 5.2, 13.4 5.1, 17.5 7.4 C 18.6 8.1, 19.3 9.0, 19.6 10.0',
       strokeWidth: 1.15,
     }),
-    // Fluffy side hair locks framing cheeks
-    h('path', { d: 'M 4.4 10.9 C 3.5 13.6, 3.6 17.2, 4.9 20.1 C 5.3 21.0, 6.3 21.2, 6.9 20.5' }),
-    h('path', { d: 'M 19.6 10.9 C 20.5 13.6, 20.4 17.2, 19.1 20.1 C 18.7 21.0, 17.7 21.2, 17.1 20.5' }),
-    // Sleek drooping whale-fin ears
-    h('path', { d: 'M 3.9 14.1 C 1.9 14.7, 1.2 16.0, 2.1 16.8 C 2.7 17.2, 3.5 17.0, 4.0 16.6' }),
-    h('path', { d: 'M 20.1 14.1 C 22.1 14.7, 22.8 16.0, 21.9 16.8 C 21.3 17.2, 20.5 17.0, 20.0 16.6' }),
-    // Chubby cheek & chin contour
-    h('path', { d: 'M 5.8 13.9 C 5.6 18.7, 7.5 20.6, 12.0 20.6 C 16.5 20.6, 18.4 18.7, 18.2 13.9' }),
-    // Soft parted curtain bangs
-    h('path', { d: 'M 5.7 14.2 C 7.9 13.2, 9.7 11.6, 10.8 9.8', strokeWidth: 1.15 }),
-    h('path', { d: 'M 18.3 14.2 C 16.1 13.2, 14.3 11.6, 13.2 9.8', strokeWidth: 1.15 }),
-    // Eyes with theme-safe evenodd highlight cutouts
+    // Outer side hair framing the round tilted head, tucking inward softly at chin
+    h('path', {
+      d: 'M 5.9 7.5 C 3.8 9.4, 3.0 12.4, 3.5 15.3 C 3.9 17.6, 5.2 19.0, 7.2 19.6',
+      strokeWidth: 1.3,
+    }),
+    h('path', {
+      d: 'M 19.6 9.9 C 21.1 11.7, 21.3 14.4, 20.2 17.1 C 19.5 18.7, 18.3 19.7, 16.5 20.3',
+      strokeWidth: 1.3,
+    }),
+    // Open-loop whale-fin side ears
+    h('path', {
+      d: 'M 3.4 13.1 C 1.4 13.2, 1.2 15.2, 2.9 15.5 C 3.4 15.6, 3.7 15.4, 3.9 15.1',
+      strokeWidth: 1.25,
+    }),
+    h('path', {
+      d: 'M 20.6 14.3 C 22.5 14.5, 22.5 16.6, 20.7 16.8 C 20.2 16.9, 19.9 16.7, 19.7 16.4',
+      strokeWidth: 1.25,
+    }),
+    // Inner face contour + parted bangs
+    h('path', {
+      d: 'M 10.5 9.2 C 9.2 11.2, 7.6 12.3, 6.4 13.3 L 6.3 17.5 C 6.4 18.8, 8.2 19.3, 11.7 19.6 C 15.1 19.9, 17.1 19.5, 17.7 18.1 L 18.2 14.2 C 17.3 12.6, 16.0 11.1, 14.6 9.9',
+      strokeWidth: 1.15,
+    }),
+    // Soft right-brow bang lock
+    h('path', {
+      d: 'M 14.5 10.2 C 14.9 11.1, 15.4 11.8, 16.1 12.3',
+      strokeWidth: 1.15,
+    }),
+    // Tall chibi anime eyes with crisp upper sparkle cutout (tilted subtly with head)
     h('path', {
       fill: 'currentColor',
       stroke: 'none',
       fillRule: 'evenodd',
-      d: 'M 9.0 14.7 A 1.32 1.5 0 1 0 9.0 17.7 A 1.32 1.5 0 1 0 9.0 14.7 Z M 8.55 15.22 A 0.44 0.44 0 1 1 8.55 16.1 A 0.44 0.44 0 1 1 8.55 15.22 Z',
+      d: 'M 9.45 12.9 C 10.45 12.9, 11.0 13.75, 11.0 15.05 C 11.0 16.35, 10.45 17.1, 9.45 17.1 C 8.45 17.1, 7.9 16.35, 7.9 15.05 C 7.9 13.75, 8.45 12.9, 9.45 12.9 Z M 9.5 14.05 A 0.62 0.78 0 1 0 9.5 15.6 A 0.62 0.78 0 1 0 9.5 14.05 Z',
     }),
     h('path', {
       fill: 'currentColor',
       stroke: 'none',
       fillRule: 'evenodd',
-      d: 'M 15.0 14.7 A 1.32 1.5 0 1 0 15.0 17.7 A 1.32 1.5 0 1 0 15.0 14.7 Z M 14.55 15.22 A 0.44 0.44 0 1 1 14.55 16.1 A 0.44 0.44 0 1 1 14.55 15.22 Z',
+      d: 'M 14.95 13.5 C 16.0 13.5, 16.55 14.35, 16.55 15.65 C 16.55 16.95, 16.0 17.75, 14.95 17.75 C 13.9 17.75, 13.35 16.95, 13.35 15.65 C 13.35 14.35, 13.9 13.5, 14.95 13.5 Z M 15.0 14.7 A 0.65 0.8 0 1 0 15.0 16.3 A 0.65 0.8 0 1 0 15.0 14.7 Z',
     }),
-    // Small warm smile
-    h('path', { d: 'M 11.4 18.4 Q 12.0 18.95, 12.6 18.4', strokeWidth: 1.05 }),
   )
 }
 
