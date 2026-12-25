@@ -15,7 +15,7 @@ Continuous personal steward, segmented context lifecycle, and isolated backgroun
 - **DeepSeek Harness:** `>=0.3.0-rc.1 <0.4.0`
 - **Node.js:** `^22.19.0 || >=24.0.0`
 - **Platforms:** Windows, macOS, and Linux (zero native C++ build dependencies)
-- **License:** MIT ([`LICENSE`](./LICENSE))
+- **License:** Apache-2.0 ([`LICENSE`](./LICENSE))
 
 ---
 
@@ -115,4 +115,4 @@ pnpm check
 
 ## License
 
-[MIT](./LICENSE)
+[Apache-2.0](./LICENSE)

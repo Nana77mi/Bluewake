@@ -1,7 +1,7 @@
 {
   "name": "dsh-dafeiyu",
   "version": "0.1.0",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./lib/index.js",
   "icon": "./icon.png",

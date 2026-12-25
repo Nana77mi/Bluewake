@@ -60,7 +60,7 @@ describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Lo
     }
 
     expect(pkg.name).toBe('dsh-dafeiyu')
-    expect(pkg.license).toBe('MIT')
+    expect(pkg.license).toBe('Apache-2.0')
     expect(pkg.type).toBe('module')
     expect(pkg.engines?.dsh).toBe('>=0.3.0-rc.1 <0.4.0')
     expect(pkg.engines?.node).toBe('^22.19.0 || >=24.0.0')
