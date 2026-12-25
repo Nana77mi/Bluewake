@@ -1194,6 +1194,110 @@ describe('MemoryDistillCoordinator', () => {
     expect(raceStore.table('memories').get('mem-race-auto')?.summary).toBe('User upgraded note')
   })
 
+  it('Fix Round 2 regressions: TOCTOU protection for runDistill items beyond batchForModel (index >= 8) and flushAutoDistillQueue mutations during await reserve()', async () => {
+    // 1) runDistill with 10 dirty items: item #9 (index 9, outside first-8 batchForModel) is edited mid-LLM-call
+    const overBatchStore = makeM3Store()
+    for (let i = 0; i < 10; i += 1) {
+      await overBatchStore.table('memories').put(
+        `ob-${i}`,
+        makeMemory({
+          id: `ob-${i}`,
+          layer: 'episodic',
+          canonicalKey: `episodic:ob-${i}`,
+          title: `Dirty ${i}`,
+          summary: `Assistant: inspected C:\\Users\\demo\\ob-${i}\\file.ts`,
+        }),
+      )
+    }
+    const overBatchCoord = new MemoryDistillCoordinator({
+      m3Store: overBatchStore,
+      callDistillLlm: vi.fn(async () => {
+        await overBatchStore.table('memories').update('ob-9', (cur) => ({
+          ...cur,
+          summary: 'Fresh edit on ob-9 during LLM await',
+          updatedAt: '2026-12-25T10:00:09.000Z',
+        }))
+        return {
+          text: JSON.stringify({ items: [] }),
+          usage: { totalTokens: 150 },
+        }
+      }),
+      now: () => FIXED_NOW_MS,
+      formatDate: () => FIXED_DATE,
+    })
+    const overBatchRes = await overBatchCoord.runDistill({
+      mode: 'apply',
+      scope: 'dirty_only',
+      useModel: true,
+    })
+    expect(overBatchStore.table('memories').get('ob-9')?.summary).toBe(
+      'Fresh edit on ob-9 during LLM await',
+    )
+    expect(overBatchRes.diffs.some((d) => d.memoryId === 'ob-9')).toBe(false)
+    expect(overBatchStore.table('memories').get('ob-0')?.summary).not.toContain('Assistant:')
+
+    // 2) flushAutoDistillQueue: record mutated during await budgetCoordinator.reserve()
+    const reserveRaceStore = makeM3Store()
+    await reserveRaceStore.updateCompanionMeta((cur) => ({
+      ...cur,
+      memoryDistill: { enabled: true, dailyTokenCap: 100_000 },
+    }))
+    const reserveRaceItem = makeMemory({
+      id: 'rr-1',
+      layer: 'episodic',
+      canonicalKey: 'episodic:rr-1',
+      title: 'Reserve race',
+      summary: 'Old summary before reserve',
+      provenance: [
+        {
+          sourceKind: 'dsh_session',
+          sourceRef: 'dsh:rr-1',
+          observedAt: FIXED_NOW_ISO,
+          confidence: 0.4,
+          userConfirmed: false,
+        },
+      ],
+    })
+    await reserveRaceStore.table('memories').put(reserveRaceItem.id, reserveRaceItem)
+    const reserveRaceBudget = new AutonomousTokenBudgetCoordinator({
+      m3Store: reserveRaceStore,
+      getLegacyAutonomousTokens: async () => {
+        await reserveRaceStore.table('memories').update(reserveRaceItem.id, (cur) => ({
+          ...cur,
+          summary: 'Updated mid-reserve before LLM prompt',
+          updatedAt: '2026-12-25T10:00:07.000Z',
+        }))
+        return 0
+      },
+    })
+    const reserveRaceCoord = new MemoryDistillCoordinator({
+      m3Store: reserveRaceStore,
+      budgetCoordinator: reserveRaceBudget,
+      callDistillLlm: vi.fn(async () => ({
+        text: JSON.stringify({
+          items: [
+            {
+              id: reserveRaceItem.id,
+              title: 'Stale title',
+              summary: 'Stale LLM output from pre-reserve prompt',
+              action: 'polish',
+            },
+          ],
+        }),
+        usage: { totalTokens: 200 },
+      })),
+      now: () => FIXED_NOW_MS,
+      formatDate: () => FIXED_DATE,
+    })
+    const reserveRaceRes = await reserveRaceCoord.flushAutoDistillQueue([reserveRaceItem], {
+      date: FIXED_DATE,
+    })
+    expect(reserveRaceRes.processedCount).toBe(0)
+    expect(reserveRaceStore.table('memories').get(reserveRaceItem.id)?.summary).toBe(
+      'Updated mid-reserve before LLM prompt',
+    )
+  })
+
   it('flushAutoDistillQueue respects disabled flag, 80% soft cap (while manual stays allowed up to 100%), confidence >= 0.7 skip, hash skip, and max batch size 8', async () => {
     const m3Store = makeM3Store()
     const callDistillLlm = vi.fn(async ({ prompt }: { prompt: string; maxInputTokens: number; maxOutputTokens: number }) => {

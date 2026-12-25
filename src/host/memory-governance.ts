@@ -1266,7 +1266,7 @@ export class MemoryDistillCoordinator {
     >()
 
     const preCallVersions = new Map<string, { updatedAt: string; hash: string }>()
-    for (const rec of batchForModel) {
+    for (const rec of sourceRecords.values()) {
       preCallVersions.set(rec.id, {
         updatedAt: rec.updatedAt,
         hash: computeMemoryContentHash(rec),
@@ -1349,8 +1349,9 @@ export class MemoryDistillCoordinator {
       }
       const preVersion = preCallVersions.get(id)
       if (
-        preVersion &&
-        (live.updatedAt !== preVersion.updatedAt || computeMemoryContentHash(live) !== preVersion.hash)
+        !preVersion ||
+        live.updatedAt !== preVersion.updatedAt ||
+        computeMemoryContentHash(live) !== preVersion.hash
       ) {
         continue
       }
@@ -1594,6 +1595,14 @@ export class MemoryDistillCoordinator {
       return { processedCount: 0, skippedHashCount, tokensUsed: 0 }
     }
 
+    const preCallVersions = new Map<string, { updatedAt: string; hash: string }>()
+    for (const rec of batch) {
+      preCallVersions.set(rec.id, {
+        updatedAt: rec.updatedAt,
+        hash: computeMemoryContentHash(rec),
+      })
+    }
+
     const reserved = await this.budgetCoordinator.reserve({
       bucket: 'memory_distill',
       date: opts.date,
@@ -1610,15 +1619,6 @@ export class MemoryDistillCoordinator {
         pausedReason:
           reserved.reason === 'bucket_soft_cap' ? 'manual_only_soft_cap' : 'budget_paused',
       }
-    }
-
-    const preCallVersions = new Map<string, { updatedAt: string; hash: string }>()
-    for (const rec of batch) {
-      const live = this.m3Store.table('memories').get(rec.id) ?? rec
-      preCallVersions.set(rec.id, {
-        updatedAt: live.updatedAt,
-        hash: computeMemoryContentHash(live),
-      })
     }
 
     const prompt = buildDistillPrompt(batch, M3_DEFAULTS.memoryDistillMaxInputTokens)
@@ -1658,8 +1658,9 @@ export class MemoryDistillCoordinator {
       }
       const preVersion = preCallVersions.get(entry.id)
       if (
-        preVersion &&
-        (live.updatedAt !== preVersion.updatedAt || computeMemoryContentHash(live) !== preVersion.hash)
+        !preVersion ||
+        live.updatedAt !== preVersion.updatedAt ||
+        computeMemoryContentHash(live) !== preVersion.hash
       ) {
         continue
       }
