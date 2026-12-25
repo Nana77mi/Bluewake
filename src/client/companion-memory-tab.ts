@@ -465,10 +465,10 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
         if (!mountedRef.current || session !== modalSessionRef.current) return
         setDistillError(formatApiError(err))
       } finally {
-        applyBusyRef.current = false
-        if (mountedRef.current) {
-          setApplyBusy(false)
-          if (session === modalSessionRef.current) {
+        if (session === modalSessionRef.current) {
+          applyBusyRef.current = false
+          if (mountedRef.current) {
+            setApplyBusy(false)
             setDistillLoading(false)
           }
         }
@@ -506,6 +506,8 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
               text: t('companion.memory.distillUndoSuccess', { restored: res.restoredCount }),
             })
           }
+          undoBusyRef.current = false
+          setUndoBusy(false)
           setApplyResult((prev) => (prev ? { ...prev, batchId: undefined } : prev))
           modalSessionRef.current += 1
           setDistillOpen(false)
@@ -517,9 +519,11 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
         setDistillError(msg)
         setToast({ tone: 'error', text: msg })
       } finally {
-        undoBusyRef.current = false
-        if (mountedRef.current) {
-          setUndoBusy(false)
+        if (session === modalSessionRef.current) {
+          undoBusyRef.current = false
+          if (mountedRef.current) {
+            setUndoBusy(false)
+          }
         }
       }
     }

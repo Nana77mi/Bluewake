@@ -3271,4 +3271,257 @@ describe('M3.5 Task 12: Memory tab, Custom tab & retirement of legacy companion-
       }
     }
   })
+
+  it('Fix R2 (Memory tab): stale session 1 loadMemories() finally never unlocks session 2 in-flight apply or undo', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMemoryTab } = await import('../src/client/companion-memory-tab.js')
+
+    const docListeners = new Map<string, Set<(evt: any) => void>>()
+    const prevDoc = (globalThis as any).document
+    ;(globalThis as any).document = {
+      addEventListener(type: string, fn: (evt: any) => void) {
+        let set = docListeners.get(type)
+        if (!set) {
+          set = new Set()
+          docListeners.set(type, set)
+        }
+        set.add(fn)
+      },
+      removeEventListener(type: string, fn: (evt: any) => void) {
+        docListeners.get(type)?.delete(fn)
+      },
+    }
+
+    const fireEsc = () => {
+      for (const fn of Array.from(docListeners.get('keydown') ?? [])) {
+        fn({ key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      }
+    }
+
+    try {
+      let memGetCount = 0
+      let applyCount = 0
+      let undoCount = 0
+      let resolveStaleApplyLoad!: (res: Response) => void
+      let resolveApply2!: (res: Response) => void
+      let resolveStaleUndoLoad!: (res: Response) => void
+      let resolveUndo2!: (res: Response) => void
+
+      const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+        const url = String(input)
+        const method = init.method ?? 'GET'
+        const body = init.body ? JSON.parse(String(init.body)) : undefined
+        if (url.includes('/__dafeiyu/companion/memories/distill/') && url.endsWith('/undo')) {
+          undoCount += 1
+          if (undoCount === 1) {
+            return new Response(
+              JSON.stringify({ undone: true, restoredCount: 1, skippedConflicts: [] }),
+              { status: 200 },
+            )
+          }
+          return await new Promise<Response>((resolve) => {
+            resolveUndo2 = resolve
+          })
+        }
+        if (url.endsWith('/__dafeiyu/companion/memories/distill') && method === 'POST') {
+          if (body.mode === 'preview') {
+            return new Response(
+              JSON.stringify({
+                mode: 'preview',
+                ruleCleanableCount: 1,
+                modelCandidateCount: 0,
+                skippedHashCount: 0,
+                skippedLockedCount: 0,
+                skippedTombstoneCount: 0,
+                estimatedMaxTokens: 0,
+                actualTokensUsed: 0,
+                diffs: [],
+              }),
+              { status: 200 },
+            )
+          }
+          applyCount += 1
+          if (applyCount === 1) {
+            return new Response(
+              JSON.stringify({
+                mode: 'apply',
+                batchId: 'batch_s1',
+                ruleCleanableCount: 1,
+                modelCandidateCount: 0,
+                skippedHashCount: 0,
+                skippedLockedCount: 0,
+                skippedTombstoneCount: 0,
+                estimatedMaxTokens: 0,
+                actualTokensUsed: 0,
+                diffs: [],
+              }),
+              { status: 200 },
+            )
+          }
+          if (applyCount === 2) {
+            return await new Promise<Response>((resolve) => {
+              resolveApply2 = resolve
+            })
+          }
+          return new Response(
+            JSON.stringify({
+              mode: 'apply',
+              batchId: 'batch_s3',
+              ruleCleanableCount: 1,
+              modelCandidateCount: 0,
+              skippedHashCount: 0,
+              skippedLockedCount: 0,
+              skippedTombstoneCount: 0,
+              estimatedMaxTokens: 0,
+              actualTokensUsed: 0,
+              diffs: [],
+            }),
+            { status: 200 },
+          )
+        }
+        if (url.includes('/__dafeiyu/companion/memories') && method === 'GET') {
+          memGetCount += 1
+          if (memGetCount === 2) {
+            return await new Promise<Response>((resolve) => {
+              resolveStaleApplyLoad = resolve
+            })
+          }
+          if (memGetCount === 4) {
+            return await new Promise<Response>((resolve) => {
+              resolveStaleUndoLoad = resolve
+            })
+          }
+          return new Response(JSON.stringify({ memories: createSampleMemories() }), { status: 200 })
+        }
+        if (url.endsWith('/__dafeiyu/companion/state')) {
+          return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+        }
+        if (url.endsWith('/__dafeiyu/state')) {
+          return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      })
+
+      const store = createDafeiyuClientStore({
+        api: new DafeiyuApiClient(fetchStub as any),
+        locale: { current: 'zh' },
+      })
+      await store.refresh()
+      await store.refreshCompanionState()
+
+      const MemoryTab = createCompanionMemoryTab(store)
+      miniHost.mount(MemoryTab, {})
+      await flushAsync()
+
+      // --- Apply race: session 1 loadMemories() settles while session 2 apply is in flight ---
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-distill-open')[0]!
+        .props.onClick()
+      await flushAsync()
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-distill-apply-btn')[0]!
+        .props.onClick()
+      await flushAsync()
+
+      // Session 1 apply switched to Step 2 while its loadMemories() is still pending -> close & reopen session 2
+      expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-distill-undo-btn')).toHaveLength(1)
+      fireEsc()
+      expect(miniHost.findAll((n) => n.props?.role === 'dialog')).toHaveLength(0)
+
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-distill-open')[0]!
+        .props.onClick()
+      await flushAsync()
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-distill-apply-btn')[0]!
+        .props.onClick()
+      await flushAsync()
+
+      // Settle stale session 1 loadMemories() while session 2 apply is still in flight
+      resolveStaleApplyLoad(
+        new Response(JSON.stringify({ memories: createSampleMemories() }), { status: 200 }),
+      )
+      await flushAsync(20)
+
+      // Session 2 MUST remain locked (Escape blocked, dialog still open)
+      fireEsc()
+      expect(miniHost.findAll((n) => n.props?.role === 'dialog')).toHaveLength(1)
+
+      // Finish session 2 apply -> modal now unlocks and transitions to Step 2
+      resolveApply2(
+        new Response(
+          JSON.stringify({
+            mode: 'apply',
+            batchId: 'batch_s2',
+            ruleCleanableCount: 1,
+            modelCandidateCount: 0,
+            skippedHashCount: 0,
+            skippedLockedCount: 0,
+            skippedTombstoneCount: 0,
+            estimatedMaxTokens: 0,
+            actualTokensUsed: 0,
+            diffs: [],
+          }),
+          { status: 200 },
+        ),
+      )
+      await flushAsync(20)
+      expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-distill-undo-btn')).toHaveLength(1)
+
+      // --- Undo race: session 1 undo loadMemories() settles while session 2 undo is in flight ---
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-distill-undo-btn')[0]!
+        .props.onClick()
+      await flushAsync()
+      expect(miniHost.findAll((n) => n.props?.role === 'dialog')).toHaveLength(0)
+
+      // Reopen, apply session 3, start undo 2 (deferred)
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-distill-open')[0]!
+        .props.onClick()
+      await flushAsync()
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-distill-apply-btn')[0]!
+        .props.onClick()
+      await flushAsync(20)
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-distill-undo-btn')[0]!
+        .props.onClick()
+      await flushAsync()
+
+      // Settle stale session 1 undo loadMemories() while session 2 undo is in flight
+      resolveStaleUndoLoad(
+        new Response(JSON.stringify({ memories: createSampleMemories() }), { status: 200 }),
+      )
+      await flushAsync(20)
+
+      // Session 2 undo MUST remain locked (button disabled, Escape blocked)
+      expect(
+        miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-distill-undo-btn')[0]!.props
+          .disabled,
+      ).toBe(true)
+      fireEsc()
+      expect(miniHost.findAll((n) => n.props?.role === 'dialog')).toHaveLength(1)
+
+      // Finish session 2 undo -> modal closes cleanly
+      resolveUndo2(
+        new Response(
+          JSON.stringify({ undone: true, restoredCount: 1, skippedConflicts: [] }),
+          { status: 200 },
+        ),
+      )
+      await flushAsync(20)
+      expect(miniHost.findAll((n) => n.props?.role === 'dialog')).toHaveLength(0)
+
+      miniHost.unmount()
+      store.dispose()
+    } finally {
+      miniHost.unmount()
+      if (prevDoc === undefined) {
+        delete (globalThis as any).document
+      } else {
+        ;(globalThis as any).document = prevDoc
+      }
+    }
+  })
 })
