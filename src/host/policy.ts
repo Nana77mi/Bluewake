@@ -132,6 +132,38 @@ function resolveApprovalPolicy(ctx: Context, agent?: DshAgent): 'ask' | 'never' 
   return undefined
 }
 
+const PREFERRED_LOCALE_KEYS = ['zh', 'zh-CN', 'zh_CN', 'en', 'en-US', 'en_US'] as const
+
+/**
+ * Coerce a DSH approval reason / displayReason (which may be a plain string or an i18n
+ * dictionary `{ en, zh, ... }` in DSH 0.3.x) into a plain string safe for `AttentionItem.summary`.
+ */
+export function normalizeLocalizedText(value: unknown, fallback = ''): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? trimmed : fallback
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>
+    for (const key of PREFERRED_LOCALE_KEYS) {
+      const candidate = rec[key]
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        return candidate.trim()
+      }
+    }
+    for (const candidate of Object.values(rec)) {
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        return candidate.trim()
+      }
+    }
+  }
+  return fallback
+}
+
+function isSandboxEscalationText(text: string): boolean {
+  return /\bdanger-full-access\b|escalat(?:e|ing|ion)\s+sandbox/i.test(text)
+}
+
 function extractTurnSummary(event: unknown): string | undefined {
   if (!event || typeof event !== 'object') return undefined
   const rec = event as Record<string, unknown>
@@ -516,6 +548,26 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
         return next()
       }
 
+      const reasonText = normalizeLocalizedText(
+        req.reason,
+        `Approval required for ${req.toolName}`,
+      )
+      const summaryText = normalizeLocalizedText(req.displayReason, reasonText)
+
+      // Background readonly / verification-only / system workers and ANY worker sandbox
+      // escalation requests must fail closed immediately instead of stalling 30 minutes
+      // on an interactive approval card that belongs to foreground user turns.
+      if (
+        ownership.role === 'worker' &&
+        (ownership.verificationOnly === true ||
+          ownership.permissionTier === 'readonly' ||
+          ownership.turnOrigin === 'system' ||
+          isSandboxEscalationText(reasonText) ||
+          isSandboxEscalationText(summaryText))
+      ) {
+        return 'rejected'
+      }
+
       const approvalId = createId('apr')
       const nowMs = Date.now()
       const timeoutMs = service.store.getSettings().approvalTimeoutMs ?? DEFAULTS.approvalTimeoutMs
@@ -523,14 +575,14 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
         id: createId('att', nowMs),
         kind: 'approval',
         title: `Approve ${req.toolName}`,
-        summary: req.displayReason ?? req.reason,
+        summary: summaryText,
         relatedId: ownership.taskCardId ?? sessionId,
         payload: {
           approvalId,
           sessionId,
           toolName: req.toolName,
           ...(req.callId ? { callId: req.callId } : {}),
-          reason: req.reason,
+          reason: reasonText,
           ...(ownership.taskCardId ? { taskCardId: ownership.taskCardId } : {}),
           ...(ownership.taskRunId ? { taskRunId: ownership.taskRunId } : {}),
         },

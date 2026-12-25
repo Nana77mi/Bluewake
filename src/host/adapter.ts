@@ -290,13 +290,15 @@ export type DshPreToolDecision =
 
 export type DshApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
 
+export type DshLocalizedText = string | Readonly<Record<string, unknown>>
+
 export interface DshApprovalRequest {
   readonly agent?: DshAgent
   readonly sessionId?: string
   readonly toolName: string
   readonly callId?: string
-  readonly reason: string
-  readonly displayReason?: string
+  readonly reason: DshLocalizedText
+  readonly displayReason?: DshLocalizedText
   readonly signal?: AbortSignal
 }
 
@@ -376,6 +378,9 @@ async function openTypedStorageDomain<Tables extends Record<string, unknown>>(
   return {
     table<K extends keyof Tables>(name: K): DomainTableHandle<Tables[K]> {
       const raw = domain.table<string, Tables[K]>(String(name))
+      const schema = schemas[String(name)] as { parse?: (val: unknown) => Tables[K] } | undefined
+      const validate = (val: Tables[K]): Tables[K] =>
+        schema && typeof schema.parse === 'function' ? schema.parse(val) : val
       return {
         get(key: string): Tables[K] | undefined {
           return raw.get(key)
@@ -387,13 +392,14 @@ async function openTypedStorageDomain<Tables extends Record<string, unknown>>(
           return Array.from(raw.entries(), ([, value]) => value)
         },
         async put(key: string, value: Tables[K]): Promise<void> {
-          await raw.put(key, value)
+          const parsed = validate(value)
+          await raw.put(key, parsed)
         },
         async update(
           key: string,
           fn: (cur: Tables[K]) => Tables[K],
         ): Promise<Tables[K]> {
-          return raw.update(key, fn)
+          return raw.update(key, (cur) => validate(fn(cur)))
         },
         async delete(key: string): Promise<boolean> {
           return raw.delete(key)

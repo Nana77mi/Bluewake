@@ -765,4 +765,74 @@ describe('Sentinel security gate & approval tracker', () => {
       sentinel.evaluatePreExecute(readonlyWorker, 'tool-bash', { command: 'echo x >&2' }, posixEnv).action,
     ).toBe('allow')
   })
+
+  it('hard-denies background worker sandbox escalation (danger-full-access) while allowing in-process node --test on verificationOnly workers', () => {
+    const sentinel = new Sentinel()
+    const verificationWorker: SessionOwnership = {
+      role: 'worker',
+      turnOrigin: 'user',
+      accessMode: 'workspace-write',
+      permissionTier: 'readonly',
+      verificationOnly: true,
+      cwd: '/home/alice/repo',
+      taskCardId: 'tc_verify',
+      taskRunId: 'run_verify',
+    }
+
+    // Worker requesting sandbox_permissions / sandbox = danger-full-access must be hard-denied immediately
+    for (const worker of [readonlyWorker, writeWorker, verificationWorker]) {
+      for (const extraArgs of [
+        { sandbox_permissions: 'danger-full-access' },
+        { sandbox: 'danger-full-access' },
+        { sandboxPermissions: 'require_escalated' },
+        { sandboxMode: 'full-access' },
+      ]) {
+        const guard = sentinel.evaluateSyncGuard(
+          worker,
+          'pwsh',
+          { command: 'npm test', ...extraArgs },
+          posixEnv,
+        )
+        expect(guard.allow, `guard should deny ${JSON.stringify(extraArgs)}`).toBe(false)
+        expect(guard.code).toBe('WORKER_SANDBOX_ESCALATION_DENIED')
+        expect(guard.reason).toContain('--test-isolation=none')
+
+        const pre = sentinel.evaluatePreExecute(
+          worker,
+          'pwsh',
+          { command: 'npm test', ...extraArgs },
+          posixEnv,
+        )
+        expect(pre.action).toBe('deny')
+      }
+    }
+
+    // Readonly / verificationOnly workers also cannot escalate to workspace-write
+    expect(
+      sentinel.evaluateSyncGuard(
+        verificationWorker,
+        'pwsh',
+        { command: 'npm test', sandbox_permissions: 'workspace-write' },
+        posixEnv,
+      ).allow,
+    ).toBe(false)
+
+    // In-process Node test runner without sandbox escalation remains allowed for verificationOnly worker
+    expect(
+      sentinel.evaluateSyncGuard(
+        verificationWorker,
+        'pwsh',
+        { command: 'node --test --test-isolation=none test/sidebar.test.mjs' },
+        posixEnv,
+      ).allow,
+    ).toBe(true)
+    expect(
+      sentinel.evaluatePreExecute(
+        verificationWorker,
+        'pwsh',
+        { command: 'node --test --test-isolation=none test/sidebar.test.mjs' },
+        posixEnv,
+      ).action,
+    ).toBe('allow')
+  })
 })

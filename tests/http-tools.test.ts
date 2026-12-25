@@ -749,6 +749,94 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     await workerFiber.dispose()
   })
 
+  it('normalizes localized displayReason objects to plain strings and fast-rejects verificationOnly / danger-full-access worker approvals', async () => {
+    const { ctx, dafeiyu, waterfallDsh } = await bootHarness()
+    const workerFiber = ctx.plugin(policyPlugin, { role: 'worker-write' })
+    await workerFiber
+
+    // 1. Normal workspace-write worker with localized displayReason dictionary -> coerced to plain string
+    const writeSessId = 'worker_localized_write'
+    dafeiyu.registerOwnership(writeSessId, {
+      role: 'worker',
+      turnOrigin: 'user',
+      accessMode: 'workspace-write',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'workspace-write',
+      taskCardId: 'tc_loc_1',
+      taskRunId: 'run_loc_1',
+    })
+
+    const localizedPromise = waterfallDsh(
+      'approval/request',
+      {
+        agent: { session: { id: writeSessId } },
+        toolName: 'pwsh',
+        callId: 'call_loc_1',
+        reason: 'Run external check',
+        displayReason: {
+          en: 'Allow this external check',
+          zh: '允许执行该外部检查',
+        },
+      },
+      async () => 'unavailable',
+    )
+
+    await new Promise((r) => setTimeout(r, 10))
+    const openLoc = dafeiyu.tasks.listAttention('open')
+    expect(openLoc).toHaveLength(1)
+    expect(typeof openLoc[0]!.summary).toBe('string')
+    expect(openLoc[0]!.summary).toBe('允许执行该外部检查')
+    expect(typeof openLoc[0]!.payload?.reason).toBe('string')
+    await dafeiyu.tasks.resolveAttention(openLoc[0]!.id, { decision: 'deny' })
+    expect(await localizedPromise).toBe('rejected')
+
+    // 2. danger-full-access sandbox escalation on ANY worker -> immediate 'rejected', zero AttentionItem
+    const escalationOutcome = await waterfallDsh(
+      'approval/request',
+      {
+        agent: { session: { id: writeSessId } },
+        toolName: 'pwsh',
+        callId: 'call_esc_1',
+        reason: 'escalate sandbox to danger-full-access: spawn EPERM',
+        displayReason: {
+          en: 'Allow this operation with danger-full-access permissions',
+          zh: '允许本次操作使用 danger-full-access 权限',
+        },
+      },
+      async () => 'allowed-once',
+    )
+    expect(escalationOutcome).toBe('rejected')
+    expect(dafeiyu.tasks.listAttention('open')).toHaveLength(0)
+
+    // 3. verificationOnly worker -> immediate 'rejected', zero AttentionItem (never blocks 30m)
+    const verifySessId = 'worker_verify_fast_reject'
+    dafeiyu.registerOwnership(verifySessId, {
+      role: 'worker',
+      turnOrigin: 'user',
+      accessMode: 'workspace-write',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      verificationOnly: true,
+      taskCardId: 'tc_verify_1',
+      taskRunId: 'run_verify_1',
+    })
+
+    const verifyOutcome = await waterfallDsh(
+      'approval/request',
+      {
+        agent: { session: { id: verifySessId } },
+        toolName: 'pwsh',
+        callId: 'call_verify_1',
+        reason: 'Need elevated shell',
+      },
+      async () => 'allowed-once',
+    )
+    expect(verifyOutcome).toBe('rejected')
+    expect(dafeiyu.tasks.listAttention('open')).toHaveLength(0)
+
+    await workerFiber.dispose()
+  })
+
   it('dafeiyu_search_memory searches memory/segments/recaps bounded to <=10 hits of <=300 chars and cordis.patch.yml defines required presets', async () => {
     const { ctx, tools, temp, dafeiyu } = await bootHarness()
     const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
@@ -1371,11 +1459,18 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     // storageDomain.open() can call `tableSpec.valueSchema.parse(raw)` on persisted records.
     const capturedSpecs: any[] = []
     const fallbackAdapter = await import('../src/host/adapter.js')
+    const rawPutSpy = vi.fn(async () => {})
     const fakeDomain = {
-      table: vi.fn(),
+      table: vi.fn(() => ({
+        get: vi.fn(),
+        entries: () => [],
+        put: rawPutSpy,
+        update: vi.fn(),
+        delete: vi.fn(async () => false),
+      })),
       close: vi.fn(async () => {}),
     }
-    await fallbackAdapter.openDafeiyuStorageDomain({
+    const openedDomain = await fallbackAdapter.openDafeiyuStorageDomain({
       open: async (spec: any) => {
         capturedSpecs.push(spec)
         return fakeDomain
@@ -1390,6 +1485,18 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     for (const tableName of ['meta', 'segments', 'task_cards', 'attention_items']) {
       expect(typeof capturedSpecs[0].tables[tableName]?.valueSchema?.parse).toBe('function')
     }
+    // Write-boundary validation must reject schema-invalid records BEFORE touching raw.put
+    await expect(
+      openedDomain.table('attention_items').put('att_bad', {
+        id: 'att_bad',
+        kind: 'approval',
+        title: 'Approve pwsh',
+        summary: { en: 'localized object not allowed', zh: '不允许对象' } as any,
+        status: 'open',
+        createdAt: '2026-12-25T00:00:00.000Z',
+      }),
+    ).rejects.toThrow()
+    expect(rawPutSpy).not.toHaveBeenCalled()
     expect(() =>
       capturedSpecs[0].tables.segments.valueSchema.parse({
         id: 'seg_1',

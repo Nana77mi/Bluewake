@@ -1853,6 +1853,33 @@ function extractShellPathTokens(command: string, depth = 0): string[] {
   return candidates
 }
 
+const SHELL_SANDBOX_ARG_KEYS = [
+  'sandbox_permissions',
+  'sandboxPermissions',
+  'sandbox',
+  'sandbox_mode',
+  'sandboxMode',
+] as const
+
+const WORKER_FORBIDDEN_SANDBOX_MODES = new Set([
+  'danger-full-access',
+  'full-access',
+  'unrestricted',
+  'require_escalated',
+  'escalated',
+  'none',
+])
+
+function extractRequestedSandboxMode(args: Record<string, unknown>): string | null {
+  for (const key of SHELL_SANDBOX_ARG_KEYS) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim().toLowerCase()
+    }
+  }
+  return null
+}
+
 /** Pure, DI-friendly security policy gate and fail-closed approval tracker. */
 export class Sentinel {
   private readonly pending = new Map<string, PendingApprovalEntry>()
@@ -1976,6 +2003,21 @@ export class Sentinel {
 
     const lowerTool = toolName.toLowerCase()
     if (SHELL_TOOL_NAMES.has(lowerTool)) {
+      if (ownership.role === 'worker') {
+        const requestedSandbox = extractRequestedSandboxMode(args)
+        const escalatesToDanger =
+          requestedSandbox !== null && WORKER_FORBIDDEN_SANDBOX_MODES.has(requestedSandbox)
+        const escalatesReadonlyToWrite =
+          readOnly && requestedSandbox === 'workspace-write'
+        if (escalatesToDanger || escalatesReadonlyToWrite) {
+          return {
+            allow: false,
+            code: 'WORKER_SANDBOX_ESCALATION_DENIED',
+            reason: `Background worker cannot escalate sandbox to "${requestedSandbox}". Stay inside the workspace sandbox (if Node's test runner hits spawn EPERM under sandbox, re-run in-process with \`node --test --test-isolation=none <test-file>\`).`,
+          }
+        }
+      }
+
       const cmd = extractShellCommand(args)
       const shellPaths = [
         ...(typeof args.cwd === 'string' && args.cwd.trim() ? [args.cwd.trim()] : []),
@@ -2536,6 +2578,26 @@ export class Sentinel {
     // 4. Direct shell tools are blocked on the companion main session (dispatch via targetWorkspace)
     const lowerTool = toolName.toLowerCase()
     if (SHELL_TOOL_NAMES.has(lowerTool)) {
+      if (ownership.role === 'worker') {
+        const requestedSandbox = extractRequestedSandboxMode(args)
+        const workerReadOnly =
+          ownership.accessMode === 'readonly' ||
+          ownership.permissionTier === 'readonly' ||
+          ownership.verificationOnly === true
+        const escalatesToDanger =
+          requestedSandbox !== null && WORKER_FORBIDDEN_SANDBOX_MODES.has(requestedSandbox)
+        const escalatesReadonlyToWrite =
+          workerReadOnly && requestedSandbox === 'workspace-write'
+        if (escalatesToDanger || escalatesReadonlyToWrite) {
+          return {
+            action: 'deny',
+            level: 'L4',
+            code: 'WORKER_SANDBOX_ESCALATION_DENIED',
+            reason: `Background worker cannot escalate sandbox to "${requestedSandbox}". Stay inside the workspace sandbox (if Node's test runner hits spawn EPERM under sandbox, re-run in-process with \`node --test --test-isolation=none <test-file>\`).`,
+          }
+        }
+      }
+
       const cmd = extractShellCommand(args)
       const shellPaths = [
         ...(typeof args.cwd === 'string' && args.cwd.trim() ? [args.cwd.trim()] : []),
