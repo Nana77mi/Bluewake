@@ -2166,6 +2166,7 @@ export const FALLBACK_EN: Record<string, string> = {
   'companion.custom.quietHoursStart': 'Start',
   'companion.custom.quietHoursEnd': 'End',
   'companion.custom.quietHoursHint': 'Checks continue quietly during these hours without sending notifications.',
+  'companion.custom.quietHoursInvalid': 'Please enter a valid 24-hour time (HH:MM).',
   'companion.custom.sourcesLabel': 'Data source access',
   'companion.custom.bgWatchToggle': 'Keep quietly watching enabled sources in the background',
   'companion.custom.sourceDsh': 'DSH local conversations',
@@ -2893,6 +2894,7 @@ export const FALLBACK_ZH: Record<string, string> = {
   'companion.custom.quietHoursStart': '开始',
   'companion.custom.quietHoursEnd': '结束',
   'companion.custom.quietHoursHint': '免打扰期间仍会安静记录，不会弹消息打扰你。',
+  'companion.custom.quietHoursInvalid': '请输入有效的 24 小时时间（HH:MM）。',
   'companion.custom.sourcesLabel': '数据来源授权',
   'companion.custom.bgWatchToggle': '后台持续留意已授权的数据来源',
   'companion.custom.sourceDsh': 'DSH 本地对话',
@@ -3239,6 +3241,7 @@ export function createDafeiyuClientStore(opts: {
   let inFlightCardsRefresh: Promise<CompanionClientCard[]> | null = null
   let inFlightActivityViewRefresh: Promise<ActivityViewPayload | null> | null = null
   let inFlightCheckNow: Promise<ManualCheckResult | null> | null = null
+  let prefPatchSeq = 0
   let pendingUiPrefsPatch: Partial<CompanionUiPrefs> = {}
   let uiPrefsSyncTimer: ReturnType<typeof globalThis.setTimeout> | null = null
   const UI_PREFS_DEBOUNCE_MS = 300
@@ -3666,8 +3669,10 @@ export function createDafeiyuClientStore(opts: {
     },
     async patchCompanionPreferences(patch) {
       if (disposed || typeof opts.api.patchCompanionPreferences !== 'function') return null
+      const mySeq = ++prefPatchSeq
       const res = await opts.api.patchCompanionPreferences(patch)
       if (disposed) return null
+      if (mySeq !== prefPatchSeq) return snapshot.companionState
       if (isValidCompanionPublicState(res?.state)) {
         companionGeneration += 1
         inFlightCompanionRefresh = null

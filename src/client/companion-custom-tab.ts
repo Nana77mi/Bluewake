@@ -145,6 +145,17 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
     const committedDisplayNameRef = React.useRef<string>(state?.userDisplayName ?? '')
     const committedStyleNoteRef = React.useRef<string>(state?.replyStyle?.customNote ?? '')
     const kbDirtyRef = React.useRef(false)
+    const lastConfirmedKbRef = React.useRef<{
+      enabled: boolean
+      vaultDir: string
+      mode: 'readonly' | 'candidates_write'
+      writeAuthorized: boolean
+    }>({
+      enabled: Boolean(state?.kbConfig?.enabled),
+      vaultDir: state?.kbConfig?.vaultDir ?? '',
+      mode: state?.kbConfig?.mode === 'candidates_write' ? 'candidates_write' : 'readonly',
+      writeAuthorized: Boolean(state?.kbConfig?.writeAuthorized),
+    })
     const activeEditFieldsRef = React.useRef<Set<string>>(new Set())
     const latestDraftsRef = React.useRef({
       displayName: state?.userDisplayName ?? '',
@@ -237,6 +248,22 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
         setDistillCapText(String(state.memoryDistill.dailyTokenCap))
       }
       setShowTechDetails(Boolean(state.uiPrefs?.showTechDetails))
+      if (state.kbConfig && !kbDirtyRef.current) {
+        const confirmedKb = {
+          enabled: Boolean(state.kbConfig.enabled),
+          vaultDir: state.kbConfig.vaultDir ?? '',
+          mode: (state.kbConfig.mode === 'candidates_write'
+            ? 'candidates_write'
+            : 'readonly') as 'readonly' | 'candidates_write',
+          writeAuthorized: Boolean(state.kbConfig.writeAuthorized),
+        }
+        lastConfirmedKbRef.current = confirmedKb
+        latestDraftsRef.current.kbVaultDir = confirmedKb.vaultDir
+        setKbEnabled(confirmedKb.enabled)
+        setKbVaultDir(confirmedKb.vaultDir)
+        setKbMode(confirmedKb.mode)
+        setKbWriteAuth(confirmedKb.writeAuthorized)
+      }
     }, [state])
 
     async function loadKbStatus(): Promise<void> {
@@ -245,10 +272,20 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
         const res = await store.api.getCompanionKbStatus(25)
         if (!mountedRef.current) return
         if (res?.status && !kbDirtyRef.current) {
-          setKbEnabled(Boolean(res.status.enabled))
-          setKbVaultDir(res.status.vaultDir ?? '')
-          setKbMode(res.status.mode === 'candidates_write' ? 'candidates_write' : 'readonly')
-          setKbWriteAuth(Boolean(res.status.writeAuthorized))
+          const confirmed = {
+            enabled: Boolean(res.status.enabled),
+            vaultDir: res.status.vaultDir ?? '',
+            mode: (res.status.mode === 'candidates_write'
+              ? 'candidates_write'
+              : 'readonly') as 'readonly' | 'candidates_write',
+            writeAuthorized: Boolean(res.status.writeAuthorized),
+          }
+          lastConfirmedKbRef.current = confirmed
+          latestDraftsRef.current.kbVaultDir = confirmed.vaultDir
+          setKbEnabled(confirmed.enabled)
+          setKbVaultDir(confirmed.vaultDir)
+          setKbMode(confirmed.mode)
+          setKbWriteAuth(confirmed.writeAuthorized)
         }
         if (Array.isArray(res?.records)) {
           setKbRecords(res.records)
@@ -308,7 +345,11 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
     }
 
     function renderSavedBadge(fieldKey: string): React.ReactElement | null {
-      if (savedField !== fieldKey) return null
+      const matched =
+        savedField === fieldKey ||
+        (fieldKey === 'sources' &&
+          (savedField === 'bgEnabled' || Boolean(savedField?.startsWith('source:'))))
+      if (!matched) return null
       return h(
         'span',
         { className: 'dfy-custom-saved-badge', role: 'status' },
@@ -322,16 +363,16 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
       if (isPassiveLease) return
       const trimmed = value.trim()
       if (!trimmed || trimmed === committedDisplayNameRef.current) return
-      const prev = state?.userDisplayName ?? ''
       committedDisplayNameRef.current = trimmed
       void applyPrefPatch(
         'displayName',
         { userDisplayName: trimmed },
         undefined,
         () => {
-          committedDisplayNameRef.current = prev
-          latestDraftsRef.current.displayName = prev
-          setDisplayName(prev)
+          const confirmed = store.getSnapshot().companionState?.userDisplayName ?? ''
+          committedDisplayNameRef.current = confirmed
+          latestDraftsRef.current.displayName = confirmed
+          setDisplayName(confirmed)
         },
       )
     }
@@ -342,16 +383,16 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
       if (isPassiveLease) return
       const clamped = value.slice(0, 240)
       if (clamped === committedStyleNoteRef.current) return
-      const prev = state?.replyStyle?.customNote ?? ''
       committedStyleNoteRef.current = clamped
       void applyPrefPatch(
         'styleNote',
         { replyStyle: { customNote: clamped } },
         undefined,
         () => {
-          committedStyleNoteRef.current = prev
-          latestDraftsRef.current.styleNote = prev
-          setStyleNote(prev)
+          const confirmed = store.getSnapshot().companionState?.replyStyle?.customNote ?? ''
+          committedStyleNoteRef.current = confirmed
+          latestDraftsRef.current.styleNote = confirmed
+          setStyleNote(confirmed)
         },
       )
     }
@@ -359,17 +400,22 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
     function commitCustomInterval(raw: string): void {
       clearDebounceTimer('interval')
       activeEditFieldsRef.current.delete('interval')
+      if (isPassiveLease) return
+      const confirmed = store.getSnapshot().companionState?.checkIntervalMinutes ?? 60
       const parsed = clampInt(Number(raw), 5, 1440, intervalMinutes)
-      const prev = intervalMinutes
+      latestDraftsRef.current.interval = String(parsed)
       setCustomIntervalText(String(parsed))
-      if (parsed === prev && state?.checkIntervalMinutes === parsed) return
+      if (parsed === intervalMinutes && confirmed === parsed) return
       void applyPrefPatch(
         'interval',
         { checkIntervalMinutes: parsed },
         () => setIntervalMinutes(parsed),
         () => {
-          setIntervalMinutes(prev)
-          setCustomIntervalText(String(prev))
+          const latest = store.getSnapshot().companionState?.checkIntervalMinutes ?? 60
+          latestDraftsRef.current.interval = String(latest)
+          setIntervalMinutes(latest)
+          setCustomIntervalText(String(latest))
+          setCustomIntervalMode(!INTERVAL_PRESETS.some((p) => p.minutes === latest))
         },
       )
     }
@@ -377,17 +423,21 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
     function commitDailyCap(nextRaw: number): void {
       clearDebounceTimer('dailyCap')
       activeEditFieldsRef.current.delete('dailyCap')
-      const prev = dailyCap
-      const clamped = clampInt(nextRaw, 1, 30, prev)
+      if (isPassiveLease) return
+      const confirmed = store.getSnapshot().companionState?.dailyProactiveMessageCap ?? 5
+      const clamped = clampInt(nextRaw, 1, 30, dailyCap)
+      latestDraftsRef.current.dailyCap = String(clamped)
       setDailyCapText(String(clamped))
-      if (clamped === prev && state?.dailyProactiveMessageCap === clamped) return
+      if (clamped === dailyCap && confirmed === clamped) return
       void applyPrefPatch(
         'dailyCap',
         { dailyProactiveMessageCap: clamped },
         () => setDailyCap(clamped),
         () => {
-          setDailyCap(prev)
-          setDailyCapText(String(prev))
+          const latest = store.getSnapshot().companionState?.dailyProactiveMessageCap ?? 5
+          latestDraftsRef.current.dailyCap = String(latest)
+          setDailyCap(latest)
+          setDailyCapText(String(latest))
         },
       )
     }
@@ -395,16 +445,39 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
     function commitQuietHours(nextStart: string, nextEnd: string): void {
       clearDebounceTimer('quietHours')
       activeEditFieldsRef.current.delete('quietHours')
-      if (!HH_MM_RE.test(nextStart.trim()) || !HH_MM_RE.test(nextEnd.trim())) return
-      const prevStart = state?.quietHours?.start ?? '23:00'
-      const prevEnd = state?.quietHours?.end ?? '08:00'
+      if (isPassiveLease) return
+      const confirmed = store.getSnapshot().companionState?.quietHours ?? {
+        start: '23:00',
+        end: '08:00',
+      }
+      const trimmedStart = nextStart.trim()
+      const trimmedEnd = nextEnd.trim()
+      if (!HH_MM_RE.test(trimmedStart) || !HH_MM_RE.test(trimmedEnd)) {
+        latestDraftsRef.current.quietStart = confirmed.start
+        latestDraftsRef.current.quietEnd = confirmed.end
+        setQuietStart(confirmed.start)
+        setQuietEnd(confirmed.end)
+        setToast(t('companion.custom.quietHoursInvalid'))
+        return
+      }
+      if (trimmedStart === confirmed.start && trimmedEnd === confirmed.end) {
+        latestDraftsRef.current.quietStart = confirmed.start
+        latestDraftsRef.current.quietEnd = confirmed.end
+        return
+      }
       void applyPrefPatch(
         'quietHours',
-        { quietHours: { start: nextStart.trim(), end: nextEnd.trim() } },
+        { quietHours: { start: trimmedStart, end: trimmedEnd } },
         undefined,
         () => {
-          setQuietStart(prevStart)
-          setQuietEnd(prevEnd)
+          const latest = store.getSnapshot().companionState?.quietHours ?? {
+            start: '23:00',
+            end: '08:00',
+          }
+          latestDraftsRef.current.quietStart = latest.start
+          latestDraftsRef.current.quietEnd = latest.end
+          setQuietStart(latest.start)
+          setQuietEnd(latest.end)
         },
       )
     }
@@ -412,15 +485,25 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
     function commitDistillCap(raw: string): void {
       clearDebounceTimer('distillCap')
       activeEditFieldsRef.current.delete('distillCap')
-      const prev = state?.memoryDistill?.dailyTokenCap ?? M3_DEFAULTS.memoryDistillDailyTokenCap
-      const clamped = clampInt(Number(raw), 10_000, 500_000, prev)
+      if (isPassiveLease) return
+      const confirmed =
+        store.getSnapshot().companionState?.memoryDistill?.dailyTokenCap ??
+        M3_DEFAULTS.memoryDistillDailyTokenCap
+      const clamped = clampInt(Number(raw), 10_000, 500_000, confirmed)
+      latestDraftsRef.current.distillCap = String(clamped)
       setDistillCapText(String(clamped))
-      if (clamped === prev) return
+      if (clamped === confirmed) return
       void applyPrefPatch(
         'distillCap',
         { memoryDistill: { dailyTokenCap: clamped } },
         undefined,
-        () => setDistillCapText(String(prev)),
+        () => {
+          const latest =
+            store.getSnapshot().companionState?.memoryDistill?.dailyTokenCap ??
+            M3_DEFAULTS.memoryDistillDailyTokenCap
+          latestDraftsRef.current.distillCap = String(latest)
+          setDistillCapText(String(latest))
+        },
       )
     }
 
@@ -435,13 +518,24 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
       if (next.enabled && !trimmedDir) return
       setKbBusy(true)
       setKbError(null)
+      const rollbackKb = lastConfirmedKbRef.current
       try {
         await store.api.configureCompanionKb({
           enabled: next.enabled,
           ...(trimmedDir ? { vaultDir: trimmedDir } : {}),
           mode: next.enabled ? next.mode : 'standalone',
-          writeAuthorized: next.enabled && next.mode === 'candidates_write' ? next.writeAuthorized : false,
+          writeAuthorized:
+            next.enabled && next.mode === 'candidates_write' ? next.writeAuthorized : false,
         })
+        const nextConfirmed = {
+          enabled: next.enabled,
+          vaultDir: trimmedDir,
+          mode: next.mode,
+          writeAuthorized:
+            next.enabled && next.mode === 'candidates_write' ? next.writeAuthorized : false,
+        }
+        lastConfirmedKbRef.current = nextConfirmed
+        latestDraftsRef.current.kbVaultDir = nextConfirmed.vaultDir
         kbDirtyRef.current = false
         if (mountedRef.current) {
           flashSaved('kb')
@@ -450,6 +544,12 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
         }
       } catch (err) {
         if (mountedRef.current) {
+          kbDirtyRef.current = false
+          latestDraftsRef.current.kbVaultDir = rollbackKb.vaultDir
+          setKbEnabled(rollbackKb.enabled)
+          setKbVaultDir(rollbackKb.vaultDir)
+          setKbMode(rollbackKb.mode)
+          setKbWriteAuth(rollbackKb.writeAuthorized)
           setKbError(formatApiError(err))
         }
       } finally {
@@ -466,11 +566,15 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
       setKbBusy(true)
       setKbError(null)
       try {
-        await store.api.revokeCompanionKbCandidate(syncRecordId)
+        const res = await store.api.revokeCompanionKbCandidate(syncRecordId)
         if (!mountedRef.current) return
-        setKbRecords((prev) =>
-          prev.map((rec) => (rec.id === syncRecordId ? { ...rec, status: 'revoked' } : rec)),
-        )
+        if (res?.revoked) {
+          setKbRecords((prev) =>
+            prev.map((rec) => (rec.id === syncRecordId ? { ...rec, status: 'revoked' } : rec)),
+          )
+        } else {
+          setKbError(res?.detail || res?.reason || t('companion.custom.saveFailed'))
+        }
       } catch (err) {
         if (mountedRef.current) {
           setKbError(formatApiError(err))
@@ -631,12 +735,14 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
                 disabled: isPassiveLease,
                 onClick: () => {
                   if (active) return
-                  const prev = stylePreset
                   void applyPrefPatch(
                     'stylePreset',
                     { replyStyle: { preset: preset.id } },
                     () => setStylePreset(preset.id),
-                    () => setStylePreset(prev),
+                    () =>
+                      setStylePreset(
+                        store.getSnapshot().companionState?.replyStyle?.preset ?? 'warm_concise',
+                      ),
                   )
                 },
               },
@@ -691,18 +797,21 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
                   : 'dfy-custom-pill',
                 disabled: isPassiveLease,
                 onClick: () => {
-                  const prevMins = intervalMinutes
-                  const prevCustom = customIntervalMode
+                  clearDebounceTimer('interval')
+                  activeEditFieldsRef.current.delete('interval')
                   setCustomIntervalMode(false)
+                  latestDraftsRef.current.interval = String(preset.minutes)
                   setCustomIntervalText(String(preset.minutes))
                   void applyPrefPatch(
                     'interval',
                     { checkIntervalMinutes: preset.minutes },
                     () => setIntervalMinutes(preset.minutes),
                     () => {
-                      setIntervalMinutes(prevMins)
-                      setCustomIntervalMode(prevCustom)
-                      setCustomIntervalText(String(prevMins))
+                      const latest = store.getSnapshot().companionState?.checkIntervalMinutes ?? 60
+                      latestDraftsRef.current.interval = String(latest)
+                      setIntervalMinutes(latest)
+                      setCustomIntervalText(String(latest))
+                      setCustomIntervalMode(!INTERVAL_PRESETS.some((p) => p.minutes === latest))
                     },
                   )
                 },
@@ -781,12 +890,14 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
                 disabled: isPassiveLease,
                 onClick: () => {
                   if (active) return
-                  const prev = contactLevel
                   void applyPrefPatch(
                     'contactLevel',
                     { proactiveContactLevel: level.id },
                     () => setContactLevel(level.id),
-                    () => setContactLevel(prev),
+                    () =>
+                      setContactLevel(
+                        store.getSnapshot().companionState?.proactiveContactLevel ?? 'balanced',
+                      ),
                   )
                 },
               },
@@ -873,12 +984,26 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
             disabled: isPassiveLease,
             onChange: (evt: { target: { checked: boolean } }) => {
               const next = Boolean(evt.target.checked)
-              const prev = quietEnabled
+              if (!next) {
+                clearDebounceTimer('quietHours')
+                activeEditFieldsRef.current.delete('quietHours')
+                const confirmed = store.getSnapshot().companionState?.quietHours ?? {
+                  start: '23:00',
+                  end: '08:00',
+                }
+                latestDraftsRef.current.quietStart = confirmed.start
+                latestDraftsRef.current.quietEnd = confirmed.end
+                setQuietStart(confirmed.start)
+                setQuietEnd(confirmed.end)
+              }
               void applyPrefPatch(
                 'quietEnabled',
                 { quietHoursEnabled: next },
                 () => setQuietEnabled(next),
-                () => setQuietEnabled(prev),
+                () =>
+                  setQuietEnabled(
+                    Boolean(store.getSnapshot().companionState?.quietHoursEnabled),
+                  ),
               )
             },
           }),
@@ -903,10 +1028,12 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
                     activeEditFieldsRef.current.add('quietHours')
                     latestDraftsRef.current.quietStart = nextStart
                     setQuietStart(nextStart)
-                    if (HH_MM_RE.test(nextStart)) {
+                    if (HH_MM_RE.test(nextStart.trim()) && HH_MM_RE.test(latestDraftsRef.current.quietEnd.trim())) {
                       scheduleDebounced('quietHours', () =>
                         commitQuietHours(nextStart, latestDraftsRef.current.quietEnd),
                       )
+                    } else {
+                      clearDebounceTimer('quietHours')
                     }
                   },
                   onBlur: () =>
@@ -931,10 +1058,12 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
                     activeEditFieldsRef.current.add('quietHours')
                     latestDraftsRef.current.quietEnd = nextEnd
                     setQuietEnd(nextEnd)
-                    if (HH_MM_RE.test(nextEnd)) {
+                    if (HH_MM_RE.test(latestDraftsRef.current.quietStart.trim()) && HH_MM_RE.test(nextEnd.trim())) {
                       scheduleDebounced('quietHours', () =>
                         commitQuietHours(latestDraftsRef.current.quietStart, nextEnd),
                       )
+                    } else {
+                      clearDebounceTimer('quietHours')
                     }
                   },
                   onBlur: () =>
@@ -969,12 +1098,14 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
             disabled: isPassiveLease,
             onChange: (evt: { target: { checked: boolean } }) => {
               const next = Boolean(evt.target.checked)
-              const prev = bgEnabled
               void applyPrefPatch(
-                'sources',
+                'bgEnabled',
                 { globalBgProactiveEnabled: next },
                 () => setBgEnabled(next),
-                () => setBgEnabled(prev),
+                () =>
+                  setBgEnabled(
+                    Boolean(store.getSnapshot().companionState?.globalBgProactiveEnabled),
+                  ),
               )
             },
           }),
@@ -994,12 +1125,16 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
                 disabled: isPassiveLease,
                 onChange: (evt: { target: { checked: boolean } }) => {
                   const nextChecked = Boolean(evt.target.checked)
-                  const prevSources = sources
                   void applyPrefPatch(
-                    'sources',
+                    `source:${src.id}`,
                     { sourceConsent: { [src.id]: nextChecked } },
                     () => setSources((prev) => ({ ...prev, [src.id]: nextChecked })),
-                    () => setSources(prevSources),
+                    () => {
+                      const confirmed = Boolean(
+                        store.getSnapshot().companionState?.sourceConsent?.[src.id],
+                      )
+                      setSources((prev) => ({ ...prev, [src.id]: confirmed }))
+                    },
                   )
                 },
               }),
@@ -1184,12 +1319,14 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
             disabled: isPassiveLease,
             onChange: (evt: { target: { checked: boolean } }) => {
               const next = Boolean(evt.target.checked)
-              const prev = distillEnabled
               void applyPrefPatch(
                 'distillEnabled',
                 { memoryDistill: { enabled: next } },
                 () => setDistillEnabled(next),
-                () => setDistillEnabled(prev),
+                () =>
+                  setDistillEnabled(
+                    Boolean(store.getSnapshot().companionState?.memoryDistill?.enabled),
+                  ),
               )
             },
           }),
@@ -1245,12 +1382,14 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
               disabled: isPassiveLease,
               onChange: (evt: { target: { checked: boolean } }) => {
                 const next = Boolean(evt.target.checked)
-                const prev = showTechDetails
                 void applyPrefPatch(
                   'showTechDetails',
                   { uiPrefs: { showTechDetails: next } },
                   () => setShowTechDetails(next),
-                  () => setShowTechDetails(prev),
+                  () =>
+                    setShowTechDetails(
+                      Boolean(store.getSnapshot().companionState?.uiPrefs?.showTechDetails),
+                    ),
                 )
               },
             }),

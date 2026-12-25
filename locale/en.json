@@ -739,6 +739,7 @@
       "quietHoursStart": "Start",
       "quietHoursEnd": "End",
       "quietHoursHint": "Checks continue quietly during these hours without sending notifications.",
+      "quietHoursInvalid": "Please enter a valid 24-hour time (HH:MM).",
       "sourcesLabel": "Data source access",
       "bgWatchToggle": "Keep quietly watching enabled sources in the background",
       "sourceDsh": "DSH local conversations",

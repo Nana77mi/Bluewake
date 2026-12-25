@@ -739,6 +739,7 @@
       "quietHoursStart": "开始",
       "quietHoursEnd": "结束",
       "quietHoursHint": "免打扰期间仍会安静记录，不会弹消息打扰你。",
+      "quietHoursInvalid": "请输入有效的 24 小时时间（HH:MM）。",
       "sourcesLabel": "数据来源授权",
       "bgWatchToggle": "后台持续留意已授权的数据来源",
       "sourceDsh": "DSH 本地对话",

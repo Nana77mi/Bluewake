@@ -226,10 +226,16 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
     const [distillError, setDistillError] = React.useState<string | null>(null)
     const [previewResult, setPreviewResult] = React.useState<DistillMemoriesResult | null>(null)
     const [applyResult, setApplyResult] = React.useState<DistillMemoriesResult | null>(null)
+    const [applyBusy, setApplyBusy] = React.useState(false)
     const [undoBusy, setUndoBusy] = React.useState(false)
 
     const mountedRef = React.useRef(true)
     const previewSeqRef = React.useRef(0)
+    const modalSessionRef = React.useRef(0)
+    const applyBusyRef = React.useRef(false)
+    const undoBusyRef = React.useRef(false)
+    const dialogRef = React.useRef<HTMLDivElement | null>(null)
+    const closeDistillModalRef = React.useRef<() => void>(() => {})
 
     React.useEffect(() => {
       mountedRef.current = true
@@ -237,6 +243,26 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
         mountedRef.current = false
       }
     }, [])
+
+    React.useEffect(() => {
+      if (!distillOpen) return
+      dialogRef.current?.focus?.()
+      if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+        return
+      }
+      const onDocKeyDown = (evt: KeyboardEvent) => {
+        if (evt.key !== 'Escape') return
+        evt.preventDefault?.()
+        evt.stopPropagation?.()
+        closeDistillModalRef.current()
+      }
+      document.addEventListener('keydown', onDocKeyDown)
+      return () => {
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('keydown', onDocKeyDown)
+        }
+      }
+    }, [distillOpen])
 
     React.useEffect(() => {
       const fromState = snap.companionState?.legacyRemediationSummary
@@ -352,6 +378,7 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
       useModel: boolean,
     ): Promise<void> {
       if (isPassiveLease) return
+      const session = modalSessionRef.current
       const seq = ++previewSeqRef.current
       setDistillLoading(true)
       setDistillError(null)
@@ -362,13 +389,17 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
           scope,
           useModel: deepPolishEnabled ? useModel : false,
         })
-        if (!mountedRef.current || seq !== previewSeqRef.current) return
+        if (!mountedRef.current || session !== modalSessionRef.current || seq !== previewSeqRef.current) {
+          return
+        }
         setPreviewResult(res)
       } catch (err) {
-        if (!mountedRef.current || seq !== previewSeqRef.current) return
+        if (!mountedRef.current || session !== modalSessionRef.current || seq !== previewSeqRef.current) {
+          return
+        }
         setDistillError(formatApiError(err))
       } finally {
-        if (mountedRef.current && seq === previewSeqRef.current) {
+        if (mountedRef.current && session === modalSessionRef.current && seq === previewSeqRef.current) {
           setDistillLoading(false)
         }
       }
@@ -378,6 +409,11 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
       if (isPassiveLease) return
       const initialScope: 'dirty_only' | 'all_active' = 'dirty_only'
       const initialUseModel = false
+      modalSessionRef.current += 1
+      applyBusyRef.current = false
+      undoBusyRef.current = false
+      setApplyBusy(false)
+      setUndoBusy(false)
       setDistillOpen(true)
       setDistillStep('preview')
       setDistillScope(initialScope)
@@ -388,14 +424,26 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
     }
 
     function closeDistillModal(): void {
+      if (applyBusyRef.current || undoBusyRef.current) return
+      modalSessionRef.current += 1
       previewSeqRef.current += 1
       setDistillOpen(false)
       setDistillLoading(false)
       setDistillError(null)
     }
+    closeDistillModalRef.current = closeDistillModal
 
     async function handleConfirmApply(): Promise<void> {
-      if (isPassiveLease || distillLoading || !previewResult) return
+      const canApply = Boolean(
+        previewResult &&
+          (previewResult.ruleCleanableCount > 0 ||
+            previewResult.diffs.length > 0 ||
+            (deepPolishEnabled && distillUseModel && previewResult.modelCandidateCount > 0)),
+      )
+      if (isPassiveLease || distillLoading || applyBusyRef.current || !canApply) return
+      const session = modalSessionRef.current
+      applyBusyRef.current = true
+      setApplyBusy(true)
       setDistillLoading(true)
       setDistillError(null)
       try {
@@ -404,30 +452,39 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
           scope: distillScope,
           useModel: deepPolishEnabled ? distillUseModel : false,
         })
-        if (!mountedRef.current) return
+        if (!mountedRef.current || session !== modalSessionRef.current) return
         if (res) {
+          applyBusyRef.current = false
+          setApplyBusy(false)
+          setDistillLoading(false)
           setApplyResult(res)
           setDistillStep('applied')
           await loadMemories()
         }
       } catch (err) {
-        if (!mountedRef.current) return
+        if (!mountedRef.current || session !== modalSessionRef.current) return
         setDistillError(formatApiError(err))
       } finally {
+        applyBusyRef.current = false
         if (mountedRef.current) {
-          setDistillLoading(false)
+          setApplyBusy(false)
+          if (session === modalSessionRef.current) {
+            setDistillLoading(false)
+          }
         }
       }
     }
 
     async function handleUndoDistill(): Promise<void> {
       const batchId = applyResult?.batchId
-      if (isPassiveLease || undoBusy || !batchId) return
+      if (isPassiveLease || undoBusyRef.current || !batchId) return
+      const session = modalSessionRef.current
+      undoBusyRef.current = true
       setUndoBusy(true)
       setDistillError(null)
       try {
         const res = await store.undoCompanionMemoryDistill(batchId)
-        if (!mountedRef.current) return
+        if (!mountedRef.current || session !== modalSessionRef.current) return
         if (res) {
           const conflicts = Array.isArray(res.skippedConflicts) ? res.skippedConflicts : []
           if (conflicts.length > 0) {
@@ -450,15 +507,17 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
             })
           }
           setApplyResult((prev) => (prev ? { ...prev, batchId: undefined } : prev))
+          modalSessionRef.current += 1
           setDistillOpen(false)
           await loadMemories()
         }
       } catch (err) {
-        if (!mountedRef.current) return
+        if (!mountedRef.current || session !== modalSessionRef.current) return
         const msg = formatApiError(err)
         setDistillError(msg)
         setToast({ tone: 'error', text: msg })
       } finally {
+        undoBusyRef.current = false
         if (mountedRef.current) {
           setUndoBusy(false)
         }
@@ -484,9 +543,9 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
 
     const canApplyPreview = Boolean(
       previewResult &&
-        (previewResult.diffs.length > 0 ||
-          previewResult.ruleCleanableCount > 0 ||
-          previewResult.modelCandidateCount > 0),
+        (previewResult.ruleCleanableCount > 0 ||
+          previewResult.diffs.length > 0 ||
+          (deepPolishEnabled && distillUseModel && previewResult.modelCandidateCount > 0)),
     )
 
     function renderMemoryRow(rec: CompanionMemoryRecord): React.ReactElement {
@@ -701,6 +760,8 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
         h(
           'div',
           {
+            ref: dialogRef,
+            tabIndex: -1,
             className: 'dfy-memory-distill-modal',
             role: 'dialog',
             'aria-modal': true,
@@ -716,6 +777,7 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
               {
                 type: 'button',
                 className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+                disabled: applyBusy || undoBusy,
                 onClick: closeDistillModal,
               },
               t('companion.memory.distillClose'),
@@ -910,7 +972,20 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
                   t('companion.memory.distillAppliedSummary', { count: appliedCount }),
                 ),
                 applyResult?.fallbackReason
-                  ? h('p', { className: 'dfy-muted' }, applyResult.fallbackReason)
+                  ? h(
+                      'details',
+                      { className: 'dfy-memory-distill-details' },
+                      h('summary', null, t('companion.memory.distillDetailsSummary')),
+                      h(
+                        'div',
+                        { className: 'dfy-memory-distill-details-body' },
+                        h(
+                          'div',
+                          null,
+                          `${t('companion.memory.distillFallbackLabel')}: ${applyResult.fallbackReason}`,
+                        ),
+                      ),
+                    )
                   : null,
                 h(
                   'div',
@@ -935,6 +1010,7 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
                     {
                       type: 'button',
                       className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                      disabled: undoBusy,
                       onClick: closeDistillModal,
                     },
                     t('companion.memory.distillClose'),

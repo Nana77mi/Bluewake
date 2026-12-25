@@ -2800,4 +2800,475 @@ describe('M3.5 Task 12: Memory tab, Custom tab & retirement of legacy companion-
       }
     }
   })
+
+  it('Fix R1 #1/#2 (Custom tab): validates HH:MM & clears stale timers, rolls back latestDraftsRef/KB/sources cleanly, handles revoked:false, and ignores out-of-order PATCH responses', async () => {
+    vi.useFakeTimers()
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionCustomTab } = await import('../src/client/companion-custom-tab.js')
+
+    let serverState = createCompanionStateResponse({
+      checkIntervalMinutes: 60,
+      dailyProactiveMessageCap: 5,
+      quietHoursEnabled: true,
+      quietHours: { start: '23:00', end: '08:00' },
+      sourceConsent: { dsh: true, codex: false, agy: false, github: false, folder: false },
+      memoryDistill: { enabled: true, dailyTokenCap: 100_000 },
+      kbConfig: { enabled: true, vaultDir: '/kb/orig', mode: 'candidates_write', writeAuthorized: true },
+    })
+
+    const patches: any[] = []
+    let failPref = false
+    let failKb = false
+    const deferredPatches = new Map<string, (res: Response) => void>()
+    let kbRecords = [
+      {
+        id: 'kbs_lock',
+        candidateRelPath: 'candidates/locked.md',
+        memoryId: 'mem_1',
+        sourceRef: 'cmp_1',
+        topicKey: 'locked',
+        contentHash: 'h1',
+        suggestedTarget: 'knowledge',
+        writtenAt: '2026-12-25T00:00:00Z',
+        status: 'written' as const,
+      },
+    ]
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      const method = init.method ?? 'GET'
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      if (url.endsWith('/__dafeiyu/companion/preferences') && method === 'PATCH') {
+        patches.push(body)
+        if (body.sourceConsent && 'dsh' in body.sourceConsent) {
+          return await new Promise<Response>((resolve) => {
+            deferredPatches.set('source:dsh', resolve)
+          })
+        }
+        if (body.sourceConsent && 'codex' in body.sourceConsent) {
+          return await new Promise<Response>((resolve) => {
+            deferredPatches.set('source:codex', resolve)
+          })
+        }
+        if (failPref) {
+          failPref = false
+          return new Response(JSON.stringify({ code: 'err', message: 'boom' }), { status: 500 })
+        }
+        serverState = {
+          ...serverState,
+          ...body,
+          ...(body.quietHours ? { quietHours: { ...serverState.quietHours, ...body.quietHours } } : {}),
+          ...(body.memoryDistill
+            ? { memoryDistill: { ...serverState.memoryDistill, ...body.memoryDistill } }
+            : {}),
+          ...(body.sourceConsent
+            ? { sourceConsent: { ...serverState.sourceConsent, ...body.sourceConsent } }
+            : {}),
+        }
+        return new Response(JSON.stringify({ ok: true, state: serverState }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/kb/config') && method === 'POST') {
+        if (failKb) {
+          failKb = false
+          return new Response(JSON.stringify({ code: 'err', message: 'kb failed' }), { status: 500 })
+        }
+        return new Response(JSON.stringify({ ok: true, kbConfig: body, status: { ...body, available: true, awikiAvailable: false } }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/kb/revoke') && method === 'POST') {
+        return new Response(
+          JSON.stringify({ revoked: false, reason: 'modified_by_user', detail: 'File edited locally' }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/__dafeiyu/companion/kb/status')) {
+        return new Response(
+          JSON.stringify({
+            status: {
+              enabled: true,
+              available: true,
+              mode: 'candidates_write',
+              vaultDir: '/kb/orig',
+              writeAuthorized: true,
+              awikiAvailable: false,
+            },
+            records: kbRecords,
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(serverState), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const CustomTab = createCompanionCustomTab(store)
+    miniHost.mount(CustomTab, {})
+    await flushAsync()
+
+    // 1. Quiet hours no-op blur -> 0 PATCH, no Saved badge
+    const qStart = () =>
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-custom-quiet-start')[0]!
+    qStart().props.onBlur()
+    await flushAsync()
+    expect(patches).toHaveLength(0)
+
+    // 2. Quiet hours invalid blur -> restores 23:00 and shows error toast
+    qStart().props.onChange({ target: { value: '25:99' } })
+    qStart().props.onBlur()
+    await flushAsync()
+    expect(patches).toHaveLength(0)
+    expect(qStart().props.value).toBe('23:00')
+    expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-custom-toast')).toHaveLength(1)
+
+    // 3. Valid timer cleared when invalid value typed afterwards
+    qStart().props.onChange({ target: { value: '22:00' } })
+    qStart().props.onChange({ target: { value: '99:99' } })
+    await vi.advanceTimersByTimeAsync(600)
+    expect(patches).toHaveLength(0)
+
+    // 4. Valid timer cleared when quietHoursEnabled toggled OFF
+    qStart().props.onChange({ target: { value: '22:30' } })
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-quiet-toggle')[0]!
+      .props.onChange({ target: { checked: false } })
+    await flushAsync()
+    await vi.advanceTimersByTimeAsync(600)
+    expect(patches).toHaveLength(1)
+    expect(patches[0]).toEqual({ quietHoursEnabled: false })
+
+    // Re-enable quiet hours for rollback test
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-quiet-toggle')[0]!
+      .props.onChange({ target: { checked: true } })
+    await flushAsync()
+
+    // 5. Interval preset clears pending custom-interval debounce timer
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-interval-custom')[0]!
+      .props.onClick()
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-interval-input')[0]!
+      .props.onChange({ target: { value: '95' } })
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-interval-30')[0]!
+      .props.onClick()
+    await flushAsync()
+    const countAfterPreset = patches.length
+    await vi.advanceTimersByTimeAsync(600)
+    expect(patches).toHaveLength(countAfterPreset)
+    expect(patches.at(-1)).toEqual({ checkIntervalMinutes: 30 })
+
+    // 6. Rollback resets latestDraftsRef for numeric/time fields so re-blur doesn't re-submit failed value
+    failPref = true
+    const capInput = () =>
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-custom-cap-input')[0]!
+    capInput().props.onChange({ target: { value: '12' } })
+    capInput().props.onBlur()
+    await flushAsync()
+    expect(capInput().props.value).toBe('5')
+    const afterCapFail = patches.length
+    capInput().props.onBlur()
+    await flushAsync()
+    expect(patches).toHaveLength(afterCapFail)
+
+    failPref = true
+    const distillCap = () =>
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-custom-distill-cap')[0]!
+    distillCap().props.onChange({ target: { value: '250000' } })
+    distillCap().props.onBlur()
+    await flushAsync()
+    expect(distillCap().props.value).toBe('100000')
+    const afterDistillFail = patches.length
+    distillCap().props.onBlur()
+    await flushAsync()
+    expect(patches).toHaveLength(afterDistillFail)
+
+    failPref = true
+    qStart().props.onChange({ target: { value: '21:00' } })
+    qStart().props.onBlur()
+    await flushAsync()
+    expect(qStart().props.value).toBe('23:00')
+    const afterQuietFail = patches.length
+    qStart().props.onBlur()
+    await flushAsync()
+    expect(patches).toHaveLength(afterQuietFail)
+
+    // 7. Concurrent source toggles use separate seq keys; dsh failure rolls back without clobbering codex
+    const dshBox = () =>
+      miniHost.findAll((n) => n.props?.['data-source-id'] === 'dsh')[0]!
+    const codexBox = () =>
+      miniHost.findAll((n) => n.props?.['data-source-id'] === 'codex')[0]!
+    dshBox().props.onChange({ target: { checked: false } })
+    codexBox().props.onChange({ target: { checked: true } })
+    deferredPatches.get('source:codex')!(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          state: { ...serverState, sourceConsent: { ...serverState.sourceConsent, dsh: true, codex: true } },
+        }),
+        { status: 200 },
+      ),
+    )
+    await flushAsync()
+    deferredPatches.get('source:dsh')!(
+      new Response(JSON.stringify({ code: 'err', message: 'dsh failed' }), { status: 500 }),
+    )
+    await flushAsync()
+    expect(dshBox().props.checked).toBe(true)
+    expect(codexBox().props.checked).toBe(true)
+
+    // 8. Out-of-order store.patchCompanionPreferences responses do not overwrite newer state
+    let resolveOld!: (res: Response) => void
+    let resolveNew!: (res: Response) => void
+    let callIdx = 0
+    const orderedFetch = vi.fn(async () => {
+      const idx = callIdx++
+      return await new Promise<Response>((resolve) => {
+        if (idx === 0) resolveOld = resolve
+        else resolveNew = resolve
+      })
+    })
+    const orderStore = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(orderedFetch as any),
+      locale: { current: 'zh' },
+    })
+    const pOld = orderStore.patchCompanionPreferences({ checkIntervalMinutes: 15 })
+    const pNew = orderStore.patchCompanionPreferences({ checkIntervalMinutes: 60 })
+    resolveNew(
+      new Response(
+        JSON.stringify({ ok: true, state: createCompanionStateResponse({ checkIntervalMinutes: 60 }) }),
+        { status: 200 },
+      ),
+    )
+    await pNew
+    resolveOld(
+      new Response(
+        JSON.stringify({ ok: true, state: createCompanionStateResponse({ checkIntervalMinutes: 15 }) }),
+        { status: 200 },
+      ),
+    )
+    await pOld
+    expect(orderStore.getSnapshot().companionState?.checkIntervalMinutes).toBe(60)
+    orderStore.dispose()
+
+    // 9. KB config failure rolls back all KB controls & vaultDir
+    failKb = true
+    const kbToggle = () =>
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-kb-enable-toggle')[0]!
+    const kbDir = () =>
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-kb-vault-dir')[0]!
+    kbDir().props.onChange({ target: { value: '/kb/bad' } })
+    await kbDir().props.onBlur()
+    await flushAsync()
+    expect(kbDir().props.value).toBe('/kb/orig')
+    expect(kbToggle().props.checked).toBe(true)
+
+    // 10. KB revoke returning { revoked: false } keeps status written & shows error alert
+    const revokeBtn = miniHost.findAll(
+      (n) => n.type === 'button' && miniHost.textOf(n) === '撤回',
+    )[0]!
+    await revokeBtn.props.onClick()
+    await flushAsync()
+    expect(miniHost.textOf(miniHost.getTree())).toContain('已写入')
+    expect(miniHost.textOf(miniHost.getTree())).toContain('File edited locally')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('Fix R1 #3/#4 (Memory tab): hides apply fallbackReason inside <details>, gates empty model-only preview, supports document Escape, blocks close during apply, and handles passive/error states', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMemoryTab } = await import('../src/client/companion-memory-tab.js')
+
+    const docListeners = new Map<string, Set<(evt: any) => void>>()
+    const prevDoc = (globalThis as any).document
+    ;(globalThis as any).document = {
+      addEventListener(type: string, fn: (evt: any) => void) {
+        let set = docListeners.get(type)
+        if (!set) {
+          set = new Set()
+          docListeners.set(type, set)
+        }
+        set.add(fn)
+      },
+      removeEventListener(type: string, fn: (evt: any) => void) {
+        docListeners.get(type)?.delete(fn)
+      },
+    }
+
+    try {
+      let previewMode: 'model_only' | 'rule_ready' = 'model_only'
+      let resolveApply!: (res: Response) => void
+      let failForget = true
+
+      const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+        const url = String(input)
+        const method = init.method ?? 'GET'
+        const body = init.body ? JSON.parse(String(init.body)) : undefined
+        if (url.endsWith('/__dafeiyu/companion/memories/distill') && method === 'POST') {
+          if (body.mode === 'preview') {
+            return new Response(
+              JSON.stringify({
+                mode: 'preview',
+                ruleCleanableCount: previewMode === 'rule_ready' ? 1 : 0,
+                modelCandidateCount: 2,
+                skippedHashCount: 0,
+                skippedLockedCount: 0,
+                skippedTombstoneCount: 0,
+                estimatedMaxTokens: 1200,
+                actualTokensUsed: 0,
+                diffs: [],
+              }),
+              { status: 200 },
+            )
+          }
+          return await new Promise<Response>((resolve) => {
+            resolveApply = resolve
+          })
+        }
+        if (url.match(/\/__dafeiyu\/companion\/memories\/[^/?]+$/) && method === 'DELETE') {
+          if (failForget) {
+            return new Response(JSON.stringify({ code: 'err', message: 'delete boom' }), {
+              status: 500,
+            })
+          }
+          return new Response(JSON.stringify({ ok: true, forgotten: true }), { status: 200 })
+        }
+        if (url.includes('/__dafeiyu/companion/memories') && method === 'GET') {
+          return new Response(JSON.stringify({ memories: createSampleMemories() }), { status: 200 })
+        }
+        if (url.endsWith('/__dafeiyu/companion/state')) {
+          return new Response(
+            JSON.stringify(createCompanionStateResponse({ memoryDistill: { enabled: false, dailyTokenCap: 100_000 } })),
+            { status: 200 },
+          )
+        }
+        if (url.endsWith('/__dafeiyu/state')) {
+          return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      })
+
+      const store = createDafeiyuClientStore({
+        api: new DafeiyuApiClient(fetchStub as any),
+        locale: { current: 'zh' },
+      })
+      await store.refresh()
+      await store.refreshCompanionState()
+
+      const MemoryTab = createCompanionMemoryTab(store)
+      miniHost.mount(MemoryTab, {})
+      await flushAsync()
+
+      // 1. modelCandidateCount > 0 with useModel: false & ruleCleanableCount === 0 disables Apply
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-distill-open')[0]!
+        .props.onClick()
+      await flushAsync()
+      const applyBtnDisabled = miniHost.findAll(
+        (n) => n.props?.['data-testid'] === 'dfy-distill-apply-btn',
+      )[0]!
+      expect(applyBtnDisabled.props.disabled).toBe(true)
+
+      // 2. Document Escape closes modal immediately without needing focus inside backdrop
+      expect(docListeners.get('keydown')?.size ?? 0).toBe(1)
+      for (const fn of Array.from(docListeners.get('keydown') ?? [])) {
+        fn({ key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      }
+      expect(miniHost.findAll((n) => n.props?.role === 'dialog')).toHaveLength(0)
+      expect(docListeners.get('keydown')?.size ?? 0).toBe(0)
+
+      // 3. Reopen with ruleCleanableCount: 1, start apply -> Escape blocked while in flight -> fallbackReason inside <details>
+      previewMode = 'rule_ready'
+      miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-distill-open')[0]!
+        .props.onClick()
+      await flushAsync()
+      const applyPromise = miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-distill-apply-btn')[0]!
+        .props.onClick()
+      for (const fn of Array.from(docListeners.get('keydown') ?? [])) {
+        fn({ key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      }
+      expect(miniHost.findAll((n) => n.props?.role === 'dialog')).toHaveLength(1)
+
+      resolveApply(
+        new Response(
+          JSON.stringify({
+            mode: 'apply',
+            batchId: 'batch_fb',
+            ruleCleanableCount: 1,
+            modelCandidateCount: 0,
+            skippedHashCount: 0,
+            skippedLockedCount: 0,
+            skippedTombstoneCount: 0,
+            estimatedMaxTokens: 0,
+            actualTokensUsed: 0,
+            fallbackReason: 'budget_cap_fallback_code',
+            diffs: [],
+          }),
+          { status: 200 },
+        ),
+      )
+      await applyPromise
+      await flushAsync(25)
+
+      const appliedDialog = miniHost.findAll((n) => n.props?.role === 'dialog')[0]!
+      expect(textExcludingDetails(appliedDialog)).not.toContain('budget_cap_fallback_code')
+      const fbDetails = miniHost.findAll((n) => n.type === 'details', appliedDialog)[0]!
+      expect(fbDetails.props.open).toBeFalsy()
+      expect(miniHost.textOf(fbDetails)).toContain('budget_cap_fallback_code')
+
+      // Close cleanly via Escape once apply finishes
+      for (const fn of Array.from(docListeners.get('keydown') ?? [])) {
+        fn({ key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn() })
+      }
+      expect(miniHost.findAll((n) => n.props?.role === 'dialog')).toHaveLength(0)
+
+      // 4. Forget rejection shows error toast
+      await miniHost
+        .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-forget-mem_ep_1')[0]!
+        .props.onClick()
+      await flushAsync()
+      const errToast = miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-memory-toast')[0]!
+      expect(errToast).toBeDefined()
+      expect(miniHost.textOf(errToast)).toContain('delete boom')
+
+      // 5. Passive lease disables Organize, Edit, and Forget buttons
+      store.applyBootstrap(createBootstrap({ lease: { isOwner: false, instanceId: 'inst_other' } }))
+      expect(
+        miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-memory-distill-open')[0]!.props
+          .disabled,
+      ).toBe(true)
+      expect(
+        miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-memory-edit-mem_pref_1')[0]!.props
+          .disabled,
+      ).toBe(true)
+      expect(
+        miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-memory-forget-mem_pref_1')[0]!
+          .props.disabled,
+      ).toBe(true)
+
+      miniHost.unmount()
+      store.dispose()
+    } finally {
+      miniHost.unmount()
+      if (prevDoc === undefined) {
+        delete (globalThis as any).document
+      } else {
+        ;(globalThis as any).document = prevDoc
+      }
+    }
+  })
 })
