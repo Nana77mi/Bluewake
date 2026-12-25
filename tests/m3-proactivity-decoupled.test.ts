@@ -15,7 +15,7 @@ import {
 } from '../src/host/activity-view.js'
 
 const BANNED_JARGON_RE =
-  /0\s*Token|本地预筛|Stage\s*\d*|Tier\s*\d*|SHA-?256|Jaccard|Watcher|五层记忆|分段/i
+  /\b0\s*Tokens?\b|本地预筛|\bStage(?:\s*\d+)?\b|\bTier(?:\s*\d+)?\b|\bSHA-?256\b|\bJaccard\b|\bWatcher\b|\bAgentKB\b|五层记忆|分段/i
 
 function createStore(): M3Store {
   return new M3Store(createInMemoryM3Domain())
@@ -154,6 +154,53 @@ describe('activity-view: follow-up deduplication', () => {
     // m1, m2, m3 were consumed; only m4 and m5 remain standalone
     expect(view.standaloneMatters.map((m) => m.id).sort()).toEqual(['mat_4', 'mat_5'])
     expect(view.standaloneMatters.every((m) => m.kind === 'matter')).toBe(true)
+  })
+
+  it('enforces the 0.65 Jaccard boundary for unlinked same-workspace Commitment + Matter pairs', async () => {
+    const store = createStore()
+    const nowMs = Date.parse('2026-12-25T12:00:00.000Z')
+
+    // Above threshold (~0.67 >= 0.65, non-identical):
+    // statement tokens: {app, log, 检查, 错误, 误日, 日志} (6)
+    // title tokens:     {app, log, 检查, 错误} (4) -> 4/6 = 0.6667
+    const mAbove = makeMatter({
+      id: 'mat_above',
+      title: '检查 app.log 错误',
+      summary: '等待构建完成并核对错误',
+      projectId: 'proj-boundary',
+    })
+    const cAbove = makeCommitment({
+      id: 'cmt_above',
+      statement: '检查 app.log 错误日志',
+      projectId: 'proj-boundary',
+    })
+
+    // Below threshold (~0.57 < 0.65) in the same workspace:
+    // statement tokens: {worker, log, 检查, 报错, 错和, 和重, 重试} (7)
+    // title tokens:     {worker, log, 检查, 报错} (4) -> 4/7 = 0.5714
+    const mBelow = makeMatter({
+      id: 'mat_below',
+      title: '检查 worker.log 报错',
+      summary: '监控 worker.log 里的警告',
+      projectId: 'proj-boundary',
+    })
+    const cBelow = makeCommitment({
+      id: 'cmt_below',
+      statement: '检查 worker.log 报错和重试',
+      projectId: 'proj-boundary',
+    })
+
+    await store.table('matters').put(mAbove.id, mAbove)
+    await store.table('matters').put(mBelow.id, mBelow)
+    await store.table('commitments').put(cAbove.id, cAbove)
+    await store.table('commitments').put(cBelow.id, cBelow)
+
+    const view = buildActivityView(store, { timezone: 'Asia/Shanghai', nowMs, language: 'zh' })
+    const byId = new Map(view.followUps.map((f) => [f.id, f]))
+
+    expect(byId.get('cmt_above')?.linkedMatterId).toBe('mat_above')
+    expect(byId.get('cmt_below')?.linkedMatterId).toBeUndefined()
+    expect(view.standaloneMatters.map((m) => m.id)).toEqual(['mat_below'])
   })
 })
 
@@ -310,10 +357,42 @@ describe('activity-view: timeline aggregation and zero engineering jargon', () =
 
     const cmt = makeCommitment({
       id: 'cmt_jargon',
-      lastCheckOutcome: 'Stage 2 Tier 1 SHA-256 0 Token 本地预筛无新变化',
+      lastCheckOutcome: 'AgentKB Stage 2 Tier 1 SHA-256 0 Token 本地预筛无新变化',
+      lastSilentReason: 'no_new_signals',
+    })
+    const cmtOrdinary = makeCommitment({
+      id: 'cmt_ordinary',
+      statement: 'Fix prettier config',
+      lastCheckOutcome: 'Checked multistage build and staged files',
       lastSilentReason: 'no_new_signals',
     })
     await store.table('commitments').put(cmt.id, cmt)
+    await store.table('commitments').put(cmtOrdinary.id, cmtOrdinary)
+
+    await store.table('timeline_events').put('evt_agentkb', {
+      id: 'evt_agentkb',
+      kind: 'proactive_finding',
+      title: 'AgentKB 索引已更新',
+      detail: 'AgentKB 内部同步完成',
+      sourceLabel: 'AgentKB',
+      notifiedUser: true,
+      createdAt: '2026-12-25T09:00:00.000Z',
+    })
+    await store.table('timeline_events').put('evt_ordinary_words', {
+      id: 'evt_ordinary_words',
+      kind: 'task_finished',
+      title: 'Fix prettier config',
+      detail: 'Check staged changes in frontier module',
+      sourceLabel: 'backstage sync',
+      notifiedUser: true,
+      createdAt: '2026-12-25T09:15:00.000Z',
+    })
+
+    await store.updateProactivityState((cur) => ({
+      ...cur,
+      lastGlobalCheckOutcome: 'AgentKB Stage 1 0 Token 本地预筛无异常',
+      lastGlobalSilentReason: 'no_new_signals',
+    }))
 
     const viewZh = buildActivityView(store, {
       timezone: 'Asia/Shanghai',
@@ -323,8 +402,8 @@ describe('activity-view: timeline aggregation and zero engineering jargon', () =
 
     const todayGroup = viewZh.timelineGroups.find((g) => g.dayKey === 'today')
     expect(todayGroup).toBeDefined()
-    // 1 aggregated quiet check + 4 individual valuable events = 5 items
-    expect(todayGroup!.items).toHaveLength(5)
+    // 1 aggregated quiet check + 6 individual valuable events = 7 items
+    expect(todayGroup!.items).toHaveLength(7)
 
     const agg = todayGroup!.items.find((item) => item.kind === 'quiet_check_aggregate')
     expect(agg).toBeDefined()
@@ -342,11 +421,14 @@ describe('activity-view: timeline aggregation and zero engineering jargon', () =
     const ydayGroup = viewZh.timelineGroups.find((g) => g.dayKey === 'yesterday')
     expect(ydayGroup?.items.map((i) => i.id)).toEqual(['evt_yday'])
 
-    // Verify zero engineering jargon across all view outputs
+    // Verify zero engineering jargon across all view outputs (including detail & globalCheck.lastOutcome)
     for (const group of viewZh.timelineGroups) {
       for (const item of group.items) {
         expect(item.title).not.toMatch(BANNED_JARGON_RE)
         expect(item.sourceLabel).not.toMatch(BANNED_JARGON_RE)
+        if (item.detail) {
+          expect(item.detail).not.toMatch(BANNED_JARGON_RE)
+        }
       }
     }
     for (const followUp of viewZh.followUps) {
@@ -354,6 +436,24 @@ describe('activity-view: timeline aggregation and zero engineering jargon', () =
         expect(followUp.lastCheckOutcome).not.toMatch(BANNED_JARGON_RE)
       }
     }
+    if (viewZh.globalCheck.lastOutcome) {
+      expect(viewZh.globalCheck.lastOutcome).not.toMatch(BANNED_JARGON_RE)
+    }
+
+    // Verify AgentKB event was sanitized and ordinary English words were preserved untouched
+    const agentKbItem = todayGroup!.items.find((item) => item.id === 'evt_agentkb')
+    expect(agentKbItem?.title).not.toContain('AgentKB')
+    expect(agentKbItem?.detail).toBeUndefined()
+    expect(agentKbItem?.sourceLabel).not.toContain('AgentKB')
+
+    const ordinaryItem = todayGroup!.items.find((item) => item.id === 'evt_ordinary_words')
+    expect(ordinaryItem?.title).toBe('Fix prettier config')
+    expect(ordinaryItem?.detail).toBe('Check staged changes in frontier module')
+    expect(ordinaryItem?.sourceLabel).toBe('backstage sync')
+
+    const ordinaryFollowUp = viewZh.followUps.find((f) => f.id === 'cmt_ordinary')
+    expect(ordinaryFollowUp?.title).toBe('Fix prettier config')
+    expect(ordinaryFollowUp?.lastCheckOutcome).toBe('Checked multistage build and staged files')
 
     const viewEn = buildActivityView(store, {
       timezone: 'Asia/Shanghai',

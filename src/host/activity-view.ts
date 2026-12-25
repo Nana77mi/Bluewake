@@ -78,7 +78,7 @@ const BACKFILL_MAX_EVENTS = 20
 const HAN_RUN_RE = /\p{Script=Han}+/gu
 const ASCII_TOKEN_RE = /[a-z0-9]+/g
 const BANNED_JARGON_RE =
-  /0\s*Token|本地预筛|Stage\s*\d*|Tier\s*\d*|SHA-?256|Jaccard|Watcher|五层记忆|分段/gi
+  /\b0\s*Tokens?\b|本地预筛|\bStage(?:\s*\d+)?\b|\bTier(?:\s*\d+)?\b|\bSHA-?256\b|\bJaccard\b|\bWatcher\b|\bAgentKB\b|五层记忆|分段/i
 
 const OPEN_MATTER_STATES = new Set<MatterState>([
   'active',
@@ -116,7 +116,6 @@ function cleanText(raw: string): string {
 }
 
 function containsJargon(text: string): boolean {
-  BANNED_JARGON_RE.lastIndex = 0
   return BANNED_JARGON_RE.test(text)
 }
 
