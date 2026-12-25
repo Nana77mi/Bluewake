@@ -5,33 +5,34 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/brand/hero.svg">
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/brand/hero-light.svg">
-  <img alt="Bluewake（大肥鱼）— 运行在 DeepSeek Harness 中的主动式 AI 伴侣。对话结束，工作仍在继续。" src="./docs/assets/brand/hero.svg" width="100%">
+  <img alt="Bluewake（大肥鱼）— 运行在 DeepSeek Harness 中的主动式个人 AI 伴侣。对话结束，工作仍在继续。" src="./docs/assets/brand/hero.png" width="100%">
 </picture>
 
 <div align="center">
   <br />
   <p>
-    <strong>运行在 DeepSeek Harness 中的主动式个人 AI 伴侣。</strong><br />
-    持久的本地长期记忆、克制的主动跟进，以及在对话间隙默默推进的后台代理。<br />
+    <strong>你好，我是 Bluewake（大肥鱼）。</strong><br />
+    我会记住对你重要的事，替你守着还没做完的工作，在真正需要你的时候轻声提醒——<br />
+    让你安心去做更热爱的事。<br />
     <sub><em>The conversation ends. The work continues.</em></sub>
   </p>
 
   <p>
-    <a href="#快速开始"><img src="https://img.shields.io/badge/DeepSeek_Harness-0.3.x-4D6BFE?style=flat-square&labelColor=0D1B38" alt="DeepSeek Harness 0.3.x" /></a>
-    <a href="#快速开始"><img src="https://img.shields.io/badge/Node-%3E%3D22.19-0891B2?style=flat-square&labelColor=0D1B38" alt="Node.js 22.19+" /></a>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2563EB?style=flat-square&labelColor=0D1B38" alt="Apache-2.0 许可证" /></a>
+    <a href="#快速开始"><img src="https://img.shields.io/badge/DeepSeek_Harness-0.3.x-508CF4?style=flat-square&labelColor=111B3B" alt="DeepSeek Harness 0.3.x" /></a>
+    <a href="#快速开始"><img src="https://img.shields.io/badge/Node-%3E%3D22.19-3657B8?style=flat-square&labelColor=111B3B" alt="Node.js 22.19+" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-508CF4?style=flat-square&labelColor=111B3B" alt="Apache-2.0 许可证" /></a>
   </p>
 
   <p>
     <a href="#真实体验预览">真实体验预览</a> &nbsp;·&nbsp;
     <a href="#与-bluewake-相处的一天">相处的一天</a> &nbsp;·&nbsp;
-    <a href="#为什么选择-bluewake">核心特质</a> &nbsp;·&nbsp;
+    <a href="#认识大肥鱼">认识大肥鱼</a> &nbsp;·&nbsp;
     <a href="#一个伴侣多引擎协同">系统架构</a> &nbsp;·&nbsp;
     <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
     <a href="#隐私与可控边界">隐私与边界</a>
   </p>
 
-  <sub>Bluewake（大肥鱼）以 DeepSeek Harness 插件 <a href="./package.json"><code>dsh-dafeiyu</code></a> 发布，沿用原创伴侣头像 <a href="./icon.png"><code>icon.png</code></a>。</sub>
+  <sub>以 DeepSeek Harness 插件 <a href="./package.json"><code>dsh-dafeiyu</code></a> 发布 &nbsp;·&nbsp; 原创鲸鱼娘形象：<a href="./logo-whale.png"><code>logo-whale.png</code></a> 与 <a href="./icon.png"><code>icon.png</code></a> &nbsp;·&nbsp; 静态头图：<a href="./docs/assets/brand/hero-light.png">白天</a> / <a href="./docs/assets/brand/hero.png">夜晚</a></sub>
 </div>
 
 <br />
@@ -44,7 +45,7 @@
 
 ## 真实体验预览
 
-Bluewake 以**一段连续对话**的形态原生嵌入 DeepSeek Harness，完整保留原生输入框、Markdown 与工具流渲染、附件、模型切换与审批体验，同时在幕后持续维护记忆、承诺与后台任务。
+Bluewake 以**一段连续对话**的形态原生嵌入 DeepSeek Harness，完整保留原生输入框、Markdown 与工具流渲染、附件、模型切换与审批体验；同时在幕后替你维护长期记忆、承诺与后台任务。
 
 <p align="center">
   <img src="./docs/assets/demos/bluewake-walkthrough.gif" alt="在隔离的 DeepSeek Harness Desktop 中运行的 Bluewake 真实演示：透明授权、自然语言委托、离开后的未读提示、主动跟进卡片、事项抽屉与本地记忆抽屉" width="100%" />
@@ -86,10 +87,10 @@ Bluewake 以**一段连续对话**的形态原生嵌入 DeepSeek Harness，完�
 
 | 时间 | 发生的事 |
 | :--- | :--- |
-| <code>09:12&nbsp;AM</code> | **你**：「帮我盯着 `ingestion-pipeline` 的入库流程，有异常告诉我。」<br />Bluewake 仅针对该委托建立定向跟踪（不会自动开启全局后台扫描），你随即切回其他项目继续开发。 |
-| <code>11:38&nbsp;AM</code> | 当你在另一个工作区工作时，左侧大肥鱼图标亮起克制的蓝色未读数 `1`。<br />**Bluewake**：「刚发现 `ingestion-pipeline` 出现了两次写入失败，看起来是 `summary_text` 字段长度超限。」 |
-| <code>11:39&nbsp;AM</code> | **你**：「帮我排查一下。」<br />Bluewake 派发一个严格绑定到 `ingestion-pipeline` 的只读后台 Worker；排查期间你可以继续和它聊别的事。 |
-| <code>11:42&nbsp;AM</code> | **Bluewake**：「已经定位到表结构与写入路径（`src/writer.ts:28`，`VARCHAR(255)`）。要不要我准备修复补丁？」<br />在真正修改任何代码前，它会给出写明目标目录与执行器的 `L2` 显式确认卡。 |
+| <code>09:12&nbsp;AM</code> | **你**：「帮我盯着 `ingestion-pipeline` 的入库流程，有异常告诉我。」<br />大肥鱼仅针对该委托建立定向跟踪（不会擅自开启全局后台扫描），你随即切回其他项目继续开发。 |
+| <code>11:38&nbsp;AM</code> | 当你在另一个工作区专注开发时，左侧鲸鱼娘图标亮起克制的蓝色未读数 `1`。<br />**Bluewake**：「刚发现 `ingestion-pipeline` 出现了两次写入失败，看起来是 `summary_text` 字段长度超限。」 |
+| <code>11:39&nbsp;AM</code> | **你**：「帮我排查一下。」<br />Bluewake 派发一个严格绑定到 `ingestion-pipeline` 的只读后台 Worker；排查期间你可以继续和她聊别的事。 |
+| <code>11:42&nbsp;AM</code> | **Bluewake**：「已经定位到表结构与写入路径（`src/writer.ts:28`，`VARCHAR(255)`）。要不要我准备修复补丁？」<br />在真正修改任何代码前，她会给出写明目标目录与执行器的 `L2` 显式确认卡。 |
 | <code>次日早晨</code> | 电脑唤醒并重新打开 DeepSeek Harness 后，Bluewake 执行有界断点补查。<br />**Bluewake**：「这是你离开期间的变化汇总——另外有一项外部来源因当时离线已跳过，稍后可继续检查。」 |
 
 <br />
@@ -100,53 +101,53 @@ Bluewake 以**一段连续对话**的形态原生嵌入 DeepSeek Harness，完�
   <img alt="" src="./docs/assets/brand/divider.svg" width="100%">
 </picture>
 
-## 为什么选择 Bluewake
+## 认识大肥鱼
 
-受 OpenAI Dots 等连续式个人助理理念启发，Bluewake 追求安静而持续的陪伴，把分段、探针、调度与权限守卫藏在幕后，把干净的对话留给你。
+受 OpenAI Dots 等连续式个人助理启发，大肥鱼希望用安静、克制的陪伴替代喧闹的控制面板——把分段轮换、探针、调度与安全守卫都藏在幕后，把清爽的对话留给你。
 
-### 它记得你们一起做过的事
+### 我会记住的事
 
-内置完全独立可用的**五层本地记忆引擎**（用户偏好、项目背景、推进中事项、承诺与盯办、近期情景），支持来源追溯、自动去重、纠错版本链（`superseded`）与遗忘墓碑。上下文轮换彻底后台化并支持无缝向上回翻历史；不依赖外部工具即可独立工作，也支持按需桥接本地 Markdown 知识库或 **AgentKB**。
+我内置了独立可用的**五层本地记忆**——用户偏好（`User`）、项目背景（`Project`）、推进中事项（`Matter`）、承诺与盯办（`Commitment`）以及近期情景（`Episodic`），支持来源追溯、自动去重、纠错版本链（`superseded`）与遗忘墓碑。长对话在后台静默轮换并支持无缝向上回翻；不依赖外部工具也能完整工作，也支持按需桥接本地 Markdown 知识库或 **AgentKB**。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/illustrations/memory.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/illustrations/memory-light.svg">
-    <img alt="五层持久本地记忆结构图：User、Project、Matter、Commitment、Episodic 以及可选 Wiki 桥接" src="./docs/assets/illustrations/memory.svg" width="460">
+    <img alt="五层持久本地记忆结构图：星星、气泡与记忆碎片（User、Project、Matter、Commitment、Episodic 及可选 Wiki 桥接）" src="./docs/assets/illustrations/memory.svg" width="460">
   </picture>
 </p>
 
-### 它有始有终
+### 我会替你留意的事
 
-用自然语言直接把事情交给它——「帮我盯着入库流程」「周三前提醒我补发布说明」「不用再盯这个日志了」——Bluewake 会自动落为内部承诺、活跃事项与定向工作区日志探针，无需手动写 Cron 或配监控表单；单次定向委托绝不会擅自打开全局后台扫描。
-
-### 它懂得何时保持沉默
-
-绝大多数后台变动只是噪声。**五阶段主动决策引擎**先在本地以 **0 Token** 通过静默时段、指数退避冷却、去重与每日预算六道门控；发现可疑异常时先执行有界只读核实，确认是虚惊则安静消化，真正有价值时才轻声提醒。
+直接用自然语言告诉我——「帮我盯着入库流程」「周三前提醒我补发布说明」「不用再盯这个日志了」——我会自动把它们整理成定向承诺、活跃事项与工作区日志探针。绝大多数后台变动会先在本地以 **0 Token** 经过静默时段、指数冷却、去重与每日预算六道门控；遇到真正可疑的异常时先做只读核实，确认是虚惊就安静消化，真正重要时才轻声摇响小铃铛。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/illustrations/autonomy.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/illustrations/autonomy-light.svg">
-    <img alt="五阶段主动决策引擎：零 Token 本地预筛门控、静默时段、只读先查与每日预算上限" src="./docs/assets/illustrations/autonomy.svg" width="460">
+    <img alt="五阶段主动决策引擎：零 Token 本地预筛门控、静默时段、只读核实、每日预算上限与克制的提醒铃铛" src="./docs/assets/illustrations/autonomy.svg" width="460">
   </picture>
 </p>
 
-### 它在后台默默推进
+### 我能帮你推进的事
 
-耗时排查、本地验证与获批修改均由隔离的后台执行器完成，支持调度 **DeepSeek Harness**、**Codex** 与 **Antigravity（ACP）**；结果自动回到同一段连续对话中并点亮侧边栏未读数，全程不阻塞你继续聊天。
+耗时排查、本地验证与获批的代码改动会交由隔离的后台执行器完成，支持协同调度 **DeepSeek Harness**、**Codex** 与 **Antigravity（ACP）**。完成后结果自动回到同一段连续对话，并在侧边栏点亮轻柔的未读数，全程不打断你继续聊天。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/illustrations/orchestration.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/illustrations/orchestration-light.svg">
-    <img alt="经由 Sentinel L0-L4 守卫向 DeepSeek Harness、Codex 与 Antigravity 派发工作区绑定任务" src="./docs/assets/illustrations/orchestration.svg" width="460">
+    <img alt="纸飞机与小鱼任务轨迹：经由 Sentinel L0-L4 守卫向 DeepSeek Harness、Codex 与 Antigravity 派发工作区绑定任务" src="./docs/assets/illustrations/orchestration.svg" width="460">
   </picture>
 </p>
 
+### 当你暂时离开时
+
+只要 DeepSeek Harness 保持开启，我就会继续留意你托付的定向事项，有重要进展时在侧边栏静静留一个未读提示。当 Harness 完全退出或电脑进入休眠时，后台检查会如实暂停——绝不偷偷在系统里装常驻后台进程。等你下次重新打开 Harness，我会执行有界断点补查（每源 ≤ 50 条、日志尾读 ≤ 128 KiB）；如果某些检查当时离线或跳过，也会如实告诉你，绝不假装一切正常。
+
 ### 主导权始终在你手里
 
-所有本地工具来源默认**不勾选**；每次派发强制绑定白名单内的目标工作区（多项目存在歧义时先询问绝不盲猜），并通过 **Sentinel L0–L4** 分级守卫保护——即便开启宽松模式，修改代码与 Git 提交/推送也必须由你显式确认。
+所有本地工具来源默认**不勾选**；单次定向委托绝不会擅自打开全局后台扫描。每次派发强制绑定白名单内的目标工作区（多项目存在歧义时先问你绝不盲猜），并经由 **Sentinel L0–L4** 分级守卫保护——即便开启宽松模式，改代码与 Git 提交/推送也必须经由你明确确认。
 
 <br />
 
@@ -180,7 +181,7 @@ Bluewake 以**一段连续对话**的形态原生嵌入 DeepSeek Harness，完�
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/illustrations/architecture.svg">
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/illustrations/architecture-light.svg">
-  <img alt="Bluewake 架构图：你通过连续对话与 Bluewake 交互，Bluewake 统筹本地五层记忆与可选 Wiki、五阶段主动决策与断点补查，以及绑定目标工作区的 DeepSeek Harness、Codex 与 Antigravity 执行器" src="./docs/assets/illustrations/architecture.svg" width="100%">
+  <img alt="Bluewake 架构图：可爱的鲸鱼娘作为中央智能伴侣，连接你与五层本地记忆/可选 Wiki、五阶段主动决策与断点补查，以及绑定目标工作区的 DeepSeek Harness、Codex 与 Antigravity 执行器" src="./docs/assets/illustrations/architecture.svg" width="100%">
 </picture>
 
 <br />
@@ -226,7 +227,7 @@ pnpm build
 1. 打开 **DeepSeek Harness Desktop → 插件 → 添加插件**。
 2. 选择刚刚构建完成的本地 `Bluewake` 目录（包含 `package.json` 与 `lib/`）。
 3. 启用 **大肥鱼（`dsh-dafeiyu`）**。
-4. 点击左侧边栏中的小鲸鱼图标即可进入 Bluewake。
+4. 点击左侧边栏中的鲸鱼娘图标即可和大肥鱼见面。
 
 **方式二：DeepSeek Harness CLI（`0.3.x`）**
 
@@ -236,9 +237,9 @@ dsh plugin add /path/to/Bluewake
 
 ### 第一次对话
 
-1. 首次进入时，Bluewake 会温和地向你打招呼，并询问是否查看近期本地工作记录或直接开聊。
+1. 首次进入时，大肥鱼会温和地向你打招呼，并询问是否查看近期本地工作记录或直接开聊。
 2. **所有工具数据源默认均未勾选**，仅按需勾选你愿意授权读取的来源；「后台持续留意」为独立开关且默认关闭。
-3. 在 **设置 → 允许的工作区目录** 中添加希望它协助的项目根目录，即可直接用自然语言委托任务：
+3. 在 **设置 → 允许的工作区目录** 中添加希望她协助的项目根目录，即可直接用自然语言委托任务：
    > 「帮我盯着 `my-service` 的日志，如果再次出现写入报错告诉我。」
 
 ### 可选集成配置
@@ -258,7 +259,7 @@ dsh plugin add /path/to/Bluewake
 
 ## 隐私与可控边界
 
-Bluewake 的安全基线建立在「最小默认权限、显式授权与诚实边界」之上。
+信任来自克制的默认设置与清晰的边界，绝非静默越权。
 
 ### 执行权限分级（`Sentinel L0–L4`）
 
@@ -331,5 +332,5 @@ pnpm verify:m3:mock # 在隔离桌面环境中运行 Mock 端到端回归套件
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/brand/footer.svg">
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/brand/footer-light.svg">
-  <img alt="在静谧的深海之下，Bluewake 依然为你守着未完的线索。" src="./docs/assets/brand/footer.svg" width="100%">
+  <img alt="从页面底部探头的鲸鱼娘——白天：Let's get something done today! 夜晚：It's getting late. Don't forget to rest." src="./docs/assets/brand/footer.svg" width="100%">
 </picture>

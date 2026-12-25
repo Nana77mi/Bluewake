@@ -5,33 +5,33 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/brand/hero.svg">
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/brand/hero-light.svg">
-  <img alt="Bluewake — A proactive AI companion for DeepSeek Harness. The conversation ends. The work continues." src="./docs/assets/brand/hero.svg" width="100%">
+  <img alt="Bluewake (大肥鱼) — Proactive AI Companion for DeepSeek Harness. The conversation ends. The work continues." src="./docs/assets/brand/hero.png" width="100%">
 </picture>
 
 <div align="center">
   <br />
   <p>
-    <strong>A proactive AI companion for DeepSeek Harness.</strong><br />
-    Persistent local memory, scoped follow-ups, and workspace-bound background agents<br />
-    that keep your work moving between conversations.
+    <strong>Hi, I'm Bluewake (<em>大肥鱼</em>).</strong><br />
+    I remember what matters, keep track of unfinished work, and check in when something<br />
+    needs your attention — so you can get back to what you love doing.
   </p>
 
   <p>
-    <a href="#getting-started"><img src="https://img.shields.io/badge/DeepSeek_Harness-0.3.x-4D6BFE?style=flat-square&labelColor=0D1B38" alt="DeepSeek Harness 0.3.x" /></a>
-    <a href="#getting-started"><img src="https://img.shields.io/badge/Node-%3E%3D22.19-0891B2?style=flat-square&labelColor=0D1B38" alt="Node.js 22.19+" /></a>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2563EB?style=flat-square&labelColor=0D1B38" alt="Apache-2.0 License" /></a>
+    <a href="#getting-started"><img src="https://img.shields.io/badge/DeepSeek_Harness-0.3.x-508CF4?style=flat-square&labelColor=111B3B" alt="DeepSeek Harness 0.3.x" /></a>
+    <a href="#getting-started"><img src="https://img.shields.io/badge/Node-%3E%3D22.19-3657B8?style=flat-square&labelColor=111B3B" alt="Node.js 22.19+" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-508CF4?style=flat-square&labelColor=111B3B" alt="Apache-2.0 License" /></a>
   </p>
 
   <p>
     <a href="#see-it-in-action">See It in Action</a> &nbsp;·&nbsp;
     <a href="#a-day-with-bluewake">A Day with Bluewake</a> &nbsp;·&nbsp;
-    <a href="#what-makes-bluewake-different">Capabilities</a> &nbsp;·&nbsp;
+    <a href="#meet-bluewake">Meet Bluewake</a> &nbsp;·&nbsp;
     <a href="#one-companion-multiple-agents">Architecture</a> &nbsp;·&nbsp;
     <a href="#getting-started">Getting Started</a> &nbsp;·&nbsp;
     <a href="#privacy--control">Privacy &amp; Control</a>
   </p>
 
-  <sub>Bluewake (<em>大肥鱼 / Dafeiyu</em>) ships as the DeepSeek Harness plugin <a href="./package.json"><code>dsh-dafeiyu</code></a> with the original companion icon <a href="./icon.png"><code>icon.png</code></a>.</sub>
+  <sub>Plugin package: <a href="./package.json"><code>dsh-dafeiyu</code></a> &nbsp;·&nbsp; Original artwork: <a href="./logo-whale.png"><code>logo-whale.png</code></a> &amp; <a href="./icon.png"><code>icon.png</code></a> &nbsp;·&nbsp; Static hero: <a href="./docs/assets/brand/hero-light.png">Day</a> / <a href="./docs/assets/brand/hero.png">Night</a></sub>
 </div>
 
 <br />
@@ -44,7 +44,7 @@
 
 ## See It in Action
 
-Bluewake lives natively inside DeepSeek Harness as a single continuous conversation — keeping the native composer, Markdown rendering, attachments, model switcher, and approval flow intact while tracking commitments, memory, and background runs behind the scenes.
+Bluewake lives natively inside DeepSeek Harness as **one continuous conversation**. You keep the familiar native composer, Markdown streaming, attachments, model switcher, and approval flow — while she quietly tracks commitments, remembers project context, and runs background workers behind the scenes.
 
 <p align="center">
   <img src="./docs/assets/demos/bluewake-walkthrough.gif" alt="Real DeepSeek Harness Desktop walkthrough showing Bluewake opt-in consent, natural-language delegation, unread badge while away, proactive follow-up card, matters drawer, and local memory drawer" width="100%" />
@@ -61,7 +61,7 @@ Bluewake lives natively inside DeepSeek Harness as a single continuous conversat
 | Transparent Opt-In Consent | Proactive Follow-Up & Inline Action Card |
 | :---: | :---: |
 | <img src="./docs/assets/screenshots/welcome-consent.png" alt="Bluewake welcome screen with transparent opt-in source selection where all sources start unchecked" width="100%" /> | <img src="./docs/assets/screenshots/proactive-followup.png" alt="Bluewake proactive follow-up message and inline action card inside the continuous conversation" width="100%" /> |
-| *Every tool source starts unchecked; background watching is a separate opt-in.* | *Read-only verification completes in the background and lands back in the same thread.* |
+| *Every tool source starts unchecked; background watching is a separate opt-in.* | *Read-only verification finishes in the background and lands right back in the same thread.* |
 
 | Matters & Promises Drawer | Persistent Local Memory Drawer |
 | :---: | :---: |
@@ -80,17 +80,17 @@ Bluewake lives natively inside DeepSeek Harness as a single continuous conversat
 
 ## A Day with Bluewake
 
-<sub>*Illustrative scenario based on Bluewake's implemented delegation, read-only verification, approval gates, and checkpointed catch-up workflow.*</sub>
+<sub>*Illustrative scenario grounded in Bluewake's implemented delegation, read-only verification, approval gates, and checkpointed catch-up workflow.*</sub>
 
 <br />
 
 | Time | What happens |
 | :--- | :--- |
-| <code>09:12&nbsp;AM</code> | **You:** *"Keep an eye on the ingestion pipeline. Let me know if anything breaks."*<br />Bluewake binds a scoped commitment to `ingestion-pipeline` without turning on global background scanning, and you move on to another project. |
-| <code>11:38&nbsp;AM</code> | While you work in a different workspace, a quiet blue badge (`1`) lights up on Bluewake's sidebar icon.<br />**Bluewake:** *"I noticed two failed inserts in `ingestion-pipeline`. The `summary_text` column appears to exceed its limit."* |
-| <code>11:39&nbsp;AM</code> | **You:** *"Can you investigate?"*<br />Bluewake dispatches a read-only worker bound strictly to `ingestion-pipeline`. Your main chat stays responsive while it works. |
-| <code>11:42&nbsp;AM</code> | **Bluewake:** *"I found the relevant schema and write path (`src/writer.ts:28`, `VARCHAR(255)`). Would you like me to prepare a fix?"*<br />Before touching any code, it surfaces an explicit `L2` confirmation naming the target workspace and executor. |
-| <code>Next&nbsp;morning</code> | After your laptop wakes and you reopen DeepSeek Harness, Bluewake runs a bounded, checkpointed catch-up.<br />**Bluewake:** *"Here's what changed while you were away — and one check that was skipped because its source was offline."* |
+| <code>09:12&nbsp;AM</code> | **You:** *"Keep an eye on the ingestion pipeline. Let me know if anything breaks."*<br />Bluewake binds a scoped commitment to `ingestion-pipeline` without turning on global background scanning, and you head off to work on something else. |
+| <code>11:38&nbsp;AM</code> | While you're deep in another workspace, a quiet blue badge (`1`) appears on her sidebar icon.<br />**Bluewake:** *"I noticed two failed inserts in `ingestion-pipeline`. The `summary_text` column appears to exceed its limit."* |
+| <code>11:39&nbsp;AM</code> | **You:** *"Can you investigate?"*<br />Bluewake dispatches a read-only worker bound strictly to `ingestion-pipeline`. Your main chat stays completely responsive while she checks. |
+| <code>11:42&nbsp;AM</code> | **Bluewake:** *"I found the relevant schema and write path (`src/writer.ts:28`, `VARCHAR(255)`). Would you like me to prepare a fix?"*<br />Before touching a single file, she surfaces an explicit `L2` confirmation card naming the target workspace and executor. |
+| <code>Next&nbsp;morning</code> | After your laptop wakes and you reopen DeepSeek Harness, Bluewake runs a bounded, checkpointed catch-up.<br />**Bluewake:** *"Here's what changed while you were away — and one check I skipped because its source was offline."* |
 
 <br />
 
@@ -100,59 +100,59 @@ Bluewake lives natively inside DeepSeek Harness as a single continuous conversat
   <img alt="" src="./docs/assets/brand/divider.svg" width="100%">
 </picture>
 
-## What Makes Bluewake Different
+## Meet Bluewake
 
-Bluewake is built around quiet presence instead of noisy dashboards. Inspired by continuous personal assistants like OpenAI Dots, it keeps technical machinery behind the curtain so your workspace stays a calm conversation.
+Inspired by continuous personal assistants like OpenAI Dots, Bluewake swaps noisy dashboards for a thoughtful companion who keeps context rotation, log probes, scheduling, and guardrails quietly out of your way.
 
-### It remembers.
+### What I remember
 
-Bluewake maintains an independent **5-layer local memory engine** — *User*, *Project*, *Matter*, *Commitment*, and *Episodic* — with provenance tracking, deduplication, versioned corrections (`superseded`), and forget tombstones. Context rotation runs silently in the background with seamless upward history loading, and an optional Markdown wiki / **AgentKB** bridge lets you share confirmed project knowledge across tools without ever relying on an external service.
+I keep my own **5-layer local memory** — *User*, *Project*, *Matter*, *Commitment*, and *Episodic* — complete with provenance tracking, deduplication, versioned corrections (`superseded`), and forget tombstones. Long threads roll over silently in the background with seamless upward history loading, and an optional Markdown wiki / **AgentKB** bridge lets you share confirmed notes across tools without ever depending on an external service.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/illustrations/memory.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/illustrations/memory-light.svg">
-    <img alt="Five-layer persistent local memory diagram: User, Project, Matter, Commitment, and Episodic with optional Wiki bridge" src="./docs/assets/illustrations/memory.svg" width="460">
+    <img alt="Bluewake five-layer local memory with stars, bubbles, and memory fragments: User, Project, Matter, Commitment, Episodic, and optional Wiki bridge" src="./docs/assets/illustrations/memory.svg" width="460">
   </picture>
 </p>
 
-### It follows through.
+### What I keep an eye on
 
-Delegate in plain language — *"Keep an eye on the ingestion pipeline"*, *"Remind me to finish release notes before Wednesday"*, *"Stop watching that log"* — and Bluewake maps your intent to internal commitments, active matters, and scoped workspace log probes automatically. A single-project watch stays scoped to that request without ever turning on global background scanning.
-
-### It knows when to speak.
-
-Most background activity is noise. Bluewake's **5-stage proactivity engine** observes and triages locally at **zero tokens** across quiet hours, exponential cooldowns, signal deduplication, and daily token caps. When a real anomaly appears, it runs a bounded read-only verification first and stays quiet if the alert turns out to be a false alarm.
+Tell me in plain language — *"Keep an eye on the ingestion pipeline"*, *"Remind me to finish release notes before Wednesday"*, *"Stop watching that log"* — and I turn your words into scoped commitments, active matters, and workspace log probes automatically. Most background noise gets filtered locally at **zero tokens** through quiet hours, exponential cooldowns, deduplication, and daily token caps; when something real shows up, I verify read-only first and stay quiet if it's a false alarm.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/illustrations/autonomy.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/illustrations/autonomy-light.svg">
-    <img alt="Five-stage proactivity funnel with zero-token local gates for quiet hours, read-only verification, and budget caps" src="./docs/assets/illustrations/autonomy.svg" width="460">
+    <img alt="Bluewake quiet proactivity funnel with zero-token local gates for quiet hours, read-only verification, budget caps, and a gentle notification bell" src="./docs/assets/illustrations/autonomy.svg" width="460">
   </picture>
 </p>
 
-### It works in the background.
+### What I can do for you
 
-Investigations, test runs, and approved edits dispatch to isolated background workers across **DeepSeek Harness**, **Codex**, and **Antigravity (ACP)** — streaming results back into the same continuous thread with a subtle sidebar unread badge while your main conversation stays unblocked.
+Investigations, local checks, and approved code changes dispatch to isolated background workers across **DeepSeek Harness**, **Codex**, and **Antigravity (ACP)**. Results flow straight back into our continuous thread with a subtle sidebar unread badge — your main chat never freezes while a worker runs.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/illustrations/orchestration.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/illustrations/orchestration-light.svg">
-    <img alt="Workspace-scoped orchestration through Sentinel L0-L4 guardrails to DeepSeek Harness workers, Codex, and Antigravity" src="./docs/assets/illustrations/orchestration.svg" width="460">
+    <img alt="Bluewake background execution dispatching scoped tasks through Sentinel L0-L4 guardrails to DeepSeek Harness workers, Codex, and Antigravity" src="./docs/assets/illustrations/orchestration.svg" width="460">
   </picture>
 </p>
 
-### You stay in control.
+### While you're away
 
-Every local tool source starts **unchecked**. Every worker dispatch binds explicitly to an allowlisted target workspace — asking rather than guessing when multiple projects match — and passes through **Sentinel L0–L4** guardrails that require human confirmation for code changes and Git actions even under permissive modes.
+While DeepSeek Harness is open, I keep watching your scoped commitments and leave a quiet unread badge if anything truly needs you. When Harness fully exits or your computer sleeps, background checks pause cleanly — no hidden system daemon running behind your back. The next time you open Harness, I run a bounded checkpointed catch-up (`<= 50` items/source, `<= 128 KiB` log tail) and honestly tell you if any check was skipped or failed rather than pretending everything is fine.
+
+### You're always in control
+
+Every local tool source starts **unchecked**. Creating a single-project watch never switches on global background observation. Every worker dispatch binds explicitly to an allowlisted workspace — asking instead of guessing when multiple projects match — and passes through **Sentinel L0–L4** guardrails that require your explicit confirmation for edits and Git actions even under permissive modes.
 
 <br />
 
 ### Capability Status
 
-Every capability below reflects the current codebase on disk — distinguishing what works out of the box, what requires explicit opt-in or external tooling, and current boundaries.
+Every line below matches the actual codebase on disk — distinguishing what works out of the box, what requires explicit opt-in or local tooling, and what is still planned.
 
 | Capability | Status | Details |
 | :--- | :---: | :--- |
@@ -180,7 +180,7 @@ Every capability below reflects the current codebase on disk — distinguishing 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/illustrations/architecture.svg">
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/illustrations/architecture-light.svg">
-  <img alt="Bluewake Architecture: You converse with Bluewake, which coordinates Local-First 5-Layer Memory and Optional Wiki, 5-Stage Proactivity and Checkpointed Catch-Up, and Workspace-Bound Execution across DeepSeek Harness, Codex, and Antigravity" src="./docs/assets/illustrations/architecture.svg" width="100%">
+  <img alt="Bluewake Architecture: You talk with the Bluewake whale-girl companion at the center, coordinating 5-Layer Local Memory and Optional Wiki, 5-Stage Proactivity and Checkpointed Catch-Up, and Workspace-Bound Execution across DeepSeek Harness, Codex, and Antigravity" src="./docs/assets/illustrations/architecture.svg" width="100%">
 </picture>
 
 <br />
@@ -226,7 +226,7 @@ This compiles the host, policy, and client bundles into `./lib/`.
 1. Open **DeepSeek Harness Desktop → Plugins → Add plugin**.
 2. Select your local `Bluewake` directory *(the folder containing `package.json` and built `lib/`)*.
 3. Enable **Dafeiyu (`dsh-dafeiyu`)**.
-4. Click the whale icon in the left sidebar to open Bluewake.
+4. Click the whale-girl icon in the left sidebar to meet Bluewake.
 
 **Option 2 — DeepSeek Harness CLI (`0.3.x`)**
 
@@ -236,9 +236,9 @@ dsh plugin add /path/to/Bluewake
 
 ### First Conversation
 
-1. On your first visit, Bluewake greets you cleanly and asks whether to inspect recent local tool history or start chatting immediately.
-2. **Every source starts unchecked.** Select only what you want Bluewake to read — background watching is controlled by a separate opt-in toggle that defaults to **off**.
-3. Add the project directories you want Bluewake to work in under **Settings → Allowed workspace roots**, then delegate naturally:
+1. On your first visit, Bluewake says hello and asks whether you'd like her to inspect recent local tool history or start chatting right away.
+2. **Every source starts unchecked.** Pick only what you're comfortable sharing — background watching is controlled by a separate opt-in toggle that defaults to **off**.
+3. Add the project directories you want her to help with under **Settings → Allowed workspace roots**, then delegate naturally:
    > *"Keep an eye on `my-service` logs for insert failures and let me know if they come back."*
 
 ### Optional Integrations
@@ -258,7 +258,7 @@ dsh plugin add /path/to/Bluewake
 
 ## Privacy & Control
 
-Bluewake is designed to earn trust through narrow defaults and explicit boundaries — never silent access.
+Trust comes from narrow defaults and clear boundaries — never silent access.
 
 ### Permission Levels (`Sentinel L0–L4`)
 
@@ -291,7 +291,7 @@ Bluewake is designed to earn trust through narrow defaults and explicit boundari
 
 ## Architecture & Documentation
 
-Dive into the design specifications, implementation plans, and ecosystem research maintained in this repository:
+Explore the design specifications, implementation plans, and ecosystem research maintained in this repository:
 
 - **[M3 Companion Design Spec](./docs/superpowers/specs/2026-12-21-dafeiyu-m3-companion-design.md)** — Native embedded companion architecture, 5-layer memory, 5-stage proactivity, L0–L4 guards, and Desktop verification notes
 - **[M3 Implementation Plan](./docs/superpowers/plans/2026-12-24-dafeiyu-m3-companion-plan.md)** — Task-by-task module interfaces, review focus, and mock/real Desktop E2E acceptance suite
@@ -331,5 +331,5 @@ Licensed under the **[Apache License 2.0](./LICENSE)**.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/brand/footer.svg">
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/brand/footer-light.svg">
-  <img alt="Somewhere beneath the surface, Bluewake keeps the thread. Quiet intelligence, persistent presence, thoughtful autonomy." src="./docs/assets/brand/footer.svg" width="100%">
+  <img alt="Bluewake peeking from the footer — daytime greeting: Let's get something done today! Nighttime reminder: It's getting late. Don't forget to rest." src="./docs/assets/brand/footer.svg" width="100%">
 </picture>

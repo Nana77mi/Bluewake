@@ -1,44 +1,65 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 220" width="400" height="220" role="img" aria-labelledby="orch-l-title">
-  <title id="orch-l-title">Workspace-Scoped Multi-Agent Orchestration</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 240" width="440" height="240" role="img" aria-label="Bluewake background execution with origami paper planes, little fish, and Sentinel L0-L4 guardrails">
   <defs>
-    <linearGradient id="ol-bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#F7FAFF"/>
-      <stop offset="100%" stop-color="#E7F1FF"/>
+    <linearGradient id="io-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FCFEFF"/>
+      <stop offset="100%" stop-color="#EBF5FF"/>
     </linearGradient>
-    <linearGradient id="ol-line" x1="0%" y1="50%" x2="100%" y2="50%">
-      <stop offset="0%" stop-color="#0891B2"/>
-      <stop offset="100%" stop-color="#2563EB"/>
-    </linearGradient>
+    <pattern id="io-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#9EC7F5" opacity="0.38"/>
+    </pattern>
   </defs>
-  <rect x="0.75" y="0.75" width="398.5" height="218.5" rx="16" fill="url(#ol-bg)" stroke="#1E40AF" stroke-opacity="0.14" stroke-width="1.5"/>
+  <rect x="1" y="1" width="438" height="238" rx="20" fill="url(#io-bg)" stroke="#3657B8" stroke-opacity="0.16" stroke-width="1.5"/>
+  <rect x="2" y="2" width="436" height="236" rx="19" fill="url(#io-dots)"/>
 
-  <rect x="18" y="78" width="86" height="64" rx="12" fill="#0E214A" stroke="#1D4ED8" stroke-opacity="0.4"/>
-  <text x="61" y="106" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FFFFFF">Bluewake</text>
-  <text x="61" y="124" text-anchor="middle" font-family="'Cascadia Code', 'SF Mono', Consolas, monospace" font-size="9" fill="#7DD3FC">companion</text>
-
-  <line x1="104" y1="110" x2="132" y2="110" stroke="#0891B2" stroke-width="1.8"/>
-  <rect x="132" y="64" width="60" height="92" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-opacity="0.4" stroke-dasharray="3 2"/>
-  <text x="162" y="102" text-anchor="middle" font-family="'Cascadia Code', 'SF Mono', Consolas, monospace" font-size="9.5" font-weight="600" fill="#4338CA">Sentinel</text>
-  <text x="162" y="118" text-anchor="middle" font-family="'Cascadia Code', 'SF Mono', Consolas, monospace" font-size="9" fill="#0369A1">L0–L4</text>
-  <text x="162" y="134" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" font-size="8.5" fill="#64748B">allowlist</text>
-
-  <g fill="none" stroke="url(#ol-line)" stroke-width="1.6">
-    <path d="M 192 88 C 214 88, 218 54, 236 54"/>
-    <path d="M 192 110 L 236 110"/>
-    <path d="M 192 132 C 214 132, 218 166, 236 166"/>
+  <!-- Playful origami paper plane launching tasks from left -->
+  <g transform="translate(22, 76)">
+    <rect x="0" y="0" width="90" height="86" rx="20" fill="#FFFFFF" stroke="#508CF4" stroke-opacity="0.5" stroke-width="1.4"/>
+    <!-- Cute origami paper plane icon -->
+    <g transform="translate(27, 16)">
+      <path d="M 2 14 L 34 2 L 24 28 L 15 19 Z" fill="#508CF4"/>
+      <path d="M 34 2 L 15 19 L 17 26 Z" fill="#80C7FF"/>
+    </g>
+    <text x="45" y="61" text-anchor="middle" font-family="'SF Pro Rounded', 'Nunito', 'Quicksand', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Hiragino Maru Gothic ProN', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="800" fill="#111B3B">Dispatch</text>
+    <text x="45" y="76" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="9.5" fill="#4B608A">scoped task</text>
   </g>
 
-  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
-    <rect x="236" y="34" width="146" height="40" rx="9" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.32"/>
-    <text x="248" y="52" font-size="11.5" font-weight="600" fill="#0B1936">DSH Workers</text>
-    <text x="248" y="65" font-size="9.5" fill="#475569">isolated read / write</text>
+  <!-- Crisp Sentinel L0-L4 Shield Sticker -->
+  <path d="M 112 119 L 142 119" fill="none" stroke="#80C7FF" stroke-width="2" stroke-dasharray="4 4"/>
+  <g transform="translate(142, 62)">
+    <rect x="0" y="0" width="68" height="114" rx="18" fill="#FFFFFF" stroke="#FFB3C1" stroke-opacity="0.75" stroke-dasharray="4 3" stroke-width="1.4"/>
+    <path d="M 34 15 L 44 20 L 44 30 C 44 37, 39 42, 34 45 C 29 42, 24 37, 24 30 L 24 20 Z" fill="#FFB3C1" fill-opacity="0.3" stroke="#FFB3C1" stroke-width="1.4"/>
+    <text x="34" y="66" text-anchor="middle" font-family="'SF Pro Rounded', 'Nunito', 'Quicksand', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Hiragino Maru Gothic ProN', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700" fill="#111B3B">Sentinel</text>
+    <text x="34" y="83" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'SF Mono', Consolas, monospace" font-size="10.5" font-weight="700" fill="#508CF4">L0–L4</text>
+    <text x="34" y="99" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="9.5" fill="#4B608A">allowlist</text>
+  </g>
 
-    <rect x="236" y="90" width="146" height="40" rx="9" fill="#FFFFFF" stroke="#0891B2" stroke-opacity="0.36"/>
-    <text x="248" y="108" font-size="11.5" font-weight="600" fill="#0B1936">Codex</text>
-    <text x="248" y="121" font-size="9.5" fill="#475569">sandboxed CLI / subagent</text>
+  <!-- Flowing dotted task trails + tiny companion fish -->
+  <g fill="none" stroke="#508CF4" stroke-opacity="0.7" stroke-width="1.8" stroke-dasharray="5 5" stroke-linecap="round">
+    <path d="M 210 92 C 234 92, 236 56, 260 56"/>
+    <path d="M 210 119 L 260 119"/>
+    <path d="M 210 146 C 234 146, 236 182, 260 182"/>
+  </g>
+  <!-- Cute tiny fish swimming along upper trail -->
+  <g transform="translate(220, 48) rotate(-14)">
+    <path d="M 0 6 C 5 1, 13 1, 18 6 C 13 11, 5 11, 0 6 Z" fill="#80C7FF"/>
+    <path d="M 17 6 L 23 2 L 22 6 L 23 10 Z" fill="#508CF4"/>
+  </g>
 
-    <rect x="236" y="146" width="146" height="40" rx="9" fill="#FFFFFF" stroke="#4F46E5" stroke-opacity="0.32"/>
-    <text x="248" y="164" font-size="11.5" font-weight="600" fill="#0B1936">Antigravity</text>
-    <text x="248" y="177" font-size="9.5" fill="#475569">via ACP subagent</text>
+  <!-- 3 Execution Worker Sticker Cards -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="260" y="34" width="156" height="44" rx="14" fill="#FFFFFF" stroke="#508CF4" stroke-opacity="0.52" stroke-width="1.3"/>
+    <circle cx="276" cy="56" r="4.5" fill="#508CF4"/>
+    <text x="288" y="54" font-size="12" font-weight="700" fill="#111B3B">DSH Workers</text>
+    <text x="288" y="68" font-size="10" fill="#4B608A">read-only &amp; write</text>
+
+    <rect x="260" y="97" width="156" height="44" rx="14" fill="#FFFFFF" stroke="#80C7FF" stroke-opacity="0.58" stroke-width="1.3"/>
+    <circle cx="276" cy="119" r="4.5" fill="#FFD166"/>
+    <text x="288" y="117" font-size="12" font-weight="700" fill="#111B3B">Codex</text>
+    <text x="288" y="131" font-size="10" fill="#4B608A">sandboxed CLI / subagent</text>
+
+    <rect x="260" y="160" width="156" height="44" rx="14" fill="#FFFFFF" stroke="#FFB3C1" stroke-opacity="0.58" stroke-width="1.3"/>
+    <circle cx="276" cy="182" r="4.5" fill="#FFB3C1"/>
+    <text x="288" y="180" font-size="12" font-weight="700" fill="#111B3B">Antigravity</text>
+    <text x="288" y="194" font-size="10" fill="#4B608A">via ACP subagent</text>
   </g>
 </svg>
