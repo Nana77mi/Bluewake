@@ -3,6 +3,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { createId } from '../shared/ids.js'
 import {
+  projectTaskCardForTool,
+  projectTaskRunForTool,
+  toLosslessJson,
+} from '../shared/lossless-json.js'
+import {
   commitmentActionPolicySchema,
   commitmentActorSchema,
   commitmentKindSchema,
@@ -1487,7 +1492,7 @@ function buildCompanionToolDefinitions(
         assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
         const args = cancelTaskArgsSchema.parse(rawArgs)
         const card = await host.cancelTask(args.taskCardId)
-        return { card }
+        return { card: projectTaskCardForTool(card) }
       },
     },
     {
@@ -1527,8 +1532,11 @@ function buildCompanionToolDefinitions(
           })
         }
         const stillRunning = res.run.status === 'queued' || res.run.status === 'running'
+        const runView = projectTaskRunForTool(res.run)
         return {
-          ...res,
+          ...(res.card ? { card: projectTaskCardForTool(res.card) } : {}),
+          run: runView,
+          output: typeof res.output === 'string' ? res.output : '',
           stillRunning,
           ...(stillRunning
             ? {
@@ -1650,7 +1658,11 @@ export function registerCompanionTools(
   const mountTools = (toolsSvc: DshToolsService | undefined) => {
     clearTools()
     if (disposed || !toolsSvc) return
-    const definitions = buildCompanionToolDefinitions(agentCtx, sessionId, host)
+    const definitions = buildCompanionToolDefinitions(agentCtx, sessionId, host).map((def) => ({
+      ...def,
+      execute: async (rawArgs: unknown, exec: DshToolRunContext) =>
+        toLosslessJson(await def.execute(rawArgs, exec)),
+    }))
     toolDisposers = definitions.map((def) => toolsSvc.register(def))
   }
 

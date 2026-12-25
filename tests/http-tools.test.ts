@@ -1456,11 +1456,14 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(handoff2).toContain('Steward Segment Handoff')
     expect(handoff2).not.toContain('Partial summary without finish')
 
-    // Important #8: cordis.patch.yml wraps worker shell in cordis:group isolate: { shell: true } with timeoutMs only on sandboxes
+    // Important #8: cordis.patch.yml mounts OS-gated worker shell tools matching DSH 0.3.0-rc.4 schemas without stale timeoutMs
     const patchRaw = await fs.readFile(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8')
-    expect(patchRaw).toMatch(/id:\s*shell\r?\n\s+name:\s*cordis:group\r?\n\s+group:\s*true\r?\n\s+isolate:\r?\n\s+shell:\s*true/)
-    const toolBashBlock = patchRaw.split('- id: tool-bash')[1]!.split('- id: pwsh-sandbox')[0]!
+    expect(patchRaw).toContain("name: '@deepseek-ai/dsh-tool-bash'")
+    expect(patchRaw).toContain("name: '@deepseek-ai/dsh-tool-pwsh'")
+    const toolBashBlock = patchRaw.split('- id: tool-bash')[1]!.split('- id: tool-pwsh')[0]!
     const toolPwshBlock = patchRaw.split('- id: tool-pwsh')[1]!.split('- id: tool-fs')[0]!
+    expect(toolBashBlock).toContain("process.platform === 'win32'")
+    expect(toolPwshBlock).toContain("process.platform !== 'win32'")
     expect(toolBashBlock).not.toContain('timeoutMs')
     expect(toolPwshBlock).not.toContain('timeoutMs')
   })

@@ -426,31 +426,38 @@ export class TaskManager {
     }
 
     const nowIso = this.nowIso()
-    return this.store.table('task_cards').update(id, (cur) => ({
-      ...cur,
-      ...(patch.title !== undefined ? { title: patch.title } : {}),
-      ...(patch.description !== undefined ? { description: patch.description } : {}),
-      ...(patch.status !== undefined ? { status: patch.status } : {}),
-      ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
-      ...(patch.engine !== undefined ? { engine: patch.engine } : {}),
-      ...(patch.cwd !== undefined ? { cwd: patch.cwd } : {}),
-      ...(patch.tags !== undefined ? { tags: [...patch.tags] } : {}),
-      ...(Object.prototype.hasOwnProperty.call(patch, 'followUpAt')
-        ? { followUpAt: patch.followUpAt }
-        : {}),
-      ...(patch.followUpCount !== undefined ? { followUpCount: patch.followUpCount } : {}),
-      ...(Object.prototype.hasOwnProperty.call(patch, 'progressNote')
-        ? { progressNote: patch.progressNote }
-        : {}),
-      ...(Object.prototype.hasOwnProperty.call(patch, 'pendingQuestion')
-        ? { pendingQuestion: patch.pendingQuestion }
-        : {}),
-      ...(Object.prototype.hasOwnProperty.call(patch, 'latestRunId')
-        ? { latestRunId: patch.latestRunId }
-        : {}),
-      ...(patch.isCandidate !== undefined ? { isCandidate: patch.isCandidate } : {}),
-      updatedAt: nowIso,
-    }))
+    return this.store.table('task_cards').update(id, (cur) => {
+      const next: TaskCard = {
+        ...cur,
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.description !== undefined ? { description: patch.description } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
+        ...(patch.engine !== undefined ? { engine: patch.engine } : {}),
+        ...(patch.cwd !== undefined ? { cwd: patch.cwd } : {}),
+        ...(patch.tags !== undefined ? { tags: [...patch.tags] } : {}),
+        ...(patch.followUpCount !== undefined ? { followUpCount: patch.followUpCount } : {}),
+        ...(patch.isCandidate !== undefined ? { isCandidate: patch.isCandidate } : {}),
+        updatedAt: nowIso,
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'followUpAt')) {
+        if (patch.followUpAt === undefined) delete next.followUpAt
+        else next.followUpAt = patch.followUpAt
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'progressNote')) {
+        if (patch.progressNote === undefined) delete next.progressNote
+        else next.progressNote = patch.progressNote
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'pendingQuestion')) {
+        if (patch.pendingQuestion === undefined) delete next.pendingQuestion
+        else next.pendingQuestion = patch.pendingQuestion
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'latestRunId')) {
+        if (patch.latestRunId === undefined) delete next.latestRunId
+        else next.latestRunId = patch.latestRunId
+      }
+      return next
+    })
   }
 
   async acceptCandidate(id: string): Promise<TaskCard> {
@@ -835,14 +842,17 @@ export class TaskManager {
         engine: run.engine,
       })
 
-      const queuedCard = await this.store.table('task_cards').update(card.id, (cur) => ({
-        ...cur,
-        status: 'todo',
-        cwd: cur.cwd ?? req.cwd,
-        latestRunId: run.id,
-        pendingQuestion: undefined,
-        updatedAt: nowIso,
-      }))
+      const queuedCard = await this.store.table('task_cards').update(card.id, (cur) => {
+        const next: TaskCard = {
+          ...cur,
+          status: 'todo',
+          cwd: cur.cwd ?? req.cwd,
+          latestRunId: run.id,
+          updatedAt: nowIso,
+        }
+        delete next.pendingQuestion
+        return next
+      })
       this.emitEvent({
         kind: 'task.queued',
         card: queuedCard,
@@ -950,14 +960,17 @@ export class TaskManager {
         status: 'running',
         startedAt,
       }))
-      runningCard = await this.store.table('task_cards').update(card.id, (cur) => ({
-        ...cur,
-        status: 'running',
-        cwd: cur.cwd ?? run.cwd,
-        latestRunId: run.id,
-        pendingQuestion: undefined,
-        updatedAt: startedAt,
-      }))
+      runningCard = await this.store.table('task_cards').update(card.id, (cur) => {
+        const next: TaskCard = {
+          ...cur,
+          status: 'running',
+          cwd: cur.cwd ?? run.cwd,
+          latestRunId: run.id,
+          updatedAt: startedAt,
+        }
+        delete next.pendingQuestion
+        return next
+      })
     } catch (err) {
       this.releaseActiveEntry(entry)
       throw err
@@ -1357,13 +1370,16 @@ export class TaskManager {
           usage: res.usage ?? null,
         }))
 
-        settledCard = await this.store.table('task_cards').update(entry.cardId, (cur) => ({
-          ...cur,
-          status: 'done',
-          pendingQuestion: undefined,
-          followUpAt: undefined,
-          updatedAt: nowIso,
-        }))
+        settledCard = await this.store.table('task_cards').update(entry.cardId, (cur) => {
+          const next: TaskCard = {
+            ...cur,
+            status: 'done',
+            updatedAt: nowIso,
+          }
+          delete next.pendingQuestion
+          delete next.followUpAt
+          return next
+        })
         eventKind = 'task.completed'
       }
 
@@ -2164,11 +2180,14 @@ export class TaskManager {
 
       if (run.engine === 'dsh' && run.permissionTier === 'readonly') {
         if (this.suspended || this.disposed) return { requeued, interrupted }
-        await this.store.table('task_runs').update(run.id, (cur) => ({
-          ...cur,
-          status: 'queued',
-          endedAt: undefined,
-        }))
+        await this.store.table('task_runs').update(run.id, (cur) => {
+          const next: TaskRun = {
+            ...cur,
+            status: 'queued',
+          }
+          delete next.endedAt
+          return next
+        })
         if (this.suspended || this.disposed) return { requeued, interrupted }
 
         const card = this.store.table('task_cards').get(run.taskCardId)

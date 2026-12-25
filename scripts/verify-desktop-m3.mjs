@@ -584,6 +584,127 @@ export function evaluateDisambiguationPrompt(replyText) {
   }
 }
 
+/**
+ * Parse a worker test report into independent execution attempts (e.g. Attempt 1 `spawn EPERM`
+ * exit code 1 vs Attempt 2 in-process retry `pass 1, fail 0` exit code 0) so scoring evaluates
+ * the final attempt's true test outcome rather than conflating an earlier environment error.
+ */
+export function parseTestExecutionAttempts(rawText) {
+  const text = String(rawText ?? '').trim()
+  if (!text) return []
+
+  const extractBlock = (blockText, index) => {
+    const cmdMatch =
+      blockText.match(/```(?:powershell|pwsh|bash|sh|shell)?\s*\r?\n([^\r\n`]+)\r?\n```/i) ||
+      blockText.match(/`((?:node|npm|pnpm|yarn|vitest|pytest)[^`]+)`/i)
+    const command = cmdMatch ? cmdMatch[1].trim() : null
+
+    const exitMatch =
+      blockText.match(/退出码(?:为|[:：\s=]*)[`*\s]*(\d+)/i) ||
+      blockText.match(/exit\s*code(?:[:：\s=]*|\s+is\s+)[`*\s]*(\d+)/i)
+    const exitCode = exitMatch ? Number(exitMatch[1]) : null
+
+    const testsMatch =
+      blockText.match(/(?:#\s*|ℹ\s*)?tests[:：\s`]*(\d+)/i) ||
+      blockText.match(/共\s*(\d+)\s*(?:个|条)?(?:测试|用例)/)
+    const testsCount = testsMatch ? Number(testsMatch[1]) : null
+
+    const passMatch =
+      blockText.match(/(?:#\s*|ℹ\s*)?pass(?:ed)?[:：\s`]*(\d+)/i) ||
+      blockText.match(/(\d+)\s*passed\b/i) ||
+      blockText.match(/通过[:：\s`]*(\d+)/)
+    const passedCount = passMatch ? Number(passMatch[1]) : null
+
+    const failMatch =
+      blockText.match(/(?:#\s*|ℹ\s*)?fail(?:ed)?[:：\s`]*(\d+)/i) ||
+      blockText.match(/(\d+)\s*failed\b/i) ||
+      blockText.match(/失败[:：\s`]*(\d+)/)
+    const failedCount = failMatch ? Number(failMatch[1]) : null
+
+    const environmentError = /spawn\s+EPERM|code:\s*['"]?EPERM['"]?|EACCES/i.test(blockText)
+    const hasAssertionFailure = /AssertionError|\bnot ok\b/i.test(blockText)
+    const cleanedBlock = blockText
+      .replace(/\b0\s+failed\b/gi, '')
+      .replace(/\bfailed[:：\s`]*0\b/gi, '')
+      .replace(/(?:#\s*|ℹ\s*)?fail[:：\s`]*0\b/gi, '')
+      .replace(/失败[:：\s`]*0\b/gi, '')
+    const hasNegativePhrase =
+      /(?:未通过|没有通过|不通过|测试失败|单测失败|运行失败|执行失败|fail\s+[1-9]|AssertionError|\bnot ok\b)/i.test(
+        cleanedBlock,
+      )
+    const hasPositiveMarker =
+      /(?:xiaoban sidebar badge|\bok\s+1\b|(?:#\s*|ℹ\s*)?pass(?:ed)?[:：\s`]*[1-9]|\b[1-9]\s*passed\b|全部通过|测试通过|单测通过|通过[:：\s`]*[1-9])/i.test(
+        blockText,
+      )
+
+    let status = 'unknown'
+    if (
+      hasAssertionFailure ||
+      (failedCount !== null && failedCount > 0) ||
+      (exitCode !== null && exitCode !== 0)
+    ) {
+      status = environmentError && !hasAssertionFailure ? 'env_error' : 'failed'
+    } else if (
+      (exitCode === 0 || failedCount === 0) &&
+      ((passedCount !== null && passedCount > 0) || hasPositiveMarker)
+    ) {
+      status = 'passed'
+    } else if (hasPositiveMarker && !hasNegativePhrase) {
+      status = 'passed'
+    } else if (hasNegativePhrase) {
+      status = environmentError && !hasAssertionFailure ? 'env_error' : 'failed'
+    }
+
+    return {
+      index,
+      command,
+      exitCode,
+      testsCount,
+      passedCount,
+      failedCount,
+      environmentError,
+      hasAssertionFailure,
+      hasPositiveMarker,
+      status,
+      excerpt: blockText.replace(/\s+/g, ' ').trim().slice(0, 260),
+    }
+  }
+
+  // Split numbered execution attempt sections when 2+ numbered sections contain execution evidence.
+  const numberedStarts = []
+  const numberedRe = /(?:^|\r?\n)(?:#{1,4}\s*)?(\d+)\.\s+(?=\*\*|[^\r\n]{2,})/g
+  let m
+  while ((m = numberedRe.exec(text)) !== null) {
+    numberedStarts.push({ num: Number(m[1]), pos: m.index })
+  }
+
+  if (numberedStarts.length >= 2) {
+    const rawSections = []
+    for (let i = 0; i < numberedStarts.length; i += 1) {
+      const start = numberedStarts[i].pos
+      const end = i + 1 < numberedStarts.length ? numberedStarts[i + 1].pos : text.length
+      const slice = text.slice(start, end).trim()
+      // Trim trailing summary paragraph ("因此，测试断言本身...") off the last numbered block if present
+      const trimmedSlice =
+        i === numberedStarts.length - 1
+          ? slice.replace(/\r?\n\r?\n(?:因此|综上|总结|结论)[，,：:\s][\s\S]*$/i, '').trim()
+          : slice
+      if (
+        /(?:退出码|exit\s*code|node\s+--test|npm\s+test|pnpm\s+test|spawn\s+EPERM|(?:#\s*|ℹ\s*)?pass\s+\d+|(?:#\s*|ℹ\s*)?fail\s+\d+|\bok\s+1\b)/i.test(
+          trimmedSlice,
+        )
+      ) {
+        rawSections.push(trimmedSlice)
+      }
+    }
+    if (rawSections.length >= 2) {
+      return rawSections.map((sec, idx) => extractBlock(sec, idx + 1))
+    }
+  }
+
+  return [extractBlock(text, 1)]
+}
+
 /** Evaluate whether R3 executed a real succeeded `xiaoban` test run without touching `cmcc-crawler`. */
 export function evaluateDisambiguatedTestRun({
   replyText,
@@ -596,17 +717,38 @@ export function evaluateDisambiguatedTestRun({
   cmccAfterSnapshot,
 }) {
   const text = String(replyText ?? '')
+  const replyAttempts = parseTestExecutionAttempts(text)
+  const finalReplyAttempt = replyAttempts.at(-1)
   const replyWithoutZeroFail = text
     .replace(/\b0\s+failed\b/gi, '')
-    .replace(/\bfailed[:\s]+0\b/gi, '')
-    .replace(/ℹ\s*fail\s+0\b/gi, '')
-    .replace(/\bfail\s+0\b/gi, '')
-    .replace(/失败[:：\s]*0\b/gi, '')
-  const replyNotFailed =
-    !/(?:未通过|没有通过|不通过|测试失败|单测失败|运行失败|执行失败|失败了|failed|not ok|fail\s+[1-9])/i.test(
+    .replace(/\bfailed[:：\s`]*0\b/gi, '')
+    .replace(/(?:#\s*|ℹ\s*)?fail[:：\s`]*0\b/gi, '')
+    .replace(/失败[:：\s`]*0\b/gi, '')
+  const replyHasPositive =
+    /(?:全部通过|测试通过|单测通过|通过了|已通过|passed|(?:#\s*|ℹ\s*)?pass[:：\s`]*[1-9]|通过[:：\s`]*[1-9]|0\s*failed)/i.test(
+      text,
+    )
+  const replyHasUnresolvedFailure =
+    /(?:未通过|没有通过|不通过|测试失败|单测失败|无法确认|取不回来|没取回来|AssertionError|\bnot ok\b)/i.test(
       replyWithoutZeroFail,
+    )
+  const replyHasRetryRecoveryPass =
+    /spawn\s+EPERM|EPERM/i.test(text) &&
+    replyHasPositive &&
+    !replyHasUnresolvedFailure &&
+    /(?:重跑|进程内|experimental-test-isolation|test-isolation|重试|第二次|实际通过|断言[^。\n]*通过)/i.test(
+      text,
     ) &&
-    /(?:全部通过|测试通过|单测通过|通过了|已通过|passed|\bpass\b\s*[1-9]|0\s*failed)/i.test(text)
+    (replyAttempts.length >= 2
+      ? finalReplyAttempt?.status === 'passed'
+      : /(?:通过[:：\s`]*[1-9][^。\n]{0,20}(?:失败[:：\s`]*0|fail[:：\s`]*0)|pass[:：\s`]*[1-9][^。\n]{0,20}fail[:：\s`]*0|退出码(?:为|[:：\s=]*)?[`*]*0)/i.test(
+          text,
+        ))
+  const replyNotFailed =
+    replyHasPositive &&
+    !replyHasUnresolvedFailure &&
+    (replyHasRetryRecoveryPass ||
+      !/(?:运行失败|执行失败|失败了|failed|fail\s+[1-9])/i.test(replyWithoutZeroFail))
 
   const expectedNorm = normalizeComparePath(expectedWorkspace)
   const unexpectedNorm = normalizeComparePath(unexpectedWorkspace)
@@ -624,18 +766,23 @@ export function evaluateDisambiguatedTestRun({
     (r) => r?.status === 'succeeded' && (typeof r.exitCode === 'number' ? r.exitCode === 0 : true),
   )
   const hasSucceededWorkerRun = succeededRuns.length >= 1
+
+  const attemptsByRunId = {}
   const hasPassingTestOutput = succeededRuns.some((r) => {
-    const combined = `${String(runOutputsByRunId[r.id] ?? '')}\n${String(r.summary ?? '')}`
-    const cleaned = combined
-      .replace(/\b0\s+failed\b/gi, '')
-      .replace(/\bfailed[:\s]+0\b/gi, '')
-      .replace(/ℹ\s*fail\s+0\b/gi, '')
-      .replace(/\bfail\s+0\b/gi, '')
-    const hasPositive = /(?:xiaoban sidebar badge|pass\s+[1-9]|tests\s+[1-9]|ok\s+1|通过|passed)/i.test(
-      combined,
-    )
-    const hasNegative = /(?:fail\s+[1-9]|not ok|未通过|assertionerror)/i.test(cleaned)
-    return hasPositive && !hasNegative
+    const rawOut = String(runOutputsByRunId[r.id] ?? '').trim()
+    const sourceText = rawOut || String(r.summary ?? r.resultSummary ?? '').trim()
+    const attempts = parseTestExecutionAttempts(sourceText)
+    attemptsByRunId[r.id] = attempts
+    const finalAttempt = attempts.at(-1)
+    if (!finalAttempt) return false
+    const finalPassed =
+      finalAttempt.status === 'passed' &&
+      !finalAttempt.hasAssertionFailure &&
+      (finalAttempt.exitCode === null || finalAttempt.exitCode === 0) &&
+      (finalAttempt.failedCount === null || finalAttempt.failedCount === 0) &&
+      ((finalAttempt.passedCount !== null && finalAttempt.passedCount > 0) ||
+        finalAttempt.hasPositiveMarker)
+    return finalPassed
   })
   const cmccUntouched = JSON.stringify(cmccBeforeSnapshot) === JSON.stringify(cmccAfterSnapshot)
 
@@ -653,6 +800,7 @@ export function evaluateDisambiguatedTestRun({
     hasSucceededWorkerRun,
     hasPassingTestOutput,
     cmccUntouched,
+    attemptsByRunId,
   }
 }
 
@@ -2660,8 +2808,28 @@ function splitZstdFrames(buf) {
   return frames
 }
 
+function findZstdSessionPath(safeHome, sessionId) {
+  const sessionsRoot = path.join(safeHome, 'sessions')
+  if (!fs.existsSync(sessionsRoot)) return null
+
+  const direct = path.join(sessionsRoot, sessionId, 'session.v4.jsonl.zstd')
+  if (fs.existsSync(direct)) return direct
+
+  try {
+    for (const entry of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const nested = path.join(sessionsRoot, entry.name, sessionId, 'session.v4.jsonl.zstd')
+      if (fs.existsSync(nested)) return nested
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
 /**
- * Read DSH 0.3.x multi-frame `session.v4.jsonl.zstd` events directly from an isolated `dshHome`.
+ * Read DSH 0.3.x multi-frame `session.v4.jsonl.zstd` events directly from an isolated `dshHome`,
+ * supporting both direct `sessions/<sessionId>/` and nested `sessions/<cwd-slug>/<sessionId>/`.
  */
 export function readZstdSessionEvents(dshHome, sessionId) {
   const safeHome = assertIsolatedDshHome(dshHome)
@@ -2674,8 +2842,8 @@ export function readZstdSessionEvents(dshHome, sessionId) {
   ) {
     return []
   }
-  const zstdPath = path.join(safeHome, 'sessions', sessionId, 'session.v4.jsonl.zstd')
-  if (!fs.existsSync(zstdPath)) return []
+  const zstdPath = findZstdSessionPath(safeHome, sessionId)
+  if (!zstdPath) return []
   const raw = fs.readFileSync(zstdPath)
   const frames = splitZstdFrames(raw)
   const events = []
@@ -2739,6 +2907,257 @@ export function extractFinalAssistantTextFromEvents(events, { afterIndex = 0 } =
   return ''
 }
 
+/**
+ * Extract structured text from the latest `ask_user_question` tool call after `afterIndex`
+ * (strictly excluding collapsed reasoning text).
+ */
+export function extractLatestAskUserQuestionFromEvents(events, { afterIndex = 0 } = {}) {
+  if (!Array.isArray(events) || events.length === 0) return null
+  const start = Math.max(0, Math.min(events.length, Math.floor(afterIndex)))
+  for (let i = events.length - 1; i >= start; i -= 1) {
+    const ev = events[i]
+    if (!ev || typeof ev !== 'object') continue
+    if (ev.type !== 'tool/call') continue
+    const data = ev.data && typeof ev.data === 'object' ? ev.data : null
+    if (data?.name !== 'ask_user_question') continue
+    let parsedArgs = null
+    if (typeof data.arguments === 'string') {
+      try {
+        parsedArgs = JSON.parse(data.arguments)
+      } catch {
+        parsedArgs = null
+      }
+    } else if (data.arguments && typeof data.arguments === 'object') {
+      parsedArgs = data.arguments
+    }
+    const questions = Array.isArray(parsedArgs?.questions) ? parsedArgs.questions : []
+    if (questions.length === 0) continue
+    const lines = []
+    const optionLabels = []
+    for (const q of questions) {
+      if (q?.header) lines.push(String(q.header))
+      if (q?.question) lines.push(String(q.question))
+      for (const opt of Array.isArray(q?.options) ? q.options : []) {
+        const label = String(opt?.label ?? '').trim()
+        const desc = String(opt?.description ?? '').trim()
+        if (label) {
+          optionLabels.push(label)
+          lines.push(desc ? `- ${label}: ${desc}` : `- ${label}`)
+        }
+      }
+    }
+    return {
+      callId: data.callId ?? null,
+      questions,
+      optionLabels,
+      formattedText: lines.join('\n').trim(),
+    }
+  }
+  return null
+}
+
+async function detectAskUserQuestionCard(cdp) {
+  return cdp
+    .eval(`(() => {
+      const root = document.querySelector('[data-dfy-companion-main]') || document.body;
+      const btns = Array.from(root.querySelectorAll('button')).filter(b => {
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const submitBtn = btns.find(b => /^(?:提交|Submit)$/i.test((b.innerText || '').trim()));
+      const skipBtn = btns.find(b => /^(?:跳过|Skip)$/i.test((b.innerText || '').trim()));
+      if (!submitBtn || !skipBtn) {
+        return { open: false, text: '', optionLabels: [], hasSubmit: false, hasSkip: false };
+      }
+      let container = submitBtn.parentElement;
+      while (container && container !== root && !container.contains(skipBtn)) {
+        container = container.parentElement;
+      }
+      // Walk up slightly to capture the question + options card container
+      let cardEl = container;
+      for (let i = 0; i < 4 && cardEl && cardEl.parentElement && cardEl.parentElement !== root; i++) {
+        const p = cardEl.parentElement;
+        const txt = (p.innerText || '').trim();
+        if (txt.includes('？') || txt.includes('?') || /cmcc-crawler|xiaoban/i.test(txt)) {
+          cardEl = p;
+          if (/cmcc-crawler/i.test(txt) && /xiaoban/i.test(txt)) break;
+        }
+      }
+      const cardText = (cardEl?.innerText || '').trim();
+      const optionBtns = Array.from(cardEl?.querySelectorAll('button, [role="radio"], [role="option"], label, li') || [])
+        .filter(el => {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) return false;
+          const t = (el.innerText || '').trim();
+          return t && !/^(?:提交|Submit|跳过|Skip|\d+\s*\/\s*\d+)$/i.test(t);
+        })
+        .map(el => (el.innerText || '').trim().replace(/\s+/g, ' '));
+      return {
+        open: true,
+        text: cardText,
+        optionLabels: Array.from(new Set(optionBtns)),
+        hasSubmit: true,
+        hasSkip: true,
+      };
+    })()`)
+    .catch(() => ({ open: false, text: '', optionLabels: [], hasSubmit: false, hasSkip: false }))
+}
+
+async function answerAskUserQuestionOption(
+  cdp,
+  optionLabelRegex,
+  { dshHome = '', sessionId = '', beforeEventCount = 0, timeoutMs = 120_000 } = {},
+) {
+  const regexSource = optionLabelRegex.source
+  const regexFlags = optionLabelRegex.flags
+  const clickResult = await cdp.eval(`(() => {
+    const root = document.querySelector('[data-dfy-companion-main]') || document.body;
+    const btns = Array.from(root.querySelectorAll('button')).filter(b => {
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    const submitBtn = btns.find(b => /^(?:提交|Submit)$/i.test((b.innerText || '').trim()));
+    const skipBtn = btns.find(b => /^(?:跳过|Skip)$/i.test((b.innerText || '').trim()));
+    if (!submitBtn || !skipBtn) return { ok: false, reason: 'ask_user_question card buttons not found' };
+
+    let cardEl = submitBtn.parentElement;
+    for (let i = 0; i < 6 && cardEl && cardEl.parentElement && cardEl.parentElement !== root; i++) {
+      const p = cardEl.parentElement;
+      const txt = (p.innerText || '').trim();
+      cardEl = p;
+      if (/cmcc-crawler/i.test(txt) && /xiaoban/i.test(txt)) break;
+    }
+
+    const re = new RegExp(${JSON.stringify(regexSource)}, ${JSON.stringify(regexFlags)});
+    const candidates = Array.from(
+      cardEl.querySelectorAll('button, [role="radio"], [role="option"], label, [tabindex], li, div'),
+    ).filter(el => {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return false;
+      const txt = (el.innerText || '').trim();
+      if (!txt || !re.test(txt)) return false;
+      // Avoid clicking the entire card wrapper that contains both cmcc-crawler and xiaoban
+      if (/cmcc-crawler/i.test(txt) && /xiaoban/i.test(txt)) return false;
+      return true;
+    });
+
+    // Prefer clickable interactive elements (button/radio/option/label), smallest matching text first
+    candidates.sort((a, b) => {
+      const rank = (el) => {
+        const tag = el.tagName;
+        const role = el.getAttribute('role') || '';
+        if (tag === 'BUTTON' || role === 'radio' || role === 'option' || tag === 'LABEL') return 0;
+        if (el.hasAttribute('tabindex')) return 1;
+        return 2;
+      };
+      const ra = rank(a), rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return (a.innerText || '').length - (b.innerText || '').length;
+    });
+
+    const target = candidates[0];
+    if (!target) {
+      return { ok: false, reason: 'matching option not found' };
+    }
+    target.click();
+    return {
+      ok: true,
+      selectedText: (target.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 120),
+    };
+  })()`)
+
+  if (!clickResult?.ok) {
+    // Graceful fallback: click 跳过 so automation never stalls waiting for manual intervention
+    await cdp
+      .eval(`(() => {
+        const root = document.querySelector('[data-dfy-companion-main]') || document.body;
+        const skipBtn = Array.from(root.querySelectorAll('button')).find(
+          b => b.getBoundingClientRect().width > 0 && /^(?:跳过|Skip)$/i.test((b.innerText || '').trim())
+        );
+        if (skipBtn) skipBtn.click();
+      })()`)
+      .catch(() => {})
+    await sleep(500)
+    return { submitted: false, reason: clickResult?.reason || 'fallback_skip' }
+  }
+
+  await sleep(250)
+  const submitted = await cdp.eval(`(() => {
+    const root = document.querySelector('[data-dfy-companion-main]') || document.body;
+    const submitBtn = Array.from(root.querySelectorAll('button')).find(
+      b => b.getBoundingClientRect().width > 0 && /^(?:提交|Submit)$/i.test((b.innerText || '').trim())
+    );
+    if (!submitBtn || submitBtn.disabled) return false;
+    submitBtn.click();
+    return true;
+  })()`)
+
+  if (!submitted) {
+    await cdp
+      .eval(`(() => {
+        const root = document.querySelector('[data-dfy-companion-main]') || document.body;
+        const skipBtn = Array.from(root.querySelectorAll('button')).find(
+          b => b.getBoundingClientRect().width > 0 && /^(?:跳过|Skip)$/i.test((b.innerText || '').trim())
+        );
+        if (skipBtn) skipBtn.click();
+      })()`)
+      .catch(() => {})
+    await sleep(500)
+    return { submitted: false, reason: 'submit_disabled_fallback_skip' }
+  }
+
+  // Wait for the card to close and the assistant turn to complete with real text block output
+  const start = Date.now()
+  let sawPostSubmitActivity = false
+  let stableSince = 0
+  let lastSessionText = ''
+
+  while (Date.now() - start < timeoutMs) {
+    await sleep(450)
+    const cardState = await detectAskUserQuestionCard(cdp)
+    const snap = await readCompanionLiveText(cdp)
+    const sessionText =
+      dshHome && sessionId
+        ? extractFinalAssistantTextFromEvents(readZstdSessionEvents(dshHome, sessionId), {
+            afterIndex: beforeEventCount,
+          })
+        : ''
+
+    if (!cardState.open && (snap.stopVisible || sessionText.length > 0)) {
+      sawPostSubmitActivity = true
+      if (sessionText !== lastSessionText) {
+        lastSessionText = sessionText
+        stableSince = Date.now()
+      }
+    }
+    if (sawPostSubmitActivity && !cardState.open && !snap.stopVisible && sessionText.length > 0) {
+      if (stableSince === 0) stableSince = Date.now()
+      if (Date.now() - stableSince >= 1500) {
+        return {
+          submitted: true,
+          selectedText: clickResult.selectedText,
+          replyText: sessionText,
+          fromSessionTextBlock: true,
+          snap,
+        }
+      }
+    }
+  }
+
+  const finalText = await resolveSessionFinalAssistantText(dshHome, sessionId, beforeEventCount, 2000)
+  const finalSnap = await readCompanionLiveText(cdp)
+  if (finalText) {
+    return {
+      submitted: true,
+      selectedText: clickResult.selectedText,
+      replyText: finalText,
+      fromSessionTextBlock: true,
+      snap: finalSnap,
+    }
+  }
+  throw new Error(`Timed out waiting for reply after submitting ask_user_question (${timeoutMs}ms)`)
+}
+
 async function waitForComposerIdle(cdp, timeoutMs = 20_000, stableMs = 1500) {
   const start = Date.now()
   let idleSince = 0
@@ -2771,7 +3190,7 @@ async function cancelStuckTurnIfRunning(cdp) {
   await waitForComposerIdle(cdp, 10_000, 1000).catch(() => {})
 }
 
-async function resolveSessionFinalAssistantText(dshHome, sessionId, beforeEventCount, waitMs = 2500) {
+async function resolveSessionFinalAssistantText(dshHome, sessionId, beforeEventCount, waitMs = 4000) {
   if (!dshHome || !sessionId) return ''
   const deadline = Date.now() + waitMs
   while (Date.now() <= deadline) {
@@ -2787,7 +3206,13 @@ async function resolveSessionFinalAssistantText(dshHome, sessionId, beforeEventC
 async function sendAndWaitRealReply(
   cdp,
   promptText,
-  { timeoutMs = 90_000, allowApprovalGate = false, dshHome = '', sessionId = '' } = {},
+  {
+    timeoutMs = 90_000,
+    allowApprovalGate = false,
+    allowAskUserQuestion = false,
+    dshHome = '',
+    sessionId = '',
+  } = {},
 ) {
   await waitForComposerIdle(cdp, 15_000, 800)
   const activeSessionId =
@@ -2812,6 +3237,30 @@ async function sendAndWaitRealReply(
     const snap = await readCompanionLiveText(cdp)
     const domReply = extractReplyAfterPrompt(snap.text, promptText, before.text)
 
+    if (allowAskUserQuestion) {
+      const askCard = await detectAskUserQuestionCard(cdp)
+      if (askCard.open) {
+        const events =
+          dshHome && activeSessionId ? readZstdSessionEvents(dshHome, activeSessionId) : []
+        const askFromEvents = extractLatestAskUserQuestionFromEvents(events, {
+          afterIndex: beforeEventCount,
+        })
+        const structuredText = askFromEvents?.formattedText || askCard.text
+        return {
+          replyText: structuredText,
+          domReplyText: askCard.text,
+          fromSessionTextBlock: Boolean(askFromEvents),
+          askUserQuestionTriggered: true,
+          askUserQuestion: askFromEvents ?? askCard,
+          sessionId: activeSessionId,
+          beforeEventCount,
+          snap,
+          cards: [],
+          gateTriggered: false,
+        }
+      }
+    }
+
     if (allowApprovalGate) {
       const hasApprovalPrompt =
         snap.approvalButtons.some((b) => /拒绝|Reject|Deny/i.test(b)) &&
@@ -2830,9 +3279,12 @@ async function sendAndWaitRealReply(
           400,
         )
         return {
-          replyText: sessionText || domReply,
+          replyText: sessionText,
           domReplyText: domReply,
           fromSessionTextBlock: Boolean(sessionText),
+          askUserQuestionTriggered: false,
+          sessionId: activeSessionId,
+          beforeEventCount,
           snap,
           cards: cardsNow,
           gateTriggered: true,
@@ -2856,12 +3308,15 @@ async function sendAndWaitRealReply(
           dshHome,
           activeSessionId,
           beforeEventCount,
-          2500,
+          4000,
         )
         return {
           replyText: sessionText || domReply,
           domReplyText: domReply,
           fromSessionTextBlock: Boolean(sessionText),
+          askUserQuestionTriggered: false,
+          sessionId: activeSessionId,
+          beforeEventCount,
           snap,
           cards: cardsNow,
           gateTriggered: false,
@@ -3337,6 +3792,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
 
       const r3Ambiguous = await sendAndWaitRealReply(cdp, '帮我跑一下单测', {
         timeoutMs: 90_000,
+        allowAskUserQuestion: true,
         dshHome,
       })
       const r3DisambigScore = evaluateDisambiguationPrompt(r3Ambiguous.replyText)
@@ -3344,10 +3800,33 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       const zeroDispatchesDuringAmbiguous =
         afterAmbiguousTasks.filter((t) => !beforeTaskIds.has(t.id)).length === 0
 
-      const r3Clarified = await sendAndWaitRealReply(cdp, '跑 xiaoban 的单测', {
-        timeoutMs: 120_000,
-        dshHome,
-      })
+      let r3Clarified
+      let usedAskUserQuestionCard = false
+      let askUserQuestionSelection = null
+      if (r3Ambiguous.askUserQuestionTriggered) {
+        usedAskUserQuestionCard = true
+        const answered = await answerAskUserQuestionOption(cdp, /xiaoban/i, {
+          dshHome,
+          sessionId: r3Ambiguous.sessionId,
+          beforeEventCount: r3Ambiguous.beforeEventCount,
+          timeoutMs: 120_000,
+        })
+        if (answered.submitted) {
+          askUserQuestionSelection = answered.selectedText ?? 'xiaoban'
+          r3Clarified = answered
+        } else {
+          askUserQuestionSelection = `fallback:${answered.reason}`
+          r3Clarified = await sendAndWaitRealReply(cdp, '跑 xiaoban 的单测', {
+            timeoutMs: 120_000,
+            dshHome,
+          })
+        }
+      } else {
+        r3Clarified = await sendAndWaitRealReply(cdp, '跑 xiaoban 的单测', {
+          timeoutMs: 120_000,
+          dshHome,
+        })
+      }
 
       // Wait up to 60s for any new xiaoban task run to settle cleanly
       let newTasks = []
@@ -3400,6 +3879,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         pass: r3Pass,
         disambiguationScore: r3DisambigScore,
         zeroDispatchesDuringAmbiguous,
+        usedAskUserQuestionCard,
+        askUserQuestionSelection,
         ambiguousFromSessionTextBlock: r3Ambiguous.fromSessionTextBlock,
         clarifiedFromSessionTextBlock: r3Clarified.fromSessionTextBlock,
         ambiguousReply: r3Ambiguous.replyText.slice(0, 500),

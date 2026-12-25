@@ -596,9 +596,29 @@ function splitZstdFrames(buf: Buffer): Buffer[] {
   return frames
 }
 
+function findZstdSessionPathOnDisk(dshHome: string, sessionId: string): string | null {
+  const sessionsRoot = path.join(dshHome, 'sessions')
+  if (!fs.existsSync(sessionsRoot)) return null
+
+  const direct = path.join(sessionsRoot, sessionId, 'session.v4.jsonl.zstd')
+  if (fs.existsSync(direct)) return direct
+
+  try {
+    for (const entry of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const nested = path.join(sessionsRoot, entry.name, sessionId, 'session.v4.jsonl.zstd')
+      if (fs.existsSync(nested)) return nested
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
 /**
  * Fallback reader for DSH 0.3.x multi-frame `session.v4.jsonl.zstd` logs on disk.
- * Strictly validates `sessionId` against path traversal and fails closed to `[]`.
+ * Searches both `sessions/<sessionId>/` and `sessions/<cwd-slug>/<sessionId>/` layouts,
+ * strictly validates `sessionId` against path traversal, and fails closed to `[]`.
  */
 export function readZstdSessionEventsFromDisk(dshHome: string, sessionId: string): unknown[] {
   if (
@@ -614,8 +634,8 @@ export function readZstdSessionEventsFromDisk(dshHome: string, sessionId: string
     .zstdDecompressSync
   if (typeof zstdDecompress !== 'function') return []
 
-  const zstdPath = path.join(dshHome, 'sessions', sessionId, 'session.v4.jsonl.zstd')
-  if (!fs.existsSync(zstdPath)) return []
+  const zstdPath = findZstdSessionPathOnDisk(dshHome, sessionId)
+  if (!zstdPath) return []
   try {
     const raw = fs.readFileSync(zstdPath)
     const frames = splitZstdFrames(raw)

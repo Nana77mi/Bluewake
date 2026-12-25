@@ -1,6 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import {
+  projectTaskCardForTool,
+  projectTaskRunForTool,
+  toLosslessJson,
+} from '../shared/lossless-json.js'
+import {
   taskCardStatusSchema,
   type DailyBudget,
   type DailyRecap,
@@ -485,7 +490,7 @@ export function registerStewardTools(ctx: Context, service: DafeiyuServiceApi): 
         assertActiveStewardCaller(service, exec, ctx)
         const args = cancelTaskArgsSchema.parse(rawArgs)
         const card = await service.cancelTask(args.id)
-        return { card }
+        return { card: projectTaskCardForTool(card) }
       },
     },
     {
@@ -526,7 +531,11 @@ export function registerStewardTools(ctx: Context, service: DafeiyuServiceApi): 
         if (!card) {
           card = service.tasks.getCard(run.taskCardId)
         }
-        return { card, run, output: runOutput }
+        return {
+          ...(card ? { card: projectTaskCardForTool(card) } : {}),
+          run: projectTaskRunForTool(run),
+          output: runOutput,
+        }
       },
     },
     {
@@ -697,7 +706,12 @@ export function registerStewardTools(ctx: Context, service: DafeiyuServiceApi): 
     },
   ]
 
-  const disposers = definitions.map((def) => tools.register(def))
+  const disposers = definitions.map((def) =>
+    tools.register({
+      ...def,
+      execute: async (rawArgs, exec) => toLosslessJson(await def.execute(rawArgs, exec)),
+    }),
+  )
   let disposed = false
 
   return () => {

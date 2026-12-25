@@ -25,6 +25,7 @@ import {
   type TaskManagerEvent,
 } from '../src/host/tasks.js'
 import { WikiKnowledgeBridge } from '../src/host/wiki-bridge.js'
+import { isLosslessJsonValue, toLosslessJson } from '../src/shared/lossless-json.js'
 import type { ActivityItem, ExecutorAdapter, TaskCard, TaskRun } from '../src/shared/schemas.js'
 
 const EXPECTED_TOOLS = [
@@ -1609,5 +1610,193 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
     })
     expect(attempt3.status).toBe('retry_limit_reached')
     expect(attempt3.maxAttempts).toBe(2)
+  })
+
+  it('enforces DSH lossless JSON serialization contract across dafeiyu_read_task_result (succeeded, failed, retried, minimal) and all companion tools', async () => {
+    // 1. Direct contract check mirroring DSH walkJsonValue
+    expect(isLosslessJsonValue({ ok: true, n: 0, arr: [1, 'a', null] })).toBe(true)
+    expect(isLosslessJsonValue({ a: undefined })).toBe(false)
+    expect(isLosslessJsonValue({ n: -0 })).toBe(false)
+    expect(isLosslessJsonValue({ n: Number.NaN })).toBe(false)
+    expect(isLosslessJsonValue({ n: Number.POSITIVE_INFINITY })).toBe(false)
+    expect(isLosslessJsonValue({ d: new Date() })).toBe(false)
+    expect(isLosslessJsonValue({ s: new Set([1]) })).toBe(false)
+    expect(isLosslessJsonValue({ m: new Map([['k', 'v']]) })).toBe(false)
+    const sparse = [] as unknown[]
+    sparse[2] = 'x'
+    expect(isLosslessJsonValue(sparse)).toBe(false)
+
+    class CustomBox {
+      value = 1
+    }
+    const normalized = toLosslessJson({
+      keep: 'yes',
+      dropMe: undefined,
+      negZero: -0,
+      nanVal: Number.NaN,
+      infVal: Number.POSITIVE_INFINITY,
+      when: new Date('2026-12-25T00:00:00.000Z'),
+      box: new CustomBox(),
+      tags: new Set(['a', 'b']),
+      meta: new Map<string, unknown>([
+        ['valid', 1],
+        ['omitted', undefined],
+      ]),
+      nested: { pendingQuestion: undefined, followUpAt: undefined, status: 'done' },
+    })
+    expect(isLosslessJsonValue(normalized)).toBe(true)
+    expect(Object.prototype.hasOwnProperty.call(normalized as any, 'dropMe')).toBe(false)
+    expect(Object.prototype.hasOwnProperty.call((normalized as any).nested, 'pendingQuestion')).toBe(
+      false,
+    )
+    expect(Object.is((normalized as any).negZero, 0)).toBe(true)
+
+    // 2. Host-level dafeiyu_read_task_result across succeeded (even with explicit undefined keys),
+    // failed, retried, and minimal (no optional fields) runs
+    const h = makeHarness()
+    const now = '2026-12-25T00:30:00.000Z'
+
+    // Succeeded card whose in-memory record mimics pre-fix explicit undefined fields
+    const dirtySucceededCard = {
+      id: 'tc_lossless_ok',
+      title: 'Inspect crawler',
+      description: 'Readonly inspect',
+      status: 'done',
+      priority: 'normal',
+      engine: 'dsh',
+      cwd: '/home/tester/projects/cmcc-crawler',
+      origin: 'manual',
+      isCandidate: false,
+      followUpCount: 0,
+      latestRunId: 'run_lossless_ok',
+      pendingQuestion: undefined,
+      followUpAt: undefined,
+      progressNote: undefined,
+      createdAt: now,
+      updatedAt: now,
+      tags: [],
+    } as unknown as TaskCard
+    const succeededRun = {
+      id: 'run_lossless_ok',
+      taskCardId: 'tc_lossless_ok',
+      engine: 'dsh',
+      prompt: 'Inspect crawler',
+      cwd: '/home/tester/projects/cmcc-crawler',
+      permissionTier: 'readonly',
+      origin: 'user',
+      status: 'succeeded',
+      startedAt: now,
+      endedAt: now,
+      resultSummary: 'articles.summary_text VARCHAR(255) writer.ts:28',
+      errorRaw: undefined,
+      questionText: undefined,
+      usage: null,
+    } as unknown as TaskRun
+    h.taskCards.set(dirtySucceededCard.id, dirtySucceededCard)
+    h.taskRuns.set(succeededRun.id, succeededRun)
+    h.runOutputs.set(succeededRun.id, 'Full report: VARCHAR(255) at writer.ts:28')
+
+    // Confirm raw dirty objects WOULD have failed DSH walkJsonValue before projection
+    expect(isLosslessJsonValue(dirtySucceededCard)).toBe(false)
+    expect(isLosslessJsonValue(succeededRun)).toBe(false)
+
+    const okRes = await h.execTool('dafeiyu_read_task_result', { taskCardId: 'tc_lossless_ok' })
+    expect(isLosslessJsonValue(okRes)).toBe(true)
+    expect(okRes.card).toMatchObject({ id: 'tc_lossless_ok', status: 'done' })
+    expect(okRes.run).toMatchObject({ id: 'run_lossless_ok', status: 'succeeded' })
+    expect(okRes.output).toContain('VARCHAR(255)')
+    expect(okRes.stillRunning).toBe(false)
+    expect('pendingQuestion' in okRes.card).toBe(false)
+    expect('followUpAt' in okRes.card).toBe(false)
+    expect('prompt' in okRes.run).toBe(false)
+
+    // Failed run (no optional fields like resultSummary/questionText)
+    const failedCard: TaskCard = {
+      id: 'tc_lossless_fail',
+      title: 'Failed task',
+      description: 'desc',
+      status: 'failed',
+      priority: 'normal',
+      engine: 'dsh',
+      origin: 'manual',
+      isCandidate: false,
+      followUpCount: 0,
+      latestRunId: 'run_lossless_fail',
+      createdAt: now,
+      updatedAt: now,
+      tags: [],
+    }
+    const failedRun: TaskRun = {
+      id: 'run_lossless_fail',
+      taskCardId: 'tc_lossless_fail',
+      engine: 'dsh',
+      prompt: 'Run failing command',
+      cwd: '/home/tester/projects/xiaoban',
+      permissionTier: 'readonly',
+      origin: 'user',
+      status: 'failed',
+      errorRaw: 'spawn EPERM',
+    }
+    h.taskCards.set(failedCard.id, failedCard)
+    h.taskRuns.set(failedRun.id, failedRun)
+    h.runOutputs.set(failedRun.id, '')
+
+    const failRes = await h.execTool('dafeiyu_read_task_result', { runId: 'run_lossless_fail' })
+    expect(isLosslessJsonValue(failRes)).toBe(true)
+    expect(failRes.run).toMatchObject({ id: 'run_lossless_fail', status: 'failed', errorRaw: 'spawn EPERM' })
+    expect('resultSummary' in failRes.run).toBe(false)
+
+    // Retried run (2nd attempt succeeded on same card) + minimal run with no optional fields
+    const retryRun: TaskRun = {
+      id: 'run_lossless_retry2',
+      taskCardId: 'tc_lossless_fail',
+      engine: 'dsh',
+      prompt: 'Retry in-process',
+      cwd: '/home/tester/projects/xiaoban',
+      permissionTier: 'readonly',
+      origin: 'user',
+      status: 'succeeded',
+    }
+    h.taskCards.set(failedCard.id, { ...failedCard, status: 'done', latestRunId: retryRun.id })
+    h.taskRuns.set(retryRun.id, retryRun)
+    h.runOutputs.set(retryRun.id, 'ok 1 - xiaoban sidebar badge\n# pass 1\n# fail 0')
+
+    const retryRes = await h.execTool('dafeiyu_read_task_result', { taskCardId: 'tc_lossless_fail' })
+    expect(isLosslessJsonValue(retryRes)).toBe(true)
+    expect(retryRes.run).toEqual({
+      id: 'run_lossless_retry2',
+      taskCardId: 'tc_lossless_fail',
+      engine: 'dsh',
+      cwd: '/home/tester/projects/xiaoban',
+      permissionTier: 'readonly',
+      status: 'succeeded',
+    })
+    expect(retryRes.output).toContain('# pass 1')
+
+    // Verify all other companion tools also emit lossless JSON
+    for (const call of [
+      () => h.execTool('dafeiyu_manage_matter', { action: 'list' }),
+      () => h.execTool('dafeiyu_manage_commitment', { action: 'list' }),
+      () => h.execTool('dafeiyu_memory_recall', { query: 'test' }),
+      () =>
+        h.execTool('dafeiyu_memory_write', {
+          action: 'write',
+          layer: 'user',
+          title: 'Pref',
+          summary: 'Concise',
+        }),
+      () =>
+        h.execTool('dafeiyu_emit_card', {
+          kind: 'followup',
+          title: 'Check in',
+          summary: 'Summary',
+        }),
+      () => h.execTool('dafeiyu_read_recap', {}),
+      () => h.execTool('dafeiyu_scan_sources', {}),
+      () => h.execTool('dafeiyu_cancel_task', { taskCardId: 'tc_lossless_fail' }),
+    ]) {
+      const out = await call()
+      expect(isLosslessJsonValue(out)).toBe(true)
+    }
   })
 })

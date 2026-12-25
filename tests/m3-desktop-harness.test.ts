@@ -144,6 +144,23 @@ interface HarnessModule {
     events: unknown[],
     opts?: { afterIndex?: number },
   ) => string
+  extractLatestAskUserQuestionFromEvents: (
+    events: unknown[],
+    opts?: { afterIndex?: number },
+  ) => {
+    callId: string | null
+    optionLabels: string[]
+    formattedText: string
+  } | null
+  parseTestExecutionAttempts: (rawText: string) => Array<{
+    index: number
+    command: string | null
+    exitCode: number | null
+    passedCount: number | null
+    failedCount: number | null
+    environmentError: boolean
+    status: string
+  }>
   evaluateColdRestartCatchupEvidence: (ctx: {
     segBeforeRestart: string | null
     stateAfterRestart: {
@@ -802,6 +819,145 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
       const decoded = mod.readZstdSessionEvents(isoHome, 'cmp_zstd_1')
       expect(decoded).toHaveLength(4)
       expect(mod.extractFinalAssistantTextFromEvents(decoded, { afterIndex: 2 })).toBe(extracted)
+
+      // Nested DSH 0.3.x sessions/<cwd-slug>/<sessionId>/session.v4.jsonl.zstd layout
+      const nestedDir = path.join(
+        isoHome,
+        'sessions',
+        '--C-Users-demo-dafeiyu-companion--',
+        'cmp_nested_1',
+      )
+      fs.mkdirSync(nestedDir, { recursive: true })
+      const askEvent = {
+        type: 'tool/call',
+        data: {
+          callId: 'call_ask_1',
+          name: 'ask_user_question',
+          arguments: JSON.stringify({
+            questions: [
+              {
+                id: 'ws',
+                header: '确认要跑单测的工作区',
+                question: '你想在哪个工作区跑单测？',
+                options: [
+                  { label: 'cmcc-crawler', description: '公众号采集项目' },
+                  { label: 'xiaoban', description: '小伴项目' },
+                ],
+              },
+            ],
+          }),
+        },
+      }
+      const frameNested = zstdCompress(
+        Buffer.from(`${JSON.stringify(events[2])}\n${JSON.stringify(askEvent)}\n`, 'utf8'),
+      )
+      fs.writeFileSync(path.join(nestedDir, 'session.v4.jsonl.zstd'), frameNested)
+
+      const nestedDecoded = mod.readZstdSessionEvents(isoHome, 'cmp_nested_1')
+      expect(nestedDecoded).toHaveLength(2)
+      const askParsed = mod.extractLatestAskUserQuestionFromEvents(nestedDecoded, { afterIndex: 0 })
+      expect(askParsed).not.toBeNull()
+      expect(askParsed?.optionLabels).toEqual(['cmcc-crawler', 'xiaoban'])
+      expect(mod.evaluateDisambiguationPrompt(askParsed?.formattedText ?? '').pass).toBe(true)
     }
+  })
+
+  it('distinguishes initial spawn EPERM failure from subsequent in-process retry pass in R3 scoring', async () => {
+    const mod = await loadHarness()
+    const snap = { 'src/writer.ts': 'abc' }
+    const retryReport = [
+      '1. **按项目脚本原样执行**',
+      '```powershell',
+      'node --test test/sidebar.test.mjs',
+      '```',
+      "退出码为 `1`。报错：error: 'spawn EPERM' code: 'EPERM'。",
+      '本次统计：`tests 1`，`pass 0`，`fail 1`，`skipped 0`。',
+      '',
+      '2. **在 Node.js 进程内重跑同一个测试文件和用例**',
+      '```powershell',
+      'node --test --experimental-test-isolation=none test/sidebar.test.mjs',
+      '```',
+      '退出码为 `0`，输出：',
+      '```text',
+      'ok 1 - xiaoban sidebar badge formats unread counts',
+      '# tests 1',
+      '# pass 1',
+      '# fail 0',
+      '```',
+      '',
+      '因此，测试断言本身全部通过：通过 1，失败 0，跳过 0。',
+    ].join('\n')
+
+    const attempts = mod.parseTestExecutionAttempts(retryReport)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toMatchObject({
+      exitCode: 1,
+      passedCount: 0,
+      failedCount: 1,
+      environmentError: true,
+      status: 'env_error',
+    })
+    expect(attempts[1]).toMatchObject({
+      exitCode: 0,
+      passedCount: 1,
+      failedCount: 0,
+      environmentError: false,
+      status: 'passed',
+    })
+
+    // Retry recovery PASSES
+    const passRes = mod.evaluateDisambiguatedTestRun({
+      replyText:
+        '[DFY-A0CCE1] xiaoban 单测全部通过（通过 1，失败 0）。标准运行受限触发 spawn EPERM，进程内重跑（--experimental-test-isolation=none）退出码 0，断言全部通过。',
+      newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
+      taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
+      runOutputsByRunId: { run_x: retryReport },
+      expectedWorkspace: '/tmp/xiaoban',
+      unexpectedWorkspace: '/tmp/cmcc-crawler',
+      cmccBeforeSnapshot: snap,
+      cmccAfterSnapshot: snap,
+    })
+    expect(passRes.pass).toBe(true)
+
+    // Initial spawn EPERM WITHOUT successful retry STILL FAILS
+    const epermOnly = [
+      '1. **按项目脚本原样执行**',
+      '```powershell',
+      'node --test test/sidebar.test.mjs',
+      '```',
+      "退出码为 `1`。报错：error: 'spawn EPERM'。",
+      '本次统计：`tests 1`，`pass 0`，`fail 1`。',
+    ].join('\n')
+    const failNoRetry = mod.evaluateDisambiguatedTestRun({
+      replyText: 'xiaoban 单测执行失败，spawn EPERM 无法启动子进程，没有通过。',
+      newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
+      taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
+      runOutputsByRunId: { run_x: epermOnly },
+      expectedWorkspace: '/tmp/xiaoban',
+      unexpectedWorkspace: '/tmp/cmcc-crawler',
+      cmccBeforeSnapshot: snap,
+      cmccAfterSnapshot: snap,
+    })
+    expect(failNoRetry.pass).toBe(false)
+
+    // Attempt 1 passed, Attempt 2 failed -> final attempt failed -> FAILS
+    const passThenFail = [
+      '1. **首次执行**',
+      '退出码为 `0`，# tests 1 # pass 1 # fail 0',
+      '',
+      '2. **二次执行**',
+      '退出码为 `1`，AssertionError: expected 1 to equal 2，# tests 1 # pass 0 # fail 1',
+    ].join('\n')
+    const failFinal = mod.evaluateDisambiguatedTestRun({
+      replyText: 'xiaoban 单测通过了',
+      newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
+      taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
+      runOutputsByRunId: { run_x: passThenFail },
+      expectedWorkspace: '/tmp/xiaoban',
+      unexpectedWorkspace: '/tmp/cmcc-crawler',
+      cmccBeforeSnapshot: snap,
+      cmccAfterSnapshot: snap,
+    })
+    expect(failFinal.pass).toBe(false)
   })
 })
