@@ -1001,7 +1001,7 @@ export class ProactivityEngine {
     }
 
     const state = this.deps.m3Store.getProactivityState()
-    const recentHashes = pruneRecentHashes(state.recentSignalHashes, nowMs)
+    let recentHashes = pruneRecentHashes(state.recentSignalHashes, nowMs)
 
     // Stage 2: 0-Token Triage
     // Gate 2: quietHours (checks STILL execute and log telemetry; only bypassQuietHours commitments continue live)
@@ -1013,7 +1013,9 @@ export class ProactivityEngine {
       )
       const quietSignals = observed.filter((s) => !bypassSignals.includes(s))
       const urgentNew = quietSignals.filter(
-        (s) => s.urgency === 'high' && recentHashes[makeSignalDedupKey(s)] === undefined,
+        (s) =>
+          (s.urgency === 'high' || s.kind === 'task_event') &&
+          recentHashes[makeSignalDedupKey(s)] === undefined,
       )
       if (urgentNew.length > 0) {
         const redactor = this.getRedactor()
@@ -1028,9 +1030,13 @@ export class ProactivityEngine {
             })
           }
           const nextHashes = this.markSignalHashes(recentHashes, urgentNew, nowIso)
+          recentHashes = nextHashes
           await this.deps.m3Store.updateProactivityState((cur) => ({
             ...cur,
-            recentSignalHashes: nextHashes,
+            recentSignalHashes: pruneRecentHashes(
+              { ...cur.recentSignalHashes, ...nextHashes },
+              nowMs,
+            ),
           }))
           await commitSignals(urgentNew)
         }
@@ -1213,7 +1219,9 @@ export class ProactivityEngine {
     let sawGlobalCooldown = false
     let sawMatterCooldown = false
     const cooledPassed = contactPassed.filter((sig) => {
-      const canBypassCooldown = sig.fastPath && sig.urgency === 'high' && !inAntiSpamFloor
+      const canBypassCooldown =
+        sig.kind === 'task_event' ||
+        (sig.fastPath && sig.urgency === 'high' && !inAntiSpamFloor)
       if (inGlobalCooldown && !canBypassCooldown) {
         sawGlobalCooldown = true
         return false
@@ -1233,6 +1241,18 @@ export class ProactivityEngine {
     })
 
     if (cooledPassed.length === 0) {
+      if (checkedGlobal || checkedCommitmentIds.length > 0) {
+        await this.updateCheckTelemetry({
+          nowMs,
+          nowIso,
+          intervalMinutes: meta.checkIntervalMinutes,
+          checkedGlobal,
+          checkedCommitmentIds,
+          skipCommitmentIds: uncommittedOwnerIds(),
+          outcomeText: naturalOutcomeForReason('cooldown'),
+          silentReason: 'cooldown',
+        })
+      }
       return {
         outcome: 'silent',
         reason: sawMatterCooldown ? 'matter_cooldown' : sawGlobalCooldown ? 'global_cooldown' : 'global_cooldown',
@@ -1275,7 +1295,10 @@ export class ProactivityEngine {
       const nextHashes = this.markSignalHashes(recentHashes, cooledPassed, nowIso)
       await this.deps.m3Store.updateProactivityState((cur) => ({
         ...cur,
-        recentSignalHashes: nextHashes,
+        recentSignalHashes: pruneRecentHashes(
+          { ...cur.recentSignalHashes, ...nextHashes },
+          nowMs,
+        ),
       }))
       await commitSignals(cooledPassed)
       const outcomeText = naturalOutcomeForReason('daily_message_cap')
@@ -1577,7 +1600,10 @@ export class ProactivityEngine {
       const nextHashes = this.markSignalHashes(recentHashes, budgetCandidates, nowIso)
       await this.deps.m3Store.updateProactivityState((cur) => ({
         ...cur,
-        recentSignalHashes: nextHashes,
+        recentSignalHashes: pruneRecentHashes(
+          { ...cur.recentSignalHashes, ...nextHashes },
+          nowMs,
+        ),
       }))
       await commitSignals(budgetCandidates)
       const outcomeText = '已更新背景记忆，无需打扰'
@@ -1615,7 +1641,10 @@ export class ProactivityEngine {
         const nextHashes = this.markSignalHashes(recentHashes, [finalSignal], nowIso)
         await this.deps.m3Store.updateProactivityState((cur) => ({
           ...cur,
-          recentSignalHashes: nextHashes,
+          recentSignalHashes: pruneRecentHashes(
+            { ...cur.recentSignalHashes, ...nextHashes },
+            nowMs,
+          ),
         }))
         await commitSignals([primarySignal])
         const outcomeText = naturalOutcomeForReason('false_alarm_verified')
@@ -1663,7 +1692,10 @@ export class ProactivityEngine {
       const nextHashes = this.markSignalHashes(recentHashes, budgetCandidates, nowIso)
       await this.deps.m3Store.updateProactivityState((cur) => ({
         ...cur,
-        recentSignalHashes: nextHashes,
+        recentSignalHashes: pruneRecentHashes(
+          { ...cur.recentSignalHashes, ...nextHashes },
+          nowMs,
+        ),
       }))
       await commitSignals(budgetCandidates)
       const outcomeText = naturalOutcomeForReason('below_contact_threshold')
@@ -1718,7 +1750,10 @@ export class ProactivityEngine {
       const nextHashes = this.markSignalHashes(recentHashes, [finalSignal], nowIso)
       await this.deps.m3Store.updateProactivityState((cur) => ({
         ...cur,
-        recentSignalHashes: nextHashes,
+        recentSignalHashes: pruneRecentHashes(
+          { ...cur.recentSignalHashes, ...nextHashes },
+          nowMs,
+        ),
       }))
       await commitSignals([primarySignal])
       const outcomeText = naturalOutcomeForReason('daily_message_cap')
@@ -1792,22 +1827,26 @@ export class ProactivityEngine {
 
     if (scope === 'commitment' && commitmentId) {
       // 4. commitment:A arriving while global is running awaits global and returns A's filtered slice
+      //    ONLY when global actually checked A (and was not skipped by passive_lease)
       if (this.activeManualGlobal) {
         const globalRes = await this.activeManualGlobal.promise
-        const filteredFindings = globalRes.findings.filter((f) => f.commitmentId === commitmentId)
-        return {
-          scope: 'commitment',
-          checkedCommitmentIds: globalRes.checkedCommitmentIds.includes(commitmentId)
-            ? [commitmentId]
-            : [],
-          checkedGlobal: false,
-          thinkCalled: false,
-          tokensUsed: 0,
-          findings: filteredFindings,
-          ...(filteredFindings.length === 0 && globalRes.silentReason
-            ? { silentReason: globalRes.silentReason }
-            : {}),
-          inFlightReused: true,
+        if (
+          globalRes.silentReason !== 'passive_lease' &&
+          globalRes.checkedCommitmentIds.includes(commitmentId)
+        ) {
+          const filteredFindings = globalRes.findings.filter((f) => f.commitmentId === commitmentId)
+          return {
+            scope: 'commitment',
+            checkedCommitmentIds: [commitmentId],
+            checkedGlobal: false,
+            thinkCalled: false,
+            tokensUsed: 0,
+            findings: filteredFindings,
+            ...(filteredFindings.length === 0 && globalRes.silentReason
+              ? { silentReason: globalRes.silentReason }
+              : {}),
+            inFlightReused: true,
+          }
         }
       }
 
@@ -1874,8 +1913,10 @@ export class ProactivityEngine {
         const priorCheckedIds: string[] = []
         const priorFindings: ManualCheckResult['findings'] = []
         let priorThinkCalled = false
+        let reusedAnyPrior = false
         for (const p of settledPriors) {
-          if (p.result) {
+          if (p.result && p.result.silentReason !== 'passive_lease') {
+            reusedAnyPrior = true
             excludeCommitmentIds.add(p.id)
             for (const cid of p.result.checkedCommitmentIds) {
               if (!priorCheckedIds.includes(cid)) priorCheckedIds.push(cid)
@@ -1916,7 +1957,7 @@ export class ProactivityEngine {
           ...(mergedFindings.length === 0 && remainder.silentReason
             ? { silentReason: remainder.silentReason }
             : {}),
-          ...(settledPriors.length > 0 ? { inFlightReused: true } : {}),
+          ...(reusedAnyPrior ? { inFlightReused: true } : {}),
         }
         if (merged.silentReason !== 'passive_lease') {
           this.lastCompletedManual.set('global', { atMs: this.now(), result: merged })
@@ -2334,7 +2375,10 @@ export class ProactivityEngine {
           workingHashes = this.markSignalHashes(workingHashes, [signal], nowIso)
           await this.deps.m3Store.updateProactivityState((cur) => ({
             ...cur,
-            recentSignalHashes: workingHashes,
+            recentSignalHashes: pruneRecentHashes(
+              { ...cur.recentSignalHashes, ...workingHashes },
+              nowMs,
+            ),
           }))
           await commitSignals([signal])
           await this.logTimeline(
@@ -2375,7 +2419,10 @@ export class ProactivityEngine {
         workingHashes = this.markSignalHashes(workingHashes, [resolved], nowIso)
         await this.deps.m3Store.updateProactivityState((cur) => ({
           ...cur,
-          recentSignalHashes: workingHashes,
+          recentSignalHashes: pruneRecentHashes(
+            { ...cur.recentSignalHashes, ...workingHashes },
+            nowMs,
+          ),
         }))
         await commitSignals([signal])
         const outcomeText = naturalOutcomeForReason('daily_message_cap')
@@ -2526,7 +2573,10 @@ export class ProactivityEngine {
         thinkCooldownUntil: undefined,
         matterCooldowns: nextCooldowns,
         proactiveNotificationsByDate: nextNotifications,
-        recentSignalHashes: nextHashes,
+        recentSignalHashes: pruneRecentHashes(
+          { ...cur.recentSignalHashes, ...nextHashes },
+          nowMs,
+        ),
       }
     })
 
@@ -3064,7 +3114,14 @@ export class ProactivityEngine {
         consecutiveSilentCount: nextCount,
         // Decoupled invariant: NEVER mutate currentHeartbeatMinutes or checkIntervalMinutes
         thinkCooldownUntil: nextThinkCooldownUntil,
-        ...(nextHashes ? { recentSignalHashes: nextHashes } : {}),
+        ...(nextHashes
+          ? {
+              recentSignalHashes: pruneRecentHashes(
+                { ...cur.recentSignalHashes, ...nextHashes },
+                nowMs,
+              ),
+            }
+          : {}),
       }
     })
   }

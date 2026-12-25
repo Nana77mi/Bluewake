@@ -1741,3 +1741,415 @@ describe('ProactivityEngine.runManualCheck scope isolation & atomic budget (Revi
     expect(thinkCalls.filter((t) => t === 'cmt_A')).toHaveLength(1)
   })
 })
+
+describe('Task 7 Fix Round 1 regressions', () => {
+  const daytimeMs = Date.parse('2026-12-25T04:00:00.000Z') // 12:00 Asia/Shanghai
+  const quietNightMs = Date.parse('2026-12-25T15:30:00.000Z') // 23:30 Asia/Shanghai
+
+  it('delivers task_event(completed) during default 20m global cooldown and active matter cooldown, and defers it during quiet hours', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateProactivityState((cur) => ({
+      ...cur,
+      lastProactiveAt: new Date(daytimeMs - 10_000).toISOString(),
+      matterCooldowns: { mtr_task: new Date(daytimeMs + 6 * 3_600_000).toISOString() },
+    }))
+    const companion = makeFakeCompanion(m3Store)
+    const deferNotification = vi.fn(async () => {})
+    let nowMs = daytimeMs
+
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      deferNotification,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => ({ start: '23:00', end: '08:00' }),
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      globalCooldownMinutes: 20,
+      now: () => nowMs,
+    })
+
+    const deliveredRes = await engine.runCycle({
+      kind: 'task_event',
+      cardId: 'tc_completed_cd',
+      status: 'completed',
+      summary: '后台任务已完成',
+      matterId: 'mtr_task',
+    })
+    expect(deliveredRes.outcome).toBe('notified')
+    expect(companion.delivered).toHaveLength(1)
+    expect(companion.delivered[0]!.kind).toBe('dafeiyu-task-result')
+
+    // During quiet hours, task_event(completed) must be deferred (never silently dropped)
+    nowMs = quietNightMs
+    const quietRes = await engine.runCycle({
+      kind: 'task_event',
+      cardId: 'tc_completed_qh',
+      status: 'completed',
+      summary: '夜间任务已完成',
+      matterId: 'mtr_task',
+    })
+    expect(quietRes.outcome).toBe('deferred')
+    expect(quietRes.reason).toBe('quiet_hours')
+    expect(deferNotification).toHaveBeenCalledTimes(1)
+    expect(deferNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'task_event',
+        summary: '夜间任务已完成',
+      }),
+    )
+    expect(companion.delivered).toHaveLength(1)
+  })
+
+  it('retains both deferred quiet-hours dedup hashes and co-occurring bypassQuietHours hashes in the same cycle', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      quietHoursEnabled: true,
+      quietHours: { start: '23:00', end: '08:00' },
+      checkIntervalMinutes: 15,
+    }))
+    await m3Store.table('commitments').put(
+      'cmt_defer_qh',
+      makeDecoupledCommitment({
+        id: 'cmt_defer_qh',
+        statement: '夜间延后提醒',
+        triggerSpec: {
+          conditionSummary: '到期延后',
+          dueAt: new Date(quietNightMs - 1000).toISOString(),
+        },
+      }),
+    )
+    await m3Store.table('commitments').put(
+      'cmt_bypass_qh',
+      makeDecoupledCommitment({
+        id: 'cmt_bypass_qh',
+        statement: '夜间突破免打扰告警',
+        triggerSpec: {
+          conditionSummary: '立即提醒',
+          dueAt: new Date(quietNightMs - 1000).toISOString(),
+          reminderPolicy: { bypassQuietHours: true },
+        },
+      }),
+    )
+
+    const companion = makeFakeCompanion(m3Store)
+    const deferNotification = vi.fn(async () => {})
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      deferNotification,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => ({ start: '23:00', end: '08:00' }),
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      now: () => quietNightMs,
+    })
+
+    const first = await engine.runCycle({ kind: 'heartbeat' })
+    expect(first.outcome).toBe('notified')
+    expect(deferNotification).toHaveBeenCalledTimes(1)
+    expect(companion.delivered).toHaveLength(1)
+
+    const hashes = m3Store.getProactivityState().recentSignalHashes
+    const keys = Object.keys(hashes)
+    expect(keys.some((k) => k.startsWith('cmt_defer_qh::'))).toBe(true)
+    expect(keys.some((k) => k.startsWith('cmt_bypass_qh::'))).toBe(true)
+
+    // Repeat cycle must neither re-defer cmt_defer_qh nor re-notify cmt_bypass_qh
+    const second = await engine.runCycle({ kind: 'heartbeat' })
+    expect(second.outcome).toBe('silent')
+    expect(second.reason).toBe('duplicate_signal')
+    expect(deferNotification).toHaveBeenCalledTimes(1)
+    expect(companion.delivered).toHaveLength(1)
+  })
+
+  it('updates check telemetry (lastCheckedAt, nextCheckAt, lastSilentReason: cooldown) on Gate 4 cooldown returns', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      checkIntervalMinutes: 15,
+      globalBgProactiveEnabled: true,
+      sourceConsent: { dsh: true, codex: false, agy: false, github: false, folder: false },
+    }))
+    await m3Store.updateProactivityState((cur) => ({
+      ...cur,
+      lastProactiveAt: new Date(daytimeMs - 5 * 60_000).toISOString(),
+    }))
+    const companion = makeFakeCompanion(m3Store)
+
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => undefined,
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      globalCooldownMinutes: 20,
+      collectConsentedSources: async () => ({
+        items: [
+          {
+            id: 'act_cd_1',
+            sourceId: 'dsh',
+            sourceRef: 'dsh:cd_1',
+            timestamp: new Date(daytimeMs).toISOString(),
+            title: 'Build timeout detected',
+            summary: 'Waiting on retry',
+          },
+        ],
+        bySource: {},
+      }),
+      now: () => daytimeMs,
+    })
+
+    const res = await engine.runCycle({ kind: 'heartbeat' })
+    expect(res.outcome).toBe('silent')
+    expect(res.reason).toBe('global_cooldown')
+
+    const state = m3Store.getProactivityState()
+    expect(state.lastGlobalCheckAt).toBe(new Date(daytimeMs).toISOString())
+    expect(state.nextGlobalCheckAt).toBe(new Date(daytimeMs + 15 * 60_000).toISOString())
+    expect(state.lastGlobalSilentReason).toBe('cooldown')
+    expect(state.lastGlobalCheckOutcome).toBeDefined()
+    expect(state.lastGlobalCheckOutcome!).not.toMatch(BANNED_JARGON_RE)
+
+    // Also verify matter_cooldown updates checked commitment telemetry
+    await m3Store.table('commitments').put(
+      'cmt_cd_m',
+      makeDecoupledCommitment({
+        id: 'cmt_cd_m',
+        matterId: 'mtr_cd',
+        triggerSpec: {
+          conditionSummary: '到期',
+          dueAt: new Date(daytimeMs - 1000).toISOString(),
+        },
+      }),
+    )
+    await m3Store.updateProactivityState((cur) => ({
+      ...cur,
+      lastProactiveAt: new Date(daytimeMs - 10_000).toISOString(), // within antiSpamFloorMs
+      matterCooldowns: { mtr_cd: new Date(daytimeMs + 2 * 3_600_000).toISOString() },
+    }))
+    const cmtRes = await engine.runCycle({
+      kind: 'commitment_check',
+      commitmentId: 'cmt_cd_m',
+    })
+    expect(cmtRes.outcome).toBe('silent')
+    const cmtAfter = m3Store.table('commitments').get('cmt_cd_m')!
+    expect(cmtAfter.lastCheckedAt).toBe(new Date(daytimeMs).toISOString())
+    expect(cmtAfter.lastSilentReason).toBe('cooldown')
+  })
+
+  it('does not exclude passive_lease priors in global manual check and runs newly created commitment:C independently when global misses it', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { dsh: true, codex: true, agy: false, github: false, folder: false },
+    }))
+    await m3Store.table('commitments').put(
+      'cmt_A',
+      makeDecoupledCommitment({
+        id: 'cmt_A',
+        statement: '跟进 A',
+        triggerSpec: {
+          conditionSummary: 'dsh',
+          sourceIds: ['dsh'],
+          probe: { kind: 'activity_sources' },
+        },
+      }),
+    )
+    const companion = makeFakeCompanion(m3Store)
+    const nowMs = daytimeMs
+
+    // Part 1: passive_lease prior must NOT be excluded when global runs
+    const enginePassive = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => undefined,
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      collectConsentedSources: async ({ sourceIds }) => {
+        if (sourceIds.includes('dsh')) {
+          return {
+            items: [
+              {
+                id: 'act_A_p',
+                sourceId: 'dsh',
+                sourceRef: 'dsh:A_p',
+                timestamp: new Date(nowMs).toISOString(),
+                title: 'Stalled A',
+                summary: 'Needs check',
+              },
+            ],
+            bySource: {},
+          }
+        }
+        return {
+          items: [
+            {
+              id: 'act_C_n',
+              sourceId: 'codex',
+              sourceRef: 'codex:C_n',
+              timestamp: new Date(nowMs).toISOString(),
+              title: 'Stalled C',
+              summary: 'Newly added',
+            },
+          ],
+          bySource: {},
+        }
+      },
+      now: () => nowMs,
+      think: async ({ signals }) => ({
+        decision: 'notify',
+        summary: `发现 ${signals[0]?.commitmentId}`,
+        text: `详情 ${signals[0]?.commitmentId}`,
+        tokensUsed: 100,
+      }),
+    })
+
+    const origExec = (enginePassive as any).executeManualCheck.bind(enginePassive)
+    const gatePassive = createDeferred<{
+      scope: 'commitment'
+      checkedCommitmentIds: string[]
+      checkedGlobal: boolean
+      thinkCalled: boolean
+      tokensUsed: number
+      findings: []
+      silentReason: 'passive_lease'
+    }>()
+    const execSpy = vi
+      .spyOn(enginePassive as any, 'executeManualCheck')
+      .mockImplementationOnce(() => gatePassive.promise)
+      .mockImplementation((opts: unknown) => origExec(opts))
+
+    const pPassiveA = enginePassive.runManualCheck({ commitmentId: 'cmt_A' })
+    const pGlobalAfterPassive = enginePassive.runManualCheck()
+    gatePassive.resolve({
+      scope: 'commitment',
+      checkedCommitmentIds: [],
+      checkedGlobal: false,
+      thinkCalled: false,
+      tokensUsed: 0,
+      findings: [],
+      silentReason: 'passive_lease',
+    })
+    const [resPassiveA, resGlobalAfterPassive] = await Promise.all([
+      pPassiveA,
+      pGlobalAfterPassive,
+    ])
+    execSpy.mockRestore()
+    expect(resPassiveA.silentReason).toBe('passive_lease')
+    expect(resGlobalAfterPassive.checkedCommitmentIds).toContain('cmt_A')
+    expect(resGlobalAfterPassive.inFlightReused).toBeFalsy()
+    expect(resGlobalAfterPassive.findings.some((f) => f.commitmentId === 'cmt_A')).toBe(true)
+
+    // Part 2: newly created commitment:C arriving mid-global runs independently instead of returning empty reused result
+    await m3Store.updateProactivityState((cur) => ({ ...cur, recentSignalHashes: {} }))
+    await m3Store.table('commitments').update('cmt_A', (cur) => ({
+      ...cur,
+      lastCheckedAt: undefined,
+    }))
+    const gateA = createDeferred<ThinkOutput>()
+    const startedA = createDeferred<void>()
+    const engineNew = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => undefined,
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      collectConsentedSources: async ({ sourceIds }) => {
+        if (sourceIds.includes('dsh')) {
+          return {
+            items: [
+              {
+                id: 'act_A_2',
+                sourceId: 'dsh',
+                sourceRef: 'dsh:A_2',
+                timestamp: new Date(nowMs).toISOString(),
+                title: 'Stalled A2',
+                summary: 'Check A2',
+              },
+            ],
+            bySource: {},
+          }
+        }
+        return {
+          items: [
+            {
+              id: 'act_C_2',
+              sourceId: 'codex',
+              sourceRef: 'codex:C_2',
+              timestamp: new Date(nowMs).toISOString(),
+              title: 'Stalled C2',
+              summary: 'Check C2',
+            },
+          ],
+          bySource: {},
+        }
+      },
+      now: () => nowMs + 10_000,
+      think: async ({ signals }) => {
+        const cid = signals[0]?.commitmentId
+        if (cid === 'cmt_A') {
+          startedA.resolve()
+          return gateA.promise
+        }
+        return {
+          decision: 'notify',
+          summary: `发现 ${cid}`,
+          text: `详情 ${cid}`,
+          tokensUsed: 90,
+        }
+      },
+    })
+
+    const pGlobal = engineNew.runManualCheck()
+    await startedA.promise
+
+    // Add cmt_C AFTER global already snapshotted active commitments
+    await m3Store.table('commitments').put(
+      'cmt_C',
+      makeDecoupledCommitment({
+        id: 'cmt_C',
+        statement: '新添加跟进 C',
+        triggerSpec: {
+          conditionSummary: 'codex',
+          sourceIds: ['codex'],
+          probe: { kind: 'activity_sources' },
+        },
+      }),
+    )
+    const pC = engineNew.runManualCheck({ commitmentId: 'cmt_C' })
+    gateA.resolve({
+      decision: 'notify',
+      summary: '发现 cmt_A',
+      text: '详情 cmt_A',
+      tokensUsed: 100,
+    })
+
+    const [resGlobal, resC] = await Promise.all([pGlobal, pC])
+    expect(resGlobal.checkedCommitmentIds).toEqual(['cmt_A'])
+    expect(resC.scope).toBe('commitment')
+    expect(resC.checkedCommitmentIds).toEqual(['cmt_C'])
+    expect(resC.inFlightReused).toBeFalsy()
+    expect(resC.thinkCalled).toBe(true)
+    expect(resC.findings).toHaveLength(1)
+    expect(resC.findings[0]!.commitmentId).toBe('cmt_C')
+  })
+})
