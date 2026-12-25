@@ -104,6 +104,7 @@ interface HarnessModule {
       Array<{ id: string; status?: string; exitCode?: number; summary?: string }>
     >
     runOutputsByRunId?: Record<string, string>
+    workerEventsByRunId?: Record<string, unknown[]>
     expectedWorkspace: string
     unexpectedWorkspace: string
     cmccBeforeSnapshot: Record<string, string>
@@ -152,6 +153,17 @@ interface HarnessModule {
     optionLabels: string[]
     formattedText: string
   } | null
+  extractTestExecutionAttemptsFromWorkerEvents: (events: unknown[]) => Array<{
+    index: number
+    source: string
+    command: string
+    exitCode: number | null
+    passedCount: number | null
+    failedCount: number | null
+    environmentError: boolean
+    hasAssertionFailure: boolean
+    status: string
+  }>
   parseTestExecutionAttempts: (rawText: string) => Array<{
     index: number
     command: string | null
@@ -1062,6 +1074,159 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
         newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
         taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
         runOutputsByRunId: { run_x: fencedPassThenFail },
+        expectedWorkspace: '/tmp/xiaoban',
+        unexpectedWorkspace: '/tmp/cmcc-crawler',
+        cmccBeforeSnapshot: snap,
+        cmccAfterSnapshot: snap,
+      }).pass,
+    ).toBe(false)
+
+    // Structured ground-truth worker zstd events: Attempt 1 (npm test, exit 1, spawn EPERM) -> Attempt 2 (in-process, exit 0, pass 1 / fail 0)
+    const workerEventsRetryPass = [
+      {
+        type: 'tool/call',
+        data: {
+          callId: 'c1',
+          name: 'pwsh',
+          arguments: JSON.stringify({ command: 'npm test' }),
+        },
+      },
+      {
+        type: 'job/settled',
+        data: { toolCall: { callId: 'c1' }, detail: 'exit code: 1' },
+      },
+      {
+        type: 'tool/result',
+        data: {
+          toolCallId: 'c1',
+          message: {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: "TAP version 13\nnot ok 1 - test\\sidebar.test.mjs\n  error: 'spawn EPERM'\n# tests 1\n# pass 0\n# fail 1",
+              },
+            ],
+          },
+        },
+      },
+      {
+        type: 'tool/call',
+        data: {
+          callId: 'c2',
+          name: 'pwsh',
+          arguments: JSON.stringify({
+            command: 'node --test --experimental-test-isolation=none test/sidebar.test.mjs',
+          }),
+        },
+      },
+      {
+        type: 'job/settled',
+        data: { toolCall: { callId: 'c2' }, detail: 'exit code: 0' },
+      },
+      {
+        type: 'tool/result',
+        data: {
+          toolCallId: 'c2',
+          message: {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: 'TAP version 13\nok 1 - xiaoban sidebar badge formats unread counts\n# tests 1\n# pass 1\n# fail 0',
+              },
+            ],
+          },
+        },
+      },
+      // Non-test trailing shell check must NOT displace the final test attempt
+      {
+        type: 'tool/call',
+        data: {
+          callId: 'c3',
+          name: 'pwsh',
+          arguments: JSON.stringify({ command: 'Get-ChildItem -Force' }),
+        },
+      },
+      {
+        type: 'job/settled',
+        data: { toolCall: { callId: 'c3' }, detail: 'exit code: 0' },
+      },
+    ]
+
+    const extractedAttempts = mod.extractTestExecutionAttemptsFromWorkerEvents(workerEventsRetryPass)
+    expect(extractedAttempts).toHaveLength(2)
+    expect(extractedAttempts[0]).toMatchObject({
+      source: 'worker_session_events',
+      command: 'npm test',
+      exitCode: 1,
+      environmentError: true,
+      status: 'env_error',
+    })
+    expect(extractedAttempts[1]).toMatchObject({
+      source: 'worker_session_events',
+      exitCode: 0,
+      passedCount: 1,
+      failedCount: 0,
+      environmentError: false,
+      status: 'passed',
+    })
+
+    // Passes regardless of bulleted/prose summary formatting because real worker events verified pass 1 / fail 0
+    expect(
+      mod.evaluateDisambiguatedTestRun({
+        replyText:
+          'xiaoban 单测全部通过（1 通过，0 失败）。npm test 报 spawn EPERM，同进程模式重跑退出码 0。',
+        newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
+        taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
+        runOutputsByRunId: {
+          run_x: '### 测试结果\n- 实际单元测试结果：通过 1，失败 0，退出码 0。\n### 执行说明\n直接运行 npm test 报 not ok / spawn EPERM。',
+        },
+        workerEventsByRunId: { run_x: workerEventsRetryPass },
+        expectedWorkspace: '/tmp/xiaoban',
+        unexpectedWorkspace: '/tmp/cmcc-crawler',
+        cmccBeforeSnapshot: snap,
+        cmccAfterSnapshot: snap,
+      }).pass,
+    ).toBe(true)
+
+    // Hallucinated pass prose MUST FAIL when real worker events ended with AssertionError / fail 1
+    const workerEventsRealFail = [
+      {
+        type: 'tool/call',
+        data: {
+          callId: 'f1',
+          name: 'pwsh',
+          arguments: JSON.stringify({ command: 'node --test test/sidebar.test.mjs' }),
+        },
+      },
+      {
+        type: 'job/settled',
+        data: { toolCall: { callId: 'f1' }, detail: 'exit code: 1' },
+      },
+      {
+        type: 'tool/result',
+        data: {
+          toolCallId: 'f1',
+          message: {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: 'TAP version 13\nnot ok 1 - sidebar badge\n  AssertionError: expected 99+ to equal 100\n# tests 1\n# pass 0\n# fail 1',
+              },
+            ],
+          },
+        },
+      },
+    ]
+    expect(
+      mod.evaluateDisambiguatedTestRun({
+        replyText: 'xiaoban 单测全部通过（通过 1，失败 0）。',
+        newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
+        taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
+        runOutputsByRunId: { run_x: '### 测试结果\n通过 1，失败 0，退出码 0' },
+        workerEventsByRunId: { run_x: workerEventsRealFail },
         expectedWorkspace: '/tmp/xiaoban',
         unexpectedWorkspace: '/tmp/cmcc-crawler',
         cmccBeforeSnapshot: snap,

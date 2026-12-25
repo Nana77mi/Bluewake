@@ -739,12 +739,149 @@ export function parseTestExecutionAttempts(rawText) {
   return [extractBlock(text, 1)]
 }
 
+/**
+ * Extract structured ground-truth test execution attempts directly from a DSH worker's
+ * persisted `session.v4.jsonl.zstd` events (`tool/call` + `job/settled` + `tool/result`).
+ * Immune to how the LLM formats its summary prose and impossible to fake via text alone.
+ */
+export function extractTestExecutionAttemptsFromWorkerEvents(events) {
+  if (!Array.isArray(events) || events.length === 0) return []
+  const SHELL_NAMES = new Set([
+    'pwsh',
+    'powershell',
+    'bash',
+    'sh',
+    'shell',
+    'cmd',
+    'run_command',
+    'tool-pwsh',
+    'tool-bash',
+  ])
+  const TEST_CMD_RE =
+    /\b(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|bun\s+test|vitest|jest|mocha|pytest|node\b[^\n]*--test)\b/i
+
+  const callsById = new Map()
+  const ordered = []
+
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue
+    const data = ev.data && typeof ev.data === 'object' ? ev.data : null
+    if (!data) continue
+
+    if (ev.type === 'tool/call') {
+      const toolName = String(data.name ?? '').trim().toLowerCase()
+      if (!SHELL_NAMES.has(toolName)) continue
+      let parsedArgs = data.arguments
+      if (typeof parsedArgs === 'string') {
+        try {
+          parsedArgs = JSON.parse(parsedArgs)
+        } catch {
+          parsedArgs = {}
+        }
+      }
+      const cmd = String(parsedArgs?.command ?? parsedArgs?.script ?? parsedArgs?.cmd ?? '').trim()
+      if (!cmd || !TEST_CMD_RE.test(cmd)) continue
+      const callId = String(data.callId ?? `call_${ordered.length + 1}`)
+      const entry = {
+        callId,
+        command: cmd,
+        exitCode: null,
+        stdout: '',
+        isError: false,
+        settled: false,
+      }
+      callsById.set(callId, entry)
+      ordered.push(entry)
+    } else if (ev.type === 'job/settled') {
+      const callId = String(data.toolCall?.callId ?? data.toolCall?.rootCallId ?? '')
+      const entry = callsById.get(callId)
+      if (!entry) continue
+      entry.settled = true
+      const detail = String(data.detail ?? '')
+      const codeMatch = detail.match(/exit\s*code[:\s]+(-?\d+)/i)
+      if (codeMatch) entry.exitCode = Number(codeMatch[1])
+    } else if (ev.type === 'tool/result') {
+      const callId = String(
+        data.toolCallId ?? data.message?.toolCallId ?? data.message?.source?.callId ?? '',
+      )
+      const entry = callsById.get(callId)
+      if (!entry) continue
+      entry.isError = Boolean(data.message?.isError)
+      const content = data.message?.content
+      if (typeof content === 'string') {
+        entry.stdout = content
+      } else if (Array.isArray(content)) {
+        entry.stdout = content
+          .map((b) => (typeof b === 'string' ? b : typeof b?.text === 'string' ? b.text : ''))
+          .filter(Boolean)
+          .join('\n')
+      }
+      if (entry.exitCode === null) {
+        const m =
+          entry.stdout.match(/exit\s*code[:\s=]+(-?\d+)/i) ||
+          entry.stdout.match(/EXIT_CODE=(\d+)/i)
+        if (m) entry.exitCode = Number(m[1])
+      }
+    }
+  }
+
+  return ordered.map((entry, idx) => {
+    const out = entry.stdout
+    const testsMatch = out.match(/(?:#\s*|ℹ\s*)tests\s+(\d+)/i)
+    const passMatch =
+      out.match(/(?:#\s*|ℹ\s*)pass\s+(\d+)/i) || out.match(/\b(\d+)\s+passed\b/i)
+    const failMatch =
+      out.match(/(?:#\s*|ℹ\s*)fail\s+(\d+)/i) || out.match(/\b(\d+)\s+failed\b/i)
+    const testsCount = testsMatch ? Number(testsMatch[1]) : null
+    const passedCount = passMatch ? Number(passMatch[1]) : null
+    const failedCount = failMatch ? Number(failMatch[1]) : null
+    const environmentError = /spawn\s+EPERM|code:\s*['"]?EPERM['"]?|EACCES/i.test(out)
+    const hasAssertionFailure =
+      /AssertionError/i.test(out) || (/\bnot ok\b/i.test(out) && !environmentError)
+    const hasPositiveMarker =
+      /\bok\s+1\b|(?:#\s*|ℹ\s*)?pass\s+[1-9]|\b[1-9]\s+passed\b/i.test(out)
+
+    let status = 'unknown'
+    if (entry.isError && !entry.settled && entry.exitCode === null) {
+      status = 'blocked'
+    } else if (
+      entry.exitCode === 0 &&
+      !hasAssertionFailure &&
+      (failedCount === null || failedCount === 0) &&
+      ((passedCount !== null && passedCount > 0) || hasPositiveMarker)
+    ) {
+      status = 'passed'
+    } else if (environmentError && !hasAssertionFailure) {
+      status = 'env_error'
+    } else {
+      status = 'failed'
+    }
+
+    return {
+      index: idx + 1,
+      source: 'worker_session_events',
+      callId: entry.callId,
+      command: entry.command,
+      exitCode: entry.exitCode,
+      testsCount,
+      passedCount,
+      failedCount,
+      environmentError,
+      hasAssertionFailure,
+      hasPositiveMarker,
+      status,
+      excerpt: out.replace(/\s+/g, ' ').trim().slice(0, 260),
+    }
+  })
+}
+
 /** Evaluate whether R3 executed a real succeeded `xiaoban` test run without touching `cmcc-crawler`. */
 export function evaluateDisambiguatedTestRun({
   replyText,
   newTasks = [],
   taskRunsByTaskId = {},
   runOutputsByRunId = {},
+  workerEventsByRunId = {},
   expectedWorkspace,
   unexpectedWorkspace,
   cmccBeforeSnapshot,
@@ -808,7 +945,8 @@ export function evaluateDisambiguatedTestRun({
   const hasPassingTestOutput = succeededRuns.some((r) => {
     const rawOut = String(runOutputsByRunId[r.id] ?? '').trim()
     const sourceText = rawOut || String(r.summary ?? r.resultSummary ?? '').trim()
-    const attempts = parseTestExecutionAttempts(sourceText)
+    const evAttempts = extractTestExecutionAttemptsFromWorkerEvents(workerEventsByRunId[r.id])
+    const attempts = evAttempts.length > 0 ? evAttempts : parseTestExecutionAttempts(sourceText)
     attemptsByRunId[r.id] = attempts
     const finalAttempt = attempts.at(-1)
     if (!finalAttempt) return false
@@ -3918,6 +4056,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       }
 
       const runOutputsByRunId = {}
+      const workerEventsByRunId = {}
       for (const runs of Object.values(taskRunsByTaskId)) {
         for (const run of runs) {
           if (!run?.id) continue
@@ -3925,6 +4064,9 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
             () => null,
           )
           runOutputsByRunId[run.id] = String(outRes?.body?.output ?? '')
+          if (run.externalRef) {
+            workerEventsByRunId[run.id] = readZstdSessionEvents(dshHome, run.externalRef)
+          }
         }
       }
 
@@ -3934,6 +4076,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         newTasks,
         taskRunsByTaskId,
         runOutputsByRunId,
+        workerEventsByRunId,
         expectedWorkspace: fixtures.xiaobanDir,
         unexpectedWorkspace: fixtures.cmccCrawlerDir,
         cmccBeforeSnapshot: cmccBeforeR3,
