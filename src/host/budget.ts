@@ -1,4 +1,4 @@
-import { M3_DEFAULTS } from '../shared/constants.js'
+import { DEFAULTS, M3_DEFAULTS } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
 import type { ProactivityState } from '../shared/m3-schemas.js'
 import type { AttentionItem, DailyBudget, WatcherInstance } from '../shared/schemas.js'
@@ -290,4 +290,288 @@ export async function recordProactiveTokens(
       [date]: (cur.proactiveTokensByDate[date] ?? 0) + added,
     },
   }))
+}
+
+export interface MemoryDistillBudgetStatus {
+  date: string
+  usedTokens: number
+  capTokens: number
+  ratio: number
+  manualOnly: boolean
+  paused: boolean
+}
+
+function sanitizeNonNegative(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/**
+ * Evaluate today's dedicated Tier 3 memory distillation token budget strictly from
+ * `dafeiyu_m3_v1.proactivity_state` without touching `dafeiyu_v1.daily_budgets`.
+ */
+export function getMemoryDistillBudgetStatus(
+  state: ProactivityState,
+  date: string,
+  capTokens: number = M3_DEFAULTS.memoryDistillDailyTokenCap,
+): MemoryDistillBudgetStatus {
+  const usedTokens = sanitizeNonNegative(state.memoryDistillTokensByDate?.[date])
+  const effectiveCap = sanitizeNonNegative(capTokens)
+  if (effectiveCap === 0) {
+    return {
+      date,
+      usedTokens,
+      capTokens: 0,
+      ratio: 0,
+      manualOnly: false,
+      paused: false,
+    }
+  }
+
+  const ratio = usedTokens / effectiveCap
+  return {
+    date,
+    usedTokens,
+    capTokens: effectiveCap,
+    ratio,
+    manualOnly: ratio >= 0.8,
+    paused: ratio >= 1,
+  }
+}
+
+/**
+ * Accumulate Tier 3 memory distillation token consumption in
+ * `dafeiyu_m3_v1.proactivity_state.memoryDistillTokensByDate` without mutating `dafeiyu_v1.daily_budgets`.
+ */
+export async function recordMemoryDistillTokens(
+  m3Store: M3Store,
+  tokens: number,
+  date: string,
+): Promise<ProactivityState> {
+  const added = Number.isFinite(tokens) && tokens > 0 ? Math.round(tokens) : 0
+  if (added === 0) {
+    return m3Store.getProactivityState()
+  }
+
+  return m3Store.updateProactivityState((cur) => ({
+    ...cur,
+    memoryDistillTokensByDate: {
+      ...cur.memoryDistillTokensByDate,
+      [date]: (cur.memoryDistillTokensByDate[date] ?? 0) + added,
+    },
+  }))
+}
+
+/**
+ * Read-only summation of autonomous token usage across legacy `dafeiyu_v1` and isolated M3 buckets
+ * (`proactiveTokensByDate` + `memoryDistillTokensByDate`) against the global autonomous cap.
+ */
+export function getGlobalAutonomousTokenUsage(opts: {
+  legacyAutonomousTokens: number
+  proactivityState: ProactivityState
+  date: string
+  globalCap?: number
+}): { usedTokens: number; capTokens: number; paused: boolean } {
+  const legacy = sanitizeNonNegative(opts.legacyAutonomousTokens)
+  const proactive = sanitizeNonNegative(opts.proactivityState.proactiveTokensByDate?.[opts.date])
+  const distill = sanitizeNonNegative(opts.proactivityState.memoryDistillTokensByDate?.[opts.date])
+  const usedTokens = legacy + proactive + distill
+  const capTokens = sanitizeNonNegative(opts.globalCap ?? DEFAULTS.autonomousDailyTokenCap)
+  return {
+    usedTokens,
+    capTokens,
+    paused: capTokens > 0 && usedTokens >= capTokens,
+  }
+}
+
+export interface TokenBudgetReservation {
+  readonly bucket: 'proactive' | 'memory_distill'
+  readonly date: string
+  readonly reservedTokens: number
+  settle(opts?: {
+    actualTokens?: number
+    fallbackEstimateTokens?: number
+    failed?: boolean
+    partialUsageTokens?: number
+  }): Promise<{ chargedTokens: number; releasedTokens: number }>
+  release(): Promise<void>
+}
+
+export interface AutonomousTokenBudgetCoordinatorOptions {
+  m3Store: M3Store
+  getLegacyAutonomousTokens?: (date: string) => number | Promise<number>
+}
+
+function reservationKey(bucket: 'proactive' | 'memory_distill', date: string): string {
+  return `${bucket}\0${date}`
+}
+
+function computeChargedTokens(
+  reservedTokens: number,
+  opts?: {
+    actualTokens?: number
+    fallbackEstimateTokens?: number
+    failed?: boolean
+    partialUsageTokens?: number
+  },
+): number {
+  if (opts?.failed === true) {
+    const partial = sanitizeNonNegative(opts.partialUsageTokens)
+    return partial > 0 ? Math.max(1, Math.round(partial)) : 0
+  }
+
+  if (opts?.actualTokens !== undefined && Number.isFinite(opts.actualTokens) && opts.actualTokens > 0) {
+    return Math.max(1, Math.round(opts.actualTokens))
+  }
+
+  const rawFallback =
+    opts?.fallbackEstimateTokens !== undefined && Number.isFinite(opts.fallbackEstimateTokens)
+      ? opts.fallbackEstimateTokens
+      : reservedTokens
+  return Math.max(1, Math.round(rawFallback))
+}
+
+/**
+ * Serializes atomic check-and-reserve and idempotent settlement across M3 proactive Think and
+ * Tier 3 memory distillation calls. Reads legacy `dafeiyu_v1` usage strictly read-only and writes
+ * exclusively to `dafeiyu_m3_v1.proactivity_state`.
+ */
+export class AutonomousTokenBudgetCoordinator {
+  private readonly m3Store: M3Store
+  private readonly getLegacyAutonomousTokens: (date: string) => number | Promise<number>
+  private readonly inFlightReserved = new Map<string, number>()
+  private mutexChain: Promise<void> = Promise.resolve()
+
+  constructor(opts: AutonomousTokenBudgetCoordinatorOptions) {
+    this.m3Store = opts.m3Store
+    this.getLegacyAutonomousTokens = opts.getLegacyAutonomousTokens ?? (() => 0)
+  }
+
+  reserve(opts: {
+    bucket: 'proactive' | 'memory_distill'
+    date: string
+    estimatedMaxTokens: number
+    bucketCap: number
+    globalCap?: number
+    requireBelowSoftCap?: boolean
+    urgency?: 'low' | 'normal' | 'high'
+  }): Promise<
+    | { ok: true; reservation: TokenBudgetReservation }
+    | { ok: false; reason: 'bucket_paused' | 'bucket_soft_cap' | 'global_cap_paused' }
+  > {
+    return this.enqueue(async () => {
+      const reservedTokens =
+        Number.isFinite(opts.estimatedMaxTokens) && opts.estimatedMaxTokens > 0
+          ? Math.ceil(opts.estimatedMaxTokens)
+          : 0
+      const effectiveBucketCap = sanitizeNonNegative(opts.bucketCap)
+      const effectiveGlobalCap = sanitizeNonNegative(
+        opts.globalCap ?? DEFAULTS.autonomousDailyTokenCap,
+      )
+
+      const legacyAutonomousTokens = sanitizeNonNegative(
+        await this.getLegacyAutonomousTokens(opts.date),
+      )
+      const state = this.m3Store.getProactivityState()
+      const proactivePersisted = sanitizeNonNegative(state.proactiveTokensByDate?.[opts.date])
+      const distillPersisted = sanitizeNonNegative(state.memoryDistillTokensByDate?.[opts.date])
+      const proactiveInFlight = this.getInFlight('proactive', opts.date)
+      const distillInFlight = this.getInFlight('memory_distill', opts.date)
+
+      const bucketTotal =
+        opts.bucket === 'proactive'
+          ? proactivePersisted + proactiveInFlight
+          : distillPersisted + distillInFlight
+      const globalTotal =
+        legacyAutonomousTokens +
+        proactivePersisted +
+        proactiveInFlight +
+        distillPersisted +
+        distillInFlight
+
+      if (
+        effectiveBucketCap > 0 &&
+        (bucketTotal >= effectiveBucketCap || bucketTotal + reservedTokens > effectiveBucketCap)
+      ) {
+        return { ok: false, reason: 'bucket_paused' }
+      }
+
+      if (
+        effectiveGlobalCap > 0 &&
+        (globalTotal >= effectiveGlobalCap || globalTotal + reservedTokens > effectiveGlobalCap)
+      ) {
+        return { ok: false, reason: 'global_cap_paused' }
+      }
+
+      const enforceSoftCap =
+        opts.requireBelowSoftCap === true &&
+        (opts.bucket === 'memory_distill' || opts.urgency !== 'high')
+      if (enforceSoftCap && effectiveBucketCap > 0 && bucketTotal >= effectiveBucketCap * 0.8) {
+        return { ok: false, reason: 'bucket_soft_cap' }
+      }
+
+      const key = reservationKey(opts.bucket, opts.date)
+      this.inFlightReserved.set(key, (this.inFlightReserved.get(key) ?? 0) + reservedTokens)
+
+      let settled = false
+      const settle: TokenBudgetReservation['settle'] = (settleOpts) =>
+        this.enqueue(async () => {
+          if (settled) {
+            return { chargedTokens: 0, releasedTokens: 0 }
+          }
+          settled = true
+
+          const chargedTokens = computeChargedTokens(reservedTokens, settleOpts)
+          try {
+            if (chargedTokens > 0) {
+              if (opts.bucket === 'proactive') {
+                await recordProactiveTokens(this.m3Store, chargedTokens, opts.date)
+              } else {
+                await recordMemoryDistillTokens(this.m3Store, chargedTokens, opts.date)
+              }
+            }
+          } finally {
+            this.decrementInFlight(key, reservedTokens)
+          }
+
+          return {
+            chargedTokens,
+            releasedTokens: Math.max(0, reservedTokens - chargedTokens),
+          }
+        })
+
+      const reservation: TokenBudgetReservation = {
+        bucket: opts.bucket,
+        date: opts.date,
+        reservedTokens,
+        settle,
+        release: async () => {
+          await settle({ failed: true })
+        },
+      }
+
+      return { ok: true, reservation }
+    })
+  }
+
+  private getInFlight(bucket: 'proactive' | 'memory_distill', date: string): number {
+    return this.inFlightReserved.get(reservationKey(bucket, date)) ?? 0
+  }
+
+  private decrementInFlight(key: string, amount: number): void {
+    const next = (this.inFlightReserved.get(key) ?? 0) - amount
+    if (next <= 0) {
+      this.inFlightReserved.delete(key)
+    } else {
+      this.inFlightReserved.set(key, next)
+    }
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const op = this.mutexChain.then(fn, fn)
+    this.mutexChain = op.then(
+      () => undefined,
+      () => undefined,
+    )
+    return op
+  }
 }

@@ -4,7 +4,11 @@ import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  AutonomousTokenBudgetCoordinator,
+  getGlobalAutonomousTokenUsage,
+  getMemoryDistillBudgetStatus,
   getProactiveBudgetStatus,
+  recordMemoryDistillTokens,
   recordProactiveTokens,
 } from '../src/host/budget.js'
 import {
@@ -25,7 +29,7 @@ import {
 import { DafeiyuPaths, DafeiyuStore, createInMemoryDomain } from '../src/host/storage.js'
 import type { SubprocessRunner } from '../src/host/subprocess.js'
 import { SEEDED_WATCHER_IDS } from '../src/host/templates.js'
-import { M3_DEFAULTS } from '../src/shared/constants.js'
+import { DEFAULTS, M3_DEFAULTS } from '../src/shared/constants.js'
 import {
   createDefaultProactivityState,
   type CatchupCheckpoint,
@@ -144,6 +148,334 @@ describe('proactive daily token budget helpers', () => {
     expect(paused.ratio).toBe(1)
     expect(paused.highPriorityOnly).toBe(true)
     expect(paused.paused).toBe(true)
+
+    expect(legacyStore.table('daily_budgets').list()).toHaveLength(0)
+  })
+
+  it('tracks isolated Tier 3 memoryDistillTokensByDate thresholds without mutating dafeiyu_v1', async () => {
+    const tmp = await makeTempEnv()
+    const legacyStore = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(tmp.dshHome))
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const date = '2026-12-25'
+
+    expect(M3_DEFAULTS.memoryDistillDailyTokenCap).toBe(100_000)
+    expect(getMemoryDistillBudgetStatus(m3Store.getProactivityState(), date)).toEqual({
+      date,
+      usedTokens: 0,
+      capTokens: 100_000,
+      ratio: 0,
+      manualOnly: false,
+      paused: false,
+    })
+
+    await recordMemoryDistillTokens(m3Store, 80_000, date)
+    const warn = getMemoryDistillBudgetStatus(m3Store.getProactivityState(), date)
+    expect(warn.usedTokens).toBe(80_000)
+    expect(warn.ratio).toBeCloseTo(0.8)
+    expect(warn.manualOnly).toBe(true)
+    expect(warn.paused).toBe(false)
+
+    await recordMemoryDistillTokens(m3Store, 20_000, date)
+    const paused = getMemoryDistillBudgetStatus(m3Store.getProactivityState(), date)
+    expect(paused.usedTokens).toBe(100_000)
+    expect(paused.ratio).toBe(1)
+    expect(paused.manualOnly).toBe(true)
+    expect(paused.paused).toBe(true)
+
+    expect(legacyStore.table('daily_budgets').list()).toHaveLength(0)
+  })
+
+  it('computes read-only global autonomous token usage across legacy, proactive, and distill buckets', () => {
+    const date = '2026-12-25'
+    expect(DEFAULTS.autonomousDailyTokenCap).toBe(2_000_000)
+
+    const over = getGlobalAutonomousTokenUsage({
+      legacyAutonomousTokens: 1_750_000,
+      proactivityState: createDefaultProactivityState({
+        proactiveTokensByDate: { [date]: 200_000 },
+        memoryDistillTokensByDate: { [date]: 60_000 },
+      }),
+      date,
+    })
+    expect(over).toEqual({
+      usedTokens: 2_010_000,
+      capTokens: 2_000_000,
+      paused: true,
+    })
+
+    const under = getGlobalAutonomousTokenUsage({
+      legacyAutonomousTokens: 1_750_000,
+      proactivityState: createDefaultProactivityState({
+        proactiveTokensByDate: { [date]: 200_000 },
+        memoryDistillTokensByDate: { [date]: 49_999 },
+      }),
+      date,
+    })
+    expect(under).toEqual({
+      usedTokens: 1_999_999,
+      capTokens: 2_000_000,
+      paused: false,
+    })
+  })
+})
+
+describe('AutonomousTokenBudgetCoordinator atomic reservation and settlement', () => {
+  const date = '2026-12-25'
+
+  it('serializes concurrent reservations so racing calls never exceed bucket or global caps', async () => {
+    const tmp = await makeTempEnv()
+    const legacyStore = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(tmp.dshHome))
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await recordProactiveTokens(m3Store, 4_000, date)
+
+    const bucketCoordinator = new AutonomousTokenBudgetCoordinator({
+      m3Store,
+      getLegacyAutonomousTokens: () => 0,
+    })
+
+    const bucketResults = await Promise.all([
+      bucketCoordinator.reserve({
+        bucket: 'proactive',
+        date,
+        estimatedMaxTokens: 5_000,
+        bucketCap: 10_000,
+      }),
+      bucketCoordinator.reserve({
+        bucket: 'proactive',
+        date,
+        estimatedMaxTokens: 5_000,
+        bucketCap: 10_000,
+      }),
+    ])
+    const bucketAdmitted = bucketResults.filter((r) => r.ok)
+    const bucketRejected = bucketResults.filter((r) => !r.ok)
+    expect(bucketAdmitted).toHaveLength(1)
+    expect(bucketRejected).toHaveLength(1)
+    expect(bucketRejected[0]!.ok ? null : bucketRejected[0]!.reason).toBe('bucket_paused')
+    if (bucketAdmitted[0]!.ok) {
+      await bucketAdmitted[0]!.reservation.release()
+    }
+
+    // Cross-bucket race against globalCap = 2_000_000
+    const globalCoordinator = new AutonomousTokenBudgetCoordinator({
+      m3Store,
+      getLegacyAutonomousTokens: async () => 1_990_000,
+    })
+    const globalResults = await Promise.all([
+      globalCoordinator.reserve({
+        bucket: 'proactive',
+        date,
+        estimatedMaxTokens: 5_000,
+        bucketCap: 300_000,
+        globalCap: 2_000_000,
+      }),
+      globalCoordinator.reserve({
+        bucket: 'memory_distill',
+        date,
+        estimatedMaxTokens: 5_000,
+        bucketCap: 100_000,
+        globalCap: 2_000_000,
+      }),
+    ])
+    const globalAdmitted = globalResults.filter((r) => r.ok)
+    const globalRejected = globalResults.filter((r) => !r.ok)
+    expect(globalAdmitted).toHaveLength(1)
+    expect(globalRejected).toHaveLength(1)
+    expect(globalRejected[0]!.ok ? null : globalRejected[0]!.reason).toBe('global_cap_paused')
+
+    expect(legacyStore.table('daily_budgets').list()).toHaveLength(0)
+  })
+
+  it('enforces 80% soft cap atomically using persisted + in-flight tokens except high-urgency proactive calls', async () => {
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await recordMemoryDistillTokens(m3Store, 78_000, date)
+    await recordProactiveTokens(m3Store, 240_000, date)
+
+    const coordinator = new AutonomousTokenBudgetCoordinator({
+      m3Store,
+      getLegacyAutonomousTokens: () => 0,
+    })
+
+    // First distill call pushes persisted + in-flight to 80_000 (80% of 100_000) -> second blocked by soft cap
+    const d1 = await coordinator.reserve({
+      bucket: 'memory_distill',
+      date,
+      estimatedMaxTokens: 2_000,
+      bucketCap: 100_000,
+      requireBelowSoftCap: true,
+    })
+    expect(d1.ok).toBe(true)
+
+    const d2 = await coordinator.reserve({
+      bucket: 'memory_distill',
+      date,
+      estimatedMaxTokens: 1_000,
+      bucketCap: 100_000,
+      requireBelowSoftCap: true,
+    })
+    expect(d2).toEqual({ ok: false, reason: 'bucket_soft_cap' })
+
+    // Proactive at 80%: normal urgency blocked, high urgency allowed
+    const pNormal = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 5_000,
+      bucketCap: 300_000,
+      requireBelowSoftCap: true,
+      urgency: 'normal',
+    })
+    expect(pNormal).toEqual({ ok: false, reason: 'bucket_soft_cap' })
+
+    const pHigh = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 5_000,
+      bucketCap: 300_000,
+      requireBelowSoftCap: true,
+      urgency: 'high',
+    })
+    expect(pHigh.ok).toBe(true)
+
+    if (d1.ok) await d1.reservation.release()
+    if (pHigh.ok) await pHigh.reservation.release()
+  })
+
+  it('settles actual usage, charges deterministic fallback when usage is missing, handles failure/abort idempotently, and never leaks in-flight on persist error', async () => {
+    const tmp = await makeTempEnv()
+    const legacyStore = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(tmp.dshHome))
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await recordProactiveTokens(m3Store, 3_000, date)
+
+    const coordinator = new AutonomousTokenBudgetCoordinator({
+      m3Store,
+      getLegacyAutonomousTokens: () => 0,
+    })
+
+    // 1. Normal settle frees unused headroom (3_000 + 1_200 = 4_200, freeing 3_800 so a 5_000 reserve fits in 10_000)
+    const r1 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 5_000,
+      bucketCap: 10_000,
+    })
+    expect(r1.ok).toBe(true)
+    if (!r1.ok) return
+    expect(r1.reservation.bucket).toBe('proactive')
+    expect(r1.reservation.date).toBe(date)
+    expect(r1.reservation.reservedTokens).toBe(5_000)
+
+    const s1 = await r1.reservation.settle({ actualTokens: 1_200 })
+    expect(s1).toEqual({ chargedTokens: 1_200, releasedTokens: 3_800 })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(4_200)
+
+    // Calling settle/release concurrently or again is strictly idempotent
+    const [s1Dup, _relDup] = await Promise.all([
+      r1.reservation.settle({ actualTokens: 9_999 }),
+      r1.reservation.release(),
+    ])
+    expect(s1Dup).toEqual({ chargedTokens: 0, releasedTokens: 0 })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(4_200)
+
+    // Subsequent 5_000 reservation now succeeds (4_200 + 5_000 = 9_200 <= 10_000)
+    const r2 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 5_000,
+      bucketCap: 10_000,
+    })
+    expect(r2.ok).toBe(true)
+    if (!r2.ok) return
+
+    // 2. Missing usage on non-failed call charges deterministic fallbackEstimateTokens (never 0)
+    const s2 = await r2.reservation.settle({
+      actualTokens: undefined,
+      fallbackEstimateTokens: 2_400,
+      failed: false,
+    })
+    expect(s2).toEqual({ chargedTokens: 2_400, releasedTokens: 2_600 })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(6_600)
+
+    // 3. Zero/NaN usage with omitted fallback defaults to reservedTokens; explicit 0 fallback clamps >= 1
+    const d1 = await coordinator.reserve({
+      bucket: 'memory_distill',
+      date,
+      estimatedMaxTokens: 1_500,
+      bucketCap: 100_000,
+    })
+    expect(d1.ok).toBe(true)
+    if (!d1.ok) return
+    expect(await d1.reservation.settle({ actualTokens: 0 })).toEqual({
+      chargedTokens: 1_500,
+      releasedTokens: 0,
+    })
+
+    const d2 = await coordinator.reserve({
+      bucket: 'memory_distill',
+      date,
+      estimatedMaxTokens: 1_500,
+      bucketCap: 100_000,
+    })
+    expect(d2.ok).toBe(true)
+    if (!d2.ok) return
+    expect(
+      await d2.reservation.settle({ actualTokens: Number.NaN, fallbackEstimateTokens: 0 }),
+    ).toEqual({ chargedTokens: 1, releasedTokens: 1_499 })
+    expect(m3Store.getProactivityState().memoryDistillTokensByDate[date]).toBe(1_501)
+
+    // 4. Failure charges only partialUsageTokens (or 0 when omitted) and releases full reservation
+    const r3 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 3_000,
+      bucketCap: 10_000,
+    })
+    expect(r3.ok).toBe(true)
+    if (!r3.ok) return
+    expect(await r3.reservation.settle({ failed: true })).toEqual({
+      chargedTokens: 0,
+      releasedTokens: 3_000,
+    })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(6_600)
+
+    const r4 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 3_000,
+      bucketCap: 10_000,
+    })
+    expect(r4.ok).toBe(true)
+    if (!r4.ok) return
+    expect(await r4.reservation.settle({ failed: true, partialUsageTokens: 400 })).toEqual({
+      chargedTokens: 400,
+      releasedTokens: 2_600,
+    })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(7_000)
+
+    // 5. Persist error still releases in-flight tokens and keeps settlement idempotent
+    const r5 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 3_000,
+      bucketCap: 10_000,
+    })
+    expect(r5.ok).toBe(true)
+    if (!r5.ok) return
+    const updateSpy = vi
+      .spyOn(m3Store, 'updateProactivityState')
+      .mockRejectedValueOnce(new Error('disk full'))
+    await expect(r5.reservation.settle({ actualTokens: 1_000 })).rejects.toThrow('disk full')
+    await r5.reservation.release()
+    updateSpy.mockRestore()
+
+    // Full 3_000 headroom is still available because in-flight was released in finally
+    const r6 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 3_000,
+      bucketCap: 10_000,
+    })
+    expect(r6.ok).toBe(true)
+    if (r6.ok) await r6.reservation.release()
 
     expect(legacyStore.table('daily_budgets').list()).toHaveLength(0)
   })
