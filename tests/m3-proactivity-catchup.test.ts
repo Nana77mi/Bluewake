@@ -526,6 +526,7 @@ describe('ProactivityEngine 0-token Stage 1+2 gating', () => {
     await m3Store.updateCompanionMeta((cur) => ({
       ...cur,
       globalBgProactiveEnabled: true,
+      proactiveContactLevel: 'active',
       sourceConsent: { ...cur.sourceConsent, dsh: true },
     }))
     const companion = makeFakeCompanion(m3Store)
@@ -872,7 +873,7 @@ describe('ProactivityEngine isolation, security, verify_readonly, and circuit br
     expect(m3Store.getProactivityState().unreadCount).toBe(0)
   })
 
-  it('doubles heartbeat on 5 consecutive silent think cycles (capped at 360m), resets on user turn, and adapts feedback cooldown/weights', async () => {
+  it('backs off thinkCooldownUntil on 5 consecutive silent think cycles (capped at 360m) without altering check cadence, resets on user turn, and adapts feedback cooldown/weights', async () => {
     const tmp = await makeTempEnv()
     const m3Store = new M3Store(createInMemoryM3Domain())
     await m3Store.updateProactivityState(() =>
@@ -880,6 +881,8 @@ describe('ProactivityEngine isolation, security, verify_readonly, and circuit br
     )
     await m3Store.updateCompanionMeta((cur) => ({
       ...cur,
+      checkIntervalMinutes: 30,
+      proactiveContactLevel: 'active',
       globalBgProactiveEnabled: true,
       sourceConsent: { ...cur.sourceConsent, dsh: true },
     }))
@@ -926,22 +929,34 @@ describe('ProactivityEngine isolation, security, verify_readonly, and circuit br
       currentNow += 60_000
     }
     expect(m3Store.getProactivityState().consecutiveSilentCount).toBe(5)
-    expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(60)
+    expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(30)
+    expect(m3Store.getCompanionMeta().checkIntervalMinutes).toBe(30)
+    expect(m3Store.getProactivityState().thinkCooldownUntil).toBeDefined()
+    expect(
+      Date.parse(m3Store.getProactivityState().thinkCooldownUntil!) - (currentNow - 60_000),
+    ).toBe(60 * 60_000)
     expect(m3Store.getProactivityState().proactiveTokensByDate['2026-12-24']).toBe(2500)
 
-    // Verify cap at 360m
+    // Verify thinkCooldownUntil cap at 360m without mutating checkIntervalMinutes or currentHeartbeatMinutes
     await m3Store.updateProactivityState((cur) => ({
       ...cur,
-      consecutiveSilentCount: 4,
-      currentHeartbeatMinutes: 240,
+      consecutiveSilentCount: 19,
+      thinkCooldownUntil: undefined,
     }))
     await engine.runCycle({ kind: 'heartbeat' })
-    expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(360)
+    expect(m3Store.getProactivityState().consecutiveSilentCount).toBe(20)
+    expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(30)
+    expect(m3Store.getCompanionMeta().checkIntervalMinutes).toBe(30)
+    expect(Date.parse(m3Store.getProactivityState().thinkCooldownUntil!) - currentNow).toBe(
+      360 * 60_000,
+    )
 
-    // User interactive turn resets counter & heartbeat to 30m
+    // User interactive turn resets silent counter & thinkCooldownUntil while leaving check cadence untouched
     await engine.onUserInteractiveTurn()
     expect(m3Store.getProactivityState().consecutiveSilentCount).toBe(0)
+    expect(m3Store.getProactivityState().thinkCooldownUntil).toBeUndefined()
     expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(30)
+    expect(m3Store.getCompanionMeta().checkIntervalMinutes).toBe(30)
 
     // Feedback exponential cooldown: 2h -> 6h -> 24h
     await engine.recordFeedback('mtr_1', 'dismissed')
@@ -1201,6 +1216,7 @@ describe('CatchupManager sleep/restart detection, checkpoint resume, and honesty
     await m3Store.updateCompanionMeta((cur) => ({
       ...cur,
       globalBgProactiveEnabled: true,
+      proactiveContactLevel: 'active',
       sourceConsent: { ...cur.sourceConsent, dsh: true },
     }))
     const companion = makeFakeCompanion(m3Store)

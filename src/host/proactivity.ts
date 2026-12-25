@@ -2,16 +2,23 @@ import { createHash } from 'node:crypto'
 import type fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { M2_DEFAULTS, M3_DEFAULTS } from '../shared/constants.js'
+import { DEFAULTS, M2_DEFAULTS, M3_DEFAULTS } from '../shared/constants.js'
 import type {
   CommitmentItem,
   MatterItem,
+  ProactiveContactLevel,
   ProactivityState,
+  SilentReason,
 } from '../shared/m3-schemas.js'
 import { isPathWithinAnyRoot, isSensitivePath, normalizeFsPath } from '../shared/paths.js'
 import type { ActivityItem } from '../shared/schemas.js'
+import { appendTimelineEvent, computeNextCheckAt } from './activity-view.js'
 import type { CollectSourcesResult } from './activity-pool.js'
-import { formatDateInTimezone, getProactiveBudgetStatus, recordProactiveTokens } from './budget.js'
+import {
+  AutonomousTokenBudgetCoordinator,
+  formatDateInTimezone,
+  getProactiveBudgetStatus,
+} from './budget.js'
 import { isSourceIdConsented } from './companion-tools.js'
 import type { M3Store } from './m3-storage.js'
 import type { MemoryEngine } from './memory-engine.js'
@@ -94,6 +101,18 @@ export interface ProactivityCycleResult {
   unreadCount?: number
 }
 
+export interface ManualCheckResult {
+  scope: 'global' | 'commitment'
+  checkedCommitmentIds: string[]
+  checkedGlobal: boolean
+  thinkCalled: boolean
+  tokensUsed: number
+  findings: Array<{ title: string; summary: string; commitmentId?: string; sourceLabel: string }>
+  silentReason?: SilentReason
+  debounced?: boolean
+  inFlightReused?: boolean
+}
+
 export interface CompanionNoticeSink {
   deliverProactiveNotice(opts: {
     kind: 'dafeiyu-proactive' | 'dafeiyu-task-result'
@@ -116,6 +135,8 @@ export interface ProactivityEngineDeps {
   memory?: MemoryEngine
   companion: CompanionNoticeSink
   runner?: SubprocessRunner
+  budgetCoordinator?: AutonomousTokenBudgetCoordinator
+  getLegacyAutonomousTokens?: (date: string) => number | Promise<number>
   isLeaseOwner: () => boolean
   isUserActive: () => boolean
   getAllowlistRoots: () => readonly string[]
@@ -215,6 +236,120 @@ const ALLOWED_READONLY_GIT_ARGVS: ReadonlyArray<readonly string[]> = [
   ['git', 'log', '-n', '5', '--oneline'],
   ['git', 'diff', '--stat'],
 ]
+
+const ERROR_OR_STALLED_RE =
+  /\b(?:error|fatal|critical|exception|traceback|fail(?:ed|ure)?|stalled|stuck|blocked|timeout|timed?\s*out|hang|hung|econnrefused|etimedout|crash(?:ed)?)\b|报错|失败|异常|崩溃|卡住|停滞|超时|阻塞/i
+
+const URGENCY_RANK: Record<'low' | 'normal' | 'high', number> = {
+  low: 0,
+  normal: 1,
+  high: 2,
+}
+
+const CONTACT_LEVEL_PROMPT_GUIDANCE: Record<ProactiveContactLevel, string> = {
+  quiet: '除非确有重要异常、阻塞或到期承诺，否则保持静默。',
+  balanced: '有明确进展、反复问题或值得推进的下一步时简短提醒。',
+  active: '遇到有价值的进展线索、待收尾事项或可优化点可主动轻声同步。',
+}
+
+function hasErrorOrStalledClue(...parts: Array<string | undefined>): boolean {
+  return parts.some((p) => (p ? ERROR_OR_STALLED_RE.test(p) : false))
+}
+
+function naturalOutcomeForReason(reason: SilentReason): string {
+  switch (reason) {
+    case 'quiet_hours':
+      return '免打扰时段内已查看，暂无急事'
+    case 'daily_message_cap':
+      return '已达到今日提醒上限，结果已记录'
+    case 'cooldown':
+      return '刚提醒过，暂不重复打扰'
+    case 'below_contact_threshold':
+      return '已查看，暂无需要打扰的变化'
+    case 'false_alarm_verified':
+      return '已核实，无需打扰'
+    case 'budget_capped':
+      return '今日主动分析额度已用完，已暂停分析'
+    case 'passive_lease':
+      return '当前窗口未负责后台检查'
+    case 'no_new_signals':
+    default:
+      return '例行查看，无异常变化'
+  }
+}
+
+function estimateFallbackThinkTokens(contextText: string, output: ThinkOutput): number {
+  const noteChars = output.memoryNote
+    ? output.memoryNote.title.length +
+      output.memoryNote.summary.length +
+      (output.memoryNote.content?.length ?? 0)
+    : 0
+  const outputChars = (output.summary?.length ?? 0) + (output.text?.length ?? 0) + noteChars
+  return Math.max(1, Math.ceil((contextText.length + outputChars) / 4))
+}
+
+function passesContactLevelStage2(
+  signal: ObservedSignal,
+  contactLevel: ProactiveContactLevel,
+  commitment?: CommitmentItem,
+): boolean {
+  if (signal.kind === 'task_event') return true
+  if (signal.kind === 'commitment_due' || signal.kind === 'commitment_file_tail') return true
+  if (commitment?.triggerSpec.reminderPolicy?.contactLevelOverride === 'priority') return true
+
+  if (contactLevel === 'quiet') {
+    if (signal.urgency === 'high') return true
+    if (signal.kind === 'commitment_source') {
+      return hasErrorOrStalledClue(signal.title, signal.summary)
+    }
+    return false
+  }
+  if (contactLevel === 'balanced') {
+    return URGENCY_RANK[signal.urgency] >= URGENCY_RANK.normal
+  }
+  return true
+}
+
+function passesContactLevelStage3(
+  urgency: 'low' | 'normal' | 'high',
+  contactLevel: ProactiveContactLevel,
+  commitment?: CommitmentItem,
+): boolean {
+  if (commitment?.triggerSpec.reminderPolicy?.contactLevelOverride === 'priority') {
+    return URGENCY_RANK[urgency] >= URGENCY_RANK.normal
+  }
+  if (contactLevel === 'quiet') return urgency === 'high'
+  if (contactLevel === 'balanced') return URGENCY_RANK[urgency] >= URGENCY_RANK.normal
+  return true
+}
+
+function isExemptFromDailyCap(
+  signal: ObservedSignal,
+  urgency: 'low' | 'normal' | 'high',
+  commitment?: CommitmentItem,
+): boolean {
+  if (signal.kind === 'task_event') return true
+  return (
+    commitment?.triggerSpec.reminderPolicy?.contactLevelOverride === 'priority' &&
+    urgency === 'high'
+  )
+}
+
+function buildManualFinding(
+  signal: ObservedSignal,
+  redactor: ReturnType<typeof compileRedactor>,
+  override?: { title?: string; summary?: string },
+): { title: string; summary: string; commitmentId?: string; sourceLabel: string } {
+  const title = redactor.redactText((override?.title ?? signal.title).trim()).slice(0, 160)
+  const rawSummary = override?.summary ?? (signal.matchedEvidence ? `${signal.summary}\n${signal.matchedEvidence}` : signal.summary)
+  const summary = redactor.redactText(rawSummary.trim()).slice(0, 600)
+  return {
+    title: title || '发现一条新动态',
+    summary: summary || title || '检查发现需要关注的更新',
+    ...(signal.commitmentId ? { commitmentId: signal.commitmentId } : {}),
+    sourceLabel: signal.commitmentId ? '跟进检查' : '后台检查',
+  }
+}
 
 const ABS_PATH_GLOB_RE = /^(?:[a-zA-Z]:[\\/]|[a-zA-Z]:|\\\\|\/)/
 
@@ -564,8 +699,14 @@ function buildBoundedThinkContext(
   signals: readonly ObservedSignal[],
   matters: readonly MatterItem[],
   commitments: readonly CommitmentItem[],
+  contactLevel: ProactiveContactLevel = 'balanced',
 ): string {
-  const lines: string[] = ['## Candidate Signals']
+  const lines: string[] = [
+    `## Proactive Policy`,
+    CONTACT_LEVEL_PROMPT_GUIDANCE[contactLevel],
+    '',
+    '## Candidate Signals',
+  ]
   for (const sig of signals.slice(0, 10)) {
     lines.push(`- [${sig.urgency}] (${sig.kind}) ${sig.title}: ${sig.summary}`)
   }
@@ -600,12 +741,125 @@ function formatSignalNotice(signal: ObservedSignal): { summary: string; text: st
 export class ProactivityEngine {
   private readonly deps: ProactivityEngineDeps
   private readonly now: () => number
+  private readonly budgetCoordinator: AutonomousTokenBudgetCoordinator
   private readonly perFileOffsets = new Map<string, number>()
   private readonly dismissStreaks = new Map<string, number>()
+  private activeManualGlobal: { promise: Promise<ManualCheckResult> } | null = null
+  private readonly activeManualCommitments = new Map<
+    string,
+    { promise: Promise<ManualCheckResult> }
+  >()
+  private readonly lastCompletedManual = new Map<
+    string,
+    { atMs: number; result: ManualCheckResult }
+  >()
+  private readonly activeScheduledCycles = new Set<Promise<ProactivityCycleResult>>()
 
   constructor(deps: ProactivityEngineDeps) {
     this.deps = deps
     this.now = deps.now ?? (() => Date.now())
+    this.budgetCoordinator =
+      deps.budgetCoordinator ??
+      new AutonomousTokenBudgetCoordinator({
+        m3Store: deps.m3Store,
+        getLegacyAutonomousTokens: deps.getLegacyAutonomousTokens,
+      })
+  }
+
+  private hasActiveManualChecks(): boolean {
+    return this.activeManualGlobal !== null || this.activeManualCommitments.size > 0
+  }
+
+  private async waitForActiveManualChecks(): Promise<void> {
+    const pending: Promise<unknown>[] = []
+    if (this.activeManualGlobal) pending.push(this.activeManualGlobal.promise)
+    for (const entry of this.activeManualCommitments.values()) {
+      pending.push(entry.promise)
+    }
+    if (pending.length > 0) {
+      await Promise.allSettled(pending)
+    }
+  }
+
+  private async waitForActiveScheduledCycles(): Promise<void> {
+    while (this.activeScheduledCycles.size > 0) {
+      await Promise.allSettled(Array.from(this.activeScheduledCycles))
+    }
+  }
+
+  private getProactiveTokenCap(): number {
+    return this.deps.proactiveDailyTokenCap ?? M3_DEFAULTS.proactiveDailyTokenCap
+  }
+
+  private getThinkEstimatedMaxTokens(): number {
+    return M3_DEFAULTS.proactiveThinkMaxInputTokens + M3_DEFAULTS.proactiveThinkMaxOutputTokens
+  }
+
+  private async logTimeline(
+    event: {
+      kind:
+        | 'check_completed_quiet'
+        | 'proactive_finding'
+        | 'proactive_deferred'
+        | 'task_finished'
+      title: string
+      detail?: string
+      sourceLabel: string
+      commitmentId?: string
+      matterId?: string
+      silentReason?: SilentReason
+      notifiedUser: boolean
+    },
+    nowMs: number,
+  ): Promise<void> {
+    await appendTimelineEvent(
+      this.deps.m3Store,
+      {
+        ...event,
+        createdAt: new Date(nowMs).toISOString(),
+      },
+      nowMs,
+    )
+  }
+
+  private async updateCheckTelemetry(opts: {
+    nowMs: number
+    nowIso: string
+    intervalMinutes: number
+    checkedGlobal: boolean
+    checkedCommitmentIds: readonly string[]
+    skipCommitmentIds?: ReadonlySet<string>
+    outcomeText: string
+    silentReason?: SilentReason
+  }): Promise<void> {
+    if (opts.checkedGlobal) {
+      const nextGlobalCheckAt = computeNextCheckAt({
+        lastCheckedAt: opts.nowIso,
+        intervalMinutes: opts.intervalMinutes,
+        nowMs: opts.nowMs,
+      })
+      await this.deps.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        lastGlobalCheckAt: opts.nowIso,
+        nextGlobalCheckAt,
+        lastGlobalCheckOutcome: opts.outcomeText,
+        lastGlobalSilentReason: opts.silentReason,
+      }))
+    }
+
+    const table = this.deps.m3Store.table('commitments')
+    for (const id of opts.checkedCommitmentIds) {
+      if (opts.skipCommitmentIds?.has(id)) continue
+      const existing = table.get(id)
+      if (!existing) continue
+      await table.update(id, (cur) => ({
+        ...cur,
+        lastCheckedAt: opts.nowIso,
+        lastCheckOutcome: opts.outcomeText,
+        lastSilentReason: opts.silentReason,
+        updatedAt: opts.nowIso,
+      }))
+    }
   }
 
   private getRedactor() {
@@ -630,6 +884,23 @@ export class ProactivityEngine {
   }
 
   async runCycle(trigger: ProactivityTrigger): Promise<ProactivityCycleResult> {
+    const isScheduled = trigger.kind === 'heartbeat' || trigger.kind === 'commitment_check'
+    if (isScheduled) {
+      while (this.hasActiveManualChecks()) {
+        await this.waitForActiveManualChecks()
+      }
+      const p = this.runCycleInternal(trigger)
+      this.activeScheduledCycles.add(p)
+      try {
+        return await p
+      } finally {
+        this.activeScheduledCycles.delete(p)
+      }
+    }
+    return this.runCycleInternal(trigger)
+  }
+
+  private async runCycleInternal(trigger: ProactivityTrigger): Promise<ProactivityCycleResult> {
     const nowMs = this.now()
     const nowIso = new Date(nowMs).toISOString()
 
@@ -645,13 +916,72 @@ export class ProactivityEngine {
       }
     }
 
-    // Stage 1: 0-Token Observe (defer cursor commits until signals are actually handled by Stage 2–5)
+    const meta = this.deps.m3Store.getCompanionMeta()
+    const checkedGlobal = trigger.kind === 'heartbeat' || trigger.kind === 'event'
+    const checkedCommitmentIds: string[] = []
     const deferredCommits = new Map<string, () => Promise<void>>()
-    const observed = await this.observe(trigger, nowMs, nowIso, deferredCommits)
+    const deferredCommitOwner = new Map<string, string>()
+
+    // Stage 1: 0-Token Observe (defer cursor commits until signals are actually handled by Stage 2–5)
+    let observed = await this.observe(
+      trigger,
+      nowMs,
+      nowIso,
+      deferredCommits,
+      checkedCommitmentIds,
+      deferredCommitOwner,
+    )
+
+    const uncommittedOwnerIds = (): Set<string> => {
+      const ids = new Set<string>()
+      for (const sigId of deferredCommits.keys()) {
+        const owner = deferredCommitOwner.get(sigId)
+        if (owner) ids.add(owner)
+      }
+      return ids
+    }
+
+    const effectiveQuietHours = meta.quietHoursEnabled
+      ? (this.deps.getQuietHours() ?? meta.quietHours)
+      : undefined
+    const inQuietHours = isInQuietHours(effectiveQuietHours, this.deps.getTimezone(), nowMs)
+
+    const commitmentsById = new Map(
+      this.deps.m3Store
+        .table('commitments')
+        .list()
+        .map((c) => [c.id, c]),
+    )
+
     if (observed.length === 0) {
+      const silentReason: SilentReason = inQuietHours ? 'quiet_hours' : 'no_new_signals'
+      const outcomeText = naturalOutcomeForReason(silentReason)
+      if (checkedGlobal || checkedCommitmentIds.length > 0) {
+        await this.updateCheckTelemetry({
+          nowMs,
+          nowIso,
+          intervalMinutes: meta.checkIntervalMinutes,
+          checkedGlobal,
+          checkedCommitmentIds,
+          skipCommitmentIds: uncommittedOwnerIds(),
+          outcomeText,
+          silentReason,
+        })
+        await this.logTimeline(
+          {
+            kind: 'check_completed_quiet',
+            title: outcomeText,
+            sourceLabel: checkedGlobal ? '后台检查' : '跟进检查',
+            commitmentId: checkedGlobal ? undefined : checkedCommitmentIds[0],
+            silentReason,
+            notifiedUser: false,
+          },
+          nowMs,
+        )
+      }
       return {
         outcome: 'silent',
-        reason: 'no_signal',
+        reason: inQuietHours ? 'quiet_hours' : 'no_signal',
         thinkCalled: false,
         tokensUsed: 0,
         signalsObserved: 0,
@@ -664,6 +994,7 @@ export class ProactivityEngine {
         const fn = deferredCommits.get(sig.id)
         if (fn) {
           deferredCommits.delete(sig.id)
+          deferredCommitOwner.delete(sig.id)
           await fn()
         }
       }
@@ -672,15 +1003,21 @@ export class ProactivityEngine {
     const state = this.deps.m3Store.getProactivityState()
     const recentHashes = pruneRecentHashes(state.recentSignalHashes, nowMs)
 
-    // Stage 2: 0-Token 6-Gate Triage
-    // Gate 2: quietHours (with 24h dedup so repeated cycles never double-defer the same signal)
-    if (isInQuietHours(this.deps.getQuietHours(), this.deps.getTimezone(), nowMs)) {
-      const urgentNew = observed.filter(
+    // Stage 2: 0-Token Triage
+    // Gate 2: quietHours (checks STILL execute and log telemetry; only bypassQuietHours commitments continue live)
+    if (inQuietHours) {
+      const bypassSignals = observed.filter(
+        (s) =>
+          s.commitmentId !== undefined &&
+          commitmentsById.get(s.commitmentId)?.triggerSpec.reminderPolicy?.bypassQuietHours === true,
+      )
+      const quietSignals = observed.filter((s) => !bypassSignals.includes(s))
+      const urgentNew = quietSignals.filter(
         (s) => s.urgency === 'high' && recentHashes[makeSignalDedupKey(s)] === undefined,
       )
       if (urgentNew.length > 0) {
+        const redactor = this.getRedactor()
         if (this.deps.deferNotification) {
-          const redactor = this.getRedactor()
           for (const sig of urgentNew) {
             await this.deps.deferNotification({
               kind: sig.kind,
@@ -697,15 +1034,68 @@ export class ProactivityEngine {
           }))
           await commitSignals(urgentNew)
         }
+        const quietOutcome = '免打扰时段内已暂缓提醒'
+        await this.updateCheckTelemetry({
+          nowMs,
+          nowIso,
+          intervalMinutes: meta.checkIntervalMinutes,
+          checkedGlobal,
+          checkedCommitmentIds: checkedCommitmentIds.filter(
+            (id) => !bypassSignals.some((s) => s.commitmentId === id),
+          ),
+          skipCommitmentIds: uncommittedOwnerIds(),
+          outcomeText: quietOutcome,
+          silentReason: 'quiet_hours',
+        })
+        await this.logTimeline(
+          {
+            kind: 'proactive_deferred',
+            title: quietOutcome,
+            detail: redactor.redactText(urgentNew[0]!.title).slice(0, 200),
+            sourceLabel: urgentNew[0]!.commitmentId ? '跟进检查' : '后台检查',
+            commitmentId: urgentNew[0]!.commitmentId,
+            matterId: urgentNew[0]!.matterId,
+            silentReason: 'quiet_hours',
+            notifiedUser: false,
+          },
+          nowMs,
+        )
+      } else if (quietSignals.length > 0 && bypassSignals.length === 0) {
+        const quietOutcome = naturalOutcomeForReason('quiet_hours')
+        await this.updateCheckTelemetry({
+          nowMs,
+          nowIso,
+          intervalMinutes: meta.checkIntervalMinutes,
+          checkedGlobal,
+          checkedCommitmentIds,
+          skipCommitmentIds: uncommittedOwnerIds(),
+          outcomeText: quietOutcome,
+          silentReason: 'quiet_hours',
+        })
+        await this.logTimeline(
+          {
+            kind: 'check_completed_quiet',
+            title: quietOutcome,
+            sourceLabel: checkedGlobal ? '后台检查' : '跟进检查',
+            commitmentId: checkedGlobal ? undefined : checkedCommitmentIds[0],
+            silentReason: 'quiet_hours',
+            notifiedUser: false,
+          },
+          nowMs,
+        )
       }
-      return {
-        outcome: 'deferred',
-        reason: 'quiet_hours',
-        thinkCalled: false,
-        tokensUsed: 0,
-        signalsObserved: observed.length,
-        signalsPassedTriage: 0,
+
+      if (bypassSignals.length === 0) {
+        return {
+          outcome: 'deferred',
+          reason: 'quiet_hours',
+          thinkCalled: false,
+          tokensUsed: 0,
+          signalsObserved: observed.length,
+          signalsPassedTriage: 0,
+        }
       }
+      observed = bypassSignals
     }
 
     // Gate 3: user actively typing / companion generating (do NOT commit probe cursors!)
@@ -745,6 +1135,17 @@ export class ProactivityEngine {
       await commitSignals(alreadyDup)
     }
     if (nonDup.length === 0) {
+      const outcomeText = naturalOutcomeForReason('no_new_signals')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'no_new_signals',
+      })
       return {
         outcome: 'silent',
         reason: 'duplicate_signal',
@@ -755,7 +1156,52 @@ export class ProactivityEngine {
       }
     }
 
-    // Gate 4: global cooldown (20m) & exponential per-matter cooldown (do NOT commit blocked cursors!)
+    // Gate 2b (Contact-level 3-tier filter at 0 Token before cooldown/LLM)
+    const contactLevel = meta.proactiveContactLevel
+    const droppedByContact: ObservedSignal[] = []
+    const contactPassed = nonDup.filter((sig) => {
+      const cmt = sig.commitmentId ? commitmentsById.get(sig.commitmentId) : undefined
+      if (passesContactLevelStage2(sig, contactLevel, cmt)) return true
+      droppedByContact.push(sig)
+      return false
+    })
+    if (droppedByContact.length > 0) {
+      await commitSignals(droppedByContact)
+    }
+    if (contactPassed.length === 0) {
+      const outcomeText = naturalOutcomeForReason('below_contact_threshold')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'below_contact_threshold',
+      })
+      await this.logTimeline(
+        {
+          kind: 'check_completed_quiet',
+          title: outcomeText,
+          sourceLabel: checkedGlobal ? '后台检查' : '跟进检查',
+          commitmentId: checkedGlobal ? undefined : checkedCommitmentIds[0],
+          silentReason: 'below_contact_threshold',
+          notifiedUser: false,
+        },
+        nowMs,
+      )
+      return {
+        outcome: 'silent',
+        reason: 'below_contact_threshold',
+        thinkCalled: false,
+        tokensUsed: 0,
+        signalsObserved: observed.length,
+        signalsPassedTriage: 0,
+      }
+    }
+
+    // Gate 4: global cooldown (20m) & per-matter cooldown (do NOT commit blocked cursors!)
     const lastProactiveMs = state.lastProactiveAt ? Date.parse(state.lastProactiveAt) : NaN
     const globalCooldownMs = this.getGlobalCooldownMs()
     const antiSpamFloorMs = this.getAntiSpamFloorMs()
@@ -766,7 +1212,7 @@ export class ProactivityEngine {
 
     let sawGlobalCooldown = false
     let sawMatterCooldown = false
-    const cooledPassed = nonDup.filter((sig) => {
+    const cooledPassed = contactPassed.filter((sig) => {
       const canBypassCooldown = sig.fastPath && sig.urgency === 'high' && !inAntiSpamFloor
       if (inGlobalCooldown && !canBypassCooldown) {
         sawGlobalCooldown = true
@@ -797,7 +1243,7 @@ export class ProactivityEngine {
       }
     }
 
-    // Fast path: process ALL eligible direct high-signal alerts (0 LLM tokens!) without dropping concurrent hits
+    // Fast path: process ALL eligible direct signals (0 LLM tokens!) without dropping concurrent hits
     const fastPathSignals = cooledPassed.filter((s) => s.fastPath)
     if (fastPathSignals.length > 0) {
       return this.handleFastPathSignals(
@@ -808,17 +1254,114 @@ export class ProactivityEngine {
         nowMs,
         nowIso,
         commitSignals,
+        {
+          meta,
+          checkedGlobal,
+          checkedCommitmentIds,
+          commitmentsById,
+          uncommittedOwnerIds,
+        },
       )
     }
 
-    // Gate 5: proactive daily token budget
+    // Gate 7 pre-Think check: avoid burning tokens when daily cap is already reached and no exempt priority signal exists
     const date = formatDateInTimezone(nowMs, this.deps.getTimezone())
-    const budget = getProactiveBudgetStatus(
-      state,
-      date,
-      this.deps.proactiveDailyTokenCap ?? M3_DEFAULTS.proactiveDailyTokenCap,
-    )
+    const notifiedToday = state.proactiveNotificationsByDate[date] ?? 0
+    const anyCapExempt = cooledPassed.some((sig) => {
+      const cmt = sig.commitmentId ? commitmentsById.get(sig.commitmentId) : undefined
+      return isExemptFromDailyCap(sig, 'high', cmt)
+    })
+    if (!anyCapExempt && notifiedToday >= meta.dailyProactiveMessageCap) {
+      const nextHashes = this.markSignalHashes(recentHashes, cooledPassed, nowIso)
+      await this.deps.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        recentSignalHashes: nextHashes,
+      }))
+      await commitSignals(cooledPassed)
+      const outcomeText = naturalOutcomeForReason('daily_message_cap')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'daily_message_cap',
+      })
+      await this.logTimeline(
+        {
+          kind: 'proactive_deferred',
+          title: outcomeText,
+          detail: this.getRedactor().redactText(cooledPassed[0]!.title).slice(0, 200),
+          sourceLabel: cooledPassed[0]!.commitmentId ? '跟进检查' : '后台检查',
+          commitmentId: cooledPassed[0]!.commitmentId,
+          matterId: cooledPassed[0]!.matterId,
+          silentReason: 'daily_message_cap',
+          notifiedUser: false,
+        },
+        nowMs,
+      )
+      return {
+        outcome: 'silent',
+        reason: 'daily_message_cap',
+        thinkCalled: false,
+        tokensUsed: 0,
+        signalsObserved: observed.length,
+        signalsPassedTriage: cooledPassed.length,
+      }
+    }
+
+    // Decoupled silent LLM backoff: check thinkCooldownUntil ONLY for LLM calls (never stretches check cadence!)
+    const thinkCooldownMs = state.thinkCooldownUntil ? Date.parse(state.thinkCooldownUntil) : NaN
+    if (Number.isFinite(thinkCooldownMs) && thinkCooldownMs > nowMs) {
+      const outcomeText = naturalOutcomeForReason('cooldown')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'cooldown',
+      })
+      return {
+        outcome: 'silent',
+        reason: 'think_cooldown',
+        thinkCalled: false,
+        tokensUsed: 0,
+        signalsObserved: observed.length,
+        signalsPassedTriage: 0,
+      }
+    }
+
+    // Gate 5: proactive daily token budget (pre-check before Think handler)
+    const bucketCap = this.getProactiveTokenCap()
+    const budget = getProactiveBudgetStatus(state, date, bucketCap)
     if (budget.paused) {
+      const outcomeText = naturalOutcomeForReason('budget_capped')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'budget_capped',
+      })
+      await this.logTimeline(
+        {
+          kind: 'check_completed_quiet',
+          title: outcomeText,
+          sourceLabel: checkedGlobal ? '后台检查' : '跟进检查',
+          commitmentId: checkedGlobal ? undefined : checkedCommitmentIds[0],
+          silentReason: 'budget_capped',
+          notifiedUser: false,
+        },
+        nowMs,
+      )
       return {
         outcome: 'silent',
         reason: 'budget_paused',
@@ -833,6 +1376,28 @@ export class ProactivityEngine {
       ? cooledPassed.filter((s) => s.urgency === 'high')
       : cooledPassed
     if (budgetCandidates.length === 0) {
+      const outcomeText = naturalOutcomeForReason('budget_capped')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'budget_capped',
+      })
+      await this.logTimeline(
+        {
+          kind: 'check_completed_quiet',
+          title: outcomeText,
+          sourceLabel: checkedGlobal ? '后台检查' : '跟进检查',
+          commitmentId: checkedGlobal ? undefined : checkedCommitmentIds[0],
+          silentReason: 'budget_capped',
+          notifiedUser: false,
+        },
+        nowMs,
+      )
       return {
         outcome: 'silent',
         reason: 'budget_high_priority_only',
@@ -843,7 +1408,7 @@ export class ProactivityEngine {
       }
     }
 
-    // Stage 3: Bounded Think
+    // Stage 3: Bounded Think with atomic token reservation
     if (!this.deps.think) {
       return {
         outcome: 'silent',
@@ -855,29 +1420,91 @@ export class ProactivityEngine {
       }
     }
 
+    const primaryUrgency: 'low' | 'normal' | 'high' = budgetCandidates.some(
+      (s) => s.urgency === 'high',
+    )
+      ? 'high'
+      : budgetCandidates.some((s) => s.urgency === 'normal')
+        ? 'normal'
+        : 'low'
+
+    const reserved = await this.budgetCoordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: this.getThinkEstimatedMaxTokens(),
+      bucketCap,
+      globalCap: DEFAULTS.autonomousDailyTokenCap,
+      requireBelowSoftCap: true,
+      urgency: primaryUrgency,
+    })
+    if (!reserved.ok) {
+      const outcomeText = naturalOutcomeForReason('budget_capped')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'budget_capped',
+      })
+      return {
+        outcome: 'silent',
+        reason: reserved.reason === 'bucket_soft_cap' ? 'budget_high_priority_only' : 'budget_paused',
+        thinkCalled: false,
+        tokensUsed: 0,
+        signalsObserved: observed.length,
+        signalsPassedTriage: 0,
+      }
+    }
+
     const activeMatters = this.deps.m3Store
       .table('matters')
       .list()
       .filter((m) => m.state === 'active' || m.state === 'blocked' || m.state === 'waiting_external')
-    const activeCommitments = this.deps.m3Store
-      .table('commitments')
-      .list()
-      .filter((c) => c.state === 'active')
+    const activeCommitments = Array.from(commitmentsById.values()).filter(
+      (c) => c.state === 'active',
+    )
 
-    const contextText = buildBoundedThinkContext(budgetCandidates, activeMatters, activeCommitments)
-    const { output: thinkOutput, failed: thinkFailed } = await this.invokeBoundedThink(
-      contextText,
+    const contextText = buildBoundedThinkContext(
       budgetCandidates,
       activeMatters,
       activeCommitments,
+      contactLevel,
     )
-    const tokensUsed =
-      typeof thinkOutput.tokensUsed === 'number' && Number.isFinite(thinkOutput.tokensUsed) && thinkOutput.tokensUsed > 0
-        ? Math.round(thinkOutput.tokensUsed)
-        : 0
 
-    if (tokensUsed > 0) {
-      await recordProactiveTokens(this.deps.m3Store, tokensUsed, date)
+    let thinkOutput: ThinkOutput = { decision: 'silent', tokensUsed: 0 }
+    let thinkFailed = true
+    let tokensUsed = 0
+    try {
+      const invoked = await this.invokeBoundedThink(
+        contextText,
+        budgetCandidates,
+        activeMatters,
+        activeCommitments,
+      )
+      thinkOutput = invoked.output
+      thinkFailed = invoked.failed
+      const rawTokens =
+        typeof thinkOutput.tokensUsed === 'number' &&
+        Number.isFinite(thinkOutput.tokensUsed) &&
+        thinkOutput.tokensUsed > 0
+          ? Math.round(thinkOutput.tokensUsed)
+          : undefined
+      const settled = thinkFailed
+        ? await reserved.reservation.settle({
+            failed: true,
+            ...(rawTokens ? { partialUsageTokens: rawTokens } : {}),
+          })
+        : await reserved.reservation.settle({
+            actualTokens: rawTokens,
+            fallbackEstimateTokens: estimateFallbackThinkTokens(contextText, thinkOutput),
+            failed: false,
+          })
+      tokensUsed = settled.chargedTokens
+    } finally {
+      await reserved.reservation.release().catch(() => {})
     }
 
     if (thinkFailed) {
@@ -897,8 +1524,30 @@ export class ProactivityEngine {
 
     if (thinkOutput.decision === 'silent') {
       const nextHashes = this.markSignalHashes(recentHashes, budgetCandidates, nowIso)
-      await this.recordSilentThinkCycle(nextHashes)
+      await this.recordSilentThinkCycle(nextHashes, nowMs, meta.checkIntervalMinutes)
       await commitSignals(budgetCandidates)
+      const outcomeText = naturalOutcomeForReason('no_new_signals')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'no_new_signals',
+      })
+      await this.logTimeline(
+        {
+          kind: 'check_completed_quiet',
+          title: outcomeText,
+          sourceLabel: checkedGlobal ? '后台检查' : '跟进检查',
+          commitmentId: checkedGlobal ? undefined : checkedCommitmentIds[0],
+          silentReason: 'no_new_signals',
+          notifiedUser: false,
+        },
+        nowMs,
+      )
       return {
         outcome: 'silent',
         reason: 'think_silent',
@@ -912,6 +1561,7 @@ export class ProactivityEngine {
     await this.deps.m3Store.updateProactivityState((cur) => ({
       ...cur,
       consecutiveSilentCount: 0,
+      thinkCooldownUntil: undefined,
     }))
 
     if (thinkOutput.decision === 'memory_update_only') {
@@ -930,6 +1580,17 @@ export class ProactivityEngine {
         recentSignalHashes: nextHashes,
       }))
       await commitSignals(budgetCandidates)
+      const outcomeText = '已更新背景记忆，无需打扰'
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'no_new_signals',
+      })
       return {
         outcome: 'memory_updated',
         reason: 'memory_update_only',
@@ -957,6 +1618,29 @@ export class ProactivityEngine {
           recentSignalHashes: nextHashes,
         }))
         await commitSignals([primarySignal])
+        const outcomeText = naturalOutcomeForReason('false_alarm_verified')
+        await this.updateCheckTelemetry({
+          nowMs,
+          nowIso,
+          intervalMinutes: meta.checkIntervalMinutes,
+          checkedGlobal,
+          checkedCommitmentIds,
+          skipCommitmentIds: uncommittedOwnerIds(),
+          outcomeText,
+          silentReason: 'false_alarm_verified',
+        })
+        await this.logTimeline(
+          {
+            kind: 'check_completed_quiet',
+            title: outcomeText,
+            sourceLabel: primarySignal.commitmentId ? '跟进检查' : '后台检查',
+            commitmentId: primarySignal.commitmentId,
+            matterId: primarySignal.matterId,
+            silentReason: 'false_alarm_verified',
+            notifiedUser: false,
+          },
+          nowMs,
+        )
         return {
           outcome: 'silent',
           reason: 'verify_false_alarm',
@@ -971,7 +1655,51 @@ export class ProactivityEngine {
       }
     }
 
-    // Stage 5: Notify & Unread
+    // Stage 3 final contact-level notify threshold
+    const primaryCommitment = finalSignal.commitmentId
+      ? commitmentsById.get(finalSignal.commitmentId)
+      : undefined
+    if (!passesContactLevelStage3(finalSignal.urgency, contactLevel, primaryCommitment)) {
+      const nextHashes = this.markSignalHashes(recentHashes, budgetCandidates, nowIso)
+      await this.deps.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        recentSignalHashes: nextHashes,
+      }))
+      await commitSignals(budgetCandidates)
+      const outcomeText = naturalOutcomeForReason('below_contact_threshold')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'below_contact_threshold',
+      })
+      await this.logTimeline(
+        {
+          kind: 'check_completed_quiet',
+          title: outcomeText,
+          sourceLabel: primarySignal.commitmentId ? '跟进检查' : '后台检查',
+          commitmentId: primarySignal.commitmentId,
+          matterId: primarySignal.matterId,
+          silentReason: 'below_contact_threshold',
+          notifiedUser: false,
+        },
+        nowMs,
+      )
+      return {
+        outcome: 'silent',
+        reason: 'below_contact_threshold',
+        thinkCalled: true,
+        tokensUsed,
+        signalsObserved: observed.length,
+        signalsPassedTriage: budgetCandidates.length,
+      }
+    }
+
+    // Stage 5: Notify & Unread (enforcing Gate 7 daily_message_cap)
     const fallbackNotice = formatSignalNotice(finalSignal)
     const noticeSummary = (thinkOutput.summary ?? fallbackNotice.summary).trim() || fallbackNotice.summary
     const noticeText = (thinkOutput.text ?? fallbackNotice.text).trim() || fallbackNotice.text
@@ -980,9 +1708,64 @@ export class ProactivityEngine {
       noticeSummary,
       noticeText,
       recentHashes,
+      nowMs,
       nowIso,
+      date,
+      meta,
+      commitmentsById,
     )
+    if (delivered.blockedByCap) {
+      const nextHashes = this.markSignalHashes(recentHashes, [finalSignal], nowIso)
+      await this.deps.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        recentSignalHashes: nextHashes,
+      }))
+      await commitSignals([primarySignal])
+      const outcomeText = naturalOutcomeForReason('daily_message_cap')
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: meta.checkIntervalMinutes,
+        checkedGlobal,
+        checkedCommitmentIds,
+        skipCommitmentIds: uncommittedOwnerIds(),
+        outcomeText,
+        silentReason: 'daily_message_cap',
+      })
+      await this.logTimeline(
+        {
+          kind: 'proactive_deferred',
+          title: outcomeText,
+          detail: this.getRedactor().redactText(noticeSummary).slice(0, 200),
+          sourceLabel: finalSignal.commitmentId ? '跟进检查' : '后台检查',
+          commitmentId: finalSignal.commitmentId,
+          matterId: finalSignal.matterId,
+          silentReason: 'daily_message_cap',
+          notifiedUser: false,
+        },
+        nowMs,
+      )
+      return {
+        outcome: 'silent',
+        reason: 'daily_message_cap',
+        thinkCalled: true,
+        tokensUsed,
+        signalsObserved: observed.length,
+        signalsPassedTriage: budgetCandidates.length,
+      }
+    }
+
     await commitSignals([primarySignal])
+    await this.updateCheckTelemetry({
+      nowMs,
+      nowIso,
+      intervalMinutes: meta.checkIntervalMinutes,
+      checkedGlobal,
+      checkedCommitmentIds: [],
+      skipCommitmentIds: uncommittedOwnerIds(),
+      outcomeText: `已提醒：${this.getRedactor().redactText(noticeSummary).slice(0, 60)}`,
+      silentReason: undefined,
+    })
 
     return {
       outcome: 'notified',
@@ -995,19 +1778,541 @@ export class ProactivityEngine {
     }
   }
 
+  /**
+   * Run an on-demand manual check with scope-isolated single-flight coordination and atomic token budget accounting.
+   * Bypasses quiet hours & cooldowns, strictly enforces consent/allowlist/token caps, returns findings directly
+   * without pushing a duplicate unsolicited proactive notice, and records dedup hashes so the next heartbeat won't repeat-notify.
+   */
+  async runManualCheck(opts?: { commitmentId?: string }): Promise<ManualCheckResult> {
+    const scope: 'global' | 'commitment' = opts?.commitmentId ? 'commitment' : 'global'
+    const commitmentId = opts?.commitmentId?.trim() || undefined
+    const scopeKey = scope === 'commitment' && commitmentId ? `commitment:${commitmentId}` : 'global'
+
+    await this.waitForActiveScheduledCycles()
+
+    if (scope === 'commitment' && commitmentId) {
+      // 4. commitment:A arriving while global is running awaits global and returns A's filtered slice
+      if (this.activeManualGlobal) {
+        const globalRes = await this.activeManualGlobal.promise
+        const filteredFindings = globalRes.findings.filter((f) => f.commitmentId === commitmentId)
+        return {
+          scope: 'commitment',
+          checkedCommitmentIds: globalRes.checkedCommitmentIds.includes(commitmentId)
+            ? [commitmentId]
+            : [],
+          checkedGlobal: false,
+          thinkCalled: false,
+          tokensUsed: 0,
+          findings: filteredFindings,
+          ...(filteredFindings.length === 0 && globalRes.silentReason
+            ? { silentReason: globalRes.silentReason }
+            : {}),
+          inFlightReused: true,
+        }
+      }
+
+      // 1. Identical-scope in-flight reuse
+      const existing = this.activeManualCommitments.get(commitmentId)
+      if (existing) {
+        const res = await existing.promise
+        return { ...res, inFlightReused: true, thinkCalled: false, tokensUsed: 0 }
+      }
+
+      // 1b. Identical-scope 5s debounce
+      const cached = this.lastCompletedManual.get(scopeKey)
+      if (cached && this.now() - cached.atMs < M3_DEFAULTS.manualCheckDebounceMs) {
+        return { ...cached.result, debounced: true, thinkCalled: false, tokensUsed: 0 }
+      }
+
+      // 2. Disjoint commitment runs independently without touching other commitment slots
+      const promise = this.executeManualCheck({
+        scope: 'commitment',
+        commitmentId,
+      }).then((result) => {
+        if (result.silentReason !== 'passive_lease') {
+          this.lastCompletedManual.set(scopeKey, { atMs: this.now(), result })
+        }
+        return result
+      })
+      this.activeManualCommitments.set(commitmentId, { promise })
+      try {
+        return await promise
+      } finally {
+        if (this.activeManualCommitments.get(commitmentId)?.promise === promise) {
+          this.activeManualCommitments.delete(commitmentId)
+        }
+      }
+    }
+
+    // Global scope
+    if (this.activeManualGlobal) {
+      const res = await this.activeManualGlobal.promise
+      return { ...res, inFlightReused: true, thinkCalled: false, tokensUsed: 0 }
+    }
+
+    const cachedGlobal = this.lastCompletedManual.get('global')
+    if (cachedGlobal && this.now() - cachedGlobal.atMs < M3_DEFAULTS.manualCheckDebounceMs) {
+      return { ...cachedGlobal.result, debounced: true, thinkCalled: false, tokensUsed: 0 }
+    }
+
+    // 3. global arriving while commitment:A is running awaits A and checks all remaining uncovered targets
+    const pendingCommitments = Array.from(this.activeManualCommitments.entries())
+    const entry = {
+      promise: (async (): Promise<ManualCheckResult> => {
+        const settledPriors = await Promise.all(
+          pendingCommitments.map(async ([id, pending]) => {
+            try {
+              const result = await pending.promise
+              return { id, result }
+            } catch {
+              return { id, result: null }
+            }
+          }),
+        )
+
+        const excludeCommitmentIds = new Set<string>()
+        const priorCheckedIds: string[] = []
+        const priorFindings: ManualCheckResult['findings'] = []
+        let priorThinkCalled = false
+        for (const p of settledPriors) {
+          if (p.result) {
+            excludeCommitmentIds.add(p.id)
+            for (const cid of p.result.checkedCommitmentIds) {
+              if (!priorCheckedIds.includes(cid)) priorCheckedIds.push(cid)
+            }
+            for (const f of p.result.findings) {
+              priorFindings.push(f)
+            }
+            if (p.result.thinkCalled) priorThinkCalled = true
+          }
+        }
+
+        const remainder = await this.executeManualCheck({
+          scope: 'global',
+          excludeCommitmentIds,
+        })
+
+        const mergedCheckedIds = Array.from(
+          new Set([...priorCheckedIds, ...remainder.checkedCommitmentIds]),
+        )
+        const mergedFindings = [...priorFindings]
+        for (const f of remainder.findings) {
+          const dup = mergedFindings.some(
+            (existing) =>
+              existing.commitmentId === f.commitmentId &&
+              existing.title === f.title &&
+              existing.summary === f.summary,
+          )
+          if (!dup) mergedFindings.push(f)
+        }
+
+        const merged: ManualCheckResult = {
+          scope: 'global',
+          checkedCommitmentIds: mergedCheckedIds,
+          checkedGlobal: remainder.checkedGlobal,
+          thinkCalled: remainder.thinkCalled || priorThinkCalled,
+          tokensUsed: remainder.tokensUsed,
+          findings: mergedFindings,
+          ...(mergedFindings.length === 0 && remainder.silentReason
+            ? { silentReason: remainder.silentReason }
+            : {}),
+          ...(settledPriors.length > 0 ? { inFlightReused: true } : {}),
+        }
+        if (merged.silentReason !== 'passive_lease') {
+          this.lastCompletedManual.set('global', { atMs: this.now(), result: merged })
+        }
+        return merged
+      })(),
+    }
+
+    this.activeManualGlobal = entry
+    try {
+      return await entry.promise
+    } finally {
+      if (this.activeManualGlobal === entry) {
+        this.activeManualGlobal = null
+      }
+    }
+  }
+
+  private async executeManualCheck(opts: {
+    scope: 'global' | 'commitment'
+    commitmentId?: string
+    excludeCommitmentIds?: ReadonlySet<string>
+  }): Promise<ManualCheckResult> {
+    const nowMs = this.now()
+    const nowIso = new Date(nowMs).toISOString()
+
+    if (!this.deps.isLeaseOwner()) {
+      return {
+        scope: opts.scope,
+        checkedCommitmentIds: [],
+        checkedGlobal: false,
+        thinkCalled: false,
+        tokensUsed: 0,
+        findings: [],
+        silentReason: 'passive_lease',
+      }
+    }
+
+    const meta = this.deps.m3Store.getCompanionMeta()
+    const redactor = this.getRedactor()
+    const deferredCommits = new Map<string, () => Promise<void>>()
+    const deferredCommitOwner = new Map<string, string>()
+    const checkedCommitmentIds: string[] = []
+    const observed: ObservedSignal[] = []
+
+    const activeCommitments = this.deps.m3Store
+      .table('commitments')
+      .list()
+      .filter((c) => c.state === 'active')
+      .filter((c) => {
+        if (opts.scope === 'commitment') return c.id === opts.commitmentId
+        return !opts.excludeCommitmentIds?.has(c.id)
+      })
+
+    for (const cmt of activeCommitments) {
+      checkedCommitmentIds.push(cmt.id)
+      const cmtSignals = await this.observeCommitment(
+        cmt,
+        meta.sourceConsent,
+        nowMs,
+        nowIso,
+        deferredCommits,
+        deferredCommitOwner,
+      )
+      observed.push(...cmtSignals)
+    }
+
+    const checkedGlobal =
+      opts.scope === 'global' &&
+      meta.globalBgProactiveEnabled === true &&
+      Boolean(this.deps.collectConsentedSources)
+
+    if (checkedGlobal && this.deps.collectConsentedSources) {
+      const consentedGlobal = GLOBAL_BG_SOURCES.filter((id) =>
+        isSourceIdConsented(id, meta.sourceConsent),
+      )
+      if (consentedGlobal.length > 0) {
+        const res = await this.deps.collectConsentedSources({
+          sourceIds: consentedGlobal,
+          limit: M3_DEFAULTS.catchupMaxItemsPerSource,
+        })
+        for (const item of res.items) {
+          observed.push(this.activityItemToSignal(item, nowIso, redactor))
+        }
+      }
+    }
+
+    const commitSignals = async (signals: readonly ObservedSignal[]): Promise<void> => {
+      for (const sig of signals) {
+        const fn = deferredCommits.get(sig.id)
+        if (fn) {
+          deferredCommits.delete(sig.id)
+          deferredCommitOwner.delete(sig.id)
+          await fn()
+        }
+      }
+    }
+
+    const uncommittedOwnerIds = (): Set<string> => {
+      const ids = new Set<string>()
+      for (const sigId of deferredCommits.keys()) {
+        const owner = deferredCommitOwner.get(sigId)
+        if (owner) ids.add(owner)
+      }
+      return ids
+    }
+
+    let workingHashes = pruneRecentHashes(
+      this.deps.m3Store.getProactivityState().recentSignalHashes,
+      nowMs,
+    )
+    const alreadyDup: ObservedSignal[] = []
+    const freshSignals = observed.filter((sig) => {
+      const key = makeSignalDedupKey(sig)
+      if (workingHashes[key] !== undefined) {
+        alreadyDup.push(sig)
+        return false
+      }
+      return true
+    })
+    if (alreadyDup.length > 0) {
+      await commitSignals(alreadyDup)
+    }
+
+    const findings: ManualCheckResult['findings'] = []
+    let thinkCalled = false
+    let tokensUsed = 0
+    let silentReason: SilentReason | undefined
+
+    // 1. Fast-path signals (0 LLM tokens, verify readonly if required)
+    const fastSignals = freshSignals.filter((s) => s.fastPath)
+    for (const sig of fastSignals) {
+      let resolved = sig
+      const needsVerify =
+        sig.kind === 'commitment_file_tail' && sig.actionPolicy !== 'notify_only'
+      if (needsVerify) {
+        const verify = await this.verifyReadonly(sig)
+        if (!verify.confirmed) {
+          silentReason = 'false_alarm_verified'
+          workingHashes = this.markSignalHashes(workingHashes, [sig], nowIso)
+          await this.deps.m3Store.updateProactivityState((cur) => ({
+            ...cur,
+            recentSignalHashes: pruneRecentHashes(
+              { ...cur.recentSignalHashes, ...workingHashes },
+              nowMs,
+            ),
+          }))
+          await commitSignals([sig])
+          continue
+        }
+        if (verify.evidence) {
+          resolved = { ...resolved, matchedEvidence: verify.evidence }
+        }
+      }
+      findings.push(buildManualFinding(resolved, redactor))
+      workingHashes = this.markSignalHashes(workingHashes, [resolved], nowIso)
+      await this.deps.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        recentSignalHashes: pruneRecentHashes(
+          { ...cur.recentSignalHashes, ...workingHashes },
+          nowMs,
+        ),
+      }))
+      await commitSignals([sig])
+    }
+
+    // 2. Non-fast-path signals grouped per commitment (or 'global') so filtered slices are exact
+    const nonFastSignals = freshSignals.filter((s) => !s.fastPath)
+    if (nonFastSignals.length > 0 && this.deps.think) {
+      const grouped = new Map<string, ObservedSignal[]>()
+      for (const sig of nonFastSignals) {
+        const key = sig.commitmentId ?? '__global__'
+        const bucket = grouped.get(key)
+        if (bucket) {
+          bucket.push(sig)
+        } else {
+          grouped.set(key, [sig])
+        }
+      }
+
+      const date = formatDateInTimezone(nowMs, this.deps.getTimezone())
+      const bucketCap = this.getProactiveTokenCap()
+      const activeMatters = this.deps.m3Store
+        .table('matters')
+        .list()
+        .filter((m) => m.state === 'active' || m.state === 'blocked' || m.state === 'waiting_external')
+      const allActiveCommitments = this.deps.m3Store
+        .table('commitments')
+        .list()
+        .filter((c) => c.state === 'active')
+
+      for (const groupSignals of grouped.values()) {
+        const reserved = await this.budgetCoordinator.reserve({
+          bucket: 'proactive',
+          date,
+          estimatedMaxTokens: this.getThinkEstimatedMaxTokens(),
+          bucketCap,
+          globalCap: DEFAULTS.autonomousDailyTokenCap,
+          requireBelowSoftCap: false,
+        })
+        if (!reserved.ok) {
+          silentReason = 'budget_capped'
+          continue
+        }
+
+        const contextText = buildBoundedThinkContext(
+          groupSignals,
+          activeMatters,
+          allActiveCommitments,
+          meta.proactiveContactLevel,
+        )
+
+        let thinkOutput: ThinkOutput = { decision: 'silent', tokensUsed: 0 }
+        let thinkFailed = true
+        try {
+          const invoked = await this.invokeBoundedThink(
+            contextText,
+            groupSignals,
+            activeMatters,
+            allActiveCommitments,
+          )
+          thinkOutput = invoked.output
+          thinkFailed = invoked.failed
+          thinkCalled = true
+          const rawTokens =
+            typeof thinkOutput.tokensUsed === 'number' &&
+            Number.isFinite(thinkOutput.tokensUsed) &&
+            thinkOutput.tokensUsed > 0
+              ? Math.round(thinkOutput.tokensUsed)
+              : undefined
+          const settled = thinkFailed
+            ? await reserved.reservation.settle({
+                failed: true,
+                ...(rawTokens ? { partialUsageTokens: rawTokens } : {}),
+              })
+            : await reserved.reservation.settle({
+                actualTokens: rawTokens,
+                fallbackEstimateTokens: estimateFallbackThinkTokens(contextText, thinkOutput),
+                failed: false,
+              })
+          tokensUsed += settled.chargedTokens
+        } finally {
+          await reserved.reservation.release().catch(() => {})
+        }
+
+        if (thinkFailed) {
+          continue
+        }
+
+        const primary = groupSignals[0]!
+        if (thinkOutput.decision === 'silent') {
+          silentReason = silentReason ?? 'no_new_signals'
+          workingHashes = this.markSignalHashes(workingHashes, groupSignals, nowIso)
+          await this.deps.m3Store.updateProactivityState((cur) => ({
+            ...cur,
+            recentSignalHashes: pruneRecentHashes(
+              { ...cur.recentSignalHashes, ...workingHashes },
+              nowMs,
+            ),
+          }))
+          await commitSignals(groupSignals)
+          continue
+        }
+
+        if (thinkOutput.decision === 'memory_update_only') {
+          if (this.deps.memory && thinkOutput.memoryNote) {
+            await this.deps.memory.recordConversationEpisode({
+              title: thinkOutput.memoryNote.title,
+              summary: thinkOutput.memoryNote.summary,
+              content: thinkOutput.memoryNote.content ?? thinkOutput.memoryNote.summary,
+              importance: 'normal',
+              sourceRef: `proactive:${primary.signalHash}`,
+            })
+          }
+          workingHashes = this.markSignalHashes(workingHashes, groupSignals, nowIso)
+          await this.deps.m3Store.updateProactivityState((cur) => ({
+            ...cur,
+            recentSignalHashes: pruneRecentHashes(
+              { ...cur.recentSignalHashes, ...workingHashes },
+              nowMs,
+            ),
+          }))
+          await commitSignals(groupSignals)
+          continue
+        }
+
+        let resolved: ObservedSignal = {
+          ...primary,
+          ...(thinkOutput.targetWorkspace ? { targetWorkspace: thinkOutput.targetWorkspace } : {}),
+          ...(thinkOutput.fileGlobs ? { fileGlobs: thinkOutput.fileGlobs } : {}),
+          ...(thinkOutput.verifyGitArgv ? { verifyGitArgv: thinkOutput.verifyGitArgv } : {}),
+          ...(thinkOutput.urgency ? { urgency: thinkOutput.urgency } : {}),
+        }
+
+        if (thinkOutput.decision === 'verify_readonly') {
+          const verify = await this.verifyReadonly(resolved)
+          if (!verify.confirmed) {
+            silentReason = 'false_alarm_verified'
+            workingHashes = this.markSignalHashes(workingHashes, groupSignals, nowIso)
+            await this.deps.m3Store.updateProactivityState((cur) => ({
+              ...cur,
+              recentSignalHashes: pruneRecentHashes(
+                { ...cur.recentSignalHashes, ...workingHashes },
+                nowMs,
+              ),
+            }))
+            await commitSignals(groupSignals)
+            continue
+          }
+          if (verify.evidence) {
+            resolved = { ...resolved, matchedEvidence: verify.evidence }
+          }
+        }
+
+        findings.push(
+          buildManualFinding(resolved, redactor, {
+            title: thinkOutput.summary ?? resolved.title,
+            summary: thinkOutput.text ?? resolved.summary,
+          }),
+        )
+        workingHashes = this.markSignalHashes(workingHashes, groupSignals, nowIso)
+        await this.deps.m3Store.updateProactivityState((cur) => ({
+          ...cur,
+          recentSignalHashes: pruneRecentHashes(
+            { ...cur.recentSignalHashes, ...workingHashes },
+            nowMs,
+          ),
+        }))
+        await commitSignals(groupSignals)
+      }
+    }
+
+    const finalSilentReason: SilentReason | undefined =
+      findings.length > 0 ? undefined : (silentReason ?? 'no_new_signals')
+    const outcomeText =
+      findings.length > 0
+        ? `手动检查发现 ${findings.length} 项动态`
+        : naturalOutcomeForReason(finalSilentReason ?? 'no_new_signals')
+
+    await this.updateCheckTelemetry({
+      nowMs,
+      nowIso,
+      intervalMinutes: meta.checkIntervalMinutes,
+      checkedGlobal: opts.scope === 'global',
+      checkedCommitmentIds,
+      skipCommitmentIds: uncommittedOwnerIds(),
+      outcomeText,
+      silentReason: finalSilentReason,
+    })
+
+    await this.logTimeline(
+      {
+        kind: findings.length > 0 ? 'proactive_finding' : 'check_completed_quiet',
+        title: outcomeText,
+        ...(findings[0] ? { detail: findings[0].summary.slice(0, 200) } : {}),
+        sourceLabel: '手动检查',
+        commitmentId: opts.scope === 'commitment' ? opts.commitmentId : undefined,
+        silentReason: finalSilentReason,
+        notifiedUser: findings.length > 0,
+      },
+      nowMs,
+    )
+
+    return {
+      scope: opts.scope,
+      checkedCommitmentIds,
+      checkedGlobal,
+      thinkCalled,
+      tokensUsed,
+      findings,
+      ...(finalSilentReason ? { silentReason: finalSilentReason } : {}),
+    }
+  }
+
   private async handleFastPathSignals(
     signals: readonly ObservedSignal[],
     initialHashes: Record<string, string>,
     signalsObserved: number,
     signalsPassedTriage: number,
-    _nowMs: number,
+    nowMs: number,
     nowIso: string,
     commitSignals: (sigs: readonly ObservedSignal[]) => Promise<void>,
+    ctx: {
+      meta: ReturnType<M3Store['getCompanionMeta']>
+      checkedGlobal: boolean
+      checkedCommitmentIds: readonly string[]
+      commitmentsById: ReadonlyMap<string, CommitmentItem>
+      uncommittedOwnerIds: () => Set<string>
+    },
   ): Promise<ProactivityCycleResult> {
+    const date = formatDateInTimezone(nowMs, this.deps.getTimezone())
     let workingHashes = { ...initialHashes }
     let notifiedCount = 0
     let sawVerifyFalseAlarm = false
     let sawVerifiedNotify = false
+    let sawDailyCap = false
     let lastUnreadCount: number | undefined
 
     for (const signal of signals) {
@@ -1032,6 +2337,18 @@ export class ProactivityEngine {
             recentSignalHashes: workingHashes,
           }))
           await commitSignals([signal])
+          await this.logTimeline(
+            {
+              kind: 'check_completed_quiet',
+              title: naturalOutcomeForReason('false_alarm_verified'),
+              sourceLabel: signal.commitmentId ? '跟进检查' : '后台检查',
+              commitmentId: signal.commitmentId,
+              matterId: signal.matterId,
+              silentReason: 'false_alarm_verified',
+              notifiedUser: false,
+            },
+            nowMs,
+          )
           continue
         }
         sawVerifiedNotify = true
@@ -1046,9 +2363,49 @@ export class ProactivityEngine {
         summary,
         text,
         workingHashes,
+        nowMs,
         nowIso,
+        date,
+        ctx.meta,
+        ctx.commitmentsById,
         signal.kind === 'task_event' ? 'dafeiyu-task-result' : 'dafeiyu-proactive',
       )
+      if (delivered.blockedByCap) {
+        sawDailyCap = true
+        workingHashes = this.markSignalHashes(workingHashes, [resolved], nowIso)
+        await this.deps.m3Store.updateProactivityState((cur) => ({
+          ...cur,
+          recentSignalHashes: workingHashes,
+        }))
+        await commitSignals([signal])
+        const outcomeText = naturalOutcomeForReason('daily_message_cap')
+        if (signal.commitmentId) {
+          await this.updateCheckTelemetry({
+            nowMs,
+            nowIso,
+            intervalMinutes: ctx.meta.checkIntervalMinutes,
+            checkedGlobal: false,
+            checkedCommitmentIds: [signal.commitmentId],
+            outcomeText,
+            silentReason: 'daily_message_cap',
+          })
+        }
+        await this.logTimeline(
+          {
+            kind: 'proactive_deferred',
+            title: outcomeText,
+            detail: this.getRedactor().redactText(summary).slice(0, 200),
+            sourceLabel: signal.commitmentId ? '跟进检查' : '后台检查',
+            commitmentId: signal.commitmentId,
+            matterId: signal.matterId,
+            silentReason: 'daily_message_cap',
+            notifiedUser: false,
+          },
+          nowMs,
+        )
+        continue
+      }
+
       workingHashes = this.markSignalHashes(workingHashes, [resolved], nowIso)
       notifiedCount += 1
       lastUnreadCount = delivered.unreadCount
@@ -1056,14 +2413,45 @@ export class ProactivityEngine {
     }
 
     if (notifiedCount === 0) {
+      const silentReason: SilentReason = sawDailyCap
+        ? 'daily_message_cap'
+        : sawVerifyFalseAlarm
+          ? 'false_alarm_verified'
+          : 'no_new_signals'
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: ctx.meta.checkIntervalMinutes,
+        checkedGlobal: ctx.checkedGlobal,
+        checkedCommitmentIds: ctx.checkedCommitmentIds,
+        skipCommitmentIds: ctx.uncommittedOwnerIds(),
+        outcomeText: naturalOutcomeForReason(silentReason),
+        silentReason,
+      })
       return {
         outcome: 'silent',
-        reason: sawVerifyFalseAlarm ? 'verify_false_alarm' : 'duplicate_signal',
+        reason: sawDailyCap
+          ? 'daily_message_cap'
+          : sawVerifyFalseAlarm
+            ? 'verify_false_alarm'
+            : 'duplicate_signal',
         thinkCalled: false,
         tokensUsed: 0,
         signalsObserved,
         signalsPassedTriage,
       }
+    }
+
+    if (ctx.checkedGlobal) {
+      await this.updateCheckTelemetry({
+        nowMs,
+        nowIso,
+        intervalMinutes: ctx.meta.checkIntervalMinutes,
+        checkedGlobal: true,
+        checkedCommitmentIds: [],
+        outcomeText: `已提醒 ${notifiedCount} 条新动态`,
+        silentReason: undefined,
+      })
     }
 
     return {
@@ -1082,26 +2470,93 @@ export class ProactivityEngine {
     summary: string,
     text: string,
     recentHashes: Record<string, string>,
+    nowMs: number,
     nowIso: string,
+    date: string,
+    meta: ReturnType<M3Store['getCompanionMeta']>,
+    commitmentsById: ReadonlyMap<string, CommitmentItem>,
     kind: 'dafeiyu-proactive' | 'dafeiyu-task-result' = 'dafeiyu-proactive',
-  ): Promise<{ sessionId: string; unreadCount: number }> {
+  ): Promise<
+    | { blockedByCap: true }
+    | { blockedByCap: false; sessionId: string; unreadCount: number }
+  > {
+    const isTaskEvent = signal.kind === 'task_event'
+    const cmt = signal.commitmentId ? commitmentsById.get(signal.commitmentId) : undefined
+    if (!isTaskEvent && !isExemptFromDailyCap(signal, signal.urgency, cmt)) {
+      const currentCount = this.deps.m3Store.getProactivityState().proactiveNotificationsByDate[date] ?? 0
+      if (currentCount >= meta.dailyProactiveMessageCap) {
+        return { blockedByCap: true }
+      }
+    }
+
     const redactor = this.getRedactor()
+    const cleanSummary = redactor.redactText(summary)
+    const cleanText = redactor.redactText(text)
     const delivered = await this.deps.companion.deliverProactiveNotice({
       kind,
-      summary: redactor.redactText(summary),
-      text: redactor.redactText(text),
+      summary: cleanSummary,
+      text: cleanText,
       incrementUnread: true,
     })
 
     const nextHashes = this.markSignalHashes(recentHashes, [signal], nowIso)
-    await this.deps.m3Store.updateProactivityState((cur) => ({
-      ...cur,
-      lastProactiveAt: nowIso,
-      consecutiveSilentCount: 0,
-      recentSignalHashes: nextHashes,
-    }))
+    const cooldownKey = !isTaskEvent ? (signal.matterId ?? signal.commitmentId) : undefined
+    const contactCooldownMs =
+      M3_DEFAULTS.contactLevelCooldownMinutes[meta.proactiveContactLevel] * 60_000
 
-    return delivered
+    await this.deps.m3Store.updateProactivityState((cur) => {
+      const nextCooldowns = { ...cur.matterCooldowns }
+      if (cooldownKey) {
+        const existingMs = nextCooldowns[cooldownKey] ? Date.parse(nextCooldowns[cooldownKey]!) : NaN
+        const nextUntilMs = Number.isFinite(existingMs)
+          ? Math.max(existingMs, nowMs + contactCooldownMs)
+          : nowMs + contactCooldownMs
+        nextCooldowns[cooldownKey] = new Date(nextUntilMs).toISOString()
+      }
+
+      const nextNotifications = { ...cur.proactiveNotificationsByDate }
+      if (!isTaskEvent) {
+        nextNotifications[date] = (nextNotifications[date] ?? 0) + 1
+      }
+
+      return {
+        ...cur,
+        lastProactiveAt: nowIso,
+        consecutiveSilentCount: 0,
+        thinkCooldownUntil: undefined,
+        matterCooldowns: nextCooldowns,
+        proactiveNotificationsByDate: nextNotifications,
+        recentSignalHashes: nextHashes,
+      }
+    })
+
+    if (signal.commitmentId) {
+      const table = this.deps.m3Store.table('commitments')
+      if (table.get(signal.commitmentId)) {
+        await table.update(signal.commitmentId, (cur) => ({
+          ...cur,
+          lastCheckedAt: nowIso,
+          lastCheckOutcome: cleanSummary.slice(0, 120),
+          lastSilentReason: undefined,
+          updatedAt: nowIso,
+        }))
+      }
+    }
+
+    await this.logTimeline(
+      {
+        kind: isTaskEvent ? 'task_finished' : 'proactive_finding',
+        title: cleanSummary.slice(0, 160),
+        detail: cleanText.slice(0, 240),
+        sourceLabel: isTaskEvent ? '任务回报' : signal.commitmentId ? '跟进检查' : '后台检查',
+        commitmentId: signal.commitmentId,
+        matterId: signal.matterId,
+        notifiedUser: true,
+      },
+      nowMs,
+    )
+
+    return { blockedByCap: false, ...delivered }
   }
 
   private markSignalHashes(
@@ -1228,6 +2683,8 @@ export class ProactivityEngine {
     nowMs: number,
     nowIso: string,
     deferredCommits: Map<string, () => Promise<void>>,
+    checkedCommitmentIds?: string[],
+    deferredCommitOwner?: Map<string, string>,
   ): Promise<ObservedSignal[]> {
     const signals: ObservedSignal[] = []
     const redactor = this.getRedactor()
@@ -1246,7 +2703,7 @@ export class ProactivityEngine {
         signalHash: hashSignal(`task:${trigger.cardId}:${trigger.runId ?? ''}:${trigger.status}:${cleanSummary}`),
         title: `任务${trigger.status === 'failed' ? '失败' : trigger.status === 'needs_input' ? '需要输入' : '完成'}`,
         summary: cleanSummary,
-        urgency: 'high',
+        urgency: trigger.status === 'failed' || trigger.status === 'needs_input' ? 'high' : 'normal',
         fastPath: true,
         observedAt: nowIso,
       })
@@ -1266,12 +2723,14 @@ export class ProactivityEngine {
       )
 
     for (const cmt of commitments) {
+      checkedCommitmentIds?.push(cmt.id)
       const cmtSignals = await this.observeCommitment(
         cmt,
         meta.sourceConsent,
         nowMs,
         nowIso,
         deferredCommits,
+        deferredCommitOwner,
       )
       signals.push(...cmtSignals)
     }
@@ -1305,7 +2764,7 @@ export class ProactivityEngine {
           signalHash: hashSignal(`agent_idle:${ev.sourceId}:${ev.refId}`),
           title: `${ev.sourceId} 会话已结束`,
           summary: `检测到 ${ev.sourceId} 会话 ${ev.refId} 已进入空闲状态`,
-          urgency: 'normal',
+          urgency: hasErrorOrStalledClue(ev.refId) ? 'normal' : 'low',
           fastPath: false,
           observedAt: nowIso,
         })
@@ -1317,7 +2776,7 @@ export class ProactivityEngine {
           signalHash: hashSignal(`file_burst:${ev.root}:${ev.sampleFiles.slice(0, 5).join(',')}`),
           title: `检测到工作区集中文件变更 (${ev.fileCount})`,
           summary: ev.sampleFiles.slice(0, 5).join(', '),
-          urgency: 'normal',
+          urgency: 'low',
           fastPath: false,
           observedAt: nowIso,
         })
@@ -1340,7 +2799,7 @@ export class ProactivityEngine {
       signalHash: hashSignal(`act:${item.sourceId}:${item.sourceRef}:${title}`),
       title,
       summary,
-      urgency: 'normal',
+      urgency: hasErrorOrStalledClue(title, summary) ? 'normal' : 'low',
       fastPath: false,
       observedAt: nowIso,
     }
@@ -1352,6 +2811,7 @@ export class ProactivityEngine {
     nowMs: number,
     nowIso: string,
     deferredCommits: Map<string, () => Promise<void>>,
+    deferredCommitOwner?: Map<string, string>,
   ): Promise<ObservedSignal[]> {
     const signals: ObservedSignal[] = []
     const redactor = this.getRedactor()
@@ -1389,6 +2849,7 @@ export class ProactivityEngine {
         signals.push(res.signal)
         if (res.commit) {
           deferredCommits.set(res.signal.id, res.commit)
+          deferredCommitOwner?.set(res.signal.id, cmt.id)
         }
       }
     } else if (
@@ -1437,6 +2898,7 @@ export class ProactivityEngine {
           for (const ms of matchedSignals) {
             signals.push(ms)
             deferredCommits.set(ms.id, commitCheckedAt)
+            deferredCommitOwner?.set(ms.id, cmt.id)
           }
         }
       }
@@ -1581,32 +3043,38 @@ export class ProactivityEngine {
   }
 
   private async recordSilentThinkCycle(
-    nextHashes?: Record<string, string>,
+    nextHashes: Record<string, string> | undefined,
+    nowMs: number,
+    checkIntervalMinutes: number,
   ): Promise<ProactivityState> {
     const threshold = M3_DEFAULTS.proactiveSilentCircuitThreshold
     const maxMinutes = this.getMaxHeartbeatMinutes()
+    const baseMinutes = Math.max(1, checkIntervalMinutes)
     return this.deps.m3Store.updateProactivityState((cur) => {
       const nextCount = cur.consecutiveSilentCount + 1
-      const shouldDouble = nextCount >= threshold && nextCount % threshold === 0
-      const nextHeartbeat = shouldDouble
-        ? Math.min(maxMinutes, Math.max(1, cur.currentHeartbeatMinutes) * 2)
-        : cur.currentHeartbeatMinutes
+      const shouldBackoff = nextCount >= threshold && nextCount % threshold === 0
+      const step = shouldBackoff ? Math.floor(nextCount / threshold) : 0
+      const nextThinkCooldownUntil = shouldBackoff
+        ? new Date(
+            nowMs + Math.min(maxMinutes, baseMinutes * Math.pow(2, step)) * 60_000,
+          ).toISOString()
+        : cur.thinkCooldownUntil
       return {
         ...cur,
         consecutiveSilentCount: nextCount,
-        currentHeartbeatMinutes: nextHeartbeat,
+        // Decoupled invariant: NEVER mutate currentHeartbeatMinutes or checkIntervalMinutes
+        thinkCooldownUntil: nextThinkCooldownUntil,
         ...(nextHashes ? { recentSignalHashes: nextHashes } : {}),
       }
     })
   }
 
-  /** Reset consecutive-silent circuit breaker and restore default heartbeat interval on user turn. */
+  /** Reset consecutive-silent LLM backoff state on user interactive turn without altering check cadence. */
   async onUserInteractiveTurn(): Promise<ProactivityState> {
-    const defaultMinutes = this.getDefaultHeartbeatMinutes()
     return this.deps.m3Store.updateProactivityState((cur) => ({
       ...cur,
       consecutiveSilentCount: 0,
-      currentHeartbeatMinutes: defaultMinutes,
+      thinkCooldownUntil: undefined,
     }))
   }
 
