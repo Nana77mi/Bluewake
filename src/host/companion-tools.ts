@@ -459,15 +459,19 @@ const FORGET_EXPLICIT_INTENT_RE =
 const FORGET_STOP_TOKENS = new Set([
   '忘记', '忘掉', '删掉', '删除', '移除', '别记', '不要', '记着', '记住',
   '我的', '这条', '这个', '记忆', '偏好', '记录', '帮我', '请你', '用户',
-  'forget', 'delete', 'remove', 'my', 'the', 'this', 'that', 'memory',
-  'preference', 'please', 'about', 'item', 'note',
+  '项目', '经历', '身份', '经验', '喜欢', '使用', '默认', '设置', '习惯',
+  '保持', '平时', '时候', '临时',
+  'forget', 'delete', 'remove', 'the', 'this', 'that', 'with', 'from',
+  'your', 'memory', 'preference', 'preferences', 'project', 'projects',
+  'identity', 'experience', 'please', 'about', 'item', 'note', 'temp',
+  'cache', 'folder', 'keep', 'default', 'user', 'like', 'likes',
 ])
-const FORGET_CATEGORY_SYNONYM_GROUPS: readonly (readonly string[])[] = [
-  ['称呼', '昵称', '名字', '叫我', '改叫', '别叫', 'nickname', 'name', 'call'],
-  ['语言', '中文', '英文', '英语', 'language', 'english', 'chinese'],
-  ['语气', '风格', '正式', '活泼', '简洁', 'tone', 'style', 'reply'],
-  ['时区', '时间', 'timezone', 'tz'],
-  ['主题', '深色', '浅色', '暗色', 'theme', 'dark', 'light'],
+const FORGET_EXPLICIT_CONCEPT_GROUPS: readonly (readonly string[])[] = [
+  ['称呼', '昵称', 'nickname'],
+  ['语言偏好', '语言设置', 'language preference'],
+  ['回复语气', '回复风格', '语气偏好', 'reply style'],
+  ['时区', 'timezone'],
+  ['主题偏好', '配色主题', 'color theme'],
 ]
 
 function tokenizeForForgetMatch(text: string): Set<string> {
@@ -475,7 +479,7 @@ function tokenizeForForgetMatch(text: string): Set<string> {
   const lower = text.toLowerCase()
   for (const m of lower.matchAll(/[a-z0-9]+/g)) {
     const tok = m[0]
-    if (tok.length >= 2 && !FORGET_STOP_TOKENS.has(tok)) tokens.add(tok)
+    if (tok.length >= 3 && !FORGET_STOP_TOKENS.has(tok)) tokens.add(tok)
   }
   for (const m of lower.matchAll(/\p{Script=Han}+/gu)) {
     const run = m[0]
@@ -489,41 +493,26 @@ function tokenizeForForgetMatch(text: string): Set<string> {
   return tokens
 }
 
-function verifyLockedMemoryForgetIntent(
-  latestUserUtterance: string | undefined,
-  target: MemoryRecord,
-): boolean {
-  const utterance = (latestUserUtterance ?? '').replace(/\s+/g, ' ').trim()
-  if (!utterance) return false
-  if (
-    FORGET_NEGATION_RE.test(utterance) ||
-    FORGET_HYPOTHETICAL_RE.test(utterance) ||
-    FORGET_THIRD_PARTY_QUOTE_RE.test(utterance)
-  ) {
-    return false
+function matchesLockedForgetTarget(lowerUtterance: string, candidate: MemoryRecord): boolean {
+  const normTitle = candidate.title.replace(/\s+/g, ' ').trim().toLowerCase()
+  if (normTitle.length >= 2 && !FORGET_STOP_TOKENS.has(normTitle) && lowerUtterance.includes(normTitle)) {
+    return true
   }
-  if (!FORGET_EXPLICIT_INTENT_RE.test(utterance)) return false
 
-  const lowerUtterance = utterance.toLowerCase()
-  if (target.title.trim().length >= 2 && lowerUtterance.includes(target.title.trim().toLowerCase())) {
-    return true
-  }
-  if (
-    target.category &&
-    target.category.trim().length >= 2 &&
-    lowerUtterance.includes(target.category.trim().toLowerCase())
-  ) {
-    return true
+  for (const rawAlias of candidate.aliases ?? []) {
+    const alias = rawAlias.replace(/\s+/g, ' ').trim().toLowerCase()
+    if (alias.length >= 2 && !FORGET_STOP_TOKENS.has(alias) && lowerUtterance.includes(alias)) {
+      return true
+    }
   }
 
   const candidateText = [
-    target.title,
-    target.summary,
-    target.category ?? '',
-    ...(target.aliases ?? []),
+    candidate.title,
+    candidate.summary,
+    ...(candidate.aliases ?? []),
   ].join(' ')
   const lowerCandidate = candidateText.toLowerCase()
-  for (const group of FORGET_CATEGORY_SYNONYM_GROUPS) {
+  for (const group of FORGET_EXPLICIT_CONCEPT_GROUPS) {
     if (
       group.some((term) => lowerUtterance.includes(term)) &&
       group.some((term) => lowerCandidate.includes(term))
@@ -532,12 +521,51 @@ function verifyLockedMemoryForgetIntent(
     }
   }
 
-  const utteranceTokens = tokenizeForForgetMatch(utterance)
+  const utteranceTokens = tokenizeForForgetMatch(lowerUtterance)
   const candidateTokens = tokenizeForForgetMatch(candidateText)
+  let overlapCount = 0
   for (const tok of utteranceTokens) {
-    if (candidateTokens.has(tok)) return true
+    if (candidateTokens.has(tok)) {
+      overlapCount += 1
+      if (overlapCount >= 2) return true
+    }
   }
   return false
+}
+
+function verifyLockedMemoryForgetIntent(
+  latestUserUtterance: string | undefined,
+  target: MemoryRecord,
+  activeLockedRecords: readonly MemoryRecord[],
+):
+  | { allowed: true }
+  | { allowed: false; lockedCandidates: Array<{ id: string; title: string; summary: string }> } {
+  const fallbackCandidate = [{ id: target.id, title: target.title, summary: target.summary }]
+  const utterance = (latestUserUtterance ?? '').replace(/\s+/g, ' ').trim()
+  if (!utterance) return { allowed: false, lockedCandidates: fallbackCandidate }
+  if (
+    FORGET_NEGATION_RE.test(utterance) ||
+    FORGET_HYPOTHETICAL_RE.test(utterance) ||
+    FORGET_THIRD_PARTY_QUOTE_RE.test(utterance)
+  ) {
+    return { allowed: false, lockedCandidates: fallbackCandidate }
+  }
+  if (!FORGET_EXPLICIT_INTENT_RE.test(utterance)) {
+    return { allowed: false, lockedCandidates: fallbackCandidate }
+  }
+
+  const lowerUtterance = utterance.toLowerCase()
+  const matched = activeLockedRecords.filter((rec) => matchesLockedForgetTarget(lowerUtterance, rec))
+  if (matched.length === 1 && matched[0]!.id === target.id) {
+    return { allowed: true }
+  }
+  if (matched.length > 1) {
+    return {
+      allowed: false,
+      lockedCandidates: matched.map((c) => ({ id: c.id, title: c.title, summary: c.summary })),
+    }
+  }
+  return { allowed: false, lockedCandidates: fallbackCandidate }
 }
 
 function extractScopeLabel(commitment: CommitmentItem): string {
@@ -1251,15 +1279,22 @@ function buildCompanionToolDefinitions(
                 id: targetId,
               }
             }
-            if (!verifyLockedMemoryForgetIntent(latestUserUtterance, target)) {
+            const activeLockedRecords = host.m3Store
+              .table('memories')
+              .list()
+              .filter((rec) => rec.status === 'active' && rec.userLocked === true)
+            const forgetCheck = verifyLockedMemoryForgetIntent(
+              latestUserUtterance,
+              target,
+              activeLockedRecords,
+            )
+            if (!forgetCheck.allowed) {
               return {
                 status: 'needs_clarification',
                 action: 'needs_clarification',
                 forgotten: false,
                 id: targetId,
-                lockedCandidates: [
-                  { id: target.id, title: target.title, summary: target.summary },
-                ],
+                lockedCandidates: forgetCheck.lockedCandidates,
               }
             }
           }

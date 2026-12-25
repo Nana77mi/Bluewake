@@ -2373,5 +2373,76 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
     expect(after).toBeDefined()
     expect(after?.status).toBe('forgotten')
     expect(after?.tombstone).toBe(true)
+
+    // Generic category words ("preference", "project") and single incidental bigram/synonym MUST NOT authorize forgetting locked memories
+    const lockedPref = await memory.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:editor-theme',
+      category: 'preference',
+      title: '编辑器主题',
+      summary: '偏好在夜间使用深色背景并保持中文界面',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:settings',
+      userLocked: true,
+    })
+    const lockedProject = await memory.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:cmcc-crawler:db',
+      category: 'project',
+      title: 'cmcc-crawler',
+      summary: '主库使用 PostgreSQL 存储采集文章',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:settings',
+      userLocked: true,
+    })
+
+    for (const [id, utterance] of [
+      [lockedPref.record!.id, 'delete the preference cache'],
+      [lockedPref.record!.id, '删除中文注释'],
+      [lockedPref.record!.id, '忘掉夜间提醒'],
+      [lockedProject.record!.id, 'forget my project temp folder'],
+      [lockedProject.record!.id, '删掉采集脚本的临时日志'],
+    ] as const) {
+      latestUserUtterance = utterance
+      const blocked = await execForget({ action: 'forget', oldId: id, hardDelete: true })
+      expect(blocked.status).toBe('needs_clarification')
+      expect(blocked.forgotten).toBe(false)
+      expect(m3Store.table('memories').get(id)?.status).toBe('active')
+    }
+
+    // Ambiguous match across >1 active locked records MUST return needs_clarification with both candidates
+    const lockedNick1 = await memory.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nick-main',
+      category: 'identity',
+      title: '日常称呼',
+      summary: '日常交流叫我小鲸',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:settings',
+      userLocked: true,
+    })
+    const lockedNick2 = await memory.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:nick-work',
+      category: 'identity',
+      title: '正式称呼',
+      summary: '正式场合叫我林工',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:settings',
+      userLocked: true,
+    })
+    latestUserUtterance = '请忘记我的称呼'
+    const ambig = await execForget({
+      action: 'forget',
+      oldId: lockedNick1.record!.id,
+      hardDelete: true,
+    })
+    expect(ambig.status).toBe('needs_clarification')
+    expect(ambig.forgotten).toBe(false)
+    expect(ambig.lockedCandidates.map((c: { id: string }) => c.id).sort()).toEqual(
+      [lockedNick1.record!.id, lockedNick2.record!.id].sort(),
+    )
+    expect(m3Store.table('memories').get(lockedNick1.record!.id)?.status).toBe('active')
+    expect(m3Store.table('memories').get(lockedNick2.record!.id)?.status).toBe('active')
   })
 })
