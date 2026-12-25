@@ -6,6 +6,8 @@ import {
   type DafeiyuClientStore,
 } from './api.js'
 import { createCompanionActivityTab } from './companion-activity-tab.js'
+import { createCompanionCustomTab } from './companion-custom-tab.js'
+import { createCompanionMemoryTab } from './companion-memory-tab.js'
 import { WhaleBrandIcon, type WhaleBrandIconProps } from './icons.js'
 
 const h = React.createElement
@@ -134,86 +136,6 @@ const PANEL_TABS: readonly { id: CompanionPanelTab; labelKey: string }[] = [
   { id: 'custom', labelKey: 'companion.panel.tabs.custom' },
 ]
 
-function renderTransitionalPlaceholder(
-  store: DafeiyuClientStore,
-  tab: CompanionPanelTab,
-): React.ReactElement {
-  const { t } = store
-  if (tab === 'memory') {
-    return h(
-      'div',
-      { className: 'dfy-companion-panel-placeholder' },
-      h('p', { className: 'dfy-companion-panel-empty' }, t('companion.panel.placeholderMemory')),
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
-          'data-testid': 'dfy-open-drawer-memory',
-          onClick: () => store.setActiveDrawer('memory'),
-        },
-        t('companion.nav.memory'),
-      ),
-    )
-  }
-  if (tab === 'custom') {
-    return h(
-      'div',
-      { className: 'dfy-companion-panel-placeholder' },
-      h('p', { className: 'dfy-companion-panel-empty' }, t('companion.panel.placeholderCustom')),
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
-          'data-testid': 'dfy-open-drawer-settings',
-          onClick: () => store.setActiveDrawer('settings'),
-        },
-        t('companion.nav.settings'),
-      ),
-    )
-  }
-  return h(
-    'div',
-    { className: 'dfy-companion-panel-placeholder' },
-    h('p', { className: 'dfy-companion-panel-empty' }, t('companion.panel.placeholderActivity')),
-    h(
-      'div',
-      { className: 'dfy-companion-panel-bridge' },
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
-          'data-testid': 'dfy-open-drawer-matters',
-          onClick: () => store.setActiveDrawer('matters'),
-        },
-        t('companion.nav.matters'),
-      ),
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
-          'data-testid': 'dfy-open-drawer-memory',
-          onClick: () => store.setActiveDrawer('memory'),
-        },
-        t('companion.nav.memory'),
-      ),
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
-          'data-testid': 'dfy-open-drawer-settings',
-          onClick: () => store.setActiveDrawer('settings'),
-        },
-        t('companion.nav.settings'),
-      ),
-    ),
-  )
-}
-
 /**
  * Create the Dot-style right companion panel with Bluewake's high-DPI whale avatar,
  * live status resolver, centered pill tabs (`动态` / `记忆` / `自定义`), and pluggable tab views.
@@ -223,6 +145,8 @@ export function createCompanionPanel(
   opts: CreateCompanionPanelOptions,
 ): React.FC<CompanionPanelProps> {
   const defaultActivityTab = createCompanionActivityTab(store)
+  const defaultMemoryTab = createCompanionMemoryTab(store)
+  const defaultCustomTab = createCompanionCustomTab(store)
 
   return function CompanionPanel(props: CompanionPanelProps = {}): React.ReactElement {
     const snap = useDafeiyuStore(store)
@@ -255,7 +179,9 @@ export function createCompanionPanel(
     const ActiveTabComponent =
       activeTab === 'activity'
         ? (opts.tabs?.activity ?? defaultActivityTab)
-        : opts.tabs?.[activeTab]
+        : activeTab === 'memory'
+          ? (opts.tabs?.memory ?? defaultMemoryTab)
+          : (opts.tabs?.custom ?? defaultCustomTab)
 
     return h(
       'aside',
@@ -344,9 +270,7 @@ export function createCompanionPanel(
           role: 'tabpanel',
           'data-active-tab': activeTab,
         },
-        ActiveTabComponent
-          ? h(ActiveTabComponent, null)
-          : renderTransitionalPlaceholder(store, activeTab),
+        h(ActiveTabComponent, null),
       ),
     )
   }

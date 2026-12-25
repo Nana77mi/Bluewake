@@ -1,7 +1,6 @@
 import * as React from 'react'
 import { M3_DEFAULTS } from '../shared/constants.js'
 import { useDafeiyuStore, type DafeiyuClientStore } from './api.js'
-import { createCompanionDrawers } from './companion-drawers.js'
 import {
   clampPanelWidth,
   createCompanionPanel,
@@ -70,7 +69,7 @@ export interface CompanionConversationSlotProps {
 }
 
 const INTERACTIVE_OVERLAY_SELECTOR =
-  '[role="dialog"], [role="menu"], [role="listbox"], .dfy-modal-backdrop, .dfy-companion-drawer'
+  '[role="dialog"], [role="menu"], [role="listbox"], .dfy-modal-backdrop'
 
 function isTargetInsideOverlay(target: unknown): boolean {
   if (!target || typeof target !== 'object') return false
@@ -276,8 +275,6 @@ export function createCompanionMain(
   ctx: CompanionOptionalContext,
   opts?: CreateCompanionMainOptions,
 ): React.FC<CompanionMainSlotProps> {
-  const CompanionDrawers = createCompanionDrawers(store)
-
   return function CompanionMainPanel(props: CompanionMainSlotProps = {}): React.ReactElement {
     const snap = useDafeiyuStore(store)
     const { t } = store
@@ -536,8 +533,7 @@ export function createCompanionMain(
       () =>
         createDoubleEscHandler({
           windowMs: M3_DEFAULTS.doubleEscWindowMs,
-          isBlocked: (target) =>
-            store.getSnapshot().activeDrawer !== null || isTargetInsideOverlay(target),
+          isBlocked: (target) => isTargetInsideOverlay(target),
           isBusy: () =>
             isCompanionSessionBusy(retainedRef.current) ||
             Boolean(findActiveStopButton(rootRef.current)),
@@ -571,7 +567,7 @@ export function createCompanionMain(
               setMenuOpen(false)
               return
             }
-            if (store.getSnapshot().activeDrawer !== null || isTargetInsideOverlay(evt.target)) {
+            if (isTargetInsideOverlay(evt.target)) {
               doubleEscHandler.reset()
               return
             }
@@ -645,7 +641,6 @@ export function createCompanionMain(
       }
     }
 
-    const activeDrawer = snap.activeDrawer
     const SessionProvider = props.SessionProvider
     const canMountConversation =
       Boolean(SessionProvider) &&
@@ -878,7 +873,6 @@ export function createCompanionMain(
             onClose: () => store.setPanelOpen(false),
           })
         : null,
-      activeDrawer !== null ? h(CompanionDrawers, null) : null,
     )
   }
 }

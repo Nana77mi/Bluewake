@@ -2011,3 +2011,793 @@ describe('M3.5 Task 11: Activity tab, aggregated timeline & commitment_receipt p
     store.dispose()
   })
 })
+
+describe('M3.5 Task 12: Memory tab, Custom tab & retirement of legacy companion-drawers', () => {
+  const STRICT_FORBIDDEN_JARGON = [
+    '0 Token',
+    '本地预筛',
+    'Stage',
+    'Tier',
+    'SHA-256',
+    'Jaccard',
+    '五层记忆',
+    '分段',
+    'Watcher',
+    'AgentKB',
+  ]
+
+  function textExcludingDetails(node: any): string {
+    if (node === null || node === undefined || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textExcludingDetails).join('')
+    if (node && typeof node === 'object') {
+      if (node.type === 'details') return ''
+      return textExcludingDetails(node.props?.children)
+    }
+    return ''
+  }
+
+  function createSampleMemories() {
+    return [
+      {
+        id: 'mem_id_1',
+        layer: 'user' as const,
+        category: 'identity',
+        canonicalKey: 'user:name',
+        status: 'active' as const,
+        provenance: [
+          {
+            sourceKind: 'user_edit' as const,
+            sourceRef: 'C:\\Users\\alice\\transcript.jsonl',
+            observedAt: '2026-12-25T05:00:00.000Z',
+            confidence: 1,
+            userConfirmed: true,
+          },
+        ],
+        createdAt: '2026-12-24T01:00:00.000Z',
+        updatedAt: '2026-12-25T05:00:00.000Z',
+        title: '称呼为小蓝',
+        summary: '希望日常交流叫你小蓝',
+        content: '用户确认：希望日常交流叫你小蓝 token=sk-secret123456',
+        distillTier: 'turn_inline' as const,
+        userLocked: true,
+        sourceExcerpt: '用户确认：希望日常交流叫你小蓝 token=sk-secret123456',
+      },
+      {
+        id: 'mem_pref_1',
+        layer: 'user' as const,
+        category: 'preference',
+        canonicalKey: 'user:style',
+        status: 'active' as const,
+        provenance: [
+          {
+            sourceKind: 'agy_session' as const,
+            sourceRef: '/Users/alice/.agy/transcript.jsonl',
+            observedAt: '2026-12-25T06:00:00.000Z',
+            confidence: 0.9,
+            userConfirmed: false,
+          },
+        ],
+        createdAt: '2026-12-24T02:00:00.000Z',
+        updatedAt: '2026-12-25T06:00:00.000Z',
+        title: '喜欢简洁结论',
+        summary: '先说结论再展开细节',
+        content: '完整原文：先说结论再展开细节',
+        distillTier: 'rule_v1' as const,
+        userLocked: false,
+        sourceExcerpt: '完整原文：先说结论再展开细节',
+      },
+      {
+        id: 'mem_proj_1',
+        layer: 'project' as const,
+        canonicalKey: 'project:bluewake',
+        status: 'active' as const,
+        provenance: [
+          {
+            sourceKind: 'codex_session' as const,
+            sourceRef: 'codex:rollout-01.jsonl',
+            observedAt: '2026-12-25T04:00:00.000Z',
+            confidence: 0.85,
+            userConfirmed: false,
+          },
+        ],
+        createdAt: '2026-12-23T01:00:00.000Z',
+        updatedAt: '2026-12-25T04:00:00.000Z',
+        title: 'Bluewake 项目',
+        summary: '正在重构右侧伴侣面板',
+        content: '正在重构右侧伴侣面板',
+        distillTier: 'model_v1' as const,
+        userLocked: false,
+      },
+      {
+        id: 'mem_ep_1',
+        layer: 'episodic' as const,
+        canonicalKey: 'episodic:2026-12-25',
+        status: 'active' as const,
+        provenance: [
+          {
+            sourceKind: 'companion_chat' as const,
+            sourceRef: 'cmp_1#turn4',
+            observedAt: '2026-12-25T07:00:00.000Z',
+            confidence: 0.8,
+            userConfirmed: false,
+          },
+        ],
+        createdAt: '2026-12-25T07:00:00.000Z',
+        updatedAt: '2026-12-25T07:00:00.000Z',
+        title: '刚完成动态页',
+        summary: '动态页测试已全部通过',
+        content: '动态页测试已全部通过',
+        distillTier: 'turn_inline' as const,
+        userLocked: false,
+      },
+      {
+        id: 'mem_matter_hidden',
+        layer: 'matter' as const,
+        canonicalKey: 'matter:hidden',
+        status: 'active' as const,
+        provenance: [],
+        createdAt: '2026-12-25T07:00:00.000Z',
+        updatedAt: '2026-12-25T07:00:00.000Z',
+        title: '不应出现在记忆页的事项',
+        summary: 'matter 层记录',
+        content: 'matter 层记录',
+      },
+      {
+        id: 'mem_commitment_hidden',
+        layer: 'commitment' as const,
+        canonicalKey: 'commitment:hidden',
+        status: 'active' as const,
+        provenance: [],
+        createdAt: '2026-12-25T07:00:00.000Z',
+        updatedAt: '2026-12-25T07:00:00.000Z',
+        title: '不应出现在记忆页的承诺',
+        summary: 'commitment 层记录',
+        content: 'commitment 层记录',
+      },
+      {
+        id: 'mem_archived_hidden',
+        layer: 'project' as const,
+        canonicalKey: 'project:old',
+        status: 'archived' as const,
+        provenance: [],
+        createdAt: '2026-12-20T07:00:00.000Z',
+        updatedAt: '2026-12-20T07:00:00.000Z',
+        title: '已归档旧项目',
+        summary: '不应展示',
+        content: '不应展示',
+      },
+    ]
+  }
+
+  it('Memory tab groups active memories into 4 natural sections, hides matter/commitment & jargon, reveals redacted source details inside <details>, supports inline edit/forget, and runs 2-step preview -> apply -> undo with conflict toast', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMemoryTab } = await import('../src/client/companion-memory-tab.js')
+
+    let memoriesDb = createSampleMemories()
+    const calls: Array<{ method: string; url: string; body?: any }> = []
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      const method = init.method ?? 'GET'
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      calls.push({ method, url, body })
+
+      if (url.includes('/__dafeiyu/companion/memories/distill/batch_42/undo') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            undone: true,
+            restoredCount: 1,
+            skippedConflicts: [
+              {
+                memoryId: 'mem_id_1',
+                title: '称呼为小蓝',
+                reason: 'user_locked',
+              },
+              {
+                memoryId: 'mem_pref_1',
+                title: '喜欢简洁结论',
+                reason: 'user_edited',
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/memories/distill') && method === 'POST') {
+        if (body.mode === 'preview') {
+          return new Response(
+            JSON.stringify({
+              mode: 'preview',
+              ruleCleanableCount: 2,
+              modelCandidateCount: 1,
+              skippedHashCount: 3,
+              skippedLockedCount: 1,
+              skippedTombstoneCount: 1,
+              estimatedMaxTokens: 2400,
+              actualTokensUsed: 0,
+              diffs: [
+                {
+                  memoryId: 'mem_pref_1',
+                  beforeTitle: '喜欢简洁结论',
+                  beforeSummary: '先说结论再展开细节',
+                  afterTitle: '偏好简洁结论',
+                  afterSummary: '先给结论，再按需展开细节',
+                  action: 'clean',
+                },
+              ],
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            mode: 'apply',
+            batchId: 'batch_42',
+            ruleCleanableCount: 2,
+            modelCandidateCount: 0,
+            skippedHashCount: 3,
+            skippedLockedCount: 1,
+            skippedTombstoneCount: 1,
+            estimatedMaxTokens: 0,
+            actualTokensUsed: 0,
+            diffs: [
+              {
+                memoryId: 'mem_pref_1',
+                beforeTitle: '喜欢简洁结论',
+                beforeSummary: '先说结论再展开细节',
+                afterTitle: '偏好简洁结论',
+                afterSummary: '先给结论，再按需展开细节',
+                action: 'clean',
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.match(/\/__dafeiyu\/companion\/memories\/[^/?]+$/) && method === 'PATCH') {
+        const id = url.split('/').pop()!
+        memoriesDb = memoriesDb.map((m) => (m.id === id ? { ...m, ...body } : m))
+        return new Response(
+          JSON.stringify({ ok: true, current: memoriesDb.find((m) => m.id === id) }),
+          { status: 200 },
+        )
+      }
+      if (url.match(/\/__dafeiyu\/companion\/memories\/[^/?]+$/) && method === 'DELETE') {
+        const id = url.split('/').pop()!
+        memoriesDb = memoriesDb.filter((m) => m.id !== id)
+        return new Response(JSON.stringify({ ok: true, forgotten: true }), { status: 200 })
+      }
+      if (url.includes('/__dafeiyu/companion/memories') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            memories: memoriesDb,
+            legacyRemediationSummary: {
+              ran: true,
+              cleanedCount: 2,
+              archivedCount: 1,
+              skippedLockedCount: 1,
+              skippedTombstoneCount: 0,
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const MemoryTab = createCompanionMemoryTab(store)
+    miniHost.mount(MemoryTab, {})
+    await flushAsync()
+
+    // 4 natural sections, excludes matter/commitment/archived, zero default jargon
+    const visibleText = textExcludingDetails(miniHost.getTree())
+    expect(visibleText).toContain('关于你')
+    expect(visibleText).toContain('你的偏好')
+    expect(visibleText).toContain('你的项目')
+    expect(visibleText).toContain('最近的经历')
+    expect(visibleText).toContain('称呼为小蓝')
+    expect(visibleText).toContain('喜欢简洁结论')
+    expect(visibleText).toContain('Bluewake 项目')
+    expect(visibleText).toContain('刚完成动态页')
+    expect(visibleText).not.toContain('不应出现在记忆页的事项')
+    expect(visibleText).not.toContain('不应出现在记忆页的承诺')
+    expect(visibleText).not.toContain('已归档旧项目')
+    expect(visibleText).not.toContain('transcript.jsonl')
+    expect(visibleText).not.toContain('rule_v1')
+    expect(visibleText).not.toContain('Token')
+    for (const term of STRICT_FORBIDDEN_JARGON) {
+      expect(visibleText, `Forbidden jargon "${term}" leaked in Memory tab`).not.toContain(term)
+    }
+
+    // One-time dismissible remediation notice banner
+    const remBanner = miniHost.findAll(
+      (n) => n.props?.['data-testid'] === 'dfy-memory-remediation-banner',
+    )[0]
+    expect(remBanner).toBeDefined()
+    expect(miniHost.textOf(remBanner)).toContain('2')
+    expect(miniHost.textOf(remBanner)).toContain('1')
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-remediation-dismiss')[0]!
+      .props.onClick()
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-memory-remediation-banner'),
+    ).toHaveLength(0)
+
+    // 查看来源 shows friendly label + method, hides raw sourceRef & distillTier inside <details>
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-source-mem_pref_1')[0]!
+      .props.onClick()
+    const sourcePanel = miniHost.findAll(
+      (n) => n.props?.['data-testid'] === 'dfy-memory-source-panel-mem_pref_1',
+    )[0]!
+    const sourceOutside = textExcludingDetails(sourcePanel)
+    expect(sourceOutside).toContain('来自 Antigravity 会话')
+    expect(sourceOutside).toContain('自动整理')
+    expect(sourceOutside).not.toContain('transcript.jsonl')
+    expect(sourceOutside).not.toContain('rule_v1')
+
+    const sourceDetails = miniHost.findAll((n) => n.type === 'details', sourcePanel)[0]!
+    expect(sourceDetails.props.open).toBeFalsy()
+    expect(miniHost.textOf(sourceDetails)).toContain('rule_v1')
+    expect(miniHost.textOf(sourceDetails)).toContain('transcript.jsonl')
+    expect(miniHost.textOf(sourceDetails)).not.toContain('/Users/alice')
+
+    // Secret redaction check on mem_id_1
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-source-mem_id_1')[0]!
+      .props.onClick()
+    const idSourcePanel = miniHost.findAll(
+      (n) => n.props?.['data-testid'] === 'dfy-memory-source-panel-mem_id_1',
+    )[0]!
+    expect(textExcludingDetails(idSourcePanel)).toContain('本人确认')
+    expect(miniHost.textOf(idSourcePanel)).not.toContain('sk-secret123456')
+    expect(miniHost.textOf(idSourcePanel)).not.toContain('C:\\Users\\alice')
+
+    // Inline 纠正 saves via PATCH /__dafeiyu/companion/memories/:id
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-edit-mem_pref_1')[0]!
+      .props.onClick()
+    const summaryInput = miniHost.findAll((n) => n.type === 'textarea')[0]!
+    summaryInput.props.onChange({ target: { value: '先给三点结论' } })
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-save-mem_pref_1')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(
+      calls.some(
+        (c) =>
+          c.method === 'PATCH' &&
+          c.url.endsWith('/__dafeiyu/companion/memories/mem_pref_1') &&
+          c.body?.summary === '先给三点结论',
+      ),
+    ).toBe(true)
+
+    // 忘记 deletes via DELETE /__dafeiyu/companion/memories/:id
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-forget-mem_ep_1')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(
+      calls.some(
+        (c) => c.method === 'DELETE' && c.url.endsWith('/__dafeiyu/companion/memories/mem_ep_1'),
+      ),
+    ).toBe(true)
+    expect(textExcludingDetails(miniHost.getTree())).not.toContain('刚完成动态页')
+
+    // 2-step 整理历史记忆 modal: preview -> apply -> undo (with skippedConflicts toast!)
+    miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-memory-distill-open')[0]!
+      .props.onClick()
+    await flushAsync()
+
+    const dialog = miniHost.findAll((n) => n.props?.role === 'dialog')[0]!
+    expect(dialog).toBeDefined()
+    expect(
+      calls.some(
+        (c) =>
+          c.method === 'POST' &&
+          c.url.endsWith('/__dafeiyu/companion/memories/distill') &&
+          c.body?.mode === 'preview' &&
+          c.body?.scope === 'dirty_only' &&
+          c.body?.useModel === false,
+      ),
+    ).toBe(true)
+    const previewOutside = textExcludingDetails(dialog)
+    expect(previewOutside).toContain('可免费清理 2 条')
+    expect(previewOutside).not.toContain('0 Token')
+    expect(previewOutside).not.toContain('2400')
+    expect(previewOutside).toContain('先给结论，再按需展开细节')
+    const previewDetails = miniHost.findAll((n) => n.type === 'details', dialog)[0]!
+    expect(miniHost.textOf(previewDetails)).toContain('2400')
+
+    // Step 2: apply
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-distill-apply-btn')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(
+      calls.some(
+        (c) =>
+          c.method === 'POST' &&
+          c.url.endsWith('/__dafeiyu/companion/memories/distill') &&
+          c.body?.mode === 'apply',
+      ),
+    ).toBe(true)
+
+    // Undo surfaces skippedConflicts clearly in toast
+    const undoBtn = miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-distill-undo-btn')[0]!
+    expect(undoBtn).toBeDefined()
+    await undoBtn.props.onClick()
+    await flushAsync()
+    expect(
+      calls.some(
+        (c) =>
+          c.method === 'POST' &&
+          c.url.endsWith('/__dafeiyu/companion/memories/distill/batch_42/undo'),
+      ),
+    ).toBe(true)
+
+    const toast = miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-memory-toast')[0]!
+    expect(toast).toBeDefined()
+    const toastText = miniHost.textOf(toast)
+    expect(toastText).toContain('1')
+    expect(toastText).toContain('2')
+    expect(toastText).toContain('称呼为小蓝')
+    expect(toastText).toContain('喜欢简洁结论')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('Custom tab instant-saves preferences with debounce + rollback on failure, keeps Tier 3 default OFF, and tucks technical usage inside collapsed 高级设置', async () => {
+    vi.useFakeTimers()
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionCustomTab } = await import('../src/client/companion-custom-tab.js')
+
+    let failNextPrefPatch = false
+    let serverState = createCompanionStateResponse({
+      userDisplayName: '小蓝',
+      replyStyle: { preset: 'warm_concise', customNote: '' },
+      checkIntervalMinutes: 60,
+      proactiveContactLevel: 'balanced',
+      dailyProactiveMessageCap: 5,
+      quietHoursEnabled: false,
+      quietHours: { start: '23:00', end: '08:00' },
+      memoryDistill: { enabled: false, dailyTokenCap: 100_000 },
+      budgetStatus: { proactiveUsed: 1200, proactiveCap: 300_000, distillUsed: 500, distillCap: 100_000 },
+      catchupStatus: {
+        reason: 'sleep_wake',
+        completed: false,
+        pendingCount: 2,
+        failedCount: 1,
+        updatedAt: '2026-12-25T04:00:00Z',
+      },
+    })
+    const patches: any[] = []
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      const method = init.method ?? 'GET'
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      if (url.endsWith('/__dafeiyu/companion/preferences') && method === 'PATCH') {
+        patches.push(body)
+        if (failNextPrefPatch) {
+          failNextPrefPatch = false
+          return new Response(
+            JSON.stringify({ error: 'server_error', code: 'server_error', message: 'Save failed' }),
+            { status: 500, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        serverState = {
+          ...serverState,
+          ...body,
+          ...(body.replyStyle ? { replyStyle: { ...serverState.replyStyle, ...body.replyStyle } } : {}),
+          ...(body.quietHours ? { quietHours: { ...serverState.quietHours, ...body.quietHours } } : {}),
+          ...(body.memoryDistill
+            ? { memoryDistill: { ...serverState.memoryDistill, ...body.memoryDistill } }
+            : {}),
+          ...(body.uiPrefs ? { uiPrefs: { ...serverState.uiPrefs, ...body.uiPrefs } } : {}),
+          ...(body.sourceConsent
+            ? { sourceConsent: { ...serverState.sourceConsent, ...body.sourceConsent } }
+            : {}),
+        }
+        return new Response(JSON.stringify({ ok: true, state: serverState }), { status: 200 })
+      }
+      if (url.includes('/__dafeiyu/companion/kb/status')) {
+        return new Response(
+          JSON.stringify({
+            status: {
+              enabled: false,
+              available: false,
+              mode: 'standalone',
+              writeAuthorized: false,
+              awikiAvailable: false,
+            },
+            records: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(serverState), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const CustomTab = createCompanionCustomTab(store)
+    miniHost.mount(CustomTab, {})
+    await flushAsync()
+
+    // Zero redundant jargon or technical usage outside collapsed 高级设置
+    const outsideText = textExcludingDetails(miniHost.getTree())
+    expect(outsideText).toContain('如何称呼你')
+    expect(outsideText).toContain('性格与回复风格')
+    expect(outsideText).toContain('后台检查频率')
+    expect(outsideText).toContain('主动联系程度')
+    expect(outsideText).toContain('每日主动消息上限')
+    expect(outsideText).toContain('免打扰时段')
+    expect(outsideText).toContain('数据来源授权')
+    expect(outsideText).toContain('外部知识库')
+    expect(outsideText).toContain('智能记忆提炼')
+    expect(outsideText).not.toContain('1200')
+    expect(outsideText).not.toContain('300000')
+    expect(outsideText).not.toContain('Token')
+    for (const term of STRICT_FORBIDDEN_JARGON) {
+      expect(outsideText, `Forbidden jargon "${term}" leaked in Custom tab`).not.toContain(term)
+    }
+    // Zero redundant save buttons for preferences
+    const allButtons = miniHost.findAll((n) => n.type === 'button')
+    expect(allButtons.some((b) => miniHost.textOf(b).trim() === '保存')).toBe(false)
+
+    // Collapsed 高级设置 holds technical details toggle + budget breakdown + legacy workspace + M2 switch
+    const advDetails = miniHost.findAll(
+      (n) => n.type === 'details' && n.props?.['data-testid'] === 'dfy-custom-advanced',
+    )[0]!
+    expect(advDetails.props.open).toBeFalsy()
+    const advText = miniHost.textOf(advDetails)
+    expect(advText).toContain('高级设置')
+    expect(advText).toContain('1200')
+    expect(advText).toContain('300000')
+    expect(advText).toContain('显示执行过程与用量')
+    expect(advText).toContain('切换兼容视图 (M2)')
+
+    // Tier 3 toggle defaults OFF
+    const distillToggle = miniHost.findAll(
+      (n) => n.props?.['data-testid'] === 'dfy-custom-distill-toggle',
+    )[0]!
+    expect(distillToggle.props.checked).toBe(false)
+
+    // Instant PATCH on preset, interval, contact level, daily cap, quiet hours, Tier-3 toggle
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-style-direct_calm')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(patches.at(-1)).toEqual({ replyStyle: { preset: 'direct_calm' } })
+
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-interval-30')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(patches.at(-1)).toEqual({ checkIntervalMinutes: 30 })
+
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-contact-quiet')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(patches.at(-1)).toEqual({ proactiveContactLevel: 'quiet' })
+
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-cap-inc')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(patches.at(-1)).toEqual({ dailyProactiveMessageCap: 6 })
+
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-quiet-toggle')[0]!
+      .props.onChange({ target: { checked: true } })
+    await flushAsync()
+    expect(patches.at(-1)).toEqual({ quietHoursEnabled: true })
+
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-distill-toggle')[0]!
+      .props.onChange({ target: { checked: true } })
+    await flushAsync()
+    expect(patches.at(-1)).toEqual({ memoryDistill: { enabled: true } })
+
+    // Debounced text input (500ms) + onBlur immediate save
+    const nameInput = miniHost.findAll(
+      (n) => n.props?.['data-testid'] === 'dfy-custom-display-name',
+    )[0]!
+    nameInput.props.onChange({ target: { value: '大肥鱼朋友' } })
+    const countBeforeDebounce = patches.length
+    await vi.advanceTimersByTimeAsync(400)
+    expect(patches).toHaveLength(countBeforeDebounce)
+    await vi.advanceTimersByTimeAsync(150)
+    await flushAsync()
+    expect(patches.at(-1)).toEqual({ userDisplayName: '大肥鱼朋友' })
+
+    const noteInput = miniHost.findAll(
+      (n) => n.props?.['data-testid'] === 'dfy-custom-style-note',
+    )[0]!
+    noteInput.props.onChange({ target: { value: '多用短句' } })
+    await noteInput.props.onBlur()
+    await flushAsync()
+    expect(patches.at(-1)).toEqual({ replyStyle: { customNote: '多用短句' } })
+
+    // Optimistic rollback + error toast when PATCH fails
+    failNextPrefPatch = true
+    await miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-custom-contact-active')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-custom-contact-quiet')[0]!.props[
+        'aria-checked'
+      ],
+    ).toBe(true)
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-custom-toast')[0],
+    ).toBeDefined()
+
+    // Passive lease disables controls
+    store.applyBootstrap(createBootstrap({ lease: { isOwner: false, instanceId: 'inst_other' } }))
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-custom-display-name')[0]!.props
+        .disabled,
+    ).toBe(true)
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-custom-distill-toggle')[0]!.props
+        .disabled,
+    ).toBe(true)
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('retires src/client/companion-drawers.ts completely, wires default Memory & Custom tabs into CompanionPanel, and keeps 4-way locale parity', async () => {
+    const { FALLBACK_EN, FALLBACK_ZH, DafeiyuApiClient, createDafeiyuClientStore } = await import(
+      '../src/client/api.js'
+    )
+    const { createCompanionPanel } = await import('../src/client/companion-panel.js')
+
+    await expect(
+      fs.access(path.resolve(process.cwd(), 'src/client/companion-drawers.ts')),
+    ).rejects.toThrow()
+
+    const srcDir = path.resolve(process.cwd(), 'src')
+    const testsDir = path.resolve(process.cwd(), 'tests')
+    for (const dir of [srcDir, testsDir]) {
+      const entries = await fs.readdir(dir, { recursive: true, withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isFile() || !/\.(ts|tsx|js|mjs)$/.test(entry.name)) continue
+        const fullPath = path.join(entry.parentPath, entry.name)
+        const content = await fs.readFile(fullPath, 'utf8')
+        if (fullPath.endsWith('m3-companion-panel.test.ts')) continue
+        expect(content, `${fullPath} still references companion-drawers`).not.toContain(
+          'companion-drawers',
+        )
+      }
+    }
+
+    // CompanionPanel renders Memory & Custom tabs directly without transitional placeholders
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes('/__dafeiyu/companion/memories')) {
+        return new Response(JSON.stringify({ memories: [] }), { status: 200 })
+      }
+      if (url.includes('/__dafeiyu/companion/kb/status')) {
+        return new Response(
+          JSON.stringify({
+            status: {
+              enabled: false,
+              available: false,
+              mode: 'standalone',
+              writeAuthorized: false,
+              awikiAvailable: false,
+            },
+            records: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    const Panel = createCompanionPanel(store, {
+      isSessionBusy: () => false,
+      isNarrow: false,
+      onClose: () => {},
+    })
+    store.setActivePanelTab('memory')
+    miniHost.mount(Panel, {})
+    await flushAsync()
+    expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-open-drawer-memory')).toHaveLength(0)
+    expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-memory-tab')).toHaveLength(1)
+
+    store.setActivePanelTab('custom')
+    await flushAsync()
+    expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-open-drawer-settings')).toHaveLength(0)
+    expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-custom-tab')).toHaveLength(1)
+    miniHost.unmount()
+    store.dispose()
+
+    // 4-way locale parity for companion.memory.* and companion.custom.*
+    const enJson = JSON.parse(
+      await fs.readFile(path.resolve(process.cwd(), 'locale/en.json'), 'utf8'),
+    )
+    const zhJson = JSON.parse(
+      await fs.readFile(path.resolve(process.cwd(), 'locale/zh.json'), 'utf8'),
+    )
+
+    function flatten(obj: Record<string, unknown>, prefix: string, out: Record<string, string>) {
+      for (const [k, v] of Object.entries(obj)) {
+        const key = `${prefix}.${k}`
+        if (typeof v === 'string') out[key] = v
+        else if (v && typeof v === 'object') flatten(v as Record<string, unknown>, key, out)
+      }
+      return out
+    }
+
+    for (const ns of ['memory', 'custom'] as const) {
+      const enNs = flatten(enJson.companion?.[ns] ?? {}, `companion.${ns}`, {})
+      const zhNs = flatten(zhJson.companion?.[ns] ?? {}, `companion.${ns}`, {})
+      const fbEnNs = Object.fromEntries(
+        Object.entries(FALLBACK_EN).filter(([k]) => k.startsWith(`companion.${ns}.`)),
+      )
+      const fbZhNs = Object.fromEntries(
+        Object.entries(FALLBACK_ZH).filter(([k]) => k.startsWith(`companion.${ns}.`)),
+      )
+      expect(Object.keys(enNs).length).toBeGreaterThan(15)
+      expect(Object.keys(enNs).sort()).toEqual(Object.keys(zhNs).sort())
+      expect(Object.keys(enNs).sort()).toEqual(Object.keys(fbEnNs).sort())
+      expect(Object.keys(zhNs).sort()).toEqual(Object.keys(fbZhNs).sort())
+      for (const [key, val] of Object.entries(enNs)) {
+        expect(fbEnNs[key]).toBe(val)
+        for (const term of STRICT_FORBIDDEN_JARGON) {
+          expect(val, `${key} contains forbidden jargon`).not.toContain(term)
+        }
+      }
+      for (const [key, val] of Object.entries(zhNs)) {
+        expect(fbZhNs[key]).toBe(val)
+        for (const term of STRICT_FORBIDDEN_JARGON) {
+          expect(val, `${key} contains forbidden jargon`).not.toContain(term)
+        }
+      }
+    }
+  })
+})

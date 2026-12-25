@@ -860,10 +860,6 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
       (n) => n.type === 'button' && n.props?.['data-tab'] === 'custom',
     )[0]!
     customTab.props.onClick()
-    const settingsBtn = miniHost.findAll(
-      (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-open-drawer-settings',
-    )[0]!
-    settingsBtn.props.onClick()
 
     const toggleWsBtn = miniHost.findAll(
       (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-legacy-ws-toggle',
@@ -1136,21 +1132,23 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     expect(mainText).not.toContain('Corrupt zstd frame')
     expect(mainText).toContain('重新连接对话')
 
-    // Matters drawer
+    // Matters alias routes cleanly to Activity tab in the Dot right panel
     store.setActiveDrawer('matters')
+    expect(store.getSnapshot().activePanelTab).toBe('activity')
     const mattersText = miniHost.textOf(
-      miniHost.findAll((n) => n.props?.className === 'dfy-companion-drawer')[0],
+      miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')[0],
     )
-    expect(mattersText).toContain('事项与答应你的事')
-    assertNoForbiddenJargon(mattersText, 'matters drawer')
+    expect(mattersText).toContain('正在跟进')
+    assertNoForbiddenJargon(mattersText, 'activity panel')
 
-    // Memory drawer
+    // Memory alias routes cleanly to Memory tab in the Dot right panel
     store.setActiveDrawer('memory')
+    expect(store.getSnapshot().activePanelTab).toBe('memory')
     const memoryText = miniHost.textOf(
-      miniHost.findAll((n) => n.props?.className === 'dfy-companion-drawer')[0],
+      miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')[0],
     )
-    expect(memoryText).toContain('大肥鱼记住了什么')
-    assertNoForbiddenJargon(memoryText, 'memory drawer')
+    expect(memoryText).toContain('关于你')
+    assertNoForbiddenJargon(memoryText, 'memory panel')
     miniHost.unmount()
 
     // History ledger & cursor pagination (beforeSegmentSeq + beforeSeq)
