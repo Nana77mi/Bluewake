@@ -2,8 +2,12 @@ import * as React from 'react'
 import { M3_DEFAULTS } from '../shared/constants.js'
 import { useDafeiyuStore, type DafeiyuClientStore } from './api.js'
 import { createCompanionDrawers } from './companion-drawers.js'
+import {
+  clampPanelWidth,
+  createCompanionPanel,
+  type CompanionPanelTabComponents,
+} from './companion-panel.js'
 import { createCompanionViews, type CompanionOptionalContext } from './companion-views.js'
-import { WhaleSidebarIcon, type WhaleIconProps } from './icons.js'
 
 const h = React.createElement
 
@@ -242,14 +246,27 @@ export function createCompanionConversationSlot(
   }
 }
 
+export interface CreateCompanionMainOptions {
+  panelTabs?: CompanionPanelTabComponents
+}
+
+function getInitialContainerWidth(): number {
+  if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0) {
+    return window.innerWidth
+  }
+  return 1280
+}
+
 /**
- * Create the M3 companion `SLOTS.main` (`key: 'dafeiyu'`) shell with minimal top bar,
+ * Create the M3.5 Dot 3-column companion `SLOTS.main` (`key: 'dafeiyu'`) shell with slim stage bar,
+ * `···` menu, drag-resizable companion panel (`280–480px`), narrow drawer mode (`<= 820px`),
  * calm connection recovery banner, session retention via `SessionProvider`, local double-`Esc`
- * cancellation, unread clear-on-open, and slide-over auxiliary drawers.
+ * cancellation, unread clear-on-open, and transitional drawer support.
  */
 export function createCompanionMain(
   store: DafeiyuClientStore,
   ctx: CompanionOptionalContext,
+  opts?: CreateCompanionMainOptions,
 ): React.FC<CompanionMainSlotProps> {
   const CompanionDrawers = createCompanionDrawers(store)
 
@@ -261,22 +278,60 @@ export function createCompanionMain(
     const unreadCount = state?.unreadCount ?? 0
     const recoveryError = state?.recoveryError
     const bgActive = Boolean(state?.globalBgProactiveEnabled)
+    const showTechDetails = Boolean(state?.uiPrefs?.showTechDetails)
+    const isPassiveLease = snap.bootstrap?.lease ? !snap.bootstrap.lease.isOwner : false
+    const checkBusy = snap.checkingInFlight || Boolean(state?.checkTelemetry?.activeChecking)
 
     const [retainedSession, setRetainedSession] = React.useState<RetainedSessionHandleLike | null>(
       null,
     )
     const [recovering, setRecovering] = React.useState(false)
     const [recoveryFailed, setRecoveryFailed] = React.useState(false)
+    const [menuOpen, setMenuOpen] = React.useState(false)
+    const [containerWidth, setContainerWidth] = React.useState<number>(getInitialContainerWidth)
+    const [dragging, setDragging] = React.useState(false)
+
     const rootRef = React.useRef<HTMLDivElement | null>(null)
+    const menuRef = React.useRef<HTMLDivElement | null>(null)
     const retainedRef = React.useRef<RetainedSessionHandleLike | null>(null)
     const activeSegIdRef = React.useRef<string | null>(activeSegmentId)
     const unreadCountRef = React.useRef<number>(unreadCount)
+    const containerWidthRef = React.useRef<number>(containerWidth)
+    const menuOpenRef = React.useRef<boolean>(menuOpen)
+    const panelOpenRef = React.useRef<boolean>(snap.panelOpen)
+    const isNarrow = containerWidth <= M3_DEFAULTS.narrowBreakpointPx
+    const isNarrowRef = React.useRef<boolean>(isNarrow)
+    const dragStateRef = React.useRef<{
+      pointerId: number
+      startX: number
+      startWidth: number
+    } | null>(null)
+
     activeSegIdRef.current = activeSegmentId
     unreadCountRef.current = unreadCount
+    containerWidthRef.current = containerWidth
+    menuOpenRef.current = menuOpen
+    panelOpenRef.current = snap.panelOpen
+    isNarrowRef.current = isNarrow
+
+    const effectivePanelWidth = clampPanelWidth(snap.panelWidthPx, containerWidth)
 
     const sessions = ctx.getOptionalService<CompanionSessionsServiceLike>('sessions')
     const sessionsRef = React.useRef(sessions)
     sessionsRef.current = sessions
+
+    const CompanionPanel = React.useMemo(
+      () =>
+        createCompanionPanel(store, {
+          isSessionBusy: () =>
+            isCompanionSessionBusy(retainedRef.current) ||
+            Boolean(findActiveStopButton(rootRef.current)),
+          isNarrow: false,
+          onClose: () => store.setPanelOpen(false),
+          ...(opts?.panelTabs ? { tabs: opts.panelTabs } : {}),
+        }),
+      [store, opts?.panelTabs],
+    )
 
     React.useEffect(() => {
       if (!recoveryError) {
@@ -288,6 +343,51 @@ export function createCompanionMain(
       void store.refreshCompanionState()
       void store.refreshCompanionCards()
     }, [store])
+
+    React.useEffect(() => {
+      const el = rootRef.current
+      if (!el) return
+      const applyWidth = (w: number) => {
+        if (Number.isFinite(w) && w > 0) {
+          setContainerWidth(w)
+        }
+      }
+      if (typeof el.getBoundingClientRect === 'function') {
+        applyWidth(el.getBoundingClientRect().width)
+      }
+      if (typeof ResizeObserver !== 'function') return
+      const observer = new ResizeObserver((entries) => {
+        const width = entries[0]?.contentRect?.width
+        if (typeof width === 'number') {
+          applyWidth(width)
+        }
+      })
+      observer.observe(el)
+      return () => {
+        observer.disconnect()
+      }
+    }, [])
+
+    React.useEffect(() => {
+      if (!menuOpen) return
+      const hasDocEvents =
+        typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+      if (!hasDocEvents) return
+      const onPointerDown = (evt: Event) => {
+        const menuEl = menuRef.current
+        const target = evt.target as Node | null
+        if (menuEl && target && typeof menuEl.contains === 'function' && menuEl.contains(target)) {
+          return
+        }
+        setMenuOpen(false)
+      }
+      document.addEventListener('pointerdown', onPointerDown)
+      return () => {
+        if (typeof document.removeEventListener === 'function') {
+          document.removeEventListener('pointerdown', onPointerDown)
+        }
+      }
+    }, [menuOpen])
 
     React.useEffect(() => {
       function maybeMarkRead(): void {
@@ -423,7 +523,7 @@ export function createCompanionMain(
       }
     }, [activeSegmentId, sessions])
 
-    const handleKeyDown = React.useMemo(
+    const doubleEscHandler = React.useMemo(
       () =>
         createDoubleEscHandler({
           windowMs: M3_DEFAULTS.doubleEscWindowMs,
@@ -445,6 +545,74 @@ export function createCompanionMain(
         }),
       [store],
     )
+
+    const handleKeyDown = React.useMemo(
+      () =>
+        (evt: {
+          key: string
+          defaultPrevented?: boolean
+          repeat?: boolean
+          target?: unknown
+          preventDefault?: () => void
+        }) => {
+          if (evt.key === 'Escape' && !evt.defaultPrevented && !evt.repeat) {
+            if (menuOpenRef.current) {
+              evt.preventDefault?.()
+              setMenuOpen(false)
+              return
+            }
+            if (isNarrowRef.current && panelOpenRef.current) {
+              evt.preventDefault?.()
+              store.setPanelOpen(false)
+              return
+            }
+          }
+          doubleEscHandler(evt)
+        },
+      [doubleEscHandler, store],
+    )
+
+    function handleResizerPointerDown(evt: {
+      pointerId: number
+      clientX: number
+      currentTarget?: { setPointerCapture?: (id: number) => void }
+      preventDefault?: () => void
+    }): void {
+      evt.preventDefault?.()
+      dragStateRef.current = {
+        pointerId: evt.pointerId,
+        startX: evt.clientX,
+        startWidth: effectivePanelWidth,
+      }
+      setDragging(true)
+      try {
+        evt.currentTarget?.setPointerCapture?.(evt.pointerId)
+      } catch {
+        // Ignore pointer capture errors on synthetic test events
+      }
+    }
+
+    function handleResizerPointerMove(evt: { pointerId: number; clientX: number }): void {
+      const drag = dragStateRef.current
+      if (!drag || drag.pointerId !== evt.pointerId) return
+      const deltaX = drag.startX - evt.clientX
+      store.setPanelWidth(clampPanelWidth(drag.startWidth + deltaX, containerWidthRef.current))
+    }
+
+    function handleResizerPointerEnd(evt: {
+      pointerId: number
+      currentTarget?: { releasePointerCapture?: (id: number) => void }
+    }): void {
+      const drag = dragStateRef.current
+      if (!drag || drag.pointerId !== evt.pointerId) return
+      dragStateRef.current = null
+      setDragging(false)
+      try {
+        evt.currentTarget?.releasePointerCapture?.(evt.pointerId)
+      } catch {
+        // Ignore pointer capture release errors on synthetic test events
+      }
+    }
 
     async function handleRecover(): Promise<void> {
       if (recovering) return
@@ -477,100 +645,221 @@ export function createCompanionMain(
         )
       : h('div', { className: 'dfy-companion-loading' }, t('companion.loading'))
 
+    const stageBar = h(
+      'header',
+      { className: 'dfy-companion-stage-bar' },
+      h('div', { className: 'dfy-companion-stage-spacer', 'aria-hidden': true }),
+      h(
+        'div',
+        { className: 'dfy-companion-stage-actions', ref: menuRef },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dfy-companion-more-btn',
+            'data-testid': 'dfy-stage-more-btn',
+            'aria-label': t('companion.panel.moreMenu'),
+            'aria-haspopup': 'menu',
+            'aria-expanded': menuOpen,
+            onClick: () => setMenuOpen((prev) => !prev),
+          },
+          '···',
+        ),
+        menuOpen
+          ? h(
+              'div',
+              {
+                className: 'dfy-companion-menu',
+                role: 'menu',
+                'data-testid': 'dfy-stage-menu',
+              },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'dfy-companion-menu-item',
+                  'data-testid': 'dfy-menu-check-now',
+                  disabled: checkBusy || isPassiveLease,
+                  onClick: () => {
+                    if (checkBusy || isPassiveLease) return
+                    setMenuOpen(false)
+                    void store.triggerCompanionCheckNow()
+                  },
+                },
+                checkBusy ? t('companion.menu.checkingNow') : t('companion.menu.checkNow'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'dfy-companion-menu-item',
+                  'data-testid': 'dfy-menu-toggle-bg',
+                  disabled: isPassiveLease,
+                  onClick: () => {
+                    setMenuOpen(false)
+                    void store.patchCompanionPreferences({
+                      globalBgProactiveEnabled: !bgActive,
+                    })
+                  },
+                },
+                bgActive ? t('companion.menu.pauseBgWatch') : t('companion.menu.resumeBgWatch'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'dfy-companion-menu-item',
+                  'data-testid': 'dfy-menu-toggle-tech',
+                  disabled: isPassiveLease,
+                  onClick: () => {
+                    setMenuOpen(false)
+                    void store.patchCompanionPreferences({
+                      uiPrefs: { showTechDetails: !showTechDetails },
+                    })
+                  },
+                },
+                showTechDetails
+                  ? t('companion.menu.hideTechDetails')
+                  : t('companion.menu.showTechDetails'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'dfy-companion-menu-item',
+                  'data-testid': 'dfy-menu-open-memory',
+                  onClick: () => {
+                    setMenuOpen(false)
+                    if (!snap.panelOpen) {
+                      store.setPanelOpen(true)
+                    }
+                    store.setActivePanelTab('memory')
+                  },
+                },
+                t('companion.menu.organizeMemory'),
+              ),
+              h('div', { className: 'dfy-companion-menu-divider', role: 'separator' }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'dfy-companion-menu-item dfy-companion-menu-item--subtle',
+                  'data-testid': 'dfy-menu-switch-legacy',
+                  disabled: isPassiveLease,
+                  onClick: () => {
+                    setMenuOpen(false)
+                    void store.setCompanionMode('legacy_m2')
+                  },
+                },
+                t('companion.menu.switchLegacyView'),
+              ),
+            )
+          : null,
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dfy-companion-panel-toggle',
+            'data-testid': 'dfy-panel-toggle',
+            'aria-label': snap.panelOpen
+              ? t('companion.panel.toggleClose')
+              : t('companion.panel.toggleOpen'),
+            'aria-expanded': snap.panelOpen,
+            onClick: () => store.setPanelOpen(!snap.panelOpen),
+          },
+          snap.panelOpen ? '⟩' : '⟨',
+          !snap.panelOpen && unreadCount > 0
+            ? h('span', { className: 'dfy-companion-toggle-dot', 'aria-hidden': true })
+            : null,
+        ),
+      ),
+    )
+
     return h(
       'div',
       {
         ref: rootRef,
         className: 'dfy-companion-main',
         'data-dfy-companion-main': 'true',
+        'data-dfy-quiet-chrome': showTechDetails ? 'false' : 'true',
+        'data-panel-mode': isNarrow ? 'drawer' : 'docked',
+        style: { '--dfy-panel-width': `${effectivePanelWidth}px` } as React.CSSProperties,
         tabIndex: -1,
         onKeyDown: handleKeyDown,
       },
       h(
-        'header',
-        { className: 'dfy-companion-header' },
-        h(
-          'div',
-          { className: 'dfy-companion-brand' },
-          h(WhaleSidebarIcon as React.FC<WhaleIconProps>, { size: 18, 'aria-hidden': true }),
-          h('h1', { className: 'dfy-companion-title' }, t('companion.title')),
-          h(
-            'span',
-            { className: 'dfy-companion-status' },
-            h('span', {
-              className: bgActive
-                ? 'dfy-companion-status-dot dfy-companion-status-dot--active'
-                : 'dfy-companion-status-dot',
-              'aria-hidden': true,
-            }),
-            bgActive ? t('companion.statusWatching') : t('companion.statusListening'),
-          ),
-        ),
-        h(
-          'nav',
-          { className: 'dfy-companion-actions', 'aria-label': t('companion.title') },
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
-              'aria-expanded': activeDrawer === 'matters',
-              onClick: () => store.setActiveDrawer(activeDrawer === 'matters' ? null : 'matters'),
-            },
-            t('companion.nav.matters'),
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
-              'aria-expanded': activeDrawer === 'memory',
-              onClick: () => store.setActiveDrawer(activeDrawer === 'memory' ? null : 'memory'),
-            },
-            t('companion.nav.memory'),
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
-              'aria-expanded': activeDrawer === 'settings',
-              onClick: () => store.setActiveDrawer(activeDrawer === 'settings' ? null : 'settings'),
-            },
-            t('companion.nav.settings'),
-          ),
-        ),
-      ),
-      recoveryError
-        ? h(
-            'div',
-            { className: 'dfy-companion-recovery', role: 'status' },
-            h(
+        'div',
+        { className: 'dfy-companion-stage' },
+        stageBar,
+        recoveryError
+          ? h(
               'div',
-              { className: 'dfy-companion-recovery-text' },
-              h('span', null, t('companion.recoveryMessage')),
-              recoveryFailed
-                ? h(
-                    'span',
-                    { className: 'dfy-companion-recovery-error', role: 'alert' },
-                    t('companion.recoveryFailed'),
-                  )
-                : null,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
-                disabled: recovering,
-                onClick: () => void handleRecover(),
-              },
-              recovering ? t('companion.reconnecting') : t('companion.recoveryAction'),
-            ),
-          )
+              { className: 'dfy-companion-recovery', role: 'status' },
+              h(
+                'div',
+                { className: 'dfy-companion-recovery-text' },
+                h('span', null, t('companion.recoveryMessage')),
+                recoveryFailed
+                  ? h(
+                      'span',
+                      { className: 'dfy-companion-recovery-error', role: 'alert' },
+                      t('companion.recoveryFailed'),
+                    )
+                  : null,
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+                  disabled: recovering,
+                  onClick: () => void handleRecover(),
+                },
+                recovering ? t('companion.reconnecting') : t('companion.recoveryAction'),
+              ),
+            )
+          : null,
+        h('main', { className: 'dfy-companion-body' }, bodyContent),
+      ),
+      snap.panelOpen && !isNarrow
+        ? h('div', {
+            className: dragging
+              ? 'dfy-companion-resizer dfy-companion-resizer--dragging'
+              : 'dfy-companion-resizer',
+            'data-testid': 'dfy-panel-resizer',
+            role: 'separator',
+            'aria-orientation': 'vertical',
+            'aria-label': t('companion.panel.resizerLabel'),
+            'aria-valuemin': M3_DEFAULTS.panelWidthMin,
+            'aria-valuemax': M3_DEFAULTS.panelWidthMax,
+            'aria-valuenow': effectivePanelWidth,
+            onPointerDown: handleResizerPointerDown,
+            onPointerMove: handleResizerPointerMove,
+            onPointerUp: handleResizerPointerEnd,
+            onPointerCancel: handleResizerPointerEnd,
+            onDoubleClick: () => store.setPanelWidth(M3_DEFAULTS.panelWidthDefault),
+          })
         : null,
-      h('main', { className: 'dfy-companion-body' }, bodyContent),
-      h(CompanionDrawers, null),
+      snap.panelOpen && isNarrow
+        ? h('div', {
+            className: 'dfy-companion-drawer-backdrop',
+            'data-testid': 'dfy-panel-backdrop',
+            'aria-hidden': true,
+            onClick: () => store.setPanelOpen(false),
+          })
+        : null,
+      snap.panelOpen
+        ? h(CompanionPanel, {
+            isNarrow,
+            onClose: () => store.setPanelOpen(false),
+          })
+        : null,
+      activeDrawer !== null ? h(CompanionDrawers, null) : null,
     )
   }
 }

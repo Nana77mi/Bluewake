@@ -1141,7 +1141,7 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     assertNoForbiddenJargon(mattersText, 'matters drawer')
 
     // Memory drawer
-    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === '记忆')[0]!.props.onClick()
+    miniHost.findAll((n) => n.type === 'button' && n.props?.role !== 'tab' && miniHost.textOf(n) === '记忆')[0]!.props.onClick()
     const memoryText = miniHost.textOf(
       miniHost.findAll((n) => n.props?.className === 'dfy-companion-drawer')[0],
     )

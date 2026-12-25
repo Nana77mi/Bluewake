@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { API_PREFIX } from '../shared/constants.js'
+import { API_PREFIX, M3_DEFAULTS } from '../shared/constants.js'
 import type {
   ActivityItem,
   ApiErrorBody,
@@ -23,6 +23,201 @@ import type {
 import type { LeaseStatus } from '../host/lease.js'
 
 export type CompanionMode = 'companion' | 'legacy_m2'
+export type CompanionPanelTab = 'activity' | 'memory' | 'custom'
+export type ReplyStylePreset = 'warm_concise' | 'direct_calm' | 'lively_companion'
+export type ProactiveContactLevel = 'quiet' | 'balanced' | 'active'
+export type MemoryDistillTier = 'raw' | 'rule_v1' | 'turn_inline' | 'model_v1'
+export type MemorySpeakerAttribution = 'user_explicit' | 'observed_work' | 'assistant_inference'
+export type SilentReason =
+  | 'no_new_signals'
+  | 'quiet_hours'
+  | 'cooldown'
+  | 'daily_message_cap'
+  | 'below_contact_threshold'
+  | 'false_alarm_verified'
+  | 'budget_capped'
+  | 'passive_lease'
+
+export type TimelineEventKind =
+  | 'commitment_created'
+  | 'commitment_paused'
+  | 'commitment_resumed'
+  | 'commitment_ended'
+  | 'check_completed_quiet'
+  | 'proactive_finding'
+  | 'proactive_deferred'
+  | 'task_dispatched'
+  | 'task_finished'
+  | 'catchup_completed'
+
+export const PANEL_UI_STORAGE_KEY = 'dafeiyu.panel.ui.v1'
+
+export interface CompanionReplyStyle {
+  preset: ReplyStylePreset
+  customNote?: string
+}
+
+export interface CompanionMemoryDistillConfig {
+  enabled: boolean
+  dailyTokenCap: number
+}
+
+export interface CompanionUiPrefs {
+  panelOpen: boolean
+  panelWidthPx: number
+  showTechDetails: boolean
+}
+
+export interface CompanionCheckTelemetry {
+  lastGlobalCheckAt?: string
+  nextGlobalCheckAt?: string
+  lastGlobalCheckOutcome?: string
+  lastGlobalSilentReason?: SilentReason
+  notifiedToday: number
+  activeChecking: boolean
+}
+
+export interface CompanionBudgetStatus {
+  proactiveUsed: number
+  proactiveCap: number
+  distillUsed: number
+  distillCap: number
+}
+
+export interface CompanionLegacyRemediationSummary {
+  ran: boolean
+  cleanedCount: number
+  archivedCount: number
+  skippedLockedCount: number
+  skippedTombstoneCount: number
+}
+
+export interface CompanionPreferencesPatch {
+  userDisplayName?: string
+  replyStyle?: Partial<CompanionReplyStyle>
+  checkIntervalMinutes?: number
+  proactiveContactLevel?: ProactiveContactLevel
+  dailyProactiveMessageCap?: number
+  quietHoursEnabled?: boolean
+  quietHours?: { start: string; end: string }
+  memoryDistill?: Partial<CompanionMemoryDistillConfig>
+  uiPrefs?: Partial<CompanionUiPrefs>
+  sourceConsent?: Partial<SourceConsentState>
+  globalBgProactiveEnabled?: boolean
+}
+
+export interface CommitmentReminderPolicy {
+  checkIntervalMinutes?: number
+  contactLevelOverride?: 'inherit' | 'priority'
+  bypassQuietHours?: boolean
+}
+
+export interface FollowUpViewItem {
+  id: string
+  kind: 'commitment' | 'matter'
+  linkedMatterId?: string
+  title: string
+  status: 'active' | 'paused' | 'waiting_external' | 'blocked' | 'snoozed'
+  checkIntervalMinutes: number
+  scopeLabel: string
+  conditionSummary: string
+  lastCheckedAt?: string
+  nextCheckAt?: string
+  nextCheckInQuietHours: boolean
+  lastCheckOutcome?: string
+  lastSilentReason?: SilentReason
+  reminderPolicy?: CommitmentReminderPolicy
+  technicalDetails?: {
+    lastDurationMs?: number
+    thinkCalled?: boolean
+    tokensUsed?: number
+    gateCode?: string
+  }
+}
+
+export interface TimelineDisplayItem {
+  id: string
+  kind: TimelineEventKind | 'quiet_check_aggregate'
+  title: string
+  detail?: string
+  sourceLabel: string
+  createdAt: string
+  notifiedUser: boolean
+  silentReason?: SilentReason
+  aggregatedCount?: number
+  aggregatedTimes?: string[]
+}
+
+export interface ActivityViewPayload {
+  followUps: FollowUpViewItem[]
+  standaloneMatters: FollowUpViewItem[]
+  globalCheck: {
+    enabled: boolean
+    intervalMinutes: number
+    lastCheckedAt?: string
+    nextCheckAt?: string
+    nextCheckInQuietHours: boolean
+    lastOutcome?: string
+    lastSilentReason?: SilentReason
+    notifiedToday: number
+    dailyMessageCap: number
+  }
+  timelineGroups: Array<{
+    dayKey: 'today' | 'yesterday' | 'earlier'
+    items: TimelineDisplayItem[]
+  }>
+}
+
+export interface ManualCheckResult {
+  scope: 'global' | 'commitment'
+  checkedCommitmentIds: string[]
+  checkedGlobal: boolean
+  thinkCalled: boolean
+  tokensUsed: number
+  findings: Array<{ title: string; summary: string; commitmentId?: string; sourceLabel: string }>
+  silentReason?: SilentReason
+  debounced?: boolean
+  inFlightReused?: boolean
+}
+
+export interface DistillMemoriesRequest {
+  mode: 'preview' | 'apply'
+  scope: 'dirty_only' | 'all_active'
+  useModel: boolean
+}
+
+export interface DistillMemoriesResult {
+  mode: 'preview' | 'apply'
+  batchId?: string
+  ruleCleanableCount: number
+  modelCandidateCount: number
+  skippedHashCount: number
+  skippedLockedCount: number
+  skippedTombstoneCount: number
+  estimatedMaxTokens: number
+  actualTokensUsed: number
+  fallbackReason?: string
+  diffs: Array<{
+    memoryId: string
+    beforeTitle: string
+    beforeSummary: string
+    afterTitle: string
+    afterSummary: string
+    action: 'clean' | 'archive' | 'polish'
+  }>
+}
+
+export interface UndoDistillConflict {
+  memoryId: string
+  title: string
+  reason: 'user_edited' | 'user_locked' | 'forgotten_tombstone' | 'modified_after_batch'
+}
+
+export interface UndoDistillResult {
+  undone: boolean
+  restoredCount: number
+  skippedConflicts: UndoDistillConflict[]
+}
 
 export interface SourceConsentState {
   dsh: boolean
@@ -64,6 +259,17 @@ export interface CompanionPublicState {
     failedCount: number
     updatedAt: string
   }
+  replyStyle?: CompanionReplyStyle
+  checkIntervalMinutes?: number
+  proactiveContactLevel?: ProactiveContactLevel
+  dailyProactiveMessageCap?: number
+  quietHoursEnabled?: boolean
+  quietHours?: { start: string; end: string }
+  memoryDistill?: CompanionMemoryDistillConfig
+  uiPrefs?: CompanionUiPrefs
+  checkTelemetry?: CompanionCheckTelemetry
+  budgetStatus?: CompanionBudgetStatus
+  legacyRemediationSummary?: CompanionLegacyRemediationSummary
 }
 
 export type MemoryLayer = 'user' | 'project' | 'matter' | 'commitment' | 'episodic'
@@ -98,6 +304,10 @@ export interface CompanionMemoryRecord {
   category?: string
   projectId?: string
   importance?: 'low' | 'normal' | 'high'
+  distillTier?: MemoryDistillTier
+  speakerAttribution?: MemorySpeakerAttribution
+  userLocked?: boolean
+  sourceExcerpt?: string
 }
 
 export type MatterState = 'active' | 'waiting_external' | 'blocked' | 'snoozed' | 'done' | 'dropped'
@@ -134,10 +344,13 @@ export interface CompanionCommitmentItem {
     sourceIds?: string[]
     checkIntervalMinutes?: number
     dueAt?: string
+    reminderPolicy?: CommitmentReminderPolicy
   }
   state: CommitmentState
   actionPolicy: 'notify_only' | 'verify_readonly_then_notify'
   lastCheckedAt?: string
+  lastCheckOutcome?: string
+  lastSilentReason?: SilentReason
   createdAt: string
   updatedAt: string
 }
@@ -234,6 +447,7 @@ export type CompanionDrawerId = 'matters' | 'memory' | 'settings'
 export type CompanionActionableCardKind =
   | 'consent'
   | 'followup'
+  | 'commitment_receipt'
   | 'l2_confirm'
   | 'l3_confirm'
   | 'workspace_confirm'
@@ -1193,6 +1407,66 @@ export class DafeiyuApiClient {
   ): Promise<{ ok?: boolean; revoked: boolean; reason?: string; detail?: string }> {
     return this.request('POST', '/companion/kb/revoke', { body: { syncRecordId }, signal })
   }
+
+  patchCompanionPreferences(
+    patch: CompanionPreferencesPatch,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; state: CompanionPublicState }> {
+    return this.request('PATCH', '/companion/preferences', { body: patch, signal })
+  }
+
+  getCompanionActivityView(signal?: AbortSignal): Promise<ActivityViewPayload> {
+    return this.request<ActivityViewPayload>('GET', '/companion/activity-view', { signal })
+  }
+
+  triggerCompanionCheckNow(
+    opts?: { commitmentId?: string },
+    signal?: AbortSignal,
+  ): Promise<ManualCheckResult> {
+    const body = opts?.commitmentId !== undefined ? { commitmentId: opts.commitmentId } : {}
+    return this.request<ManualCheckResult>('POST', '/companion/check-now', { body, signal })
+  }
+
+  patchCompanionCommitment(
+    commitmentId: string,
+    patch: {
+      state?: CommitmentState
+      reminderPolicy?: CommitmentReminderPolicy
+      cascadeLinkedMatter?: boolean
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    ok: boolean
+    commitment: CompanionCommitmentItem
+    cascadedMatterId?: string
+    cascadedMatterIds?: string[]
+  }> {
+    return this.request('PATCH', `/companion/commitments/${encodeURIComponent(commitmentId)}`, {
+      body: patch,
+      signal,
+    })
+  }
+
+  distillCompanionMemories(
+    req: DistillMemoriesRequest,
+    signal?: AbortSignal,
+  ): Promise<DistillMemoriesResult> {
+    return this.request<DistillMemoriesResult>('POST', '/companion/memories/distill', {
+      body: req,
+      signal,
+    })
+  }
+
+  undoCompanionMemoryDistill(
+    batchId: string,
+    signal?: AbortSignal,
+  ): Promise<UndoDistillResult> {
+    return this.request<UndoDistillResult>(
+      'POST',
+      `/companion/memories/distill/${encodeURIComponent(batchId)}/undo`,
+      { signal },
+    )
+  }
 }
 
 export const FALLBACK_EN: Record<string, string> = {
@@ -1707,6 +1981,33 @@ export const FALLBACK_EN: Record<string, string> = {
   'companion.drawers.switchToLegacy': 'Switch to legacy task workspace',
   'companion.drawers.switchToCompanion': 'Switch back to companion view',
   'companion.drawers.modeHint': 'Switching keeps all existing conversations and records intact.',
+  'companion.panel.tabs.activity': 'Activity',
+  'companion.panel.tabs.memory': 'Memory',
+  'companion.panel.tabs.custom': 'Custom',
+  'companion.panel.toggleOpen': 'Open companion panel',
+  'companion.panel.toggleClose': 'Collapse companion panel',
+  'companion.panel.closeDrawer': 'Close panel',
+  'companion.panel.resizerLabel': 'Resize companion panel',
+  'companion.panel.moreMenu': 'More actions',
+  'companion.panel.placeholderActivity': 'Follow-ups and recent updates will appear here.',
+  'companion.panel.placeholderMemory':
+    'Notes Dafeiyu remembers about you and your projects will appear here.',
+  'companion.panel.placeholderCustom':
+    'Style, quiet hours, and check-in preferences will appear here.',
+  'companion.menu.checkNow': 'Check now',
+  'companion.menu.checkingNow': 'Checking...',
+  'companion.menu.pauseBgWatch': 'Pause background attention',
+  'companion.menu.resumeBgWatch': 'Resume background attention',
+  'companion.menu.showTechDetails': 'Show execution details & usage',
+  'companion.menu.hideTechDetails': 'Hide execution details & usage',
+  'companion.menu.organizeMemory': 'Organize memory',
+  'companion.menu.switchLegacyView': 'Switch compatibility view (M2)',
+  'companion.avatarStatus.working': 'Checking progress...',
+  'companion.avatarStatus.unread': 'Just noticed {count} updates',
+  'companion.avatarStatus.watching': 'Quietly keeping watch',
+  'companion.avatarStatus.quiet': 'Quiet hours · silent check only',
+  'companion.avatarStatus.idle': 'Ready to chat anytime',
+  'companion.avatarStatus.readonly': 'Read-only (active in another window)',
   'common.save': 'Save',
   'common.cancel': 'Cancel',
   'common.close': 'Close',
@@ -2214,6 +2515,31 @@ export const FALLBACK_ZH: Record<string, string> = {
   'companion.drawers.switchToLegacy': '切换到旧版任务工作台',
   'companion.drawers.switchToCompanion': '切换回伴侣对话',
   'companion.drawers.modeHint': '切换模式不会删除任何已有对话和记录。',
+  'companion.panel.tabs.activity': '动态',
+  'companion.panel.tabs.memory': '记忆',
+  'companion.panel.tabs.custom': '自定义',
+  'companion.panel.toggleOpen': '展开伴侣面板',
+  'companion.panel.toggleClose': '收起伴侣面板',
+  'companion.panel.closeDrawer': '关闭面板',
+  'companion.panel.resizerLabel': '调整面板宽度',
+  'companion.panel.moreMenu': '更多操作',
+  'companion.panel.placeholderActivity': '跟进事项与近期动态会显示在这里。',
+  'companion.panel.placeholderMemory': '大肥鱼记住的偏好与项目背景会显示在这里。',
+  'companion.panel.placeholderCustom': '回复风格、免打扰时段与主动提醒偏好会显示在这里。',
+  'companion.menu.checkNow': '立即检查一次',
+  'companion.menu.checkingNow': '正在检查...',
+  'companion.menu.pauseBgWatch': '暂停后台留意',
+  'companion.menu.resumeBgWatch': '恢复后台留意',
+  'companion.menu.showTechDetails': '显示执行过程与用量',
+  'companion.menu.hideTechDetails': '隐藏执行过程与用量',
+  'companion.menu.organizeMemory': '整理记忆',
+  'companion.menu.switchLegacyView': '切换兼容视图 (M2)',
+  'companion.avatarStatus.working': '正在查看工作进展...',
+  'companion.avatarStatus.unread': '刚发现 {count} 条新动态',
+  'companion.avatarStatus.watching': '正在安静留意',
+  'companion.avatarStatus.quiet': '免打扰中 · 仅静默记录',
+  'companion.avatarStatus.idle': '随时可以聊',
+  'companion.avatarStatus.readonly': '只读模式（另一窗口接管中）',
   'common.save': '保存',
   'common.cancel': '取消',
   'common.close': '关闭',
@@ -2310,6 +2636,12 @@ export interface DafeiyuStoreSnapshot {
   companionHistoryLoading: boolean
   companionCards: CompanionClientCard[]
   activeDrawer: CompanionDrawerId | null
+  activityView: ActivityViewPayload | null
+  checkingInFlight: boolean
+  panelOpen: boolean
+  panelWidthPx: number
+  activePanelTab: CompanionPanelTab
+  focusedCommitmentId: string | null
   revision: number
 }
 
@@ -2336,6 +2668,24 @@ export interface DafeiyuClientStore {
   setCompanionHistoryExpanded(expanded: boolean): void
   markCompanionRead(): Promise<void>
   updateCompanionConsent(payload: CompanionConsentPayload): Promise<CompanionPublicState | null>
+  patchCompanionPreferences(patch: CompanionPreferencesPatch): Promise<CompanionPublicState | null>
+  refreshCompanionActivityView(signal?: AbortSignal): Promise<ActivityViewPayload | null>
+  triggerCompanionCheckNow(commitmentId?: string): Promise<ManualCheckResult | null>
+  patchCompanionCommitment(
+    id: string,
+    patch: {
+      state?: CommitmentState
+      reminderPolicy?: CommitmentReminderPolicy
+      cascadeLinkedMatter?: boolean
+    },
+  ): Promise<{
+    ok: boolean
+    commitment: CompanionCommitmentItem
+    cascadedMatterId?: string
+    cascadedMatterIds?: string[]
+  } | null>
+  distillCompanionMemories(req: DistillMemoriesRequest): Promise<DistillMemoriesResult | null>
+  undoCompanionMemoryDistill(batchId: string): Promise<UndoDistillResult | null>
   setCompanionMode(mode: CompanionMode): Promise<CompanionPublicState | null>
   updateLegacyWorkspace(payload: CompanionLegacyWorkspacePayload): Promise<void>
   recoverCompanionSession(): Promise<boolean>
@@ -2346,6 +2696,9 @@ export interface DafeiyuClientStore {
   ): Promise<CompanionCardActResponse | null>
   setCompanionCards(cards: CompanionClientCard[]): void
   setActiveDrawer(drawer: CompanionDrawerId | null): void
+  setPanelOpen(open: boolean): void
+  setPanelWidth(px: number): void
+  setActivePanelTab(tab: CompanionPanelTab, focusCommitmentId?: string | null): void
   setActiveSessionId(sessionId: string | null): void
   openStewardSession(sessionId: string): void
   dispose(): void
@@ -2394,12 +2747,70 @@ function awaitWithCallerSignal(
   })
 }
 
+interface PersistedPanelUiPrefs {
+  panelOpen: boolean
+  panelWidthPx: number
+  activeTab: CompanionPanelTab
+}
+
+function clampStoredPanelWidth(px: number): number {
+  if (!Number.isFinite(px)) return M3_DEFAULTS.panelWidthDefault
+  return Math.round(Math.min(M3_DEFAULTS.panelWidthMax, Math.max(M3_DEFAULTS.panelWidthMin, px)))
+}
+
+function isCompanionPanelTab(raw: unknown): raw is CompanionPanelTab {
+  return raw === 'activity' || raw === 'memory' || raw === 'custom'
+}
+
+function loadPersistedPanelUi(): { hasSaved: boolean; prefs: PersistedPanelUiPrefs } {
+  const defaults: PersistedPanelUiPrefs = {
+    panelOpen: true,
+    panelWidthPx: M3_DEFAULTS.panelWidthDefault,
+    activeTab: 'activity',
+  }
+  if (typeof localStorage === 'undefined') {
+    return { hasSaved: false, prefs: defaults }
+  }
+  try {
+    const raw = localStorage.getItem(PANEL_UI_STORAGE_KEY)
+    if (!raw) return { hasSaved: false, prefs: defaults }
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null
+    if (!parsed || typeof parsed !== 'object') {
+      return { hasSaved: false, prefs: defaults }
+    }
+    return {
+      hasSaved: true,
+      prefs: {
+        panelOpen: typeof parsed.panelOpen === 'boolean' ? parsed.panelOpen : defaults.panelOpen,
+        panelWidthPx:
+          typeof parsed.panelWidthPx === 'number'
+            ? clampStoredPanelWidth(parsed.panelWidthPx)
+            : defaults.panelWidthPx,
+        activeTab: isCompanionPanelTab(parsed.activeTab) ? parsed.activeTab : defaults.activeTab,
+      },
+    }
+  } catch {
+    return { hasSaved: false, prefs: defaults }
+  }
+}
+
+function savePersistedPanelUi(prefs: PersistedPanelUiPrefs): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(PANEL_UI_STORAGE_KEY, JSON.stringify(prefs))
+  } catch {
+    // Ignore storage quota or private-browsing failures
+  }
+}
+
 export function createDafeiyuClientStore(opts: {
   api: DafeiyuApiClient
   locale?: LocaleLike
   openSession?: (sessionId: string) => void
   initialSessionId?: string | null
 }): DafeiyuClientStore {
+  const loadedPanelUi = loadPersistedPanelUi()
+  let hasLocalPanelUiOverride = loadedPanelUi.hasSaved
   let snapshot: DafeiyuStoreSnapshot = {
     bootstrap: null,
     loading: true,
@@ -2414,6 +2825,12 @@ export function createDafeiyuClientStore(opts: {
     companionHistoryLoading: false,
     companionCards: [],
     activeDrawer: null,
+    activityView: null,
+    checkingInFlight: false,
+    panelOpen: loadedPanelUi.prefs.panelOpen,
+    panelWidthPx: loadedPanelUi.prefs.panelWidthPx,
+    activePanelTab: loadedPanelUi.prefs.activeTab,
+    focusedCommitmentId: null,
     revision: 0,
   }
 
@@ -2427,6 +2844,11 @@ export function createDafeiyuClientStore(opts: {
   let inFlightRefresh: { gen: number; promise: Promise<BootstrapState | null> } | null = null
   let inFlightCompanionRefresh: { gen: number; promise: Promise<CompanionPublicState | null> } | null = null
   let inFlightCardsRefresh: Promise<CompanionClientCard[]> | null = null
+  let inFlightActivityViewRefresh: Promise<ActivityViewPayload | null> | null = null
+  let inFlightCheckNow: Promise<ManualCheckResult | null> | null = null
+  let pendingUiPrefsPatch: Partial<CompanionUiPrefs> = {}
+  let uiPrefsSyncTimer: ReturnType<typeof globalThis.setTimeout> | null = null
+  const UI_PREFS_DEBOUNCE_MS = 300
   const activeFetchControllers = new Set<AbortController>()
 
   const t = createTranslator(opts.locale, () => snapshot.bootstrap?.settings?.language)
@@ -2581,11 +3003,84 @@ export function createDafeiyuClientStore(opts: {
     return op
   }
 
+  function refreshCompanionActivityViewInternal(
+    signal?: AbortSignal,
+  ): Promise<ActivityViewPayload | null> {
+    if (disposed || typeof opts.api.getCompanionActivityView !== 'function') {
+      return Promise.resolve(snapshot.activityView)
+    }
+    if (inFlightActivityViewRefresh) {
+      return inFlightActivityViewRefresh
+    }
+    const op = (async (): Promise<ActivityViewPayload | null> => {
+      try {
+        const view = await opts.api.getCompanionActivityView(signal)
+        if (disposed) return snapshot.activityView
+        if (view && typeof view === 'object') {
+          update({ activityView: view })
+          return view
+        }
+        return snapshot.activityView
+      } catch {
+        return snapshot.activityView
+      }
+    })()
+    inFlightActivityViewRefresh = op
+    void op.finally(() => {
+      if (inFlightActivityViewRefresh === op) {
+        inFlightActivityViewRefresh = null
+      }
+    })
+    return op
+  }
+
+  function scheduleUiPrefsSync(patch: Partial<CompanionUiPrefs>): void {
+    if (disposed || typeof opts.api.patchCompanionPreferences !== 'function') return
+    pendingUiPrefsPatch = { ...pendingUiPrefsPatch, ...patch }
+    if (uiPrefsSyncTimer !== null) {
+      globalThis.clearTimeout(uiPrefsSyncTimer)
+    }
+    uiPrefsSyncTimer = globalThis.setTimeout(() => {
+      uiPrefsSyncTimer = null
+      if (disposed) return
+      const payload = pendingUiPrefsPatch
+      pendingUiPrefsPatch = {}
+      if (Object.keys(payload).length === 0) return
+      const gen = ++companionGeneration
+      inFlightCompanionRefresh = null
+      void opts.api
+        .patchCompanionPreferences({ uiPrefs: payload })
+        .then((res) => {
+          if (disposed || gen !== companionGeneration) return
+          if (isValidCompanionPublicState(res?.state)) {
+            update({ companionState: res.state, companionUnavailable: false })
+          }
+        })
+        .catch(() => {
+          // Best-effort server preference sync; localStorage remains authoritative locally
+        })
+    }, UI_PREFS_DEBOUNCE_MS)
+  }
+
+  function persistPanelUi(): void {
+    hasLocalPanelUiOverride = true
+    savePersistedPanelUi({
+      panelOpen: snapshot.panelOpen,
+      panelWidthPx: snapshot.panelWidthPx,
+      activeTab: snapshot.activePanelTab,
+    })
+  }
+
   function commitCompanionState(next: CompanionPublicState): void {
-    update({
+    const patch: Partial<DafeiyuStoreSnapshot> = {
       companionState: next,
       companionUnavailable: false,
-    })
+    }
+    if (!hasLocalPanelUiOverride && next.uiPrefs) {
+      patch.panelOpen = next.uiPrefs.panelOpen
+      patch.panelWidthPx = clampStoredPanelWidth(next.uiPrefs.panelWidthPx)
+    }
+    update(patch)
     maybeLoadInitialHistory(next)
     if (next.mode === 'companion' && next.activeSegmentId) {
       void refreshCompanionCardsInternal()
@@ -2766,6 +3261,67 @@ export function createDafeiyuClientStore(opts: {
       }
       return refreshCompanionStateInternal()
     },
+    async patchCompanionPreferences(patch) {
+      if (disposed || typeof opts.api.patchCompanionPreferences !== 'function') return null
+      companionGeneration += 1
+      inFlightCompanionRefresh = null
+      const res = await opts.api.patchCompanionPreferences(patch)
+      if (disposed) return null
+      if (isValidCompanionPublicState(res?.state)) {
+        commitCompanionState(res.state)
+        return res.state
+      }
+      return refreshCompanionStateInternal()
+    },
+    refreshCompanionActivityView(signal) {
+      return refreshCompanionActivityViewInternal(signal)
+    },
+    triggerCompanionCheckNow(commitmentId) {
+      if (disposed || typeof opts.api.triggerCompanionCheckNow !== 'function') {
+        return Promise.resolve(null)
+      }
+      if (inFlightCheckNow) {
+        return inFlightCheckNow
+      }
+      update({ checkingInFlight: true })
+      const op = (async (): Promise<ManualCheckResult | null> => {
+        try {
+          const result = await opts.api.triggerCompanionCheckNow(
+            commitmentId !== undefined ? { commitmentId } : {},
+          )
+          if (!disposed) {
+            await Promise.allSettled([
+              refreshCompanionActivityViewInternal(),
+              refreshCompanionStateInternal(),
+            ])
+          }
+          return result
+        } finally {
+          inFlightCheckNow = null
+          if (!disposed) {
+            update({ checkingInFlight: false })
+          }
+        }
+      })()
+      inFlightCheckNow = op
+      return op
+    },
+    async patchCompanionCommitment(id, patch) {
+      if (disposed || typeof opts.api.patchCompanionCommitment !== 'function') return null
+      const res = await opts.api.patchCompanionCommitment(id, patch)
+      if (!disposed) {
+        void refreshCompanionActivityViewInternal()
+      }
+      return res
+    },
+    async distillCompanionMemories(req) {
+      if (disposed || typeof opts.api.distillCompanionMemories !== 'function') return null
+      return opts.api.distillCompanionMemories(req)
+    },
+    async undoCompanionMemoryDistill(batchId) {
+      if (disposed || typeof opts.api.undoCompanionMemoryDistill !== 'function') return null
+      return opts.api.undoCompanionMemoryDistill(batchId)
+    },
     async setCompanionMode(mode) {
       if (disposed || typeof opts.api.setCompanionMode !== 'function') return null
       companionGeneration += 1
@@ -2834,6 +3390,25 @@ export function createDafeiyuClientStore(opts: {
       if (snapshot.activeDrawer === drawer) return
       update({ activeDrawer: drawer })
     },
+    setPanelOpen(open) {
+      if (snapshot.panelOpen === open) return
+      update({ panelOpen: open })
+      persistPanelUi()
+      scheduleUiPrefsSync({ panelOpen: open })
+    },
+    setPanelWidth(px) {
+      const clamped = clampStoredPanelWidth(px)
+      if (snapshot.panelWidthPx === clamped) return
+      update({ panelWidthPx: clamped })
+      persistPanelUi()
+      scheduleUiPrefsSync({ panelWidthPx: clamped })
+    },
+    setActivePanelTab(tab, focusCommitmentId) {
+      const nextFocus = focusCommitmentId !== undefined ? focusCommitmentId : null
+      if (snapshot.activePanelTab === tab && snapshot.focusedCommitmentId === nextFocus) return
+      update({ activePanelTab: tab, focusedCommitmentId: nextFocus })
+      persistPanelUi()
+    },
     setActiveSessionId(sessionId) {
       if (snapshot.activeSessionId === sessionId) return
       update({ activeSessionId: sessionId })
@@ -2855,11 +3430,18 @@ export function createDafeiyuClientStore(opts: {
         }
         localeUnsub = null
       }
+      if (uiPrefsSyncTimer !== null) {
+        globalThis.clearTimeout(uiPrefsSyncTimer)
+        uiPrefsSyncTimer = null
+      }
+      pendingUiPrefsPatch = {}
       refreshGeneration += 1
       companionGeneration += 1
       historyGeneration += 1
       inFlightRefresh = null
       inFlightCompanionRefresh = null
+      inFlightActivityViewRefresh = null
+      inFlightCheckNow = null
       for (const ac of Array.from(activeFetchControllers)) {
         ac.abort()
       }

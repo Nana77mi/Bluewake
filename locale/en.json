@@ -544,6 +544,39 @@
       "switchToLegacy": "Switch to legacy task workspace",
       "switchToCompanion": "Switch back to companion view",
       "modeHint": "Switching keeps all existing conversations and records intact."
+    },
+    "panel": {
+      "tabs": {
+        "activity": "Activity",
+        "memory": "Memory",
+        "custom": "Custom"
+      },
+      "toggleOpen": "Open companion panel",
+      "toggleClose": "Collapse companion panel",
+      "closeDrawer": "Close panel",
+      "resizerLabel": "Resize companion panel",
+      "moreMenu": "More actions",
+      "placeholderActivity": "Follow-ups and recent updates will appear here.",
+      "placeholderMemory": "Notes Dafeiyu remembers about you and your projects will appear here.",
+      "placeholderCustom": "Style, quiet hours, and check-in preferences will appear here."
+    },
+    "menu": {
+      "checkNow": "Check now",
+      "checkingNow": "Checking...",
+      "pauseBgWatch": "Pause background attention",
+      "resumeBgWatch": "Resume background attention",
+      "showTechDetails": "Show execution details & usage",
+      "hideTechDetails": "Hide execution details & usage",
+      "organizeMemory": "Organize memory",
+      "switchLegacyView": "Switch compatibility view (M2)"
+    },
+    "avatarStatus": {
+      "working": "Checking progress...",
+      "unread": "Just noticed {count} updates",
+      "watching": "Quietly keeping watch",
+      "quiet": "Quiet hours · silent check only",
+      "idle": "Ready to chat anytime",
+      "readonly": "Read-only (active in another window)"
     }
   },
   "common": {

@@ -544,6 +544,39 @@
       "switchToLegacy": "切换到旧版任务工作台",
       "switchToCompanion": "切换回伴侣对话",
       "modeHint": "切换模式不会删除任何已有对话和记录。"
+    },
+    "panel": {
+      "tabs": {
+        "activity": "动态",
+        "memory": "记忆",
+        "custom": "自定义"
+      },
+      "toggleOpen": "展开伴侣面板",
+      "toggleClose": "收起伴侣面板",
+      "closeDrawer": "关闭面板",
+      "resizerLabel": "调整面板宽度",
+      "moreMenu": "更多操作",
+      "placeholderActivity": "跟进事项与近期动态会显示在这里。",
+      "placeholderMemory": "大肥鱼记住的偏好与项目背景会显示在这里。",
+      "placeholderCustom": "回复风格、免打扰时段与主动提醒偏好会显示在这里。"
+    },
+    "menu": {
+      "checkNow": "立即检查一次",
+      "checkingNow": "正在检查...",
+      "pauseBgWatch": "暂停后台留意",
+      "resumeBgWatch": "恢复后台留意",
+      "showTechDetails": "显示执行过程与用量",
+      "hideTechDetails": "隐藏执行过程与用量",
+      "organizeMemory": "整理记忆",
+      "switchLegacyView": "切换兼容视图 (M2)"
+    },
+    "avatarStatus": {
+      "working": "正在查看工作进展...",
+      "unread": "刚发现 {count} 条新动态",
+      "watching": "正在安静留意",
+      "quiet": "免打扰中 · 仅静默记录",
+      "idle": "随时可以聊",
+      "readonly": "只读模式（另一窗口接管中）"
     }
   },
   "common": {
