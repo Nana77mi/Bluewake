@@ -2013,7 +2013,7 @@ export class Sentinel {
           return {
             allow: false,
             code: 'WORKER_SANDBOX_ESCALATION_DENIED',
-            reason: `Background worker cannot escalate sandbox to "${requestedSandbox}". Stay inside the workspace sandbox (if Node's test runner hits spawn EPERM under sandbox, re-run in-process with \`node --test --test-isolation=none <test-file>\`).`,
+            reason: `Background worker cannot escalate sandbox to "${requestedSandbox}". Stay inside the workspace sandbox (if Node's test runner hits spawn EPERM under sandbox, re-run in-process with \`node --experimental-test-isolation=none --test <test-file>\`).`,
           }
         }
       }
@@ -2593,7 +2593,7 @@ export class Sentinel {
             action: 'deny',
             level: 'L4',
             code: 'WORKER_SANDBOX_ESCALATION_DENIED',
-            reason: `Background worker cannot escalate sandbox to "${requestedSandbox}". Stay inside the workspace sandbox (if Node's test runner hits spawn EPERM under sandbox, re-run in-process with \`node --test --test-isolation=none <test-file>\`).`,
+            reason: `Background worker cannot escalate sandbox to "${requestedSandbox}". Stay inside the workspace sandbox (if Node's test runner hits spawn EPERM under sandbox, re-run in-process with \`node --experimental-test-isolation=none --test <test-file>\`).`,
           }
         }
       }

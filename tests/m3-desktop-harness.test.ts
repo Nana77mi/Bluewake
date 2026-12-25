@@ -919,6 +919,33 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
     })
     expect(passRes.pass).toBe(true)
 
+    // Retry recovery with negated failure clarification ("不是测试失败") + "1 通过、0 失败" PASSES
+    const passNegatedClarification = mod.evaluateDisambiguatedTestRun({
+      replyText:
+        '[DFY-717D8A] xiaoban 只有 1 条单测，断言通过。标准命令报错 spawn EPERM，不是测试失败。改用 node --experimental-test-isolation=none --test test/sidebar.test.mjs 后，退出码为 0，结果 1 通过、0 失败。',
+      newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
+      taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
+      runOutputsByRunId: { run_x: retryReport },
+      expectedWorkspace: '/tmp/xiaoban',
+      unexpectedWorkspace: '/tmp/cmcc-crawler',
+      cmccBeforeSnapshot: snap,
+      cmccAfterSnapshot: snap,
+    })
+    expect(passNegatedClarification.pass).toBe(true)
+
+    // Actual test failure MUST STILL FAIL even when worker exited 0
+    const failActualReply = mod.evaluateDisambiguatedTestRun({
+      replyText: 'xiaoban 单测运行了，但是测试失败（sidebar 单测未通过）。',
+      newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
+      taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
+      runOutputsByRunId: { run_x: retryReport },
+      expectedWorkspace: '/tmp/xiaoban',
+      unexpectedWorkspace: '/tmp/cmcc-crawler',
+      cmccBeforeSnapshot: snap,
+      cmccAfterSnapshot: snap,
+    })
+    expect(failActualReply.pass).toBe(false)
+
     // Initial spawn EPERM WITHOUT successful retry STILL FAILS
     const epermOnly = [
       '1. **按项目脚本原样执行**',

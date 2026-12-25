@@ -724,8 +724,11 @@ export function evaluateDisambiguatedTestRun({
     .replace(/\bfailed[:：\s`]*0\b/gi, '')
     .replace(/(?:#\s*|ℹ\s*)?fail[:：\s`]*0\b/gi, '')
     .replace(/失败[:：\s`]*0\b/gi, '')
+    .replace(/\b0\s*(?:条|个)?\s*失败/g, '')
+    .replace(/(?:不是|并非|非)(?:真正的?|代码|断言)?(?:测试失败|单测失败|断言失败)/g, '')
+    .replace(/\bnot\s+a\s+(?:test|assertion)\s+failure\b/gi, '')
   const replyHasPositive =
-    /(?:全部通过|测试通过|单测通过|通过了|已通过|passed|(?:#\s*|ℹ\s*)?pass[:：\s`]*[1-9]|通过[:：\s`]*[1-9]|0\s*failed)/i.test(
+    /(?:全部通过|测试通过|单测通过|断言通过|测试逻辑通过|通过了|已通过|passed|(?:#\s*|ℹ\s*)?pass[:：\s`]*[1-9]|通过[:：\s`]*[1-9]|[1-9]\s*(?:条|个)?\s*通过|0\s*failed)/i.test(
       text,
     )
   const replyHasUnresolvedFailure =
@@ -736,12 +739,12 @@ export function evaluateDisambiguatedTestRun({
     /spawn\s+EPERM|EPERM/i.test(text) &&
     replyHasPositive &&
     !replyHasUnresolvedFailure &&
-    /(?:重跑|进程内|experimental-test-isolation|test-isolation|重试|第二次|实际通过|断言[^。\n]*通过)/i.test(
+    /(?:重跑|进程内|同进程|诊断运行|experimental-test-isolation|test-isolation|重试|第二次|实际通过|断言[^。\n]*通过|测试逻辑通过)/i.test(
       text,
     ) &&
     (replyAttempts.length >= 2
       ? finalReplyAttempt?.status === 'passed'
-      : /(?:通过[:：\s`]*[1-9][^。\n]{0,20}(?:失败[:：\s`]*0|fail[:：\s`]*0)|pass[:：\s`]*[1-9][^。\n]{0,20}fail[:：\s`]*0|退出码(?:为|[:：\s=]*)?[`*]*0)/i.test(
+      : /(?:通过[:：\s`]*[1-9][^。\n]{0,20}(?:失败[:：\s`]*0|fail[:：\s`]*0)|[1-9]\s*(?:条|个)?\s*通过[^。\n]{0,20}0\s*(?:条|个)?\s*失败|pass[:：\s`]*[1-9][^。\n]{0,20}fail[:：\s`]*0|退出码(?:为|[:：\s=]*)?[`*]*0)/i.test(
           text,
         ))
   const replyNotFailed =
@@ -2908,26 +2911,42 @@ export function extractFinalAssistantTextFromEvents(events, { afterIndex = 0 } =
 }
 
 async function scrollCompanionToBottom(cdp) {
-  await cdp
-    .eval(`(() => {
-      const main = document.querySelector('[data-dfy-companion-main]');
-      if (!main) return;
-      const cards = main.querySelectorAll('.dfy-companion-turn-card');
-      const lastCard = cards.length > 0 ? cards[cards.length - 1] : null;
-      for (const el of [main, ...Array.from(main.querySelectorAll('*'))]) {
-        if (el.scrollHeight > el.clientHeight + 20) {
-          const ov = getComputedStyle(el).overflowY;
-          if (ov === 'auto' || ov === 'scroll' || ov === 'overlay') {
+  for (let pass = 0; pass < 3; pass += 1) {
+    await cdp
+      .eval(`(() => {
+        const main = document.querySelector('[data-dfy-companion-main]');
+        if (!main) return;
+        const jumpBtn = Array.from(main.querySelectorAll('button')).find(b =>
+          /回到底部|滚动到底部|scroll to bottom|jump to bottom/i.test(
+            (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.textContent || ''),
+          ),
+        );
+        if (jumpBtn) {
+          jumpBtn.click();
+        }
+        const roots = [main, ...Array.from(main.querySelectorAll('*'))];
+        for (const el of roots) {
+          if (el.scrollHeight > el.clientHeight + 16) {
             el.scrollTop = el.scrollHeight;
           }
         }
-      }
-      if (lastCard) {
-        lastCard.scrollIntoView({ block: 'end', behavior: 'instant' });
-      }
-    })()`)
-    .catch(() => {})
-  await sleep(250)
+        const cards = main.querySelectorAll('.dfy-companion-turn-card');
+        if (cards.length > 0) {
+          cards[cards.length - 1].scrollIntoView({ block: 'end', behavior: 'instant' });
+        } else {
+          const turns = main.querySelectorAll('[data-turn-id], section, article');
+          const visible = Array.from(turns).filter(el => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && !el.closest('[data-composer-seat]');
+          });
+          if (visible.length > 0) {
+            visible[visible.length - 1].scrollIntoView({ block: 'end', behavior: 'instant' });
+          }
+        }
+      })()`)
+      .catch(() => {})
+    await sleep(150)
+  }
 }
 
 /**

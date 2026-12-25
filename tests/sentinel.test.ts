@@ -795,7 +795,7 @@ describe('Sentinel security gate & approval tracker', () => {
         )
         expect(guard.allow, `guard should deny ${JSON.stringify(extraArgs)}`).toBe(false)
         expect(guard.code).toBe('WORKER_SANDBOX_ESCALATION_DENIED')
-        expect(guard.reason).toContain('--test-isolation=none')
+        expect(guard.reason).toContain('--experimental-test-isolation=none')
 
         const pre = sentinel.evaluatePreExecute(
           worker,
