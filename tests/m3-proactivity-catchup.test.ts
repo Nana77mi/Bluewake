@@ -1744,7 +1744,12 @@ describe('Fix Round 1 regressions', () => {
       const ensured = await svc.companion.ensureActiveSession()
       expect(ensured.segment).not.toBeNull()
 
-      // Fix #1: periodic heartbeat honors currentHeartbeatMinutes & due commitments
+      // Fix #1 (updated for M3.5): periodic heartbeat strictly honors meta.checkIntervalMinutes
+      // (never stretched by proactivityState.currentHeartbeatMinutes silent backoff) & due commitments
+      await svc.m3Store.updateCompanionMeta((cur) => ({
+        ...cur,
+        checkIntervalMinutes: 30,
+      }))
       await svc.m3Store.updateProactivityState((cur) => ({
         ...cur,
         currentHeartbeatMinutes: 30,
@@ -1777,10 +1782,20 @@ describe('Fix Round 1 regressions', () => {
       await svc.tickCompanionProactivity(baseNowMs + 30 * 60_000)
       expect(cycleSpy).toHaveBeenCalledWith({ kind: 'heartbeat' })
 
-      // Backoff to 60m -> +30m does NOT trigger heartbeat, +60m DOES
+      // Backoff in currentHeartbeatMinutes=60 must NOT stretch heartbeat cadence
       await svc.m3Store.updateProactivityState((cur) => ({
         ...cur,
         currentHeartbeatMinutes: 60,
+      }))
+      cycleSpy.mockClear()
+      ;(svc as any).lastCompanionHeartbeatAt = baseNowMs
+      await svc.tickCompanionProactivity(baseNowMs + 30 * 60_000)
+      expect(cycleSpy).toHaveBeenCalledWith({ kind: 'heartbeat' })
+
+      // Explicit meta.checkIntervalMinutes=60 delays +30m and triggers at +60m
+      await svc.m3Store.updateCompanionMeta((cur) => ({
+        ...cur,
+        checkIntervalMinutes: 60,
       }))
       cycleSpy.mockClear()
       ;(svc as any).lastCompanionHeartbeatAt = baseNowMs

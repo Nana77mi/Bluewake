@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { API_PREFIX } from '../shared/constants.js'
+import { API_PREFIX, M3_DEFAULTS } from '../shared/constants.js'
 import {
   modelRefSchema,
   settingsStateSchema,
@@ -13,15 +13,20 @@ import {
   type TaskRun,
 } from '../shared/schemas.js'
 import {
+  commitmentReminderPolicySchema,
   commitmentStateSchema,
   companionModeSchema,
   kbModeSchema,
   matterStateSchema,
   memoryLayerSchema,
   memoryStatusSchema,
+  proactiveContactLevelSchema,
+  replyStylePresetSchema,
   type CommitmentItem,
+  type CommitmentReminderPolicy,
   type CommitmentState,
   type CompanionCard,
+  type CompanionMeta,
   type CompanionSegment,
   type KbConfigState,
   type KbSyncRecord,
@@ -30,10 +35,16 @@ import {
   type MemoryLayer,
   type MemoryRecord,
   type MemoryStatus,
+  type ProactiveContactLevel,
   type SourceConsentState,
 } from '../shared/m3-schemas.js'
+import type { ActivityViewPayload } from './activity-view.js'
 import type { DshWebRoute, DshWebServerService } from './adapter.js'
-import type { CompanionPublicState, CompanionUnifiedHistoryResult } from './companion-runtime.js'
+import type {
+  CompanionLegacyRemediationSummary,
+  CompanionPublicState,
+  CompanionUnifiedHistoryResult,
+} from './companion-runtime.js'
 import type { LeaseStatus } from './lease.js'
 import type { M3Store } from './m3-storage.js'
 import {
@@ -44,6 +55,12 @@ import {
   type WriteMemoryInput,
   type WriteMemoryResult,
 } from './memory-engine.js'
+import type {
+  DistillMemoriesRequest,
+  DistillMemoriesResult,
+  UndoDistillResult,
+} from './memory-governance.js'
+import type { ManualCheckResult } from './proactivity.js'
 import { RecapConflictError } from './recaps.js'
 import type { DafeiyuServiceApi } from './tools.js'
 import { WatcherAlreadyRunningError } from './watchers.js'
@@ -157,6 +174,20 @@ export class CardActionError extends Error {
   }
 }
 
+export interface CompanionPreferencesPatch {
+  userDisplayName?: string
+  replyStyle?: Partial<CompanionMeta['replyStyle']>
+  checkIntervalMinutes?: number
+  proactiveContactLevel?: ProactiveContactLevel
+  dailyProactiveMessageCap?: number
+  quietHoursEnabled?: boolean
+  quietHours?: { start: string; end: string }
+  memoryDistill?: Partial<CompanionMeta['memoryDistill']>
+  uiPrefs?: Partial<CompanionMeta['uiPrefs']>
+  sourceConsent?: Partial<SourceConsentState>
+  globalBgProactiveEnabled?: boolean
+}
+
 export interface DafeiyuHttpHost extends DafeiyuServiceApi {
   getBootstrapState(): DafeiyuBootstrapState
   completeOnboarding(patch: Partial<SettingsState>): Promise<{
@@ -182,6 +213,23 @@ export interface DafeiyuHttpHost extends DafeiyuServiceApi {
     onboarded?: boolean
     userDisplayName?: string
   }): Promise<CompanionPublicState>
+  updateCompanionPreferences?(patch: CompanionPreferencesPatch): Promise<{
+    ok: true
+    state: CompanionPublicState
+  }>
+  getCompanionActivityView?(): Promise<ActivityViewPayload> | ActivityViewPayload
+  runCompanionCheckNow?(opts?: { commitmentId?: string }): Promise<ManualCheckResult>
+  updateCompanionCommitment?(
+    id: string,
+    patch: {
+      state?: CommitmentState
+      reminderPolicy?: CommitmentReminderPolicy
+      cascadeLinkedMatter?: boolean
+    },
+  ): Promise<{ commitment: CommitmentItem; cascadedMatterId?: string } | null>
+  distillCompanionMemories?(req: DistillMemoriesRequest): Promise<DistillMemoriesResult>
+  undoCompanionMemoryDistill?(batchId: string): Promise<UndoDistillResult>
+  getLegacyRemediationSummary?(): CompanionLegacyRemediationSummary | undefined
   setCompanionMode?(mode: 'companion' | 'legacy_m2'): Promise<CompanionPublicState>
   updateLegacyWorkspaceState?(patch: {
     hidden?: boolean
@@ -377,11 +425,88 @@ const patchCompanionMatterBodySchema = z
   })
   .strict()
 
-const patchCompanionCommitmentBodySchema = z
+const HH_MM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+
+const companionPreferencesBodySchema = z
   .object({
-    state: commitmentStateSchema,
+    userDisplayName: z.string().trim().min(1).max(80).optional(),
+    replyStyle: z
+      .object({
+        preset: replyStylePresetSchema.optional(),
+        customNote: z.string().max(240).optional(),
+      })
+      .strict()
+      .optional(),
+    checkIntervalMinutes: z.number().int().min(5).max(1440).optional(),
+    proactiveContactLevel: proactiveContactLevelSchema.optional(),
+    dailyProactiveMessageCap: z.number().int().min(1).max(30).optional(),
+    quietHoursEnabled: z.boolean().optional(),
+    quietHours: z
+      .object({
+        start: z.string().regex(HH_MM_RE, 'Expected valid 24-hour HH:MM time'),
+        end: z.string().regex(HH_MM_RE, 'Expected valid 24-hour HH:MM time'),
+      })
+      .strict()
+      .optional(),
+    memoryDistill: z
+      .object({
+        enabled: z.boolean().optional(),
+        dailyTokenCap: z.number().int().min(10_000).max(500_000).optional(),
+      })
+      .strict()
+      .optional(),
+    uiPrefs: z
+      .object({
+        panelOpen: z.boolean().optional(),
+        panelWidthPx: z
+          .number()
+          .int()
+          .min(M3_DEFAULTS.panelWidthMin)
+          .max(M3_DEFAULTS.panelWidthMax)
+          .optional(),
+        showTechDetails: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    sourceConsent: z
+      .object({
+        dsh: z.boolean().optional(),
+        codex: z.boolean().optional(),
+        agy: z.boolean().optional(),
+        github: z.boolean().optional(),
+        folder: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    globalBgProactiveEnabled: z.boolean().optional(),
   })
   .strict()
+
+const companionCheckNowBodySchema = z
+  .object({
+    commitmentId: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict()
+
+const companionDistillBodySchema = z
+  .object({
+    mode: z.enum(['preview', 'apply']),
+    scope: z.enum(['dirty_only', 'all_active']),
+    useModel: z.boolean(),
+  })
+  .strict()
+
+const patchCompanionCommitmentBodySchema = z
+  .object({
+    state: commitmentStateSchema.optional(),
+    reminderPolicy: commitmentReminderPolicySchema.strict().optional(),
+    cascadeLinkedMatter: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (val) => val.state !== undefined || val.reminderPolicy !== undefined,
+    'At least one of "state" or "reminderPolicy" must be provided',
+  )
 
 const companionKbConfigBodySchema = z
   .object({
@@ -1642,6 +1767,61 @@ export function registerDafeiyuHttpRoutes(
     },
     {
       kind: 'exact',
+      path: `${API_PREFIX}/companion/preferences`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'PATCH') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.updateCompanionPreferences) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion preferences are unavailable')
+        }
+        const raw = await readJsonBody(req)
+        const body = parseWithSchema(companionPreferencesBodySchema, raw)
+        const result = await service.updateCompanionPreferences(body)
+        sendJson(res, 200, result)
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/activity-view`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'GET') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        if (!service.getCompanionActivityView) {
+          throw new HttpError(503, 'companion_unavailable', 'Companion activity view is unavailable')
+        }
+        const view = await service.getCompanionActivityView()
+        sendJson(res, 200, view)
+      }),
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/companion/check-now`,
+      auth: 'required',
+      handler: wrapHandler(async (req, res) => {
+        if (req.method !== 'POST') {
+          throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+        assertCsrf(req)
+        assertOwnerLease(service)
+        if (!service.runCompanionCheckNow) {
+          throw new HttpError(503, 'companion_unavailable', 'Manual check is unavailable')
+        }
+        const raw = await readJsonBody(req, true)
+        const body = parseWithSchema(companionCheckNowBodySchema, raw)
+        const result = await service.runCompanionCheckNow(
+          body.commitmentId !== undefined ? { commitmentId: body.commitmentId } : undefined,
+        )
+        sendJson(res, 200, result)
+      }),
+    },
+    {
+      kind: 'exact',
       path: `${API_PREFIX}/companion/consent`,
       auth: 'required',
       handler: wrapHandler(async (req, res) => {
@@ -1813,14 +1993,28 @@ export function registerDafeiyuHttpRoutes(
               }
               limit = parsed
             }
-            const memories = await service.memory.listMemories({
+            const rawMemories = await service.memory.listMemories({
               ...(layer ? { layer } : {}),
               ...(status ? { status } : {}),
               ...(projectId ? { projectId } : {}),
               ...(query ? { query } : {}),
               ...(limit !== undefined ? { limit } : {}),
             })
-            sendJson(res, 200, { memories })
+            const memories = rawMemories.map((m) => ({
+              ...m,
+              distillTier: m.distillTier ?? 'raw',
+              userLocked: Boolean(m.userLocked),
+              ...(m.content && m.content !== m.summary ? { sourceExcerpt: m.content } : {}),
+            }))
+            const legacyRemediationSummary = service.getLegacyRemediationSummary
+              ? service.getLegacyRemediationSummary()
+              : service.companion
+                ? (await service.companion.getPublicState()).legacyRemediationSummary
+                : undefined
+            sendJson(res, 200, {
+              memories,
+              ...(legacyRemediationSummary ? { legacyRemediationSummary } : {}),
+            })
             return
           }
 
@@ -1860,6 +2054,46 @@ export function registerDafeiyuHttpRoutes(
           }
 
           throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+        }
+
+        if (sub === '/distill') {
+          if (req.method !== 'POST') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          assertCsrf(req)
+          assertOwnerLease(service)
+          if (!service.distillCompanionMemories) {
+            throw new HttpError(
+              503,
+              'memory_distill_unavailable',
+              'Memory distillation coordinator is unavailable',
+            )
+          }
+          const raw = await readJsonBody(req)
+          const body = parseWithSchema(companionDistillBodySchema, raw)
+          const result = await service.distillCompanionMemories(body)
+          sendJson(res, 200, result)
+          return
+        }
+
+        const undoDistillMatch = sub.match(/^\/distill\/([^/]+)\/undo$/)
+        if (undoDistillMatch) {
+          if (req.method !== 'POST') {
+            throw new HttpError(405, 'method_not_allowed', 'Method not allowed')
+          }
+          assertCsrf(req)
+          assertOwnerLease(service)
+          if (!service.undoCompanionMemoryDistill) {
+            throw new HttpError(
+              503,
+              'memory_distill_unavailable',
+              'Memory distillation coordinator is unavailable',
+            )
+          }
+          const batchId = decodeSafeParam(undoDistillMatch[1]!, 'batchId')
+          const result = await service.undoCompanionMemoryDistill(batchId)
+          sendJson(res, 200, result)
+          return
         }
 
         const idMatch = sub.match(/^\/([^/]+)$/)
@@ -2029,6 +2263,25 @@ export function registerDafeiyuHttpRoutes(
         const commitmentId = decodeSafeParam(idMatch[1]!, 'commitmentId')
         const raw = await readJsonBody(req)
         const body = parseWithSchema(patchCompanionCommitmentBodySchema, raw)
+        if (service.updateCompanionCommitment) {
+          const result = await service.updateCompanionCommitment(commitmentId, body)
+          if (!result) {
+            throw new HttpError(404, 'not_found', `Commitment "${commitmentId}" not found`)
+          }
+          sendJson(res, 200, {
+            ok: true,
+            commitment: result.commitment,
+            ...(result.cascadedMatterId ? { cascadedMatterId: result.cascadedMatterId } : {}),
+          })
+          return
+        }
+        if (body.state === undefined) {
+          throw new HttpError(
+            503,
+            'companion_unavailable',
+            'Commitment reminderPolicy updates are unavailable',
+          )
+        }
         const commitment = await service.memory.transitionCommitmentState(commitmentId, body.state)
         if (!commitment) {
           throw new HttpError(404, 'not_found', `Commitment "${commitmentId}" not found`)

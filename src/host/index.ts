@@ -40,22 +40,55 @@ import {
   type DshStorageDomainService,
   type DshWebServerService,
 } from './adapter.js'
-import { CompanionRuntime, type CompanionPublicState } from './companion-runtime.js'
+import {
+  CompanionRuntime,
+  type CompanionLegacyRemediationSummary,
+  type CompanionPublicState,
+} from './companion-runtime.js'
 import { createCompanionToolsRegistrar, isSourceIdConsented } from './companion-tools.js'
 import { CatchupManager } from './catchup.js'
 import type {
+  CommitmentItem,
+  CommitmentReminderPolicy,
+  CommitmentState,
   CompanionCard,
+  CompanionMeta,
   CompanionMode,
   KbSuggestedTarget,
   PermissionLevel,
+  ProactiveContactLevel,
   SourceConsentState,
 } from '../shared/m3-schemas.js'
+import {
+  appendTimelineEvent,
+  buildActivityView,
+  computeNextCheckAt,
+  ensureTimelineBackfilled,
+  type ActivityViewPayload,
+} from './activity-view.js'
 import { hasLegacyM2State, runIdempotentM2ToM3Migration } from './m3-migration.js'
 import { M3Store, type M3StorageHandle } from './m3-storage.js'
 import { MemoryEngine } from './memory-engine.js'
-import { ProactivityEngine, hashSignal, type ThinkDecision, type ThinkOutput } from './proactivity.js'
+import {
+  MemoryDistillCoordinator,
+  remediateLegacyDirtyMemories,
+  type DistillMemoriesRequest,
+  type DistillMemoriesResult,
+  type UndoDistillResult,
+} from './memory-governance.js'
+import {
+  ProactivityEngine,
+  hashSignal,
+  type ManualCheckResult,
+  type ThinkDecision,
+  type ThinkOutput,
+} from './proactivity.js'
 import { WikiKnowledgeBridge } from './wiki-bridge.js'
-import { BudgetTracker, formatDateInTimezone } from './budget.js'
+import {
+  AutonomousTokenBudgetCoordinator,
+  BudgetTracker,
+  formatDateInTimezone,
+} from './budget.js'
 import { CredentialHelper, toSinkCredentialRef, type DshCredentialsService } from './credentials.js'
 import { createAgyExecutor } from './executors/agy-executor.js'
 import { createCodexExecutor } from './executors/codex-executor.js'
@@ -65,6 +98,7 @@ import {
   registerDafeiyuHttpRoutes,
   type CompanionCardActInput,
   type CompanionCardActResult,
+  type CompanionPreferencesPatch,
   type DafeiyuBootstrapState,
 } from './http.js'
 import { OwnerLease } from './lease.js'
@@ -437,6 +471,8 @@ export default class DafeiyuService extends Service {
   m3Store!: M3Store
   wikiBridge!: WikiKnowledgeBridge
   memory!: MemoryEngine
+  autonomousBudget!: AutonomousTokenBudgetCoordinator
+  memoryDistill!: MemoryDistillCoordinator
   companion!: CompanionRuntime
   proactivity!: ProactivityEngine
   catchup!: CatchupManager
@@ -469,6 +505,8 @@ export default class DafeiyuService extends Service {
   private leaseTransitionChain: Promise<void> = Promise.resolve()
   private leaseTransitionEpoch = 0
   private lastGreetAt: number | undefined
+  private activeManualCheckCount = 0
+  private legacyRemediationSummary: CompanionLegacyRemediationSummary | undefined
   private readonly inFlightWatcherRuns = new Set<Promise<unknown>>()
   private readonly interactiveUsageDedup = {
     objects: new WeakSet<object>(),
@@ -569,6 +607,58 @@ export default class DafeiyuService extends Service {
       getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
     })
 
+    // Ruling #2: ONE shared singleton AutonomousTokenBudgetCoordinator across ProactivityEngine
+    // and MemoryDistillCoordinator so concurrent calls share atomic reservations & the global cap.
+    this.autonomousBudget = new AutonomousTokenBudgetCoordinator({
+      m3Store: this.m3Store,
+      getLegacyAutonomousTokens: (date) =>
+        this.store.table('daily_budgets').get(date)?.autonomousTokens ?? 0,
+    })
+
+    this.memoryDistill = new MemoryDistillCoordinator({
+      m3Store: this.m3Store,
+      budgetCoordinator: this.autonomousBudget,
+      getGlobalCap: () => this.store.getSettings().autonomousDailyTokenCap,
+      getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
+      redactor: {
+        redactText: (s) =>
+          compileRedactor(this.store.getSettings().redactionPatterns).redactText(s),
+      },
+      callDistillLlm: async ({ prompt, maxInputTokens, signal }) => {
+        const settings = this.store.getSettings()
+        const model =
+          (settings.models as { proactive?: ModelRef }).proactive ?? this.getCompanionDefaultModel()
+        const controller = new AbortController()
+        const onAbort = () => controller.abort(signal?.reason)
+        signal?.addEventListener('abort', onAbort, { once: true })
+        try {
+          const res = await this.adapter.callLlm({
+            system:
+              'You are a careful memory distillation assistant. Reply with strict JSON only: {"items":[{"id":string,"title":string,"summary":string,"action":"polish"|"archive"}]}. Do not invent facts or preferences.',
+            prompt: prompt.slice(0, Math.max(200, maxInputTokens * 3)),
+            model,
+            fallbacks: settings.models.fallbacks ?? [],
+            signal: controller.signal,
+          })
+          return {
+            text: res.text,
+            ...(res.usage
+              ? {
+                  usage: {
+                    totalTokens: res.usage.billableEquivalentTokens,
+                    inputTokens: res.usage.inputTokens,
+                    outputTokens: res.usage.outputTokens,
+                  },
+                }
+              : {}),
+          }
+        } finally {
+          signal?.removeEventListener('abort', onAbort)
+        }
+      },
+      formatDate: (ms) => formatDateInTimezone(ms, this.store.getSettings().timezone),
+    })
+
     const executorProbeCache = new Map<
       string,
       { result: { available: boolean; reason?: string; setupHint?: string }; expiresAt: number }
@@ -604,6 +694,9 @@ export default class DafeiyuService extends Service {
       getModelRef: () => this.getCompanionDefaultModel(),
       getSystemPromptText: () => this.memory.buildCachedPromptSnapshot(),
       getLiveSystemPromptText: () => this.memory.getCachedPromptSnapshot(),
+      getTimezone: () => this.store.getSettings().timezone,
+      isCheckActive: () => this.activeManualCheckCount > 0,
+      getLegacyRemediationSummary: () => this.legacyRemediationSummary,
       registerCompanionTools: createCompanionToolsRegistrar({
         m3Store: this.m3Store,
         memory: this.memory,
@@ -628,6 +721,8 @@ export default class DafeiyuService extends Service {
         },
         probeExecutor: probeExecutorCached,
         getCurrentTurnEpoch: (sessionId) => this.companion.getCurrentTurnEpoch(sessionId),
+        getLatestUserUtterance: (sessionId) => this.companion.getLatestUserUtterance(sessionId),
+        getCurrentTurnNumber: (sessionId) => this.companion.getCurrentTurnNumber(sessionId),
         readRecap: (date) => this.readRecap(date),
         collectConsentedSources: (opts) => this.collectConsentedSources(opts),
       }),
@@ -646,6 +741,9 @@ export default class DafeiyuService extends Service {
       memory: this.memory,
       companion: this.companion,
       runner: this.adapter.getSubprocessRunner(),
+      budgetCoordinator: this.autonomousBudget,
+      getLegacyAutonomousTokens: (date) =>
+        this.store.table('daily_budgets').get(date)?.autonomousTokens ?? 0,
       isLeaseOwner: () => Boolean(this.lease?.status().isOwner),
       isUserActive: () => this.isCompanionOrStewardBusy(),
       getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
@@ -1264,8 +1362,22 @@ export default class DafeiyuService extends Service {
   }
 
   /**
+   * Immediately reschedule the companion heartbeat timer after interval or enablement changes.
+   */
+  rescheduleCompanionHeartbeat(): void {
+    if (this.companionHeartbeatTimer) {
+      globalThis.clearInterval(this.companionHeartbeatTimer)
+      this.companionHeartbeatTimer = null
+    }
+    const lastIso = this.m3Store?.getProactivityState().lastGlobalCheckAt
+    const lastMs = lastIso ? Date.parse(lastIso) : Number.NaN
+    this.lastCompanionHeartbeatAt = Number.isFinite(lastMs) ? lastMs : Date.now()
+    this.startCompanionHeartbeatTimer()
+  }
+
+  /**
    * Periodic companion scheduler tick: evaluates active commitment intervals/dueAt timestamps
-   * and triggers `proactivity.runCycle({ kind: 'heartbeat' })` according to `currentHeartbeatMinutes`.
+   * and triggers `proactivity.runCycle({ kind: 'heartbeat' })` strictly using `meta.checkIntervalMinutes`.
    */
   async tickCompanionProactivity(nowMs: number = Date.now()): Promise<void> {
     if (
@@ -1282,6 +1394,7 @@ export default class DafeiyuService extends Service {
 
     const run = (async () => {
       const settings = this.store.getSettings()
+      const meta = this.m3Store.getCompanionMeta()
       if (
         this.isCompanionRuntimeActive() &&
         !isInQuietHours(settings.quietHours, settings.timezone, nowMs)
@@ -1300,7 +1413,10 @@ export default class DafeiyuService extends Service {
         }
         const dueAtMs = cmt.triggerSpec.dueAt ? Date.parse(cmt.triggerSpec.dueAt) : NaN
         const dueAtReady = Number.isFinite(dueAtMs) && dueAtMs <= nowMs
-        const intervalMin = cmt.triggerSpec.checkIntervalMinutes
+        const intervalMin =
+          cmt.triggerSpec.reminderPolicy?.checkIntervalMinutes ??
+          cmt.triggerSpec.checkIntervalMinutes ??
+          meta.checkIntervalMinutes
         const lastCheckedMs = cmt.lastCheckedAt ? Date.parse(cmt.lastCheckedAt) : NaN
         const intervalReady =
           typeof intervalMin === 'number' &&
@@ -1315,8 +1431,7 @@ export default class DafeiyuService extends Service {
       if (this.stopped || !this.lease?.status().isOwner || this.getCompanionMode() !== 'companion') {
         return
       }
-      const state = this.m3Store.getProactivityState()
-      const heartbeatMs = Math.max(1, state.currentHeartbeatMinutes) * 60_000
+      const heartbeatMs = Math.max(1, meta.checkIntervalMinutes) * 60_000
       if (this.lastCompanionHeartbeatAt === null) {
         this.lastCompanionHeartbeatAt = nowMs
       }
@@ -1491,7 +1606,21 @@ export default class DafeiyuService extends Service {
       }).catch(() => {})
       if (!this.isCurrentAcquireEpoch(epoch)) return
     }
-    if (companionMeta.mode === 'companion' && companionMeta.activeCompanionSegmentId) {
+    const latestCompanionMeta = this.m3Store.getCompanionMeta()
+    if (latestCompanionMeta.mode === 'companion') {
+      const rem = await remediateLegacyDirtyMemories(this.m3Store, {
+        allowlistRoots: this.store.getSettings().allowlistRoots,
+        redactor: compileRedactor(this.store.getSettings().redactionPatterns),
+        nowIso: new Date().toISOString(),
+      }).catch(() => null)
+      if (!this.isCurrentAcquireEpoch(epoch)) return
+      if (rem?.ran && (rem.cleanedCount > 0 || rem.archivedCount > 0)) {
+        this.legacyRemediationSummary = rem
+      }
+      await ensureTimelineBackfilled(this.m3Store).catch(() => {})
+      if (!this.isCurrentAcquireEpoch(epoch)) return
+    }
+    if (latestCompanionMeta.mode === 'companion' && latestCompanionMeta.activeCompanionSegmentId) {
       await this.companion.ensureActiveSession().catch(() => {})
       if (!this.isCurrentAcquireEpoch(epoch)) return
     } else if (
@@ -1999,7 +2128,7 @@ export default class DafeiyuService extends Service {
       getSettings: () => ({ ...baseSettings, enabledSources: scopedEnabledSources }),
     })
 
-    return collectSources({
+    const res = await collectSources({
       store: scopedStore,
       registry: this.sources,
       pool: this.pool,
@@ -2009,6 +2138,40 @@ export default class DafeiyuService extends Service {
       since: opts.since,
       writeToPool: true,
     })
+
+    if (res.items.length > 0) {
+      void this.ingestConsentedActivitiesAsync(res.items, consent).catch(() => {})
+    }
+    return res
+  }
+
+  private async ingestConsentedActivitiesAsync(
+    items: ActivityItem[],
+    consent: SourceConsentState,
+  ): Promise<void> {
+    if (this.stopped || !this.lease?.status().isOwner || items.length === 0 || !this.memory) {
+      return
+    }
+    const ingestRes = await this.memory.ingestActivities(items, consent)
+    if (ingestRes.indexed <= 0 || this.stopped || !this.lease?.status().isOwner) return
+    const meta = this.m3Store.getCompanionMeta()
+    if (!meta.memoryDistill.enabled || !this.memoryDistill) return
+    const candidates = this.m3Store
+      .table('memories')
+      .list()
+      .filter((rec) => {
+        if (rec.status !== 'active' || rec.userLocked === true || rec.tombstone === true) {
+          return false
+        }
+        const maxConfidence = rec.provenance.reduce(
+          (max, p) => (p.confidence > max ? p.confidence : max),
+          0,
+        )
+        return maxConfidence < 0.7
+      })
+    if (candidates.length === 0) return
+    const date = formatDateInTimezone(Date.now(), this.store.getSettings().timezone)
+    await this.memoryDistill.flushAutoDistillQueue(candidates, { date })
   }
 
   private async readTaskResultForTools(args: {
@@ -3472,11 +3635,19 @@ export default class DafeiyuService extends Service {
 
   private async callProactiveThink(contextText: string, signal: AbortSignal): Promise<ThinkOutput> {
     const settings = this.store.getSettings()
+    const contactLevel: ProactiveContactLevel = this.m3Store.getCompanionMeta().proactiveContactLevel
+    const contactGuidance: Record<ProactiveContactLevel, string> = {
+      quiet: 'Contact level: quiet. 除非确有重要异常、阻塞或到期承诺，否则保持静默。',
+      balanced: 'Contact level: balanced. 有明确进展、反复问题或值得推进的下一步时简短提醒。',
+      active: 'Contact level: active. 遇到有价值的进展线索、待收尾事项或可优化点可主动轻声同步。',
+    }
     const model =
       (settings.models as { proactive?: ModelRef }).proactive ?? this.getCompanionDefaultModel()
     const res = await this.adapter.callLlm({
-      system:
-        'You are the silent proactive triage engine for Dafeiyu. Reply with strict JSON only: {"decision":"silent"|"verify_readonly"|"notify"|"memory_update_only","summary"?:string,"text"?:string,"urgency"?:"low"|"normal"|"high","targetWorkspace"?:string,"fileGlobs"?:string[],"memoryNote"?:{"title":string,"summary":string}}. Prefer "silent" unless concrete, timely value exists.',
+      system: [
+        'You are the silent proactive triage engine for Dafeiyu. Reply with strict JSON only: {"decision":"silent"|"verify_readonly"|"notify"|"memory_update_only","summary"?:string,"text"?:string,"urgency"?:"low"|"normal"|"high","targetWorkspace"?:string,"fileGlobs"?:string[],"memoryNote"?:{"title":string,"summary":string}}.',
+        contactGuidance[contactLevel],
+      ].join(' '),
       prompt: contextText,
       model,
       fallbacks: settings.models.fallbacks ?? [],
@@ -3540,6 +3711,242 @@ export default class DafeiyuService extends Service {
       return selected
     }
     return this.store.getSettings().models.primary
+  }
+
+  getLegacyRemediationSummary(): CompanionLegacyRemediationSummary | undefined {
+    return this.legacyRemediationSummary
+  }
+
+  getCompanionActivityView(): ActivityViewPayload {
+    const settings = this.store.getSettings()
+    return buildActivityView(this.m3Store, {
+      timezone: settings.timezone,
+      language: settings.language,
+    })
+  }
+
+  async runCompanionCheckNow(opts?: { commitmentId?: string }): Promise<ManualCheckResult> {
+    if (!this.lease?.status().isOwner) {
+      throw new PassiveModeError(this.lease?.status().current?.pid)
+    }
+    this.activeManualCheckCount += 1
+    try {
+      return await this.proactivity.runManualCheck(opts)
+    } finally {
+      this.activeManualCheckCount = Math.max(0, this.activeManualCheckCount - 1)
+    }
+  }
+
+  async updateCompanionPreferences(
+    patch: CompanionPreferencesPatch,
+  ): Promise<{ ok: true; state: CompanionPublicState }> {
+    if (patch.quietHours !== undefined) {
+      if (
+        !DAILY_RECAP_TIME_RE.test(patch.quietHours.start) ||
+        !DAILY_RECAP_TIME_RE.test(patch.quietHours.end)
+      ) {
+        throw new Error('quietHours start and end must use 24-hour HH:MM format')
+      }
+    }
+
+    const nextMeta = await this.m3Store.updateCompanionMeta((cur) => {
+      let nextReplyStyle: CompanionMeta['replyStyle'] = cur.replyStyle
+      if (patch.replyStyle !== undefined) {
+        const merged: CompanionMeta['replyStyle'] = {
+          preset: patch.replyStyle.preset ?? cur.replyStyle.preset,
+          ...(cur.replyStyle.customNote !== undefined
+            ? { customNote: cur.replyStyle.customNote }
+            : {}),
+        }
+        if (patch.replyStyle.customNote !== undefined) {
+          const trimmed = patch.replyStyle.customNote.trim()
+          if (trimmed) {
+            merged.customNote = trimmed
+          } else {
+            delete merged.customNote
+          }
+        }
+        nextReplyStyle = merged
+      }
+
+      return {
+        ...cur,
+        ...(patch.userDisplayName !== undefined ? { userDisplayName: patch.userDisplayName } : {}),
+        ...(patch.replyStyle !== undefined ? { replyStyle: nextReplyStyle } : {}),
+        ...(patch.checkIntervalMinutes !== undefined
+          ? { checkIntervalMinutes: patch.checkIntervalMinutes }
+          : {}),
+        ...(patch.proactiveContactLevel !== undefined
+          ? { proactiveContactLevel: patch.proactiveContactLevel }
+          : {}),
+        ...(patch.dailyProactiveMessageCap !== undefined
+          ? { dailyProactiveMessageCap: patch.dailyProactiveMessageCap }
+          : {}),
+        ...(patch.quietHoursEnabled !== undefined
+          ? { quietHoursEnabled: patch.quietHoursEnabled }
+          : {}),
+        ...(patch.quietHours !== undefined
+          ? { quietHours: { start: patch.quietHours.start, end: patch.quietHours.end } }
+          : {}),
+        ...(patch.memoryDistill !== undefined
+          ? { memoryDistill: { ...cur.memoryDistill, ...patch.memoryDistill } }
+          : {}),
+        ...(patch.uiPrefs !== undefined ? { uiPrefs: { ...cur.uiPrefs, ...patch.uiPrefs } } : {}),
+        ...(patch.sourceConsent !== undefined
+          ? { sourceConsent: { ...cur.sourceConsent, ...patch.sourceConsent } }
+          : {}),
+        ...(patch.globalBgProactiveEnabled !== undefined
+          ? { globalBgProactiveEnabled: patch.globalBgProactiveEnabled }
+          : {}),
+      }
+    })
+
+    if (patch.quietHours !== undefined) {
+      await this.store.updateSettings({ quietHours: nextMeta.quietHours })
+    }
+
+    if (
+      patch.checkIntervalMinutes !== undefined ||
+      patch.globalBgProactiveEnabled !== undefined
+    ) {
+      await this.m3Store.updateProactivityState((cur) => {
+        if (!nextMeta.globalBgProactiveEnabled) {
+          if (cur.nextGlobalCheckAt === undefined) return cur
+          const next = { ...cur }
+          delete next.nextGlobalCheckAt
+          return next
+        }
+        return {
+          ...cur,
+          nextGlobalCheckAt: computeNextCheckAt({
+            lastCheckedAt: cur.lastGlobalCheckAt,
+            intervalMinutes: nextMeta.checkIntervalMinutes,
+            nowMs: Date.now(),
+          }),
+        }
+      })
+      this.rescheduleCompanionHeartbeat()
+    }
+
+    await this.memory.buildCachedPromptSnapshot().catch(() => {})
+    return { ok: true, state: await this.companion.getPublicState() }
+  }
+
+  async updateCompanionCommitment(
+    id: string,
+    patch: {
+      state?: CommitmentState
+      reminderPolicy?: CommitmentReminderPolicy
+      cascadeLinkedMatter?: boolean
+    },
+  ): Promise<{ commitment: CommitmentItem; cascadedMatterId?: string } | null> {
+    const existing = this.m3Store.table('commitments').get(id)
+    if (!existing) return null
+
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+
+    const updated = await this.m3Store.table('commitments').update(id, (cur) => ({
+      ...cur,
+      ...(patch.state !== undefined ? { state: patch.state } : {}),
+      ...(patch.reminderPolicy !== undefined
+        ? {
+            triggerSpec: {
+              ...cur.triggerSpec,
+              reminderPolicy: {
+                ...(cur.triggerSpec.reminderPolicy ?? {}),
+                ...patch.reminderPolicy,
+              },
+            },
+          }
+        : {}),
+      updatedAt: nowIso,
+    }))
+
+    const linkedMatterIds = new Set<string>()
+    if (existing.matterId) linkedMatterIds.add(existing.matterId)
+    for (const matter of this.m3Store.table('matters').list()) {
+      if (matter.linkedCommitmentIds.includes(existing.id)) {
+        linkedMatterIds.add(matter.id)
+      }
+    }
+
+    let cascadedMatterId: string | undefined
+    if (patch.state === 'cancelled' || patch.state === 'fulfilled') {
+      if (patch.cascadeLinkedMatter !== false) {
+        for (const matterId of linkedMatterIds) {
+          const matter = this.m3Store.table('matters').get(matterId)
+          if (matter && matter.state !== 'done' && matter.state !== 'dropped') {
+            await this.memory.transitionMatterState(matter.id, 'done')
+            cascadedMatterId = matter.id
+          }
+        }
+      }
+    } else if (patch.state === 'active' && patch.cascadeLinkedMatter === true) {
+      for (const matterId of linkedMatterIds) {
+        const matter = this.m3Store.table('matters').get(matterId)
+        if (matter && matter.state === 'done') {
+          await this.memory.transitionMatterState(matter.id, 'active')
+          cascadedMatterId = matter.id
+        }
+      }
+    }
+
+    if (patch.state !== undefined && patch.state !== existing.state) {
+      const lang = this.store.getSettings().language
+      const sourceLabel = lang === 'en' ? 'Your settings' : '你的设置'
+      const firstMatterId = cascadedMatterId ?? Array.from(linkedMatterIds)[0]
+      const eventMeta =
+        patch.state === 'paused'
+          ? {
+              kind: 'commitment_paused' as const,
+              title: lang === 'en' ? `Paused: ${updated.statement}` : `已暂停跟进：${updated.statement}`,
+            }
+          : patch.state === 'active'
+            ? {
+                kind: 'commitment_resumed' as const,
+                title: lang === 'en' ? `Resumed: ${updated.statement}` : `已恢复跟进：${updated.statement}`,
+              }
+            : {
+                kind: 'commitment_ended' as const,
+                title: lang === 'en' ? `Ended: ${updated.statement}` : `已结束跟进：${updated.statement}`,
+              }
+      await appendTimelineEvent(
+        this.m3Store,
+        {
+          kind: eventMeta.kind,
+          title: eventMeta.title,
+          sourceLabel,
+          commitmentId: updated.id,
+          ...(firstMatterId ? { matterId: firstMatterId } : {}),
+          notifiedUser: true,
+          createdAt: nowIso,
+        },
+        nowMs,
+      ).catch(() => {})
+    }
+
+    await this.memory.buildCachedPromptSnapshot().catch(() => {})
+    return {
+      commitment: updated,
+      ...(cascadedMatterId ? { cascadedMatterId } : {}),
+    }
+  }
+
+  async distillCompanionMemories(req: DistillMemoriesRequest): Promise<DistillMemoriesResult> {
+    const result = await this.memoryDistill.runDistill(req)
+    if (req.mode === 'apply') {
+      await this.memory.buildCachedPromptSnapshot().catch(() => {})
+    }
+    return result
+  }
+
+  async undoCompanionMemoryDistill(batchId: string): Promise<UndoDistillResult> {
+    const result = await this.memoryDistill.undoBatch(batchId)
+    if (result.undone) {
+      await this.memory.buildCachedPromptSnapshot().catch(() => {})
+    }
+    return result
   }
 
   async updateCompanionConsent(patch: {
