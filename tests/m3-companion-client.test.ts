@@ -1506,4 +1506,334 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
       assertNoForbiddenJargon(zhJson.companion.drawers[key], fullKey)
     }
   })
+
+  it('Review Focus #5: enforces zero literal colors, zero CSS-module hashes, zero pet refs, safe native chat selectors, and reduced-motion guard in styles.ts', async () => {
+    const stylesSource = await fs.readFile(path.join(process.cwd(), 'src/client/styles.ts'), 'utf8')
+
+    // Zero literal colors anywhere in styles.ts (rules or comments)
+    expect(stylesSource).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+    expect(stylesSource).not.toMatch(/\brgba?\s*\(/i)
+    expect(stylesSource).not.toMatch(/\bhsla?\s*\(/i)
+
+    // Zero Harness CSS-module hash selectors (e.g. .V4vHZW_foo, .an3WzG_scrollBody)
+    expect(stylesSource).not.toMatch(/\.[A-Za-z0-9]{6}_/)
+
+    // Zero third-party desktop pet selectors or references
+    expect(stylesSource).not.toMatch(/\b(clawd|shimeji|tamagotchi|live2d|desktop[-_]?pet)\b/i)
+
+    // 3-column Dot layout & drag resizer & panel width token & drawer overlay
+    const mainBlock = stylesSource.match(/\.dfy-companion-main\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(mainBlock).toContain('display: flex')
+    expect(mainBlock).toContain('flex-direction: row')
+    expect(stylesSource).toMatch(/\.dfy-companion-stage\s*\{[^}]*flex:\s*1 1 auto/)
+    expect(stylesSource).toMatch(/\.dfy-companion-resizer\s*\{[^}]*cursor:\s*col-resize/)
+    expect(stylesSource).toMatch(
+      /\.dfy-companion-panel\s*\{[^}]*width:\s*var\(--dfy-panel-width,\s*340px\)/,
+    )
+    expect(stylesSource).toMatch(/\[data-panel-mode="drawer"\]\s+\.dfy-companion-panel\s*\{/)
+    expect(stylesSource).toMatch(/\.dfy-companion-drawer-backdrop\s*\{[^}]*background:\s*transparent/)
+
+    // Preserved .dfy-companion-views scroll contract
+    expect(stylesSource).toMatch(
+      /\.dfy-companion-views\s*\{[^}]*flex:\s*1 0 auto;[^}]*min-height:\s*auto;/,
+    )
+    expect(stylesSource).toMatch(
+      /\.dfy-companion-views:has\(\[data-conversation-composer-overlay\]\)\s*\{[^}]*overflow:\s*hidden;/,
+    )
+
+    // Scoped native chat progressive enhancement selectors
+    expect(stylesSource).toMatch(
+      /\[data-dfy-companion-main\]\s+\[data-chat-flow-kind="user"\]\s+\[data-message-bubble\]\s*\{[^}]*border-radius:\s*18px/,
+    )
+    expect(stylesSource).toContain(
+      '[data-dfy-companion-main] [data-chat-group-part="response"]:not(:has(pre, table, ul, ol, h1, h2, h3, blockquote))',
+    )
+
+    // Quiet chrome folding keeps running, expanded, errors, max-tokens, overlays, and alerts visible
+    expect(stylesSource).toMatch(
+      /\[data-dfy-quiet-chrome="true"\]\s+\[data-composer-stat\]\s*\{\s*display:\s*none;/,
+    )
+    const turnProcessSelector =
+      '[data-dfy-quiet-chrome="true"] [data-chat-flow-kind="turn-process"]:not(:has('
+    const tpIdx = stylesSource.indexOf(turnProcessSelector)
+    expect(tpIdx).toBeGreaterThan(-1)
+    const tpHeader = stylesSource.slice(tpIdx, stylesSource.indexOf('{', tpIdx))
+    for (const excluded of [
+      '[data-chat-running]',
+      '[aria-expanded="true"]',
+      '[data-chat-flow-kind="turn-error"]',
+      '[data-chat-flow-kind="turn-max-tokens"]',
+      '[data-conversation-composer-overlay]',
+      '[role="alert"]',
+    ]) {
+      expect(tpHeader, `quiet-chrome turn-process must exclude ${excluded}`).toContain(excluded)
+    }
+
+    // Core Dot UI selectors from Tasks 10–12 must be styled
+    for (const selector of [
+      '.dfy-companion-stage-bar',
+      '.dfy-companion-more-btn',
+      '.dfy-companion-menu',
+      '.dfy-companion-panel-toggle',
+      '.dfy-companion-toggle-dot',
+      '.dfy-companion-avatar-img',
+      '.dfy-companion-panel-status-dot',
+      '.dfy-companion-tabs',
+      '.dfy-companion-tab--active',
+      '.dfy-companion-tab-dot',
+      '.dfy-activity-row',
+      '.dfy-activity-timeline-item',
+      '.dfy-activity-undo-toast',
+      '.dfy-memory-row',
+      '.dfy-memory-row-actions',
+      '.dfy-memory-distill-modal',
+      '.dfy-custom-row',
+      '.dfy-custom-pills',
+      '.dfy-custom-pill--active',
+      '.dfy-custom-stepper',
+      '.dfy-custom-saved-badge',
+      '.dfy-custom-advanced',
+      '.dfy-companion-receipt-pill',
+      '.dfy-companion-turn-card--light',
+    ]) {
+      expect(stylesSource, `styles.ts should define ${selector}`).toContain(selector)
+    }
+
+    // Whale breathing animation exists and is disabled under prefers-reduced-motion: reduce
+    expect(stylesSource).toContain('@keyframes dfy-whale-breathe')
+    const reducedMotionMatch = stylesSource.match(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/,
+    )
+    expect(reducedMotionMatch).not.toBeNull()
+    expect(reducedMotionMatch![1]).toContain('.dfy-companion-avatar-img')
+    expect(reducedMotionMatch![1]).toContain('animation: none')
+  })
+
+  it('Review Focus #5: degrades cleanly when conversation.content renders plain DOM with zero data-* attributes', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const sessionHandle = {
+      id: 'cmp_plain',
+      isRunning: false,
+      cancel: vi.fn(),
+      release: vi.fn(),
+    }
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(
+          JSON.stringify(
+            createCompanionStateResponse({ onboarded: true, activeSegmentId: 'cmp_plain' }),
+          ),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(
+          JSON.stringify({
+            followUps: [],
+            standaloneMatters: [],
+            globalCheck: { enabled: false, notifiedToday: 0, dailyMessageCap: 5 },
+            timelineGroups: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/memories')) {
+        return new Response(JSON.stringify({ memories: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/cards')) {
+        return new Response(JSON.stringify({ cards: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const Main = createCompanionMain(store, {
+      getOptionalService: (<T,>(name: string): T | undefined =>
+        (name === 'sessions' ? { retain: () => sessionHandle } : undefined) as T | undefined),
+    })
+
+    const PlainSessionProvider = (p: any) =>
+      miniHost.react.createElement('div', null, p.children)
+
+    // Plain mock conversation.content containing ZERO data-* attributes
+    const renderPlainSlot = () =>
+      miniHost.react.createElement(
+        'section',
+        null,
+        miniHost.react.createElement('article', null, miniHost.react.createElement('p', null, '你好，普通结构消息')),
+        miniHost.react.createElement('div', null, miniHost.react.createElement('textarea', null)),
+      )
+
+    expect(() => {
+      miniHost.mount(Main, {
+        SessionProvider: PlainSessionProvider,
+        renderSlot: renderPlainSlot,
+      })
+    }).not.toThrow()
+    await flushAsync()
+
+    const renderedText = miniHost.textOf(miniHost.getTree())
+    expect(renderedText).toContain('你好，普通结构消息')
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('verifies 4-way locale parity across all companion.* keys and zero FORBIDDEN_COPY across all 3 default Dot views', async () => {
+    const fsSync = await import('node:fs')
+    const { DafeiyuApiClient, createDafeiyuClientStore, FALLBACK_EN, FALLBACK_ZH } =
+      await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const enJson = JSON.parse(
+      fsSync.readFileSync(path.resolve(process.cwd(), 'locale/en.json'), 'utf8'),
+    )
+    const zhJson = JSON.parse(
+      fsSync.readFileSync(path.resolve(process.cwd(), 'locale/zh.json'), 'utf8'),
+    )
+
+    function flattenKeys(obj: Record<string, unknown>, prefix = ''): Record<string, string> {
+      const out: Record<string, string> = {}
+      for (const [k, v] of Object.entries(obj)) {
+        const nextKey = prefix ? `${prefix}.${k}` : k
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          Object.assign(out, flattenKeys(v as Record<string, unknown>, nextKey))
+        } else {
+          out[nextKey] = String(v)
+        }
+      }
+      return out
+    }
+
+    const enCompanion = flattenKeys(enJson.companion, 'companion')
+    const zhCompanion = flattenKeys(zhJson.companion, 'companion')
+    const fbEnCompanion = Object.fromEntries(
+      Object.entries(FALLBACK_EN).filter(([k]) => k.startsWith('companion.')),
+    )
+    const fbZhCompanion = Object.fromEntries(
+      Object.entries(FALLBACK_ZH).filter(([k]) => k.startsWith('companion.')),
+    )
+
+    const allKeys = Array.from(
+      new Set([
+        ...Object.keys(enCompanion),
+        ...Object.keys(zhCompanion),
+        ...Object.keys(fbEnCompanion),
+        ...Object.keys(fbZhCompanion),
+      ]),
+    ).sort()
+    expect(allKeys.length).toBeGreaterThan(250)
+
+    for (const key of allKeys) {
+      expect(enCompanion[key], `en.json missing ${key}`).toBeDefined()
+      expect(zhCompanion[key], `zh.json missing ${key}`).toBeDefined()
+      expect(fbEnCompanion[key], `FALLBACK_EN parity mismatch for ${key}`).toBe(enCompanion[key])
+      expect(fbZhCompanion[key], `FALLBACK_ZH parity mismatch for ${key}`).toBe(zhCompanion[key])
+    }
+
+    // Check zero FORBIDDEN_COPY across all 3 default rendered Dot panel views (outside collapsed <details>)
+    const EXTENDED_FORBIDDEN = [
+      ...FORBIDDEN_JARGON,
+      '本地预筛',
+      'AgentKB',
+      'Jaccard',
+      'SHA-256',
+      'Stage',
+      'Tier',
+    ]
+
+    function textExcludingDetails(node: any): string {
+      if (node === null || node === undefined || typeof node === 'boolean') return ''
+      if (typeof node === 'string' || typeof node === 'number') return String(node)
+      if (Array.isArray(node)) return node.map(textExcludingDetails).join('')
+      if (node.type === 'details') return ''
+      return textExcludingDetails(node.props?.children)
+    }
+
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(
+          JSON.stringify(createCompanionStateResponse({ onboarded: true })),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(
+          JSON.stringify({
+            followUps: [
+              {
+                id: 'cmt_1',
+                kind: 'commitment',
+                title: '关注 PR 合并状态',
+                status: 'active',
+                scopeLabel: 'dsh-dafeiyu',
+                conditionSummary: '出现新评论时提醒',
+                checkIntervalMinutes: 30,
+                lastSilentReason: 'no_change',
+              },
+            ],
+            standaloneMatters: [],
+            globalCheck: { enabled: false, notifiedToday: 0, dailyMessageCap: 5 },
+            timelineGroups: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/memories')) {
+        return new Response(JSON.stringify({ memories: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/cards')) {
+        return new Response(JSON.stringify({ cards: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    for (const localeCode of ['zh', 'en'] as const) {
+      const store = createDafeiyuClientStore({
+        api: new DafeiyuApiClient(fetchStub as any),
+        locale: { current: localeCode },
+      })
+      await store.refresh()
+      await store.refreshCompanionState()
+      const Main = createCompanionMain(store, { getOptionalService: () => undefined })
+      miniHost.mount(Main, {})
+      await flushAsync()
+
+      for (const tabId of ['activity', 'memory', 'custom'] as const) {
+        const tabBtn = miniHost.findAll(
+          (n) => n.type === 'button' && n.props?.['data-tab'] === tabId,
+        )[0]!
+        tabBtn.props.onClick()
+        await flushAsync()
+        const panelNode = miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')[0]!
+        const visibleText = textExcludingDetails(panelNode)
+        for (const term of EXTENDED_FORBIDDEN) {
+          expect(
+            visibleText,
+            `Forbidden copy "${term}" leaked in ${localeCode}/${tabId} default view`,
+          ).not.toContain(term)
+        }
+      }
+
+      miniHost.unmount()
+      store.dispose()
+    }
+  })
 })
