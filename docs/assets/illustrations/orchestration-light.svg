@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 220" width="400" height="220" role="img" aria-labelledby="orch-l-title">
+  <title id="orch-l-title">Workspace-Scoped Multi-Agent Orchestration</title>
+  <defs>
+    <linearGradient id="ol-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F7FAFF"/>
+      <stop offset="100%" stop-color="#E7F1FF"/>
+    </linearGradient>
+    <linearGradient id="ol-line" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="398.5" height="218.5" rx="16" fill="url(#ol-bg)" stroke="#1E40AF" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <rect x="18" y="78" width="86" height="64" rx="12" fill="#0E214A" stroke="#1D4ED8" stroke-opacity="0.4"/>
+  <text x="61" y="106" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FFFFFF">Bluewake</text>
+  <text x="61" y="124" text-anchor="middle" font-family="'Cascadia Code', 'SF Mono', Consolas, monospace" font-size="9" fill="#7DD3FC">companion</text>
+
+  <line x1="104" y1="110" x2="132" y2="110" stroke="#0891B2" stroke-width="1.8"/>
+  <rect x="132" y="64" width="60" height="92" rx="10" fill="#FFFFFF" stroke="#4F46E5" stroke-opacity="0.4" stroke-dasharray="3 2"/>
+  <text x="162" y="102" text-anchor="middle" font-family="'Cascadia Code', 'SF Mono', Consolas, monospace" font-size="9.5" font-weight="600" fill="#4338CA">Sentinel</text>
+  <text x="162" y="118" text-anchor="middle" font-family="'Cascadia Code', 'SF Mono', Consolas, monospace" font-size="9" fill="#0369A1">L0–L4</text>
+  <text x="162" y="134" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" font-size="8.5" fill="#64748B">allowlist</text>
+
+  <g fill="none" stroke="url(#ol-line)" stroke-width="1.6">
+    <path d="M 192 88 C 214 88, 218 54, 236 54"/>
+    <path d="M 192 110 L 236 110"/>
+    <path d="M 192 132 C 214 132, 218 166, 236 166"/>
+  </g>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
+    <rect x="236" y="34" width="146" height="40" rx="9" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.32"/>
+    <text x="248" y="52" font-size="11.5" font-weight="600" fill="#0B1936">DSH Workers</text>
+    <text x="248" y="65" font-size="9.5" fill="#475569">isolated read / write</text>
+
+    <rect x="236" y="90" width="146" height="40" rx="9" fill="#FFFFFF" stroke="#0891B2" stroke-opacity="0.36"/>
+    <text x="248" y="108" font-size="11.5" font-weight="600" fill="#0B1936">Codex</text>
+    <text x="248" y="121" font-size="9.5" fill="#475569">sandboxed CLI / subagent</text>
+
+    <rect x="236" y="146" width="146" height="40" rx="9" fill="#FFFFFF" stroke="#4F46E5" stroke-opacity="0.32"/>
+    <text x="248" y="164" font-size="11.5" font-weight="600" fill="#0B1936">Antigravity</text>
+    <text x="248" y="177" font-size="9.5" fill="#475569">via ACP subagent</text>
+  </g>
+</svg>

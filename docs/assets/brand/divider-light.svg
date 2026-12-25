@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 28" width="1200" height="28" role="presentation" aria-hidden="true">
+  <defs>
+    <linearGradient id="div-light" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#2563EB" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#0891B2" stop-opacity="0.68"/>
+      <stop offset="72%" stop-color="#2563EB" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="div-light-2" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#4F46E5" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#4F46E5" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#4F46E5" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path d="M 40 14 C 240 14, 390 10, 560 14 C 584 14.5, 616 14.5, 640 14 C 810 10, 960 14, 1160 14"
+        fill="none" stroke="url(#div-light)" stroke-width="1.2" stroke-linecap="round"/>
+  <path d="M 220 18 C 380 21, 520 12, 600 14 C 680 16, 820 21, 980 18"
+        fill="none" stroke="url(#div-light-2)" stroke-width="0.9" stroke-linecap="round"/>
+  <circle cx="578" cy="14" r="1.4" fill="#4D6BFE" opacity="0.55"/>
+  <path d="M 600 8.5 L 601.7 12.3 L 605.5 14 L 601.7 15.7 L 600 19.5 L 598.3 15.7 L 594.5 14 L 598.3 12.3 Z"
+        fill="#0891B2" opacity="0.88"/>
+  <circle cx="622" cy="14" r="1.4" fill="#4D6BFE" opacity="0.55"/>
+</svg>

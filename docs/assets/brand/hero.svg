@@ -1,0 +1,386 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" width="1280" height="520" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">Bluewake — The conversation ends. The work continues.</title>
+  <desc id="hero-desc">A serene blue whale gliding through a deep bioluminescent ocean beneath a starry horizon, leaving a luminous wake of stardust and calm ripples.</desc>
+
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#030712"/>
+      <stop offset="38%" stop-color="#061024"/>
+      <stop offset="72%" stop-color="#0B1B3B"/>
+      <stop offset="100%" stop-color="#112452"/>
+    </linearGradient>
+
+    <radialGradient id="surface-glow" cx="80%" cy="6%" r="62%" fx="82%" fy="4%">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.24"/>
+      <stop offset="28%" stop-color="#4D6BFE" stop-opacity="0.14"/>
+      <stop offset="65%" stop-color="#172554" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#050B18" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="wake-glow" cx="46%" cy="72%" r="46%">
+      <stop offset="0%" stop-color="#4D6BFE" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#67E8F9" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#050B18" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="text-vignette" cx="22%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#030712" stop-opacity="0.62"/>
+      <stop offset="70%" stop-color="#050B18" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#050B18" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="ray-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.16"/>
+      <stop offset="52%" stop-color="#4D6BFE" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#050B18" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="whale-body" x1="18%" y1="8%" x2="72%" y2="95%">
+      <stop offset="0%" stop-color="#5388FF"/>
+      <stop offset="22%" stop-color="#2D55CC"/>
+      <stop offset="56%" stop-color="#172D73"/>
+      <stop offset="86%" stop-color="#0C1B47"/>
+      <stop offset="100%" stop-color="#07112E"/>
+    </linearGradient>
+
+    <linearGradient id="whale-belly" x1="15%" y1="0%" x2="88%" y2="85%">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.48"/>
+      <stop offset="42%" stop-color="#A5B4FC" stop-opacity="0.26"/>
+      <stop offset="85%" stop-color="#1E3A8A" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0B183B" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="fin-grad" x1="75%" y1="10%" x2="10%" y2="95%">
+      <stop offset="0%" stop-color="#2E5AD4"/>
+      <stop offset="48%" stop-color="#163078"/>
+      <stop offset="100%" stop-color="#091538"/>
+    </linearGradient>
+
+    <linearGradient id="rim-light" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E0F7FF" stop-opacity="0.96"/>
+      <stop offset="30%" stop-color="#67E8F9" stop-opacity="0.82"/>
+      <stop offset="70%" stop-color="#4D6BFE" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#A5B4FC" stop-opacity="0.24"/>
+    </linearGradient>
+
+    <linearGradient id="wake-line-1" x1="100%" y1="26%" x2="0%" y2="78%">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.94"/>
+      <stop offset="32%" stop-color="#4D6BFE" stop-opacity="0.65"/>
+      <stop offset="72%" stop-color="#A5B4FC" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#4D6BFE" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="wake-line-2" x1="100%" y1="20%" x2="0%" y2="80%">
+      <stop offset="0%" stop-color="#A5B4FC" stop-opacity="0.68"/>
+      <stop offset="44%" stop-color="#67E8F9" stop-opacity="0.4"/>
+      <stop offset="80%" stop-color="#4D6BFE" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#4D6BFE" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="wake-ribbon" x1="100%" y1="25%" x2="0%" y2="75%">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.24"/>
+      <stop offset="40%" stop-color="#4D6BFE" stop-opacity="0.13"/>
+      <stop offset="80%" stop-color="#A5B4FC" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#050B18" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="title-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="62%" stop-color="#F0F6FF"/>
+      <stop offset="100%" stop-color="#B9D5FF"/>
+    </linearGradient>
+
+    <filter id="glow-soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="glow-wide" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+
+    <filter id="ray-blur" x="-30%" y="-20%" width="160%" height="140%">
+      <feGaussianBlur stdDeviation="20"/>
+    </filter>
+
+    <filter id="dapple-blur" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+
+    <filter id="glow-star" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <clipPath id="frame-clip">
+      <rect x="0" y="0" width="1280" height="520" rx="20" ry="20"/>
+    </clipPath>
+  </defs>
+
+  <style>
+    .bw-font {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif;
+    }
+    .bw-mono {
+      font-family: 'Cascadia Code', 'JetBrains Mono', 'SF Mono', Consolas, 'Liberation Mono', monospace;
+    }
+    @keyframes driftSlow {
+      0%, 100% { transform: translateY(0px); opacity: 0.74; }
+      50% { transform: translateY(-7px); opacity: 1; }
+    }
+    @keyframes driftAlt {
+      0%, 100% { transform: translateY(0px); opacity: 0.48; }
+      50% { transform: translateY(6px); opacity: 0.92; }
+    }
+    @keyframes pulseAura {
+      0%, 100% { opacity: 0.8; }
+      50% { opacity: 1; }
+    }
+    @keyframes twinkle {
+      0%, 100% { opacity: 0.35; }
+      50% { opacity: 0.95; }
+    }
+    @keyframes wakeFlow {
+      from { stroke-dashoffset: 0; }
+      to { stroke-dashoffset: -120; }
+    }
+    .drift-a { animation: driftSlow 9s ease-in-out infinite; }
+    .drift-b { animation: driftAlt 12s ease-in-out infinite; }
+    .aura-breathe { animation: pulseAura 11s ease-in-out infinite; }
+    .star-a { animation: twinkle 7s ease-in-out infinite; }
+    .star-b { animation: twinkle 10s ease-in-out 2.5s infinite; }
+    .wake-dash { stroke-dasharray: 14 26; animation: wakeFlow 14s linear infinite; }
+    .wake-dash-slow { stroke-dasharray: 8 32; animation: wakeFlow 20s linear infinite; }
+    @media (prefers-reduced-motion: reduce) {
+      .drift-a, .drift-b, .aura-breathe, .star-a, .star-b, .wake-dash, .wake-dash-slow {
+        animation: none !important;
+      }
+    }
+  </style>
+
+  <g clip-path="url(#frame-clip)">
+    <!-- 1. Deep Ocean + Starfield Canvas -->
+    <rect width="1280" height="520" fill="url(#bg-grad)"/>
+    <rect width="1280" height="520" fill="url(#surface-glow)" class="aura-breathe"/>
+    <rect width="1280" height="520" fill="url(#wake-glow)" class="aura-breathe"/>
+
+    <!-- Ethereal blurred cathedral light shafts descending from ocean surface -->
+    <g filter="url(#ray-blur)" opacity="0.9">
+      <polygon points="870,-20 1020,-20 725,540 585,540" fill="url(#ray-grad)"/>
+      <polygon points="1055,-20 1185,-20 960,540 835,540" fill="url(#ray-grad)"/>
+      <polygon points="730,-20 810,-20 535,540 445,540" fill="url(#ray-grad)" opacity="0.58"/>
+    </g>
+
+    <!-- Distant starry ocean ceiling -->
+    <g fill="#E0F2FE">
+      <circle cx="94" cy="58" r="1.1" opacity="0.45"/>
+      <circle cx="176" cy="88" r="1.4" opacity="0.6" class="star-a"/>
+      <circle cx="258" cy="44" r="0.9" opacity="0.38"/>
+      <circle cx="348" cy="72" r="1.2" opacity="0.52" class="star-b"/>
+      <circle cx="440" cy="42" r="1.5" opacity="0.72" class="star-a"/>
+      <circle cx="520" cy="96" r="1.0" opacity="0.4"/>
+      <circle cx="598" cy="54" r="1.3" opacity="0.65" class="star-b"/>
+      <circle cx="672" cy="82" r="0.9" opacity="0.36"/>
+      <circle cx="744" cy="46" r="1.6" opacity="0.78" filter="url(#glow-star)" class="star-a"/>
+      <circle cx="826" cy="70" r="1.1" opacity="0.55"/>
+      <circle cx="914" cy="38" r="1.3" opacity="0.68" class="star-b"/>
+      <circle cx="1012" cy="64" r="1.0" opacity="0.48"/>
+      <circle cx="1116" cy="48" r="1.5" opacity="0.75" filter="url(#glow-star)" class="star-a"/>
+      <circle cx="1212" cy="76" r="1.1" opacity="0.52"/>
+      <circle cx="1188" cy="148" r="0.9" opacity="0.35"/>
+      <circle cx="634" cy="144" r="1.1" opacity="0.42" class="star-b"/>
+    </g>
+
+    <!-- Quiet water-surface horizon wave whispers -->
+    <g fill="none" stroke="#67E8F9" stroke-linecap="round">
+      <path d="M 560 22 C 690 12, 830 30, 980 18 C 1090 10, 1190 22, 1290 16" stroke-width="1" opacity="0.14"/>
+      <path d="M 660 38 C 780 28, 920 44, 1080 34 C 1170 28, 1230 36, 1295 32" stroke-width="0.8" opacity="0.09"/>
+    </g>
+
+    <!-- 2. Bioluminescent Wake anchored seamlessly to the whale's fluke notch & tips -->
+    <g>
+      <path d="M 654 294 C 556 342, 444 394, 304 422 C 174 448, 66 446, -24 460 L -24 508 C 98 496, 232 490, 368 456 C 492 424, 594 378, 672 332 Z"
+            fill="url(#wake-ribbon)" filter="url(#glow-wide)"/>
+
+      <!-- Central notch wake stream -->
+      <path d="M 654 294 C 548 344, 424 394, 272 422 C 146 446, 46 446, -30 460"
+            fill="none" stroke="url(#wake-line-1)" stroke-width="2.4" stroke-linecap="round" filter="url(#glow-soft)"/>
+      <!-- Upper fluke vortex ribbon -->
+      <path d="M 616 226 C 538 292, 422 362, 266 396 C 154 420, 68 424, -20 436"
+            fill="none" stroke="url(#wake-line-1)" stroke-width="1.2" stroke-linecap="round" opacity="0.54"/>
+      <!-- Lower fluke vortex ribbon -->
+      <path d="M 636 350 C 546 394, 434 434, 294 456 C 176 474, 72 474, -30 488"
+            fill="none" stroke="url(#wake-line-2)" stroke-width="1.8" stroke-linecap="round"/>
+      <path d="M 656 356 C 568 408, 456 452, 326 474 C 218 492, 114 494, 10 510"
+            fill="none" stroke="url(#wake-line-2)" stroke-width="1.15" stroke-linecap="round" opacity="0.65"/>
+
+      <!-- Flowing bioluminescent filaments -->
+      <path d="M 654 294 C 548 344, 424 394, 272 422 C 146 446, 46 446, -30 460"
+            fill="none" stroke="#B4F5FF" stroke-width="1.45" stroke-linecap="round" opacity="0.72" class="wake-dash"/>
+      <path d="M 636 350 C 546 394, 434 434, 294 456 C 176 474, 72 474, -30 488"
+            fill="none" stroke="#A5B4FC" stroke-width="1.15" stroke-linecap="round" opacity="0.52" class="wake-dash-slow"/>
+
+      <!-- Drifting bioluminescent wake pearls -->
+      <g class="drift-a">
+        <circle cx="606" cy="316" r="3.2" fill="#67E8F9" filter="url(#glow-star)"/>
+        <circle cx="548" cy="348" r="2.2" fill="#E0F7FF" filter="url(#glow-star)"/>
+        <circle cx="484" cy="378" r="3.5" fill="#67E8F9" opacity="0.82" filter="url(#glow-star)"/>
+        <circle cx="416" cy="396" r="2.0" fill="#A5B4FC"/>
+        <circle cx="344" cy="422" r="2.8" fill="#67E8F9" opacity="0.78" filter="url(#glow-star)"/>
+        <circle cx="264" cy="436" r="2.1" fill="#E0F7FF" opacity="0.7"/>
+        <circle cx="188" cy="454" r="2.6" fill="#4D6BFE" opacity="0.75" filter="url(#glow-star)"/>
+        <circle cx="112" cy="462" r="1.7" fill="#67E8F9" opacity="0.52"/>
+        <circle cx="48" cy="474" r="1.4" fill="#A5B4FC" opacity="0.4"/>
+      </g>
+      <g class="drift-b">
+        <circle cx="622" cy="356" r="2.3" fill="#A5B4FC" filter="url(#glow-star)"/>
+        <circle cx="566" cy="382" r="1.8" fill="#67E8F9" opacity="0.7"/>
+        <circle cx="504" cy="408" r="2.6" fill="#4D6BFE" opacity="0.85" filter="url(#glow-star)"/>
+        <circle cx="438" cy="428" r="1.7" fill="#E0F7FF" opacity="0.65"/>
+        <circle cx="374" cy="448" r="2.3" fill="#A5B4FC" opacity="0.65"/>
+        <circle cx="288" cy="464" r="1.6" fill="#67E8F9" opacity="0.55"/>
+        <circle cx="214" cy="476" r="1.9" fill="#A5B4FC" opacity="0.48"/>
+        <circle cx="546" cy="296" r="1.4" fill="#67E8F9" opacity="0.55"/>
+        <circle cx="468" cy="336" r="1.3" fill="#E0F7FF" opacity="0.48"/>
+      </g>
+    </g>
+
+    <!-- 3. The Blue Whale — Authentic Balaenoptera musculus silhouette (low swept dorsal fin + broad winged flukes) -->
+    <g transform="translate(596, 86) scale(1.06)">
+      <ellipse cx="325" cy="142" rx="225" ry="74" transform="rotate(-11 325 142)"
+               fill="#4D6BFE" opacity="0.14" filter="url(#glow-wide)"/>
+
+      <!-- Far pectoral fin -->
+      <path d="M 384 152 C 368 173, 350 192, 338 202 C 351 194, 370 182, 398 160 Z"
+            fill="#091536" opacity="0.88"/>
+
+      <!-- Main sculpted blue whale body + low falcate dorsal fin + broad winged tail flukes -->
+      <path d="M 552 84
+               C 542 70, 504 63, 460 66
+               C 412 69, 362 78, 308 93
+               C 268 104, 236 115, 211 124
+               C 204 118, 196 115, 191 117
+               C 194 121, 195 127, 191 132
+               C 162 145, 130 160, 99 175
+               C 88 180, 78 184, 71 186
+               C 62 162, 46 142, 20 128
+               C 14 125, 11 129, 15 135
+               C 26 154, 38 175, 53 192
+               C 56 196, 56 199, 52 202
+               C 42 217, 36 234, 34 250
+               C 33 256, 38 258, 44 254
+               C 69 239, 88 220, 102 200
+               C 142 190, 188 177, 240 169
+               C 292 161, 346 167, 400 158
+               C 456 149, 502 130, 538 108
+               C 552 99, 558 91, 552 84 Z"
+            fill="url(#whale-body)"/>
+
+      <!-- Luminous ventral throat glow -->
+      <path d="M 548 96
+               C 510 122, 460 142, 400 152
+               C 344 160, 290 155, 238 164
+               C 192 171, 150 182, 112 193
+               C 150 189, 194 179, 244 173
+               C 298 167, 352 171, 406 160
+               C 462 150, 508 130, 544 105 Z"
+            fill="url(#whale-belly)"/>
+
+      <!-- Softly blurred dappled caustic sheen along dorsal flank -->
+      <g fill="#8BE9FD" opacity="0.14" filter="url(#dapple-blur)">
+        <ellipse cx="430" cy="90" rx="28" ry="7" transform="rotate(-8 430 90)"/>
+        <ellipse cx="366" cy="103" rx="34" ry="8" transform="rotate(-12 366 103)"/>
+        <ellipse cx="294" cy="121" rx="26" ry="6" transform="rotate(-16 294 121)"/>
+      </g>
+
+      <!-- Subtle jaw / baleen curve -->
+      <path d="M 547 93 C 516 107, 476 116, 434 119"
+            fill="none" stroke="#061028" stroke-width="2" stroke-linecap="round" opacity="0.72"/>
+      <path d="M 546 94.5 C 516 108.5, 478 117.5, 438 120.5"
+            fill="none" stroke="#67E8F9" stroke-width="0.8" stroke-linecap="round" opacity="0.34"/>
+
+      <!-- Rorqual throat pleats -->
+      <g fill="none" stroke="#99E9FF" stroke-linecap="round">
+        <path d="M 522 108 C 478 126, 426 139, 370 144" stroke-width="0.9" opacity="0.28"/>
+        <path d="M 512 116 C 468 133, 416 146, 358 150" stroke-width="0.85" opacity="0.24"/>
+        <path d="M 498 124 C 454 140, 404 152, 346 156" stroke-width="0.8" opacity="0.2"/>
+        <path d="M 480 132 C 438 146, 390 156, 336 160" stroke-width="0.75" opacity="0.16"/>
+        <path d="M 458 140 C 418 152, 376 160, 328 163" stroke-width="0.7" opacity="0.12"/>
+      </g>
+
+      <!-- Serene intelligent eye -->
+      <circle cx="430" cy="109" r="2.6" fill="#050B18" opacity="0.85"/>
+      <circle cx="430.9" cy="108.1" r="1.0" fill="#E0F7FF" opacity="0.95"/>
+
+      <!-- Near pectoral flipper -->
+      <path d="M 360 143
+               C 342 162, 316 188, 288 212
+               C 274 224, 262 232, 254 234
+               C 260 224, 268 212, 278 196
+               C 293 172, 306 156, 326 147 Z"
+            fill="url(#fin-grad)"/>
+      <path d="M 358 144 C 340 163, 314 188, 287 212 C 274 224, 263 231, 255 233"
+            fill="none" stroke="#67E8F9" stroke-width="1.35" stroke-linecap="round" opacity="0.64"/>
+
+      <!-- Crisp moonlight dorsal rim highlight -->
+      <path d="M 550 83
+               C 539 70, 502 63.5, 460 66.5
+               C 412 69.5, 362 78.5, 308 93.5
+               C 268 104.5, 236 115.5, 211 124.5
+               C 204 118.5, 196 115.5, 191 117.5"
+            fill="none" stroke="url(#rim-light)" stroke-width="2.1" stroke-linecap="round" filter="url(#glow-soft)"/>
+      <path d="M 191 132 C 162 145, 130 160, 99 175 C 88 180, 78 184, 71 186 C 62 162, 46 142, 21 129"
+            fill="none" stroke="url(#rim-light)" stroke-width="1.45" stroke-linecap="round" opacity="0.72"/>
+      <path d="M 41 253 C 67 238, 86 219, 100 199"
+            fill="none" stroke="#67E8F9" stroke-width="1.15" stroke-linecap="round" opacity="0.46"/>
+    </g>
+
+    <!-- Ambient bioluminescent specks ahead of whale -->
+    <g class="drift-a" opacity="0.72">
+      <circle cx="1196" cy="166" r="2.1" fill="#67E8F9" filter="url(#glow-star)"/>
+      <circle cx="1224" cy="198" r="1.4" fill="#E0F7FF"/>
+      <circle cx="1156" cy="242" r="1.7" fill="#A5B4FC"/>
+      <circle cx="1054" cy="316" r="1.5" fill="#67E8F9" opacity="0.55"/>
+    </g>
+
+    <!-- 4. Left Editorial Typography Zone -->
+    <rect width="740" height="520" fill="url(#text-vignette)"/>
+
+    <g transform="translate(72, 114)">
+      <g>
+        <circle cx="6" cy="0" r="4" fill="#67E8F9" filter="url(#glow-star)"/>
+        <text x="22" y="5" class="bw-mono" font-size="14.5" font-weight="600" letter-spacing="2.2" fill="#93C5FD" opacity="0.94">
+          DEEPSEEK HARNESS COMPANION
+        </text>
+      </g>
+
+      <text x="-3" y="96" class="bw-font" font-size="82" font-weight="700" letter-spacing="-2.6" fill="url(#title-grad)">
+        Bluewake
+      </text>
+
+      <text x="2" y="140" class="bw-font" font-size="21" font-weight="400" letter-spacing="1.6" fill="#A5B4FC" opacity="0.92">
+        大肥鱼
+      </text>
+      <line x1="84" y1="133" x2="124" y2="133" stroke="#4D6BFE" stroke-width="1.3" opacity="0.6"/>
+      <text x="138" y="139" class="bw-mono" font-size="15.5" font-weight="500" letter-spacing="0.4" fill="#7DD3FC" opacity="0.92">
+        dsh-dafeiyu
+      </text>
+
+      <text x="0" y="206" class="bw-font" font-size="29" font-weight="500" letter-spacing="-0.4" fill="#E2ECFF">
+        The conversation ends.
+      </text>
+      <text x="0" y="244" class="bw-font" font-size="29" font-weight="500" letter-spacing="-0.4" fill="#67E8F9">
+        The work continues.
+      </text>
+    </g>
+
+    <rect x="0.75" y="0.75" width="1278.5" height="518.5" rx="19.5" ry="19.5"
+          fill="none" stroke="#93C5FD" stroke-opacity="0.16" stroke-width="1.5"/>
+  </g>
+</svg>

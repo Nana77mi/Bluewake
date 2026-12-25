@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 220" width="400" height="220" role="img" aria-labelledby="auto-l-title">
+  <title id="auto-l-title">Thoughtful Autonomy and Zero-Token Triage</title>
+  <defs>
+    <linearGradient id="al-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F7FAFF"/>
+      <stop offset="100%" stop-color="#E7F1FF"/>
+    </linearGradient>
+    <linearGradient id="al-wave" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.55"/>
+      <stop offset="52%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="398.5" height="218.5" rx="16" fill="url(#al-bg)" stroke="#1E40AF" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <g fill="none" stroke="#94A3B8" stroke-width="1.25" opacity="0.75">
+    <path d="M 28 60 C 60 60, 82 76, 118 82"/>
+    <path d="M 28 134 C 66 134, 86 126, 118 124"/>
+    <path d="M 28 160 C 60 160, 82 144, 118 140"/>
+  </g>
+  <circle cx="34" cy="60" r="3" fill="#94A3B8"/>
+  <circle cx="34" cy="134" r="3" fill="#94A3B8"/>
+  <circle cx="34" cy="160" r="3" fill="#94A3B8"/>
+
+  <g font-family="'Cascadia Code', 'JetBrains Mono', 'SF Mono', Consolas, monospace" font-size="9.5" text-anchor="middle">
+    <rect x="124" y="44" width="44" height="128" rx="10" fill="#FFFFFF" fill-opacity="0.82" stroke="#2563EB" stroke-opacity="0.3"/>
+    <text x="146" y="66" fill="#1D4ED8">Quiet</text>
+    <text x="146" y="156" fill="#64748B">0 tok</text>
+
+    <rect x="178" y="44" width="46" height="128" rx="10" fill="#FFFFFF" fill-opacity="0.82" stroke="#0891B2" stroke-opacity="0.35"/>
+    <text x="201" y="66" fill="#0E7490">Verify</text>
+    <text x="201" y="156" fill="#64748B">L0 RO</text>
+
+    <rect x="234" y="44" width="44" height="128" rx="10" fill="#FFFFFF" fill-opacity="0.82" stroke="#4F46E5" stroke-opacity="0.3"/>
+    <text x="256" y="66" fill="#4338CA">Cap</text>
+    <text x="256" y="156" fill="#64748B">budget</text>
+  </g>
+
+  <path d="M 28 96 C 64 96, 86 110, 124 110 L 344 110"
+        fill="none" stroke="url(#al-wave)" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="34" cy="96" r="4" fill="#0891B2"/>
+  <circle cx="146" cy="110" r="3.4" fill="#2563EB"/>
+  <circle cx="201" cy="110" r="3.4" fill="#0891B2"/>
+  <circle cx="256" cy="110" r="3.4" fill="#4F46E5"/>
+
+  <circle cx="344" cy="110" r="24" fill="#0891B2" fill-opacity="0.08" stroke="#0891B2" stroke-opacity="0.32"/>
+  <circle cx="344" cy="110" r="13" fill="#2563EB" fill-opacity="0.14" stroke="#0891B2" stroke-opacity="0.65"/>
+  <circle cx="344" cy="110" r="5" fill="#0891B2"/>
+
+  <text x="200" y="198" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif"
+        font-size="11" fill="#334155">
+    Silent by default · surfaces only verified signal
+  </text>
+</svg>

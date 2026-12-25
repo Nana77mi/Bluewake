@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 220" width="400" height="220" role="img" aria-labelledby="mem-l-title">
+  <title id="mem-l-title">Five-Layer Persistent Local Memory</title>
+  <defs>
+    <linearGradient id="ml-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F7FAFF"/>
+      <stop offset="100%" stop-color="#E7F1FF"/>
+    </linearGradient>
+    <linearGradient id="ml-bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="398.5" height="218.5" rx="16" fill="url(#ml-bg)" stroke="#1E40AF" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <line x1="62" y1="42" x2="62" y2="178" stroke="#2563EB" stroke-opacity="0.32" stroke-width="1.4" stroke-dasharray="3 4"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
+    <g transform="translate(0, 30)">
+      <circle cx="62" cy="14" r="4.5" fill="#0891B2"/>
+      <rect x="82" y="2" width="212" height="24" rx="7" fill="#FFFFFF" stroke="#0891B2" stroke-opacity="0.38" stroke-width="1"/>
+      <text x="95" y="18" font-size="11.5" font-weight="600" fill="#0B1936">User</text>
+      <text x="150" y="17.5" font-size="10.5" fill="#475569">preferences &amp; style</text>
+    </g>
+    <g transform="translate(0, 62)">
+      <circle cx="62" cy="14" r="4" fill="#2563EB"/>
+      <rect x="82" y="2" width="228" height="24" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.32" stroke-width="1"/>
+      <text x="95" y="18" font-size="11.5" font-weight="600" fill="#0B1936">Project</text>
+      <text x="150" y="17.5" font-size="10.5" fill="#475569">paths, aliases &amp; decisions</text>
+    </g>
+    <g transform="translate(0, 94)">
+      <circle cx="62" cy="14" r="4" fill="#0891B2"/>
+      <rect x="82" y="2" width="228" height="24" rx="7" fill="#FFFFFF" stroke="#0891B2" stroke-opacity="0.28" stroke-width="1"/>
+      <text x="95" y="18" font-size="11.5" font-weight="600" fill="#0B1936">Matter</text>
+      <text x="150" y="17.5" font-size="10.5" fill="#475569">ongoing threads &amp; blockers</text>
+    </g>
+    <g transform="translate(0, 126)">
+      <circle cx="62" cy="14" r="4" fill="#4F46E5"/>
+      <rect x="82" y="2" width="228" height="24" rx="7" fill="#FFFFFF" stroke="#4F46E5" stroke-opacity="0.26" stroke-width="1"/>
+      <text x="95" y="18" font-size="11.5" font-weight="600" fill="#0B1936">Commitment</text>
+      <text x="174" y="17.5" font-size="10.5" fill="#475569">promises &amp; watches</text>
+    </g>
+    <g transform="translate(0, 158)">
+      <circle cx="62" cy="14" r="3.5" fill="#2563EB" opacity="0.72"/>
+      <rect x="82" y="2" width="196" height="24" rx="7" fill="#F8FAFC" stroke="#2563EB" stroke-opacity="0.22" stroke-width="1"/>
+      <text x="95" y="18" font-size="11.5" font-weight="600" fill="#334155">Episodic</text>
+      <text x="154" y="17.5" font-size="10.5" fill="#64748B">recent context decay</text>
+    </g>
+  </g>
+
+  <path d="M 310 74 C 330 74, 336 96, 336 112" fill="none" stroke="url(#ml-bar)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <rect x="322" y="112" width="60" height="44" rx="9" fill="#FFFFFF" stroke="#0891B2" stroke-opacity="0.4" stroke-dasharray="3 2"/>
+  <text x="352" y="131" text-anchor="middle" font-family="'Cascadia Code', 'SF Mono', Consolas, monospace" font-size="9.5" font-weight="600" fill="#0369A1">Wiki</text>
+  <text x="352" y="145" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" font-size="8.5" fill="#475569">optional</text>
+</svg>

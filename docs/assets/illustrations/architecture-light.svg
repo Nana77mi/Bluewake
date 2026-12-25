@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" role="img" aria-labelledby="arch-l-title arch-l-desc">
+  <title id="arch-l-title">Bluewake Architecture — One Companion. Multiple Agents.</title>
+  <desc id="arch-l-desc">Architecture diagram showing You conversing with Bluewake, which coordinates Memory (five-layer local memory and optional Markdown Wiki), Proactivity (five-stage engine, commitments, and checkpointed catch-up), and Execution (DeepSeek Harness workers, Codex, and Antigravity via ACP) behind Sentinel L0-L4 guardrails.</desc>
+
+  <defs>
+    <linearGradient id="archl-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FBFF"/>
+      <stop offset="55%" stop-color="#EFF6FF"/>
+      <stop offset="100%" stop-color="#E2EEFF"/>
+    </linearGradient>
+    <radialGradient id="archl-hub-glow" cx="50%" cy="38%" r="34%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="50%" stop-color="#4D6BFE" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#F8FBFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="archl-flow" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="archl-whale" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="45%" stop-color="#4D6BFE"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .af { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif; }
+    .am { font-family: 'Cascadia Code', 'JetBrains Mono', 'SF Mono', Consolas, 'Liberation Mono', monospace; }
+  </style>
+
+  <rect x="0.75" y="0.75" width="1198.5" height="638.5" rx="20" fill="url(#archl-bg)" stroke="#1E40AF" stroke-opacity="0.14" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1198" height="638" rx="20" fill="url(#archl-hub-glow)"/>
+
+  <g fill="none" stroke="#2563EB">
+    <circle cx="600" cy="218" r="108" stroke-opacity="0.12" stroke-width="1"/>
+    <circle cx="600" cy="218" r="168" stroke-opacity="0.07" stroke-width="1" stroke-dasharray="4 6"/>
+  </g>
+
+  <!-- 1. Top Node: YOU -->
+  <g transform="translate(460, 32)">
+    <rect x="0" y="0" width="280" height="58" rx="14" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.28" stroke-width="1.2"/>
+    <circle cx="26" cy="29" r="5" fill="#0891B2"/>
+    <text x="44" y="26" class="af" font-size="14.5" font-weight="700" fill="#07132B">You</text>
+    <text x="44" y="44" class="af" font-size="11.5" fill="#475569">One continuous conversation in Harness</text>
+  </g>
+
+  <!-- Connector -->
+  <line x1="600" y1="90" x2="600" y2="146" stroke="url(#archl-flow)" stroke-width="2"/>
+  <circle cx="600" cy="118" r="3" fill="#0891B2"/>
+
+  <!-- 2. Central Hub: Bluewake (rich navy jewel anchored cleanly on glacial canvas) -->
+  <g transform="translate(360, 146)">
+    <rect x="0" y="0" width="480" height="122" rx="18" fill="#0B1938" stroke="#1D4ED8" stroke-opacity="0.45" stroke-width="1.5"/>
+    <rect x="18" y="21" width="80" height="80" rx="18" fill="#050D21" stroke="#67E8F9" stroke-opacity="0.28"/>
+    <g transform="translate(26, 36) scale(0.118)">
+      <path d="M 552 84 C 542 70, 504 63, 460 66 C 412 69, 362 78, 308 93 C 268 104, 236 115, 211 124 C 204 118, 196 115, 191 117 C 194 121, 195 127, 191 132 C 162 145, 130 160, 99 175 C 88 180, 78 184, 71 186 C 62 162, 46 142, 20 128 C 14 125, 11 129, 15 135 C 26 154, 38 175, 53 192 C 56 196, 56 199, 52 202 C 42 217, 36 234, 34 250 C 33 256, 38 258, 44 254 C 69 239, 88 220, 102 200 C 142 190, 188 177, 240 169 C 292 161, 346 167, 400 158 C 456 149, 502 130, 538 108 C 552 99, 558 91, 552 84 Z"
+            fill="url(#archl-whale)"/>
+      <path d="M 550 83 C 539 70, 502 63.5, 460 66.5 C 412 69.5, 362 78.5, 308 93.5"
+            fill="none" stroke="#E0F7FF" stroke-width="10" stroke-linecap="round"/>
+    </g>
+
+    <text x="116" y="44" class="af" font-size="22" font-weight="700" letter-spacing="-0.4" fill="#FFFFFF">Bluewake</text>
+    <text x="225" y="43" class="am" font-size="12" fill="#7DD3FC">dsh-dafeiyu · 大肥鱼</text>
+    <text x="116" y="68" class="af" font-size="12.5" fill="#CBD5E1">Native embedded companion · 10 cohesive delegation tools</text>
+    <g font-size="10" class="am">
+      <rect x="116" y="82" width="122" height="22" rx="6" fill="#071228" stroke="#4D6BFE" stroke-opacity="0.5"/>
+      <text x="177" y="96.5" text-anchor="middle" fill="#93C5FD">Single-Owner Lease</text>
+
+      <rect x="246" y="82" width="104" height="22" rx="6" fill="#071228" stroke="#67E8F9" stroke-opacity="0.5"/>
+      <text x="298" y="96.5" text-anchor="middle" fill="#67E8F9">Sentinel L0–L4</text>
+
+      <rect x="358" y="82" width="106" height="22" rx="6" fill="#071228" stroke="#A5B4FC" stroke-opacity="0.5"/>
+      <text x="411" y="96.5" text-anchor="middle" fill="#A5B4FC">Zero-Jargon UI</text>
+    </g>
+  </g>
+
+  <!-- 3. Flowing Bezier Currents -->
+  <g fill="none" stroke="url(#archl-flow)" stroke-width="2" stroke-linecap="round">
+    <path d="M 480 268 C 480 314, 214 294, 214 342"/>
+    <path d="M 600 268 L 600 342"/>
+    <path d="M 720 268 C 720 314, 986 294, 986 342"/>
+  </g>
+  <circle cx="214" cy="342" r="4" fill="#0891B2"/>
+  <circle cx="600" cy="342" r="4" fill="#2563EB"/>
+  <circle cx="986" cy="342" r="4" fill="#4F46E5"/>
+
+  <!-- 4. Three Symmetrical Pillars -->
+
+  <!-- Pillar 1: Memory -->
+  <g transform="translate(52, 342)">
+    <rect x="0" y="0" width="324" height="214" rx="16" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.22" stroke-width="1.2"/>
+    <text x="22" y="32" class="am" font-size="11" font-weight="600" letter-spacing="1.6" fill="#0369A1">01 · MEMORY</text>
+    <text x="22" y="54" class="af" font-size="16" font-weight="700" fill="#07132B">Local-First Memory Engine</text>
+
+    <rect x="18" y="70" width="288" height="58" rx="10" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="30" y="91" class="af" font-size="12.5" font-weight="600" fill="#0F172A">5-Layer Internal Memory (Standalone)</text>
+    <text x="30" y="111" class="af" font-size="11" fill="#475569">User · Project · Matter · Commitment · Episodic</text>
+
+    <rect x="18" y="138" width="288" height="58" rx="10" fill="#F0F9FF" stroke="#0891B2" stroke-opacity="0.35" stroke-dasharray="4 3"/>
+    <text x="30" y="159" class="af" font-size="12.5" font-weight="600" fill="#0F172A">Optional Markdown Wiki / AgentKB</text>
+    <text x="30" y="179" class="af" font-size="11" fill="#475569">Reads confirmed dirs · writes candidates/ only</text>
+  </g>
+
+  <!-- Pillar 2: Proactivity -->
+  <g transform="translate(438, 342)">
+    <rect x="0" y="0" width="324" height="214" rx="16" fill="#FFFFFF" stroke="#0891B2" stroke-opacity="0.26" stroke-width="1.2"/>
+    <text x="22" y="32" class="am" font-size="11" font-weight="600" letter-spacing="1.6" fill="#0369A1">02 · PROACTIVITY</text>
+    <text x="22" y="54" class="af" font-size="16" font-weight="700" fill="#07132B">5-Stage Decision Engine</text>
+
+    <rect x="18" y="70" width="288" height="58" rx="10" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="30" y="91" class="af" font-size="12.5" font-weight="600" fill="#0F172A">Zero-Token Observe &amp; 6-Gate Triage</text>
+    <text x="30" y="111" class="af" font-size="11" fill="#475569">Quiet hours · Cooldown · Budget cap · Verify-first</text>
+
+    <rect x="18" y="138" width="288" height="58" rx="10" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="30" y="159" class="af" font-size="12.5" font-weight="600" fill="#0F172A">Commitments &amp; Checkpointed Catch-Up</text>
+    <text x="30" y="179" class="af" font-size="11" fill="#475569">Scoped log probes · resumes after sleep or restart</text>
+  </g>
+
+  <!-- Pillar 3: Execution -->
+  <g transform="translate(824, 342)">
+    <rect x="0" y="0" width="324" height="214" rx="16" fill="#FFFFFF" stroke="#4F46E5" stroke-opacity="0.24" stroke-width="1.2"/>
+    <text x="22" y="32" class="am" font-size="11" font-weight="600" letter-spacing="1.6" fill="#4338CA">03 · EXECUTION</text>
+    <text x="22" y="54" class="af" font-size="16" font-weight="700" fill="#07132B">Workspace-Bound Workers</text>
+
+    <rect x="18" y="70" width="288" height="36" rx="9" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="30" y="93" class="af" font-size="12.5" font-weight="600" fill="#0F172A">DeepSeek Harness</text>
+    <text x="294" y="93" text-anchor="end" class="am" font-size="10.5" fill="#1D4ED8">native workers</text>
+
+    <rect x="18" y="115" width="288" height="36" rx="9" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="30" y="138" class="af" font-size="12.5" font-weight="600" fill="#0F172A">Codex</text>
+    <text x="294" y="138" text-anchor="end" class="am" font-size="10.5" fill="#0369A1">CLI / subagent</text>
+
+    <rect x="18" y="160" width="288" height="36" rx="9" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="30" y="183" class="af" font-size="12.5" font-weight="600" fill="#0F172A">Antigravity</text>
+    <text x="294" y="183" text-anchor="end" class="am" font-size="10.5" fill="#4338CA">via ACP subagent</text>
+  </g>
+
+  <!-- 5. Bottom Security Bar -->
+  <g transform="translate(52, 576)">
+    <rect x="0" y="0" width="1096" height="40" rx="10" fill="#FFFFFF" stroke="#1E40AF" stroke-opacity="0.16"/>
+    <text x="548" y="24.5" text-anchor="middle" class="am" font-size="11.5" font-weight="600" fill="#1E3A8A">
+      EXPLICIT SOURCE OPT-IN   ·   WORKSPACE ALLOWLIST   ·   SECRET REDACTION   ·   HUMAN APPROVAL FOR L2–L4   ·   ZERO GIT PUSH WITHOUT CONSENT
+    </text>
+  </g>
+</svg>
