@@ -264,13 +264,28 @@ async function bootService(opts: {
         return {
           model,
           async *stream(input: any) {
+            const extractMsgText = (c: any): string => {
+              if (typeof c === 'string') return c
+              if (Array.isArray(c)) {
+                return c
+                  .map((b: any) =>
+                    typeof b === 'string'
+                      ? b
+                      : typeof b?.text === 'string'
+                        ? b.text
+                        : JSON.stringify(b),
+                  )
+                  .join('\n')
+              }
+              return JSON.stringify(c)
+            }
             const system =
               typeof input.system === 'string'
                 ? input.system
                 : Array.isArray(input.messages)
                   ? input.messages
                       .filter((m: any) => m.role === 'system')
-                      .map((m: any) => String(m.content ?? ''))
+                      .map((m: any) => extractMsgText(m.content))
                       .join('\n')
                   : ''
             const prompt =
@@ -279,7 +294,7 @@ async function bootService(opts: {
                 : Array.isArray(input.messages)
                   ? input.messages
                       .filter((m: any) => m.role !== 'system')
-                      .map((m: any) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+                      .map((m: any) => extractMsgText(m.content))
                       .join('\n')
                   : ''
             const out = await opts.llmHandler!({ system, prompt })
@@ -961,5 +976,292 @@ describe('M3.5 companion HTTP routes & host orchestration', () => {
     collectSpy.mockRestore()
     flushSpy.mockRestore()
     ingestSpy.mockRestore()
+  })
+
+  it('re-reads live sourceConsent inside detached activity ingestion so mid-flight revocation blocks memory writes', async () => {
+    const temp = await createTempDshHome()
+    cleanups.push(temp.cleanup)
+    const storage = createSharedMockStorageDomain()
+    const boot = await bootService({ dshHome: temp.dshHome, storageDomain: storage.service })
+    cleanups.push(() => boot.service.stop())
+
+    const nowIso = new Date().toISOString()
+    await boot.service.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { ...cur.sourceConsent, dsh: true },
+    }))
+
+    const origDshSource = boot.service.sources.get('dsh')!
+    const collectSpy = vi.spyOn(origDshSource, 'collect').mockImplementation(async () => {
+      // Simulate user revoking consent while collectSources is in flight
+      await boot.service.m3Store.updateCompanionMeta((cur) => ({
+        ...cur,
+        sourceConsent: { ...cur.sourceConsent, dsh: false },
+      }))
+      return {
+        items: [
+          {
+            id: 'act_revoked',
+            sourceId: 'dsh',
+            sourceRef: 'dsh:revoked_sess',
+            kind: 'session',
+            title: 'Should never be stored after revoke',
+            summary: 'Mid-flight revoked session summary',
+            timestamp: nowIso,
+            project: 'revoked-proj',
+            urlOrPath: path.join(temp.dshHome, 'ws-revoked'),
+          },
+        ],
+        cursor: {},
+      } as any
+    })
+    const ingestSpy = vi.spyOn(boot.service.memory, 'ingestActivities')
+
+    await boot.service.collectConsentedSources({ sourceIds: ['dsh'] })
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(ingestSpy).not.toHaveBeenCalled()
+    expect(
+      boot.service.m3Store
+        .table('memories')
+        .list()
+        .some((m) => m.title.includes('Should never be stored') || m.projectId === 'revoked-proj'),
+    ).toBe(false)
+
+    collectSpy.mockRestore()
+    ingestSpy.mockRestore()
+  })
+
+  it('rolls back companion_meta and settings.quietHours when step 2 or step 3 fails in updateCompanionPreferences', async () => {
+    const temp = await createTempDshHome()
+    cleanups.push(temp.cleanup)
+    const storage = createSharedMockStorageDomain()
+    const boot = await bootService({ dshHome: temp.dshHome, storageDomain: storage.service })
+    cleanups.push(() => boot.service.stop())
+
+    const origMeta = boot.service.m3Store.getCompanionMeta()
+    const origQuietHours = boot.service.store.getSettings().quietHours
+
+    // Step 2 failure (store.updateSettings throws) -> companion_meta rolled back
+    const settingsSpy = vi
+      .spyOn(boot.service.store, 'updateSettings')
+      .mockRejectedValueOnce(new Error('disk full on settings'))
+    await expect(
+      boot.service.updateCompanionPreferences({
+        userDisplayName: '不应该保留的名字',
+        quietHours: { start: '21:00', end: '07:00' },
+        checkIntervalMinutes: 15,
+      }),
+    ).rejects.toThrow('disk full on settings')
+    expect(boot.service.m3Store.getCompanionMeta().userDisplayName).toBe(origMeta.userDisplayName)
+    expect(boot.service.m3Store.getCompanionMeta().quietHours).toEqual(origMeta.quietHours)
+    expect(boot.service.m3Store.getCompanionMeta().checkIntervalMinutes).toBe(
+      origMeta.checkIntervalMinutes,
+    )
+    expect(boot.service.store.getSettings().quietHours).toEqual(origQuietHours)
+    settingsSpy.mockRestore()
+
+    // Step 3 failure (m3Store.updateProactivityState throws) -> BOTH settings.quietHours and companion_meta rolled back
+    const proactivitySpy = vi
+      .spyOn(boot.service.m3Store, 'updateProactivityState')
+      .mockRejectedValueOnce(new Error('proactivity write failed'))
+    await expect(
+      boot.service.updateCompanionPreferences({
+        userDisplayName: '也不应该保留',
+        quietHours: { start: '20:00', end: '06:00' },
+        checkIntervalMinutes: 20,
+        globalBgProactiveEnabled: true,
+      }),
+    ).rejects.toThrow('proactivity write failed')
+    expect(boot.service.m3Store.getCompanionMeta().userDisplayName).toBe(origMeta.userDisplayName)
+    expect(boot.service.m3Store.getCompanionMeta().quietHours).toEqual(origMeta.quietHours)
+    expect(boot.service.m3Store.getCompanionMeta().checkIntervalMinutes).toBe(
+      origMeta.checkIntervalMinutes,
+    )
+    expect(boot.service.m3Store.getCompanionMeta().globalBgProactiveEnabled).toBe(
+      origMeta.globalBgProactiveEnabled,
+    )
+    expect(boot.service.store.getSettings().quietHours).toEqual(origQuietHours)
+    proactivitySpy.mockRestore()
+  })
+
+  it('does not close a shared linked Matter while sibling commitments remain open, skips no-op re-cascade, and returns cascadedMatterIds', async () => {
+    const temp = await createTempDshHome()
+    cleanups.push(temp.cleanup)
+    const storage = createSharedMockStorageDomain()
+    const boot = await bootService({ dshHome: temp.dshHome, storageDomain: storage.service })
+    cleanups.push(() => boot.service.stop())
+
+    const nowIso = new Date().toISOString()
+    await boot.service.m3Store.table('matters').put('mat_shared', {
+      id: 'mat_shared',
+      title: '共享跟进事项',
+      summary: '有两个关联承诺',
+      state: 'active',
+      linkedTaskCardIds: [],
+      linkedCommitmentIds: ['cmt_s1', 'cmt_s2'],
+      linkedSourceRefs: [],
+      lastActivityAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    })
+    for (const [id, state] of [
+      ['cmt_s1', 'active'],
+      ['cmt_s2', 'paused'],
+    ] as const) {
+      await boot.service.m3Store.table('commitments').put(id, {
+        id,
+        actor: 'user_asked',
+        statement: `共享承诺 ${id}`,
+        kind: 'watch_condition',
+        matterId: 'mat_shared',
+        triggerSpec: { conditionSummary: `${id} 条件`, checkIntervalMinutes: 30 },
+        state,
+        actionPolicy: 'notify_only',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+    }
+
+    // Ending cmt_s1 while paused sibling cmt_s2 still exists must leave mat_shared open
+    const res1 = await boot.webServer.dispatch({
+      method: 'PATCH',
+      url: '/__dafeiyu/companion/commitments/cmt_s1',
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({ state: 'cancelled' }),
+    })
+    expect(res1.status).toBe(200)
+    expect(res1.json.cascadedMatterId).toBeUndefined()
+    expect(boot.service.m3Store.table('matters').get('mat_shared')?.state).toBe('active')
+
+    // Re-submitting cancelled on cmt_s1 must be a no-op (no re-cascade)
+    const transitionSpy = vi.spyOn(boot.service.memory, 'transitionMatterState')
+    const repeatRes = await boot.webServer.dispatch({
+      method: 'PATCH',
+      url: '/__dafeiyu/companion/commitments/cmt_s1',
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({ state: 'cancelled' }),
+    })
+    expect(repeatRes.status).toBe(200)
+    expect(transitionSpy).not.toHaveBeenCalled()
+    transitionSpy.mockRestore()
+
+    // Ending the last open sibling cmt_s2 closes mat_shared and populates cascadedMatterId(s)
+    const res2 = await boot.webServer.dispatch({
+      method: 'PATCH',
+      url: '/__dafeiyu/companion/commitments/cmt_s2',
+      headers: CSRF_HEADERS,
+      body: JSON.stringify({ state: 'fulfilled' }),
+    })
+    expect(res2.status).toBe(200)
+    expect(res2.json.cascadedMatterId).toBe('mat_shared')
+    expect(res2.json.cascadedMatterIds).toEqual(['mat_shared'])
+    expect(boot.service.m3Store.table('matters').get('mat_shared')?.state).toBe('done')
+  })
+
+  it('serializes overlapping activity ingests to prevent duplicate Tier 3 LLM calls and refreshes the cached prompt snapshot', async () => {
+    const temp = await createTempDshHome()
+    cleanups.push(temp.cleanup)
+    const storage = createSharedMockStorageDomain()
+    let llmCallCount = 0
+    let inFlightLlm = 0
+    let maxInFlightLlm = 0
+    const seenIdsPerCall: string[][] = []
+    const boot = await bootService({
+      dshHome: temp.dshHome,
+      storageDomain: storage.service,
+      llmHandler: async ({ prompt }) => {
+        llmCallCount += 1
+        inFlightLlm += 1
+        maxInFlightLlm = Math.max(maxInFlightLlm, inFlightLlm)
+        try {
+          // Give concurrent callers time to race if unserialized
+          await new Promise((r) => setTimeout(r, 40))
+          const ids = Array.from(prompt.matchAll(/"id":"([^"]+)"/g), (m) => m[1]!)
+          seenIdsPerCall.push(ids)
+          return {
+            text: JSON.stringify({
+              items: ids.map((id) => ({
+                id,
+                title: id === 'mem_race' ? '整理后的项目记录' : `整理后的-${id}`,
+                summary: '已完成序列化蒸馏的摘要',
+                action: 'polish',
+              })),
+            }),
+            usage: { inputTokens: 80, outputTokens: 40 },
+          }
+        } finally {
+          inFlightLlm -= 1
+        }
+      },
+    })
+    cleanups.push(() => boot.service.stop())
+
+    const nowIso = new Date().toISOString()
+    await boot.service.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { ...cur.sourceConsent, dsh: true },
+      memoryDistill: { ...cur.memoryDistill, enabled: true },
+    }))
+
+    // Seed an existing low-confidence active memory that hasn't been distilled yet
+    await boot.service.m3Store.table('memories').put('mem_race', {
+      id: 'mem_race',
+      layer: 'episodic',
+      canonicalKey: 'episodic:race-item',
+      status: 'active',
+      provenance: [
+        {
+          sourceKind: 'dsh_session',
+          sourceRef: 'dsh:race',
+          observedAt: nowIso,
+          confidence: 0.5,
+          userConfirmed: false,
+        },
+      ],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      title: '需要蒸馏的临时记忆',
+      summary: '等待模型蒸馏整理',
+      content: '等待模型蒸馏整理',
+    })
+
+    const origDshSource = boot.service.sources.get('dsh')!
+    const collectSpy = vi.spyOn(origDshSource, 'collect').mockImplementation(async () => ({
+      items: [
+        {
+          id: 'act_race_same',
+          sourceId: 'dsh',
+          sourceRef: 'dsh:race_same',
+          kind: 'session',
+          title: 'Race project same',
+          summary: 'Progress update same',
+          timestamp: nowIso,
+          project: 'race-proj',
+          urlOrPath: path.join(temp.dshHome, 'ws-race'),
+        },
+      ],
+      cursor: {},
+    } as any))
+    const promptRefreshSpy = vi.spyOn(boot.service.memory, 'buildCachedPromptSnapshot')
+
+    // Trigger two overlapping collects concurrently on identical un-hashed records
+    await Promise.all([
+      boot.service.collectConsentedSources({ sourceIds: ['dsh'] }),
+      boot.service.collectConsentedSources({ sourceIds: ['dsh'] }),
+    ])
+    // Wait for serialized ingest chain to drain
+    await new Promise((r) => setTimeout(r, 200))
+
+    // Serialized chain prevents concurrent LLM races and duplicate mem_race / identical-item spend
+    expect(maxInFlightLlm).toBe(1)
+    expect(llmCallCount).toBe(1)
+    const memRaceCount = seenIdsPerCall.flat().filter((id) => id === 'mem_race').length
+    expect(memRaceCount).toBe(1)
+    expect(promptRefreshSpy).toHaveBeenCalled()
+    expect(boot.service.memory.getCachedPromptSnapshot()).toContain('整理后的项目记录')
+
+    collectSpy.mockRestore()
+    promptRefreshSpy.mockRestore()
   })
 })

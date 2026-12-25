@@ -507,6 +507,8 @@ export default class DafeiyuService extends Service {
   private lastGreetAt: number | undefined
   private activeManualCheckCount = 0
   private legacyRemediationSummary: CompanionLegacyRemediationSummary | undefined
+  private activityIngestChain: Promise<void> = Promise.resolve()
+  private readonly seenIngestedActivityKeys = new Set<string>()
   private readonly inFlightWatcherRuns = new Set<Promise<unknown>>()
   private readonly interactiveUsageDedup = {
     objects: new WeakSet<object>(),
@@ -2140,38 +2142,76 @@ export default class DafeiyuService extends Service {
     })
 
     if (res.items.length > 0) {
-      void this.ingestConsentedActivitiesAsync(res.items, consent).catch(() => {})
+      void this.enqueueConsentedActivityIngest(res.items).catch(() => {})
     }
     return res
   }
 
-  private async ingestConsentedActivitiesAsync(
-    items: ActivityItem[],
-    consent: SourceConsentState,
-  ): Promise<void> {
+  private enqueueConsentedActivityIngest(items: ActivityItem[]): Promise<void> {
+    const next = this.activityIngestChain.then(
+      () => this.ingestConsentedActivitiesAsync(items),
+      () => this.ingestConsentedActivitiesAsync(items),
+    )
+    this.activityIngestChain = next.catch(() => {})
+    return next
+  }
+
+  private async ingestConsentedActivitiesAsync(items: ActivityItem[]): Promise<void> {
     if (this.stopped || !this.lease?.status().isOwner || items.length === 0 || !this.memory) {
       return
     }
-    const ingestRes = await this.memory.ingestActivities(items, consent)
-    if (ingestRes.indexed <= 0 || this.stopped || !this.lease?.status().isOwner) return
-    const meta = this.m3Store.getCompanionMeta()
-    if (!meta.memoryDistill.enabled || !this.memoryDistill) return
-    const candidates = this.m3Store
-      .table('memories')
-      .list()
-      .filter((rec) => {
-        if (rec.status !== 'active' || rec.userLocked === true || rec.tombstone === true) {
-          return false
+    const freshConsent = this.m3Store.getCompanionMeta().sourceConsent
+    const fingerprint = (item: ActivityItem) =>
+      `${item.sourceId}\0${item.sourceRef}\0${item.timestamp}\0${item.title}\0${item.summary}\0${item.contentHash ?? ''}`
+    const consentedItems = items.filter(
+      (item) =>
+        isSourceIdConsented(item.sourceId, freshConsent) &&
+        !this.seenIngestedActivityKeys.has(fingerprint(item)),
+    )
+    if (consentedItems.length === 0) {
+      return
+    }
+
+    const ingestRes = await this.memory.ingestActivities(consentedItems, freshConsent)
+    for (const item of consentedItems) {
+      const key = fingerprint(item)
+      this.seenIngestedActivityKeys.add(key)
+      if (this.seenIngestedActivityKeys.size > 500) {
+        const oldest = this.seenIngestedActivityKeys.values().next().value
+        if (oldest !== undefined) this.seenIngestedActivityKeys.delete(oldest)
+      }
+    }
+    let promptDirty = ingestRes.indexed > 0
+
+    if (ingestRes.indexed > 0 && !this.stopped && this.lease?.status().isOwner && this.memoryDistill) {
+      const latestMeta = this.m3Store.getCompanionMeta()
+      if (latestMeta.memoryDistill.enabled) {
+        const candidates = this.m3Store
+          .table('memories')
+          .list()
+          .filter((rec) => {
+            if (rec.status !== 'active' || rec.userLocked === true || rec.tombstone === true) {
+              return false
+            }
+            const maxConfidence = rec.provenance.reduce(
+              (max, p) => (p.confidence > max ? p.confidence : max),
+              0,
+            )
+            return maxConfidence < 0.7
+          })
+        if (candidates.length > 0) {
+          const date = formatDateInTimezone(Date.now(), this.store.getSettings().timezone)
+          const flushRes = await this.memoryDistill.flushAutoDistillQueue(candidates, { date })
+          if (flushRes.processedCount > 0) {
+            promptDirty = true
+          }
         }
-        const maxConfidence = rec.provenance.reduce(
-          (max, p) => (p.confidence > max ? p.confidence : max),
-          0,
-        )
-        return maxConfidence < 0.7
-      })
-    if (candidates.length === 0) return
-    const date = formatDateInTimezone(Date.now(), this.store.getSettings().timezone)
-    await this.memoryDistill.flushAutoDistillQueue(candidates, { date })
+      }
+    }
+
+    if (promptDirty && !this.stopped && this.lease?.status().isOwner) {
+      await this.memory.buildCachedPromptSnapshot().catch(() => {})
+    }
   }
 
   private async readTaskResultForTools(args: {
@@ -3749,6 +3789,9 @@ export default class DafeiyuService extends Service {
       }
     }
 
+    const priorMeta = structuredClone(this.m3Store.getCompanionMeta())
+    const priorQuietHours = structuredClone(this.store.getSettings().quietHours)
+
     const nextMeta = await this.m3Store.updateCompanionMeta((cur) => {
       let nextReplyStyle: CompanionMeta['replyStyle'] = cur.replyStyle
       if (patch.replyStyle !== undefined) {
@@ -3801,31 +3844,41 @@ export default class DafeiyuService extends Service {
       }
     })
 
-    if (patch.quietHours !== undefined) {
-      await this.store.updateSettings({ quietHours: nextMeta.quietHours })
-    }
+    let quietHoursMirrored = false
+    try {
+      if (patch.quietHours !== undefined) {
+        await this.store.updateSettings({ quietHours: nextMeta.quietHours })
+        quietHoursMirrored = true
+      }
 
-    if (
-      patch.checkIntervalMinutes !== undefined ||
-      patch.globalBgProactiveEnabled !== undefined
-    ) {
-      await this.m3Store.updateProactivityState((cur) => {
-        if (!nextMeta.globalBgProactiveEnabled) {
-          if (cur.nextGlobalCheckAt === undefined) return cur
-          const next = { ...cur }
-          delete next.nextGlobalCheckAt
-          return next
-        }
-        return {
-          ...cur,
-          nextGlobalCheckAt: computeNextCheckAt({
-            lastCheckedAt: cur.lastGlobalCheckAt,
-            intervalMinutes: nextMeta.checkIntervalMinutes,
-            nowMs: Date.now(),
-          }),
-        }
-      })
-      this.rescheduleCompanionHeartbeat()
+      if (
+        patch.checkIntervalMinutes !== undefined ||
+        patch.globalBgProactiveEnabled !== undefined
+      ) {
+        await this.m3Store.updateProactivityState((cur) => {
+          if (!nextMeta.globalBgProactiveEnabled) {
+            if (cur.nextGlobalCheckAt === undefined) return cur
+            const next = { ...cur }
+            delete next.nextGlobalCheckAt
+            return next
+          }
+          return {
+            ...cur,
+            nextGlobalCheckAt: computeNextCheckAt({
+              lastCheckedAt: cur.lastGlobalCheckAt,
+              intervalMinutes: nextMeta.checkIntervalMinutes,
+              nowMs: Date.now(),
+            }),
+          }
+        })
+        this.rescheduleCompanionHeartbeat()
+      }
+    } catch (err) {
+      if (quietHoursMirrored) {
+        await this.store.updateSettings({ quietHours: priorQuietHours }).catch(() => {})
+      }
+      await this.m3Store.updateCompanionMeta(() => priorMeta).catch(() => {})
+      throw err
     }
 
     await this.memory.buildCachedPromptSnapshot().catch(() => {})
@@ -3839,10 +3892,16 @@ export default class DafeiyuService extends Service {
       reminderPolicy?: CommitmentReminderPolicy
       cascadeLinkedMatter?: boolean
     },
-  ): Promise<{ commitment: CommitmentItem; cascadedMatterId?: string } | null> {
+  ): Promise<{
+    commitment: CommitmentItem
+    cascadedMatterId?: string
+    cascadedMatterIds?: string[]
+  } | null> {
     const existing = this.m3Store.table('commitments').get(id)
     if (!existing) return null
 
+    const prevState = existing.state
+    const stateChanged = patch.state !== undefined && patch.state !== prevState
     const nowMs = Date.now()
     const nowIso = new Date(nowMs).toISOString()
 
@@ -3871,31 +3930,39 @@ export default class DafeiyuService extends Service {
       }
     }
 
-    let cascadedMatterId: string | undefined
-    if (patch.state === 'cancelled' || patch.state === 'fulfilled') {
+    const cascadedMatterIds: string[] = []
+    if (stateChanged && (patch.state === 'cancelled' || patch.state === 'fulfilled')) {
       if (patch.cascadeLinkedMatter !== false) {
+        const allCommitments = this.m3Store.table('commitments').list()
         for (const matterId of linkedMatterIds) {
           const matter = this.m3Store.table('matters').get(matterId)
-          if (matter && matter.state !== 'done' && matter.state !== 'dropped') {
-            await this.memory.transitionMatterState(matter.id, 'done')
-            cascadedMatterId = matter.id
-          }
+          if (!matter || matter.state === 'done' || matter.state === 'dropped') continue
+          const hasRemainingOpenSibling = allCommitments.some(
+            (c) =>
+              c.id !== existing.id &&
+              (c.state === 'active' || c.state === 'paused') &&
+              (c.matterId === matter.id || matter.linkedCommitmentIds.includes(c.id)),
+          )
+          if (hasRemainingOpenSibling) continue
+          await this.memory.transitionMatterState(matter.id, 'done')
+          cascadedMatterIds.push(matter.id)
         }
       }
-    } else if (patch.state === 'active' && patch.cascadeLinkedMatter === true) {
+    } else if (stateChanged && patch.state === 'active' && patch.cascadeLinkedMatter === true) {
       for (const matterId of linkedMatterIds) {
         const matter = this.m3Store.table('matters').get(matterId)
         if (matter && matter.state === 'done') {
           await this.memory.transitionMatterState(matter.id, 'active')
-          cascadedMatterId = matter.id
+          cascadedMatterIds.push(matter.id)
         }
       }
     }
 
-    if (patch.state !== undefined && patch.state !== existing.state) {
+    const firstCascadedMatterId = cascadedMatterIds[0]
+    if (stateChanged && patch.state !== undefined) {
       const lang = this.store.getSettings().language
       const sourceLabel = lang === 'en' ? 'Your settings' : '你的设置'
-      const firstMatterId = cascadedMatterId ?? Array.from(linkedMatterIds)[0]
+      const firstMatterId = firstCascadedMatterId ?? Array.from(linkedMatterIds)[0]
       const eventMeta =
         patch.state === 'paused'
           ? {
@@ -3929,7 +3996,8 @@ export default class DafeiyuService extends Service {
     await this.memory.buildCachedPromptSnapshot().catch(() => {})
     return {
       commitment: updated,
-      ...(cascadedMatterId ? { cascadedMatterId } : {}),
+      ...(firstCascadedMatterId ? { cascadedMatterId: firstCascadedMatterId } : {}),
+      ...(cascadedMatterIds.length > 0 ? { cascadedMatterIds } : {}),
     }
   }
 

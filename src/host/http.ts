@@ -226,7 +226,11 @@ export interface DafeiyuHttpHost extends DafeiyuServiceApi {
       reminderPolicy?: CommitmentReminderPolicy
       cascadeLinkedMatter?: boolean
     },
-  ): Promise<{ commitment: CommitmentItem; cascadedMatterId?: string } | null>
+  ): Promise<{
+    commitment: CommitmentItem
+    cascadedMatterId?: string
+    cascadedMatterIds?: string[]
+  } | null>
   distillCompanionMemories?(req: DistillMemoriesRequest): Promise<DistillMemoriesResult>
   undoCompanionMemoryDistill?(batchId: string): Promise<UndoDistillResult>
   getLegacyRemediationSummary?(): CompanionLegacyRemediationSummary | undefined
@@ -2272,6 +2276,9 @@ export function registerDafeiyuHttpRoutes(
             ok: true,
             commitment: result.commitment,
             ...(result.cascadedMatterId ? { cascadedMatterId: result.cascadedMatterId } : {}),
+            ...(result.cascadedMatterIds && result.cascadedMatterIds.length > 0
+              ? { cascadedMatterIds: result.cascadedMatterIds }
+              : {}),
           })
           return
         }
