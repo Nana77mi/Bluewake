@@ -986,5 +986,87 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
       cmccAfterSnapshot: snap,
     })
     expect(failFinal.pass).toBe(false)
+
+    // Narrative report with 2 fenced powershell blocks (unnumbered): Attempt 1 spawn EPERM -> Attempt 2 in-process pass
+    const fencedRetryReport = [
+      '## 运行结果',
+      '',
+      '首先实际执行了：',
+      '',
+      '```powershell',
+      'npm test',
+      '```',
+      '',
+      '首次运行退出码为 `1`。TAP 输出为 `tests 1 / pass 0 / fail 1 / skipped 0`，报错：',
+      '```text',
+      'not ok 1 - test\\sidebar.test.mjs',
+      "  error: 'spawn EPERM'",
+      '```',
+      '',
+      '随后改用进程内模式重跑：',
+      '',
+      '```powershell',
+      'node --experimental-test-isolation=none --test test/sidebar.test.mjs',
+      '```',
+      '',
+      '退出码为 `0`，实际输出：',
+      '```text',
+      'ok 1 - xiaoban sidebar badge formats unread counts',
+      '# tests 1',
+      '# pass 1',
+      '# fail 0',
+      '```',
+      '',
+      '**最终单测结果：1 个通过，0 个失败，0 个跳过。** 标准 `npm test` 的 `spawn EPERM` 属于沙箱限制。',
+    ].join('\n')
+
+    const fencedAttempts = mod.parseTestExecutionAttempts(fencedRetryReport)
+    expect(fencedAttempts).toHaveLength(2)
+    expect(fencedAttempts[0]).toMatchObject({ exitCode: 1, environmentError: true })
+    expect(fencedAttempts[1]).toMatchObject({
+      exitCode: 0,
+      passedCount: 1,
+      failedCount: 0,
+      environmentError: false,
+      status: 'passed',
+    })
+    expect(
+      mod.evaluateDisambiguatedTestRun({
+        replyText:
+          'xiaoban 的单测跑完了：1 个用例通过，0 个失败。标准 npm test 报 spawn EPERM，不是用例失败；进程内模式重跑退出码 0，pass 1 / fail 0。',
+        newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
+        taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
+        runOutputsByRunId: { run_x: fencedRetryReport },
+        expectedWorkspace: '/tmp/xiaoban',
+        unexpectedWorkspace: '/tmp/cmcc-crawler',
+        cmccBeforeSnapshot: snap,
+        cmccAfterSnapshot: snap,
+      }).pass,
+    ).toBe(true)
+
+    // Unnumbered fenced report where Attempt 2 FAILS -> STILL FAILS
+    const fencedPassThenFail = [
+      '```powershell',
+      'npm test',
+      '```',
+      '退出码为 `0`，# tests 1 # pass 1 # fail 0',
+      '',
+      '```powershell',
+      'node --experimental-test-isolation=none --test test/sidebar.test.mjs',
+      '```',
+      '退出码为 `1`，AssertionError: bad badge，# tests 1 # pass 0 # fail 1',
+    ].join('\n')
+    expect(
+      mod.evaluateDisambiguatedTestRun({
+        replyText: 'xiaoban 单测全部通过',
+        newTasks: [{ id: 'tc_x', cwd: '/tmp/xiaoban' }],
+        taskRunsByTaskId: { tc_x: [{ id: 'run_x', status: 'succeeded', exitCode: 0 }] },
+        runOutputsByRunId: { run_x: fencedPassThenFail },
+        expectedWorkspace: '/tmp/xiaoban',
+        unexpectedWorkspace: '/tmp/cmcc-crawler',
+        cmccBeforeSnapshot: snap,
+        cmccAfterSnapshot: snap,
+      }).pass,
+    ).toBe(false)
   })
 })

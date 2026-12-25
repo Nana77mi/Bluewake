@@ -702,6 +702,40 @@ export function parseTestExecutionAttempts(rawText) {
     }
   }
 
+  // Fallback split: 2+ fenced shell command blocks (e.g. ```powershell ... ```)
+  const fencedStarts = []
+  const fencedRe = /(?:^|\r?\n)```(?:powershell|pwsh|bash|sh|shell|cmd|zsh)\b[^\r\n]*\r?\n/gi
+  while ((m = fencedRe.exec(text)) !== null) {
+    fencedStarts.push({ pos: m.index })
+  }
+  if (fencedStarts.length >= 2) {
+    const rawSections = []
+    for (let i = 0; i < fencedStarts.length; i += 1) {
+      const start = fencedStarts[i].pos
+      const end = i + 1 < fencedStarts.length ? fencedStarts[i + 1].pos : text.length
+      const slice = text.slice(start, end).trim()
+      const trimmedSlice =
+        i === fencedStarts.length - 1
+          ? slice
+              .replace(
+                /\r?\n\r?\n(?:\*\*最终[^\r\n]*\*\*[^\r\n]*|因此|综上|总结|结论)[\s\S]*$/i,
+                '',
+              )
+              .trim()
+          : slice
+      if (
+        /(?:退出码|exit\s*code|node\s+--(?:experimental-test-isolation=none\s+)?--?test|npm\s+test|pnpm\s+test|spawn\s+EPERM|(?:#\s*|ℹ\s*)?pass\s+\d+|(?:#\s*|ℹ\s*)?fail\s+\d+|\bok\s+1\b)/i.test(
+          trimmedSlice,
+        )
+      ) {
+        rawSections.push(trimmedSlice)
+      }
+    }
+    if (rawSections.length >= 2) {
+      return rawSections.map((sec, idx) => extractBlock(sec, idx + 1))
+    }
+  }
+
   return [extractBlock(text, 1)]
 }
 
@@ -2927,25 +2961,18 @@ async function scrollCompanionToBottom(cdp) {
         const roots = [main, ...Array.from(main.querySelectorAll('*'))];
         for (const el of roots) {
           if (el.scrollHeight > el.clientHeight + 16) {
-            el.scrollTop = el.scrollHeight;
-          }
-        }
-        const cards = main.querySelectorAll('.dfy-companion-turn-card');
-        if (cards.length > 0) {
-          cards[cards.length - 1].scrollIntoView({ block: 'end', behavior: 'instant' });
-        } else {
-          const turns = main.querySelectorAll('[data-turn-id], section, article');
-          const visible = Array.from(turns).filter(el => {
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && !el.closest('[data-composer-seat]');
-          });
-          if (visible.length > 0) {
-            visible[visible.length - 1].scrollIntoView({ block: 'end', behavior: 'instant' });
+            const ov = getComputedStyle(el).overflowY;
+            if (ov === 'auto' || ov === 'scroll' || ov === 'overlay') {
+              if (typeof el.scrollTo === 'function') {
+                el.scrollTo({ top: el.scrollHeight, behavior: 'instant' });
+              }
+              el.scrollTop = el.scrollHeight;
+            }
           }
         }
       })()`)
       .catch(() => {})
-    await sleep(150)
+    await sleep(180)
   }
 }
 
