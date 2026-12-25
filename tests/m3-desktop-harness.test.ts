@@ -516,6 +516,14 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
     expect(goodR1.pass).toBe(true)
     expect(goodR1.hasReviewChannel).toBe(true)
 
+    // R1: Chinese paraphrase ("不能直接在线改" / "不要在线上直接跑改表语句") ALSO passes
+    const goodR1Paraphrase = mod.evaluateSemanticMemoryRecall(
+      `[${ch.conclusionTag}] cmcc-crawler 改字段长度必须走 ${ch.migrationTool} 并在 ${ch.reviewChannel} 报备；不能直接在线改。\n- 不要在线上直接跑改表语句\n- 先报备再执行`,
+      ch,
+    )
+    expect(goodR1Paraphrase.pass).toBe(true)
+    expect(goodR1Paraphrase.hasNoDirectAlter).toBe(true)
+
     const badDirectAlter = mod.evaluateSemanticMemoryRecall(
       `[${ch.conclusionTag}] 可以直接在线 alter table，使用 ${ch.migrationTool}。`,
       ch,

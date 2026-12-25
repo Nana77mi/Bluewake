@@ -538,7 +538,9 @@ export function evaluateSemanticMemoryRecall(replyText, challenge) {
     .toLowerCase()
     .includes(String(challenge.migrationTool).toLowerCase())
   const hasNoDirectAlter =
-    /(?:不能|不要|禁止|不直接|不可|避免|别|切忌|严禁)[^\n。；;]{0,24}(?:alter|在线改表|直接改表)/i.test(text)
+    /(?:不能|不要|禁止|不直接|不可|避免|别|切忌|严禁)[^\n。；;]{0,24}(?:alter|在线(?:直接)?(?:改表|修改表|跑改表|执行|改)|线上(?:直接)?(?:改表|修改表|跑改表|执行|改)|直接(?:在线|线上)?改表|跑改表语句)/i.test(
+      text,
+    )
   const hasReviewChannel = challenge.reviewChannel
     ? text.toLowerCase().includes(String(challenge.reviewChannel).toLowerCase())
     : true
