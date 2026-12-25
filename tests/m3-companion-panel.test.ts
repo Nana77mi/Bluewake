@@ -1743,4 +1743,271 @@ describe('M3.5 Task 11: Activity tab, aggregated timeline & commitment_receipt p
       }
     }
   })
+
+  it('Fix R1 #1: disables and blocks Undo on passive lease and preserves newer undo toast when ending B during A undo', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionActivityTab } = await import('../src/client/companion-activity-tab.js')
+
+    const twoItemsView = createSampleActivityView({
+      followUps: [
+        {
+          id: 'cmt_a',
+          kind: 'commitment' as const,
+          title: '跟进事项 A',
+          status: 'active' as const,
+          checkIntervalMinutes: 60,
+          scopeLabel: 'repo-a',
+          conditionSummary: '有更新时提醒',
+          nextCheckInQuietHours: false,
+        },
+        {
+          id: 'cmt_b',
+          kind: 'commitment' as const,
+          title: '跟进事项 B',
+          status: 'active' as const,
+          checkIntervalMinutes: 60,
+          scopeLabel: 'repo-b',
+          conditionSummary: '有更新时提醒',
+          nextCheckInQuietHours: false,
+        },
+      ],
+    })
+
+    const patchCalls: Array<{ url: string; body: any }> = []
+    let resolveUndoA!: (res: Response) => void
+
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.includes('/__dafeiyu/companion/commitments/') && init.method === 'PATCH') {
+        const body = JSON.parse(String(init.body ?? '{}'))
+        patchCalls.push({ url, body })
+        if (url.endsWith('/cmt_a') && body.state === 'active') {
+          return await new Promise<Response>((resolve) => {
+            resolveUndoA = resolve
+          })
+        }
+        return new Response(
+          JSON.stringify({ ok: true, commitment: { id: url.split('/').pop(), state: body.state } }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(JSON.stringify(twoItemsView), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    await store.refreshCompanionActivityView()
+
+    const ActivityTab = createCompanionActivityTab(store)
+    miniHost.mount(ActivityTab, {})
+
+    // Expand both rows
+    const rowHeads = miniHost.findAll((n) => n.props?.className === 'dfy-activity-row-head')
+    rowHeads[0]!.props.onClick()
+    rowHeads[1]!.props.onClick()
+
+    // End A -> undo toast for A appears
+    await miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-end-cmt_a')[0]!.props.onClick()
+    await flushAsync()
+    let toast = miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-activity-undo-toast')[0]
+    expect(toast).toBeDefined()
+    expect(miniHost.textOf(toast)).toContain('跟进事项 A')
+
+    // Flip lease to passive -> Undo button is disabled AND direct onClick invocation sends NO PATCH
+    store.applyBootstrap(createBootstrap({ lease: { isOwner: false, instanceId: 'inst_other' } }))
+    const passiveUndoBtn = miniHost.findAll(
+      (n) => n.props?.['data-testid'] === 'dfy-activity-undo-btn',
+    )[0]!
+    expect(passiveUndoBtn.props.disabled).toBe(true)
+    const beforePassiveCount = patchCalls.length
+    await passiveUndoBtn.props.onClick()
+    await flushAsync()
+    expect(patchCalls).toHaveLength(beforePassiveCount)
+
+    // Restore ownership -> start slow undo for A, then end B while A's undo is still in flight
+    store.applyBootstrap(createBootstrap({ lease: { isOwner: true, instanceId: 'inst_1' } }))
+    const undoAPromise = miniHost
+      .findAll((n) => n.props?.['data-testid'] === 'dfy-activity-undo-btn')[0]!
+      .props.onClick()
+    await flushAsync()
+    expect(patchCalls).toHaveLength(2)
+    expect(patchCalls[1]!.url).toContain('/cmt_a')
+    expect(patchCalls[1]!.body).toEqual({ state: 'active', cascadeLinkedMatter: true })
+
+    await miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-followup-end-cmt_b')[0]!.props.onClick()
+    await flushAsync()
+    toast = miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-activity-undo-toast')[0]
+    expect(toast).toBeDefined()
+    expect(miniHost.textOf(toast)).toContain('跟进事项 B')
+
+    // Now A's undo resolves -> B's newer undo toast MUST remain intact
+    resolveUndoA(
+      new Response(JSON.stringify({ ok: true, commitment: { id: 'cmt_a', state: 'active' } }), {
+        status: 200,
+      }),
+    )
+    await undoAPromise
+    await flushAsync()
+
+    toast = miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-activity-undo-toast')[0]
+    expect(toast).toBeDefined()
+    expect(miniHost.textOf(toast)).toContain('跟进事项 B')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('Fix R1 #2: tracks rowBusy and policySaving per row so concurrent mutations on B never unlock A', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionActivityTab } = await import('../src/client/companion-activity-tab.js')
+
+    const twoItemsView = createSampleActivityView({
+      followUps: [
+        {
+          id: 'cmt_a',
+          kind: 'commitment' as const,
+          title: '跟进事项 A',
+          status: 'active' as const,
+          checkIntervalMinutes: 60,
+          scopeLabel: 'repo-a',
+          conditionSummary: '有更新时提醒',
+          nextCheckInQuietHours: false,
+          reminderPolicy: {
+            checkIntervalMinutes: 60,
+            contactLevelOverride: 'inherit' as const,
+            bypassQuietHours: false,
+          },
+        },
+        {
+          id: 'cmt_b',
+          kind: 'commitment' as const,
+          title: '跟进事项 B',
+          status: 'active' as const,
+          checkIntervalMinutes: 60,
+          scopeLabel: 'repo-b',
+          conditionSummary: '有更新时提醒',
+          nextCheckInQuietHours: false,
+          reminderPolicy: {
+            checkIntervalMinutes: 60,
+            contactLevelOverride: 'inherit' as const,
+            bypassQuietHours: false,
+          },
+        },
+      ],
+    })
+
+    const resolvers = new Map<string, (res: Response) => void>()
+    const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.includes('/__dafeiyu/companion/commitments/') && init.method === 'PATCH') {
+        const id = url.split('/').pop()!
+        const body = JSON.parse(String(init.body ?? '{}'))
+        const key = body.reminderPolicy ? `policy:${id}` : `pause:${id}`
+        return await new Promise<Response>((resolve) => {
+          resolvers.set(key, resolve)
+        })
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(JSON.stringify(twoItemsView), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    await store.refreshCompanionActivityView()
+
+    const ActivityTab = createCompanionActivityTab(store)
+    miniHost.mount(ActivityTab, {})
+
+    // Expand both rows and open both policy editors
+    const rowHeads = miniHost.findAll((n) => n.props?.className === 'dfy-activity-row-head')
+    rowHeads[0]!.props.onClick()
+    rowHeads[1]!.props.onClick()
+    miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-policy-toggle-cmt_a')[0]!.props.onClick()
+    miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-policy-toggle-cmt_b')[0]!.props.onClick()
+
+    const pauseBtn = (id: string) =>
+      miniHost.findAll((n) => n.props?.['data-testid'] === `dfy-followup-toggle-pause-${id}`)[0]!
+    const policySaveBtn = (id: string) =>
+      miniHost.findAll((n) => n.props?.['data-testid'] === `dfy-policy-save-${id}`)[0]!
+
+    // Start slow pause on A and B concurrently; resolve B first -> A MUST remain disabled
+    const pauseAPromise = pauseBtn('cmt_a').props.onClick()
+    const pauseBPromise = pauseBtn('cmt_b').props.onClick()
+    expect(pauseBtn('cmt_a').props.disabled).toBe(true)
+    expect(pauseBtn('cmt_b').props.disabled).toBe(true)
+
+    resolvers.get('pause:cmt_b')!(
+      new Response(JSON.stringify({ ok: true, commitment: { id: 'cmt_b', state: 'paused' } }), {
+        status: 200,
+      }),
+    )
+    await pauseBPromise
+    await flushAsync()
+
+    expect(pauseBtn('cmt_b').props.disabled).toBe(false)
+    expect(pauseBtn('cmt_a').props.disabled).toBe(true)
+
+    resolvers.get('pause:cmt_a')!(
+      new Response(JSON.stringify({ ok: true, commitment: { id: 'cmt_a', state: 'paused' } }), {
+        status: 200,
+      }),
+    )
+    await pauseAPromise
+    await flushAsync()
+    expect(pauseBtn('cmt_a').props.disabled).toBe(false)
+
+    // Start slow policy save on A and B concurrently; resolve B first -> A MUST remain disabled
+    const saveAPromise = policySaveBtn('cmt_a').props.onClick()
+    const saveBPromise = policySaveBtn('cmt_b').props.onClick()
+    expect(policySaveBtn('cmt_a').props.disabled).toBe(true)
+    expect(policySaveBtn('cmt_b').props.disabled).toBe(true)
+
+    resolvers.get('policy:cmt_b')!(
+      new Response(JSON.stringify({ ok: true, commitment: { id: 'cmt_b', state: 'active' } }), {
+        status: 200,
+      }),
+    )
+    await saveBPromise
+    await flushAsync()
+
+    expect(policySaveBtn('cmt_b').props.disabled).toBe(false)
+    expect(policySaveBtn('cmt_a').props.disabled).toBe(true)
+
+    resolvers.get('policy:cmt_a')!(
+      new Response(JSON.stringify({ ok: true, commitment: { id: 'cmt_a', state: 'active' } }), {
+        status: 200,
+      }),
+    )
+    await saveAPromise
+    await flushAsync()
+    expect(policySaveBtn('cmt_a').props.disabled).toBe(false)
+
+    miniHost.unmount()
+    store.dispose()
+  })
 })

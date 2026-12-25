@@ -149,9 +149,9 @@ export function createCompanionActivityTab(store: DafeiyuClientStore): React.FC 
     const [expandedIds, setExpandedIds] = React.useState<Record<string, boolean>>({})
     const [policyOpenIds, setPolicyOpenIds] = React.useState<Record<string, boolean>>({})
     const [policyDrafts, setPolicyDrafts] = React.useState<Record<string, PolicyDraft>>({})
-    const [policySavingId, setPolicySavingId] = React.useState<string | null>(null)
+    const [policySavingById, setPolicySavingById] = React.useState<Record<string, boolean>>({})
     const [policySavedId, setPolicySavedId] = React.useState<string | null>(null)
-    const [rowBusyId, setRowBusyId] = React.useState<string | null>(null)
+    const [rowBusyById, setRowBusyById] = React.useState<Record<string, boolean>>({})
     const [rowErrorById, setRowErrorById] = React.useState<Record<string, string>>({})
     const [expandedAggIds, setExpandedAggIds] = React.useState<Record<string, boolean>>({})
     const [undoToast, setUndoToast] = React.useState<{
@@ -226,15 +226,31 @@ export function createCompanionActivityTab(store: DafeiyuClientStore): React.FC 
       }))
     }
 
+    function setBusyKey(
+      setter: React.Dispatch<React.SetStateAction<Record<string, boolean>>>,
+      id: string,
+      busy: boolean,
+    ): void {
+      setter((prev) => {
+        if (busy) {
+          return prev[id] ? prev : { ...prev, [id]: true }
+        }
+        if (!(id in prev)) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }
+
     async function handleSavePolicy(item: FollowUpViewItem): Promise<void> {
-      if (isPassiveLease || policySavingId === item.id) return
+      if (isPassiveLease || policySavingById[item.id]) return
       const draft = policyDrafts[item.id] ?? initialPolicyDraft(item)
       const reminderPolicy: CommitmentReminderPolicy = {
         checkIntervalMinutes: draft.checkIntervalMinutes,
         contactLevelOverride: draft.contactLevelOverride,
         bypassQuietHours: draft.bypassQuietHours,
       }
-      setPolicySavingId(item.id)
+      setBusyKey(setPolicySavingById, item.id, true)
       setPolicySavedId(null)
       setRowError(item.id, null)
       try {
@@ -243,40 +259,40 @@ export function createCompanionActivityTab(store: DafeiyuClientStore): React.FC 
       } catch {
         setRowError(item.id, t('companion.activity.actionError'))
       } finally {
-        setPolicySavingId((prev) => (prev === item.id ? null : prev))
+        setBusyKey(setPolicySavingById, item.id, false)
       }
     }
 
     async function handleTogglePause(item: FollowUpViewItem): Promise<void> {
-      if (isPassiveLease || rowBusyId === item.id) return
+      if (isPassiveLease || rowBusyById[item.id]) return
       const nextState = item.status === 'paused' ? 'active' : 'paused'
-      setRowBusyId(item.id)
+      setBusyKey(setRowBusyById, item.id, true)
       setRowError(item.id, null)
       try {
         await store.patchCompanionCommitment(item.id, { state: nextState })
       } catch {
         setRowError(item.id, t('companion.activity.actionError'))
       } finally {
-        setRowBusyId((prev) => (prev === item.id ? null : prev))
+        setBusyKey(setRowBusyById, item.id, false)
       }
     }
 
     async function handleCheckItem(item: FollowUpViewItem): Promise<void> {
-      if (isPassiveLease || checkBusy || rowBusyId === item.id) return
-      setRowBusyId(item.id)
+      if (isPassiveLease || checkBusy || rowBusyById[item.id]) return
+      setBusyKey(setRowBusyById, item.id, true)
       setRowError(item.id, null)
       try {
         await store.triggerCompanionCheckNow(item.id)
       } catch {
         setRowError(item.id, t('companion.activity.actionError'))
       } finally {
-        setRowBusyId((prev) => (prev === item.id ? null : prev))
+        setBusyKey(setRowBusyById, item.id, false)
       }
     }
 
     async function handleEndFollowUp(item: FollowUpViewItem): Promise<void> {
-      if (isPassiveLease || rowBusyId === item.id) return
-      setRowBusyId(item.id)
+      if (isPassiveLease || rowBusyById[item.id]) return
+      setBusyKey(setRowBusyById, item.id, true)
       setRowError(item.id, null)
       setUndoError(null)
       try {
@@ -288,17 +304,17 @@ export function createCompanionActivityTab(store: DafeiyuClientStore): React.FC 
         setUndoToast({ commitmentId: item.id, title: item.title })
         undoTimerRef.current = globalThis.setTimeout(() => {
           undoTimerRef.current = null
-          setUndoToast(null)
+          setUndoToast((prev) => (prev?.commitmentId === item.id ? null : prev))
         }, UNDO_TIMEOUT_MS)
       } catch {
         setRowError(item.id, t('companion.activity.actionError'))
       } finally {
-        setRowBusyId((prev) => (prev === item.id ? null : prev))
+        setBusyKey(setRowBusyById, item.id, false)
       }
     }
 
     async function handleUndoEnd(): Promise<void> {
-      if (!undoToast || undoBusy) return
+      if (!undoToast || undoBusy || isPassiveLease) return
       const targetId = undoToast.commitmentId
       clearUndoTimer()
       setUndoBusy(true)
@@ -308,7 +324,7 @@ export function createCompanionActivityTab(store: DafeiyuClientStore): React.FC 
           state: 'active',
           cascadeLinkedMatter: true,
         })
-        setUndoToast(null)
+        setUndoToast((prev) => (prev?.commitmentId === targetId ? null : prev))
       } catch {
         setUndoError(t('companion.activity.actionError'))
       } finally {
@@ -328,8 +344,8 @@ export function createCompanionActivityTab(store: DafeiyuClientStore): React.FC 
     function renderFollowUpRow(item: FollowUpViewItem, isCommitment: boolean): React.ReactElement {
       const isExpanded = Boolean(expandedIds[item.id])
       const isPolicyOpen = Boolean(policyOpenIds[item.id])
-      const isBusy = rowBusyId === item.id
-      const isPolicySaving = policySavingId === item.id
+      const isBusy = Boolean(rowBusyById[item.id])
+      const isPolicySaving = Boolean(policySavingById[item.id])
       const draft = policyDrafts[item.id] ?? initialPolicyDraft(item)
       const intervalOptions = buildIntervalOptions(draft.checkIntervalMinutes)
       const silentText = formatSilentReason(item.lastSilentReason, t)
@@ -646,7 +662,7 @@ export function createCompanionActivityTab(store: DafeiyuClientStore): React.FC 
                 type: 'button',
                 className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
                 'data-testid': 'dfy-activity-undo-btn',
-                disabled: undoBusy,
+                disabled: undoBusy || isPassiveLease,
                 onClick: () => {
                   void handleUndoEnd()
                 },
