@@ -1714,6 +1714,24 @@ function classifyTieredShellSegment(seg: ParsedSegment): TieredShellClassificati
     return { level: 'L2', destructive: false, externalSend: false }
   }
 
+  // Safe exit-code propagation & read-only exit-status capture (e.g. `npm test; $code = $LASTEXITCODE; exit $code`)
+  if (
+    verb === 'exit' &&
+    (args.length === 0 ||
+      (args.length === 1 && /^(?:\d+|\$[a-zA-Z_][a-zA-Z0-9_]*|\$\?)$/.test(args[0]!)))
+  ) {
+    return { level: 'L0', destructive: false, externalSend: false }
+  }
+  if (
+    tokens.length === 3 &&
+    /^\$[a-zA-Z_][a-zA-Z0-9_]*$/.test(tokens[0]!) &&
+    !/^\$(?:env|global|script|function|alias):/i.test(tokens[0]!) &&
+    tokens[1] === '=' &&
+    /^(?:\$lastexitcode|\$\?|\d+)$/i.test(tokens[2]!)
+  ) {
+    return { level: 'L0', destructive: false, externalSend: false }
+  }
+
   // L1 local non-destructive verification
   if (verb === 'tsc' && lowerArgs.some((a) => a === '--noemit' || a === '--noemit=true')) {
     return { level: 'L1', destructive: false, externalSend: false }
@@ -2062,7 +2080,7 @@ export class Sentinel {
           return {
             allow: false,
             code: 'VERIFICATION_SHELL_DENIED',
-            reason: `Verification-only worker cannot execute ${tiered.level} shell command`,
+            reason: `Verification-only worker cannot execute ${tiered.level} shell command; run read-only inspection or test commands directly (e.g. \`npm test\` or \`node --experimental-test-isolation=none --test <file>\`) without file writes or environment mutations.`,
           }
         }
       } else if (readOnly) {

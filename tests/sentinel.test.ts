@@ -834,5 +834,34 @@ describe('Sentinel security gate & approval tracker', () => {
         posixEnv,
       ).action,
     ).toBe('allow')
+
+    // Safe pwsh exit-code capture & propagation wrappers remain L1-allowed on verificationOnly worker
+    for (const safeCmd of [
+      'npm test; $testExit = $LASTEXITCODE; Write-Output "UNIT_TEST_EXIT_CODE=$testExit"; exit $testExit',
+      'node --test test/sidebar.test.mjs; $code = $LASTEXITCODE; Write-Output "EXIT=$code"; exit $code',
+      'node --experimental-test-isolation=none --test test/sidebar.test.mjs; exit $LASTEXITCODE',
+    ]) {
+      expect(
+        sentinel.evaluateSyncGuard(verificationWorker, 'pwsh', { command: safeCmd }, posixEnv).allow,
+        `expected verificationOnly L1 allow: ${safeCmd}`,
+      ).toBe(true)
+      expect(
+        sentinel.evaluatePreExecute(verificationWorker, 'pwsh', { command: safeCmd }, posixEnv).action,
+        `expected verificationOnly preExecute allow: ${safeCmd}`,
+      ).toBe('allow')
+    }
+
+    // Env mutation / file write / arbitrary assignment MUST remain denied on verificationOnly worker
+    for (const unsafeCmd of [
+      "$env:NODE_OPTIONS='--experimental-test-isolation=none'; npm test",
+      'npm test > out.txt',
+      'npm test; $x = "evil"; exit 0',
+      'npm test; exit $(rm -rf /)',
+    ]) {
+      expect(
+        sentinel.evaluateSyncGuard(verificationWorker, 'pwsh', { command: unsafeCmd }, posixEnv).allow,
+        `expected verificationOnly deny: ${unsafeCmd}`,
+      ).toBe(false)
+    }
   })
 })
