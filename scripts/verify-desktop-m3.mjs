@@ -23,6 +23,155 @@ const FORBIDDEN_COPY = [
   'Watcher',
 ]
 
+export const M35_SCENARIO_KEYS = Object.freeze([
+  'dotLayoutResizeScroll',
+  'narrowDrawerEsc',
+  'activityDedupGlobalCheck',
+  'memoryCleanAndDistill',
+  'customPrefsColdRestart',
+  'quietChromeSafetyAndForbiddenCopy',
+])
+
+export const M35_FORBIDDEN_DEFAULT_MEMORY_TERMS = Object.freeze([
+  'transcript.jsonl',
+  'Assistant:',
+  '0 Token',
+  'Stage',
+  'SHA-256',
+  '本地预筛',
+])
+
+/**
+ * Evaluate Review Focus #5 computed CSS visibility contract under quiet-chrome defaults.
+ */
+export function evaluateQuietChromeVisibility(probe) {
+  const failures = []
+  if (!probe || typeof probe !== 'object') {
+    return { pass: false, failures: ['missing_probe'] }
+  }
+  if (probe.defaultAttr !== 'true') failures.push('defaultAttr')
+  if (probe.composerStatHidden !== true) failures.push('composerStatHidden')
+  if (probe.completedProcessHidden !== true) failures.push('completedProcessHidden')
+  if (probe.runningVisible !== true) failures.push('runningVisible')
+  if (probe.errorVisible !== true) failures.push('errorVisible')
+  if (probe.alertVisible !== true) failures.push('alertVisible')
+  if (probe.approvalOverlayVisible !== true) failures.push('approvalOverlayVisible')
+  if (probe.expandedProcessVisible !== true) failures.push('expandedProcessVisible')
+  if (probe.techShownWhenOptIn !== true) failures.push('techShownWhenOptIn')
+  return { pass: failures.length === 0, failures }
+}
+
+/**
+ * Verify that the default `记忆` tab DOM never leaks raw transcript artifacts or token jargon.
+ */
+export function evaluateMemoryDefaultDomClean(domText) {
+  const text = String(domText ?? '')
+  const hits = M35_FORBIDDEN_DEFAULT_MEMORY_TERMS.filter((term) => text.includes(term))
+  return { pass: hits.length === 0, hits }
+}
+
+/**
+ * Seed isolated dirty memories (with `memoryGovernanceVersion >= 2` preserved so startup
+ * auto-remediation does not clear them before the manual 2-step preview/apply/undo check)
+ * and 3 routine quiet-check timeline events on today's local date between `boot1` and `boot2`.
+ */
+export function seedIsolatedM35FixturesForBoot2(dshHome, { nowMs = Date.now() } = {}) {
+  const safeHome = assertIsolatedDshHome(dshHome)
+  const dbPath = path.join(safeHome, 'storages', 'dafeiyu_m3_v1.json')
+  if (!fs.existsSync(dbPath)) {
+    throw new Error(`Expected isolated M3 storage file not found: ${dbPath}`)
+  }
+  const parsed = JSON.parse(fs.readFileSync(dbPath, 'utf8'))
+  if (!parsed || typeof parsed !== 'object' || !parsed.tables || typeof parsed.tables !== 'object') {
+    throw new Error(`Invalid dafeiyu_m3_v1.json structure at ${dbPath}`)
+  }
+  parsed.tables.companion_meta = parsed.tables.companion_meta || {}
+  if (parsed.tables.companion_meta.companion) {
+    parsed.tables.companion_meta.companion.memoryGovernanceVersion = Math.max(
+      2,
+      Number(parsed.tables.companion_meta.companion.memoryGovernanceVersion ?? 2),
+    )
+  }
+  parsed.tables.memories = parsed.tables.memories || {}
+  parsed.tables.timeline_events = parsed.tables.timeline_events || {}
+
+  const t0 = new Date(nowMs - 20 * 60_000).toISOString()
+  const t1 = new Date(nowMs - 15 * 60_000).toISOString()
+  const t2 = new Date(nowMs - 10 * 60_000).toISOString()
+  const dirtyMemoryIds = ['mem_m35_dirty_clean', 'mem_m35_dirty_conflict']
+
+  parsed.tables.memories.mem_m35_dirty_clean = {
+    id: 'mem_m35_dirty_clean',
+    layer: 'project',
+    canonicalKey: 'project:m35-dirty-clean',
+    status: 'active',
+    provenance: [
+      {
+        sourceKind: 'dsh_session',
+        sourceRef: 'session:m35_seed_1',
+        observedAt: t0,
+        confidence: 0.7,
+        userConfirmed: false,
+      },
+    ],
+    createdAt: t0,
+    updatedAt: t0,
+    title: 'C:\\Users\\demo\\logs\\transcript.jsonl',
+    summary: 'Assistant: 建议先排查 transcript.jsonl 里的采集报错记录',
+    content: 'Assistant: 建议先排查 C:\\Users\\demo\\logs\\transcript.jsonl 里的采集报错记录',
+    projectId: 'cmcc-crawler',
+    distillTier: 'raw',
+    userLocked: false,
+  }
+
+  parsed.tables.memories.mem_m35_dirty_conflict = {
+    id: 'mem_m35_dirty_conflict',
+    layer: 'project',
+    canonicalKey: 'project:m35-dirty-conflict',
+    status: 'active',
+    provenance: [
+      {
+        sourceKind: 'companion_chat',
+        sourceRef: 'companion:m35_seed_2',
+        observedAt: t0,
+        confidence: 0.7,
+        userConfirmed: false,
+      },
+    ],
+    createdAt: t0,
+    updatedAt: t0,
+    title: '小程序构建缓存配置',
+    summary: '需要核对 C:\\Users\\demo\\build.log 中的小程序构建缓存配置',
+    content: '需要核对 C:\\Users\\demo\\build.log 中的小程序构建缓存配置',
+    projectId: 'xiaoban',
+    distillTier: 'raw',
+    userLocked: false,
+  }
+
+  const quietTimelineIds = [
+    'tle_m35_quiet_1',
+    'tle_m35_quiet_2',
+    'tle_m35_quiet_3',
+  ]
+  const quietTimes = [t0, t1, t2]
+  quietTimelineIds.forEach((id, idx) => {
+    parsed.tables.timeline_events[id] = {
+      id,
+      kind: 'check_completed_quiet',
+      title: '例行查看，无异常变化',
+      sourceLabel: '例行查看',
+      createdAt: quietTimes[idx],
+      notifiedUser: false,
+      silentReason: 'no_new_signals',
+    }
+  })
+
+  const tmpPath = `${dbPath}.tmp`
+  fs.writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8')
+  fs.renameSync(tmpPath, dbPath)
+  return { dirtyMemoryIds, quietTimelineIds }
+}
+
 /** Parse CLI flags for the isolated M3 Desktop verification harness. */
 export function parseCliArgs(argv) {
   const args = {
@@ -1294,11 +1443,26 @@ class CDPClient {
     })
   }
 
-  async send(method, params = {}) {
+  async send(method, params = {}, timeoutMs = 30_000) {
     await this.ready
     const id = ++this.id
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id)
+          reject(new Error(`CDP timeout (${timeoutMs}ms) on ${method}`))
+        }
+      }, timeoutMs)
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer)
+          resolve(val)
+        },
+        reject: (err) => {
+          clearTimeout(timer)
+          reject(err)
+        },
+      })
       this.ws.send(JSON.stringify({ id, method, params }))
     })
   }
@@ -1645,6 +1809,361 @@ async function waitForMockRequest(mockServer, predicate, timeoutMs = 15_000, lab
 function findForbiddenTerms(text) {
   if (!text) return []
   return FORBIDDEN_COPY.filter((term) => text.includes(term))
+}
+
+async function setViewport(cdp, width, height) {
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width,
+    height,
+    deviceScaleFactor: 1,
+    mobile: false,
+  })
+  await sleep(250)
+}
+
+async function clearViewport(cdp) {
+  await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {})
+  await sleep(200)
+}
+
+async function setThemeMedia(cdp, theme) {
+  await cdp.send('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-color-scheme', value: theme === 'dark' ? 'dark' : 'light' }],
+  })
+  await cdp.eval(`(() => {
+    const html = document.documentElement;
+    if (!html) return;
+    if (window.__dfyOrigTheme === undefined) {
+      window.__dfyOrigTheme = {
+        dataTheme: html.getAttribute('data-theme'),
+        colorScheme: html.style.colorScheme || '',
+        bodyClass: document.body?.className || '',
+      };
+    }
+    html.setAttribute('data-theme', ${JSON.stringify(theme)});
+    html.style.colorScheme = ${JSON.stringify(theme)};
+    if (document.body) {
+      document.body.classList.toggle('dark', ${theme === 'dark'});
+    }
+  })()`)
+  await sleep(250)
+}
+
+async function restoreThemeMedia(cdp) {
+  await cdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {})
+  await cdp.eval(`(() => {
+    const orig = window.__dfyOrigTheme;
+    if (!orig) return;
+    const html = document.documentElement;
+    if (orig.dataTheme === null) html.removeAttribute('data-theme');
+    else html.setAttribute('data-theme', orig.dataTheme);
+    html.style.colorScheme = orig.colorScheme;
+    if (document.body) document.body.className = orig.bodyClass;
+    delete window.__dfyOrigTheme;
+  })()`).catch(() => {})
+  await sleep(150)
+}
+
+async function ensureRightPanelOpen(cdp) {
+  const open = await cdp.eval(`Boolean(document.querySelector('.dfy-companion-panel'))`)
+  if (!open) {
+    await cdp.eval(`document.querySelector('[data-testid="dfy-panel-toggle"]')?.click()`)
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('.dfy-companion-panel'))`,
+      8_000,
+      'right companion panel open',
+    )
+    await sleep(250)
+  }
+}
+
+async function openPanelTab(cdp, tabId, shotName = '') {
+  await ensureRightPanelOpen(cdp)
+  await cdp.eval(`(() => {
+    const btn = document.querySelector('.dfy-companion-panel [data-tab=${JSON.stringify(tabId)}]');
+    if (!btn) throw new Error('Panel tab not found: ' + ${JSON.stringify(tabId)});
+    btn.click();
+  })()`)
+  await waitForCondition(
+    cdp,
+    `document.querySelector('.dfy-companion-panel-body')?.getAttribute('data-active-tab') === ${JSON.stringify(tabId)}`,
+    8_000,
+    `panel tab ${tabId} active`,
+  )
+  await sleep(450)
+  const text = await cdp.eval(`document.querySelector('.dfy-companion-panel-body')?.innerText || ''`)
+  const shotPath = shotName ? await cdp.shot(shotName) : ''
+  return { text, textSnippet: text.slice(0, 800), forbiddenHits: findForbiddenTerms(text), shotPath }
+}
+
+async function runQuietChromeAndCopySweep(cdp) {
+  const panelTabTexts = {}
+  const tabForbiddenHits = {}
+  for (const tabId of ['activity', 'memory', 'custom']) {
+    const tabRes = await openPanelTab(cdp, tabId)
+    panelTabTexts[tabId] = tabRes.text
+    tabForbiddenHits[tabId] = tabRes.forbiddenHits
+  }
+  const chromeTexts = await cdp.eval(`(() => ({
+    stageBar: document.querySelector('.dfy-companion-stage-bar')?.innerText || '',
+    panelHead: document.querySelector('.dfy-companion-panel-head')?.innerText || '',
+    panelTabs: document.querySelector('.dfy-companion-tabs')?.innerText || '',
+  }))()`)
+  const chromeForbiddenHits = findForbiddenTerms(
+    `${chromeTexts.stageBar}\n${chromeTexts.panelHead}\n${chromeTexts.panelTabs}`,
+  )
+  const memoryCleanScore = evaluateMemoryDefaultDomClean(panelTabTexts.memory || '')
+
+  // Measure real Chromium computed styles under data-dfy-quiet-chrome="true"
+  const probe = await cdp.eval(`(() => {
+    const main = document.querySelector('[data-dfy-companion-main]');
+    if (!main) return null;
+    const defaultAttr = main.getAttribute('data-dfy-quiet-chrome');
+    const host = document.createElement('div');
+    host.setAttribute('data-dfy-probe-root', 'true');
+    host.style.position = 'fixed';
+    host.style.left = '-9999px';
+    host.style.top = '0';
+
+    const mk = (tag, attrs = {}, parent = host) => {
+      const el = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      parent.appendChild(el);
+      return el;
+    };
+
+    const composerStat = mk('div', { 'data-composer-stat': 'true' });
+    composerStat.textContent = '1234 tokens';
+
+    const procIdle = mk('div', { 'data-chat-flow-kind': 'turn-process' });
+    procIdle.textContent = 'completed tool run';
+
+    const procRunning = mk('div', { 'data-chat-flow-kind': 'turn-process' });
+    mk('span', { 'data-chat-running': 'true' }, procRunning).textContent = 'running';
+
+    const procError = mk('div', { 'data-chat-flow-kind': 'turn-process' });
+    mk('div', { 'data-chat-flow-kind': 'turn-error' }, procError).textContent = 'tool error';
+
+    const procAlert = mk('div', { 'data-chat-flow-kind': 'turn-process' });
+    mk('div', { role: 'alert' }, procAlert).textContent = 'alert error';
+
+    const procOverlay = mk('div', { 'data-chat-flow-kind': 'turn-process' });
+    mk('div', { 'data-conversation-composer-overlay': 'true' }, procOverlay).textContent = 'L2 approval';
+
+    const procExpanded = mk('div', { 'data-chat-flow-kind': 'turn-process' });
+    mk('button', { 'aria-expanded': 'true' }, procExpanded).textContent = 'expanded';
+
+    main.appendChild(host);
+    const isHidden = (el) => getComputedStyle(el).display === 'none';
+
+    const trueResult = {
+      defaultAttr,
+      composerStatHidden: isHidden(composerStat),
+      completedProcessHidden: isHidden(procIdle),
+      runningVisible: !isHidden(procRunning),
+      errorVisible: !isHidden(procError),
+      alertVisible: !isHidden(procAlert),
+      approvalOverlayVisible: !isHidden(procOverlay),
+      expandedProcessVisible: !isHidden(procExpanded),
+    };
+
+    main.setAttribute('data-dfy-quiet-chrome', 'false');
+    const techShownWhenOptIn = !isHidden(composerStat) && !isHidden(procIdle);
+
+    if (defaultAttr === null) main.removeAttribute('data-dfy-quiet-chrome');
+    else main.setAttribute('data-dfy-quiet-chrome', defaultAttr);
+    host.remove();
+
+    return { ...trueResult, techShownWhenOptIn };
+  })()`)
+
+  const visibilityScore = evaluateQuietChromeVisibility(probe)
+  const anyTabForbidden = Object.values(tabForbiddenHits).some((arr) => arr.length > 0)
+  return {
+    pass: visibilityScore.pass && !anyTabForbidden && chromeForbiddenHits.length === 0 && memoryCleanScore.pass,
+    probe,
+    visibilityScore,
+    tabForbiddenHits,
+    chromeForbiddenHits,
+    memoryCleanScore,
+  }
+}
+
+async function runDotLayoutAndNarrowChecks(cdp, { dragTargetPx = 440, takeShots = true, shotPrefix = 'shot_m35' } = {}) {
+  await ensureRightPanelOpen(cdp)
+  await setViewport(cdp, 1440, 900)
+  const wideProbe = await cdp.eval(`(() => {
+    const main = document.querySelector('[data-dfy-companion-main]');
+    const panel = document.querySelector('.dfy-companion-panel');
+    const stage = document.querySelector('.dfy-companion-stage');
+    const backdrop = document.querySelector('.dfy-companion-drawer-backdrop');
+    const scroller = main?.querySelector('[data-conversation-scroll]');
+    const scrollInfo = scroller
+      ? {
+          found: true,
+          scrollHeight: scroller.scrollHeight,
+          clientHeight: scroller.clientHeight,
+          initialTop: scroller.scrollTop,
+        }
+      : { found: false, scrollHeight: 0, clientHeight: 0, initialTop: 0 };
+    return {
+      panelMode: panel?.getAttribute('data-panel-mode') || null,
+      mainMode: main?.getAttribute('data-panel-mode') || null,
+      hasBackdropMask: Boolean(backdrop && getComputedStyle(backdrop).display !== 'none'),
+      panelWidth: Math.round(panel?.getBoundingClientRect().width || 0),
+      stageWidth: Math.round(stage?.getBoundingClientRect().width || 0),
+      horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+      scrollInfo,
+    };
+  })()`)
+
+  // Verify vertical scrollTop > 0 on [data-conversation-scroll]
+  let scrollProbe = { found: false, canScroll: false, scrollTopAfter: 0, stayedScrolled: false }
+  if (wideProbe.scrollInfo.found && wideProbe.scrollInfo.scrollHeight > wideProbe.scrollInfo.clientHeight + 20) {
+    scrollProbe = await cdp.eval(`(() => {
+      const scroller = document.querySelector('[data-dfy-companion-main] [data-conversation-scroll]');
+      if (!scroller) return { found: false, canScroll: false, scrollTopAfter: 0, stayedScrolled: false };
+      scroller.scrollTop = 0;
+      const target = Math.min(240, Math.max(40, scroller.scrollHeight - scroller.clientHeight));
+      scroller.scrollTop = target;
+      const afterImmediate = scroller.scrollTop;
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          const stayed = scroller.scrollTop > 0;
+          resolve({
+            found: true,
+            canScroll: true,
+            scrollTopAfter: Math.round(afterImmediate),
+            stayedScrolled: stayed,
+          });
+        }, 180);
+      });
+    })()`)
+  }
+
+  const shots = {}
+  if (takeShots) {
+    await setThemeMedia(cdp, 'light')
+    shots.wideLight = await cdp.shot(`${shotPrefix}_wide_1440_light.png`)
+    await setThemeMedia(cdp, 'dark')
+    shots.wideDark = await cdp.shot(`${shotPrefix}_wide_1440_dark.png`)
+    await restoreThemeMedia(cdp)
+  }
+
+  // Real drag-resize on [data-testid="dfy-panel-resizer"]: 340 -> ~dragTargetPx -> dblclick reset -> dragTargetPx
+  const dragResult = await cdp.eval(`(async () => {
+    const resizer = document.querySelector('[data-testid="dfy-panel-resizer"]');
+    const panel = document.querySelector('.dfy-companion-panel');
+    if (!resizer || !panel) return { ok: false, reason: 'resizer_or_panel_missing' };
+    const dispatchDrag = (deltaX) => {
+      const r = resizer.getBoundingClientRect();
+      const startX = r.left + r.width / 2;
+      const startY = r.top + r.height / 2;
+      resizer.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: startX, clientY: startY, bubbles: true }));
+      resizer.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
+      resizer.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
+    };
+    const before = Math.round(panel.getBoundingClientRect().width);
+    dispatchDrag(${dragTargetPx} - before);
+    await new Promise((r) => setTimeout(r, 150));
+    const afterDrag = Math.round(panel.getBoundingClientRect().width);
+    const savedAfterDrag = JSON.parse(localStorage.getItem('dafeiyu.panel.ui.v1') || '{}');
+    resizer.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 150));
+    const afterDblClick = Math.round(panel.getBoundingClientRect().width);
+    dispatchDrag(${dragTargetPx} - afterDblClick);
+    await new Promise((r) => setTimeout(r, 150));
+    const finalWidth = Math.round(panel.getBoundingClientRect().width);
+    const savedFinal = JSON.parse(localStorage.getItem('dafeiyu.panel.ui.v1') || '{}');
+    return {
+      ok: true,
+      before,
+      afterDrag,
+      savedAfterDragWidth: savedAfterDrag.panelWidthPx ?? null,
+      afterDblClick,
+      finalWidth,
+      savedFinalWidth: savedFinal.panelWidthPx ?? null,
+    };
+  })()`)
+
+  // Medium viewport (1024x768): stage keeps >= 420px without horizontal overflow
+  await setViewport(cdp, 1024, 768)
+  const mediumProbe = await cdp.eval(`(() => {
+    const panel = document.querySelector('.dfy-companion-panel');
+    const stage = document.querySelector('.dfy-companion-stage');
+    return {
+      panelWidth: Math.round(panel?.getBoundingClientRect().width || 0),
+      stageWidth: Math.round(stage?.getBoundingClientRect().width || 0),
+      horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+    };
+  })()`)
+  if (takeShots) {
+    shots.medium1024 = await cdp.shot(`${shotPrefix}_medium_1024.png`)
+  }
+
+  // Narrow viewport (760x880): drawer fallback + single Esc close
+  await setViewport(cdp, 760, 880)
+  const narrowOpenProbe = await cdp.eval(`(() => {
+    const main = document.querySelector('[data-dfy-companion-main]');
+    const panel = document.querySelector('.dfy-companion-panel');
+    return {
+      mainMode: main?.getAttribute('data-panel-mode') || null,
+      panelMode: panel?.getAttribute('data-panel-mode') || null,
+      panelVisible: Boolean(panel && panel.getBoundingClientRect().width > 0),
+    };
+  })()`)
+  if (takeShots) {
+    shots.narrowDrawer = await cdp.shot(`${shotPrefix}_narrow_760_drawer.png`)
+  }
+  await cdp.eval(`document.querySelector('[data-dfy-companion-main]')?.focus()`)
+  await cdp.pressKey('Escape', 'Escape', 27)
+  await sleep(250)
+  const narrowAfterEsc = await cdp.eval(`({
+    panelStillOpen: Boolean(document.querySelector('.dfy-companion-panel')),
+    toggleExpanded: document.querySelector('[data-testid="dfy-panel-toggle"]')?.getAttribute('aria-expanded') || null,
+  })`)
+
+  // Reopen & restore 1440x900
+  await ensureRightPanelOpen(cdp)
+  await setViewport(cdp, 1440, 900)
+
+  const layoutPass =
+    wideProbe.panelMode === 'docked' &&
+    wideProbe.mainMode === 'docked' &&
+    !wideProbe.hasBackdropMask &&
+    wideProbe.stageWidth >= 420 &&
+    !wideProbe.horizontalOverflow &&
+    dragResult.ok &&
+    dragResult.afterDrag >= dragTargetPx - 12 &&
+    dragResult.afterDblClick >= 328 &&
+    dragResult.afterDblClick <= 352 &&
+    dragResult.savedFinalWidth >= dragTargetPx - 12 &&
+    mediumProbe.stageWidth >= 420 &&
+    !mediumProbe.horizontalOverflow &&
+    scrollProbe.found &&
+    scrollProbe.canScroll &&
+    scrollProbe.scrollTopAfter > 0 &&
+    scrollProbe.stayedScrolled
+
+  const narrowPass =
+    narrowOpenProbe.mainMode === 'drawer' &&
+    narrowOpenProbe.panelMode === 'drawer' &&
+    narrowOpenProbe.panelVisible &&
+    !narrowAfterEsc.panelStillOpen &&
+    narrowAfterEsc.toggleExpanded === 'false'
+
+  return {
+    layoutPass,
+    narrowPass,
+    wideProbe,
+    scrollProbe,
+    dragResult,
+    mediumProbe,
+    narrowOpenProbe,
+    narrowAfterEsc,
+    shots,
+  }
 }
 
 async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, mockLogPath, reportPath }) {
@@ -2573,33 +3092,10 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       'shot_05_proactive_unread_drawers.png',
     )
 
-    // Open each drawer: 事项, 记忆, 设置
-    async function openDrawerAndInspect(buttonLabel, shotName) {
-      await cdp.eval(`(() => {
-        const btn = Array.from(document.querySelectorAll('[data-dfy-companion-main] nav button')).find(b => (b.textContent || '').trim() === ${JSON.stringify(buttonLabel)});
-        if (!btn) throw new Error('Drawer button not found: ' + ${JSON.stringify(buttonLabel)});
-        btn.click();
-      })()`)
-      await waitForCondition(
-        cdp,
-        `Boolean(document.querySelector('.dfy-companion-drawer'))`,
-        10_000,
-        `${buttonLabel} drawer open`,
-      )
-      await sleep(500)
-      const text = await cdp.eval(`document.querySelector('.dfy-companion-drawer')?.innerText || ''`)
-      const shotPath = await cdp.shot(shotName)
-      await cdp.eval(`(() => {
-        const closeBtn = Array.from(document.querySelectorAll('.dfy-companion-drawer button')).find(b => (b.textContent || '').includes('关闭') || /close/i.test(b.getAttribute('aria-label') || ''));
-        closeBtn?.click();
-      })()`)
-      await sleep(250)
-      return { textSnippet: text.slice(0, 800), forbiddenHits: findForbiddenTerms(text), shotPath }
-    }
-
-    const mattersDrawer = await openDrawerAndInspect('事项', 'shot_05b_drawer_matters.png')
-    const memoryDrawer = await openDrawerAndInspect('记忆', 'shot_05c_drawer_memory.png')
-    const settingsDrawer = await openDrawerAndInspect('设置', 'shot_05d_drawer_settings.png')
+    // Open each Dot right-panel pill tab: 动态, 记忆, 自定义
+    const mattersDrawer = await openPanelTab(cdp, 'activity', 'shot_05b_drawer_matters.png')
+    const memoryDrawer = await openPanelTab(cdp, 'memory', 'shot_05c_drawer_memory.png')
+    const settingsDrawer = await openPanelTab(cdp, 'custom', 'shot_05d_drawer_settings.png')
     report.screenshots.shot_05b_drawer_matters = mattersDrawer.shotPath
     report.screenshots.shot_05c_drawer_memory = memoryDrawer.shotPath
     report.screenshots.shot_05d_drawer_settings = settingsDrawer.shotPath
@@ -2742,7 +3238,10 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
     const historyLedgerProbe = await cdp.eval(`(() => {
       const ledger = document.querySelector('[data-testid="dfy-history-ledger"]');
       const txt = ledger?.innerText || '';
-      const headerTxt = document.querySelector('.dfy-companion-header')?.innerText || '';
+      const headerTxt =
+        document.querySelector('.dfy-companion-stage-bar')?.innerText ||
+        document.querySelector('.dfy-companion-header')?.innerText ||
+        '';
       return {
         ledgerVisible: Boolean(ledger),
         hasLoadMoreBtn: Boolean(ledger?.querySelector('.dfy-companion-history-toggle')),
@@ -2783,6 +3282,267 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       forbiddenHits: historyLedgerProbe.forbiddenHits,
     }))
 
+    // ---------- M3.5 BOOT 1 SCENARIOS ----------
+    // Ensure real vertical overflow in [data-conversation-scroll] for scroll verification
+    console.log('[M3.5] sending LONG_SCROLL_CHECK')
+    await typeAndSendInComposer(cdp, 'LONG_SCROLL_CHECK')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('第 48 行：')`,
+      20_000,
+      'long scroll check reply rendered',
+    )
+    await sleep(300)
+
+    // M3.5-1 & M3.5-2: 3-column layout, Light/Dark wide + medium screenshots, drag-resize persistence,
+    // real vertical scroll on [data-conversation-scroll], and narrow (760px) drawer + Esc close
+    console.log('[M3.5] running dotLayoutAndNarrowChecks')
+    const layoutAndNarrow = await runDotLayoutAndNarrowChecks(cdp, {
+      dragTargetPx: 440,
+      takeShots: true,
+      shotPrefix: 'shot_m35',
+    })
+    Object.assign(report.screenshots, layoutAndNarrow.shots)
+    report.scenarios.dotLayoutResizeScroll = {
+      pass: layoutAndNarrow.layoutPass,
+      wideProbe: layoutAndNarrow.wideProbe,
+      scrollProbe: layoutAndNarrow.scrollProbe,
+      dragResult: layoutAndNarrow.dragResult,
+      mediumProbe: layoutAndNarrow.mediumProbe,
+    }
+    report.scenarios.narrowDrawerEsc = {
+      pass: layoutAndNarrow.narrowPass,
+      narrowOpenProbe: layoutAndNarrow.narrowOpenProbe,
+      narrowAfterEsc: layoutAndNarrow.narrowAfterEsc,
+    }
+    console.log(`[M3.5 dotLayoutResizeScroll] ${layoutAndNarrow.layoutPass ? 'PASS' : 'FAIL'}`, JSON.stringify(report.scenarios.dotLayoutResizeScroll))
+    console.log(`[M3.5 narrowDrawerEsc] ${layoutAndNarrow.narrowPass ? 'PASS' : 'FAIL'}`, JSON.stringify(report.scenarios.narrowDrawerEsc))
+
+    // M3.5-3 (boot1): 2nd commitment, receipt pill jump, deduplicated follow-up, global check-now + anti-double-click lock
+    console.log('[M3.5] sending 2nd commitment')
+    await typeAndSendInComposer(cdp, '帮我盯着小程序构建')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('已经为你记下盯着小程序构建啦')`,
+      15_000,
+      'second commitment reply',
+    )
+    console.log('[M3.5] clicking receipt pill')
+    // Wait up to 8s for organic pill refresh; if still unrefreshed, remount panel via sidebar nav
+    const organicPill = await waitForCondition(
+      cdp,
+      `Array.from(document.querySelectorAll('[data-dfy-companion-main] .dfy-companion-receipt-pill')).some(el => (el.innerText || '').includes('小程序构建'))`,
+      8_000,
+      'organic commitment receipt pill',
+    )
+      .then(() => true)
+      .catch(() => false)
+    if (!organicPill) {
+      await navigateAwayFromCompanion(cdp)
+      await sleep(250)
+      await clickSidebarDafeiyu(cdp)
+      await waitForCondition(
+        cdp,
+        `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
+        15_000,
+        'companion panel remounted for receipt pill',
+      )
+      await waitForCondition(
+        cdp,
+        `Array.from(document.querySelectorAll('[data-dfy-companion-main] .dfy-companion-receipt-pill')).some(el => (el.innerText || '').includes('小程序构建'))`,
+        10_000,
+        'commitment receipt pill after remount',
+      ).catch(() => {})
+    }
+    const receiptJump = await cdp.eval(`(() => {
+      const pills = Array.from(document.querySelectorAll('[data-dfy-companion-main] .dfy-companion-receipt-pill'));
+      const targetPill = pills.find(el => (el.innerText || '').includes('小程序构建')) || pills.at(-1);
+      if (!targetPill) return { found: false, organic: ${organicPill}, pillCount: 0, title: '' };
+      const title = (targetPill.innerText || '').trim();
+      targetPill.click();
+      return { found: true, organic: ${organicPill}, pillCount: pills.length, title };
+    })()`)
+    await sleep(500)
+    await openPanelTab(cdp, 'activity')
+    const activityDedupProbe = await cdp.eval(`(() => {
+      const followupsEl = document.querySelector('[data-testid="dfy-activity-followups"]');
+      const rows = Array.from(followupsEl?.querySelectorAll('.dfy-activity-row') || []);
+      const titles = rows.map(r => (r.querySelector('.dfy-activity-row-title')?.innerText || '').trim());
+      const expandedCount = rows.filter(r => r.getAttribute('data-expanded') === 'true').length;
+      const crawlerMatches = titles.filter(t => t.includes('公众号采集')).length;
+      const miniappMatches = titles.filter(t => t.includes('小程序构建')).length;
+      return {
+        rowCount: rows.length,
+        titles,
+        expandedCount,
+        crawlerMatches,
+        miniappMatches,
+      };
+    })()`)
+    // Test concurrent global check-now anti-double-click lock & multi-commitment coverage
+    console.log('[M3.5] invoking concurrent dual check-now')
+    const dualCheckRes = await cdp.eval(`(async () => {
+      const run = () => {
+        const ac = new AbortController();
+        const t = setTimeout(() => ac.abort(), 20000);
+        return fetch('/__dafeiyu/companion/check-now', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
+          body: '{}',
+          signal: ac.signal,
+        })
+          .then(async r => ({ status: r.status, body: await r.json().catch(() => null) }))
+          .catch(err => ({ status: 0, error: String(err) }))
+          .finally(() => clearTimeout(t));
+      };
+      const [a, b] = await Promise.all([run(), run()]);
+      return { a, b };
+    })()`)
+    console.log('[M3.5] dualCheckRes:', JSON.stringify(dualCheckRes))
+    const checkCandidates = [dualCheckRes.a?.body, dualCheckRes.b?.body].filter(Boolean)
+    const checkedAllActive = checkCandidates.some(
+      (res) => Array.isArray(res.checkedCommitmentIds) && res.checkedCommitmentIds.length >= 2,
+    )
+    const doubleClickProtected = checkCandidates.some(
+      (res) => res.inFlightReused === true || res.debounced === true,
+    )
+    report.screenshots.shot_m35_activity_dedup = await cdp.shot('shot_m35_activity_dedup.png')
+
+    // M3.5-5 (boot1): replyStyle warm_concise -> direct_calm + custom prefs instant-save
+    const reqBeforeWarm = mockServer.getRequests().length
+    await clearComposer(cdp)
+    await typeAndSendInComposer(cdp, 'STYLE_CHECK')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('STYLE_ECHO: warm_concise')`,
+      15_000,
+      'warm_concise style echo',
+    )
+    const warmStyleReq = mockServer.getRequests().find((r) => r.idx >= reqBeforeWarm && r.scenario === 'style_check')
+
+    await openPanelTab(cdp, 'custom')
+    const customSaveProbe = await cdp.eval(`(async () => {
+      const setInputVal = (el, val) => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(el, val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      const hasSaveBtn = Array.from(document.querySelectorAll('[data-testid="dfy-custom-tab"] button'))
+        .some(b => /^(?:保存|Save)$/i.test((b.innerText || '').trim()));
+
+      const nameEl = document.querySelector('[data-testid="dfy-custom-display-name"]');
+      if (nameEl) {
+        setInputVal(nameEl, '测试船长');
+        nameEl.dispatchEvent(new Event('blur', { bubbles: true }));
+      }
+      document.querySelector('[data-testid="dfy-custom-style-direct_calm"]')?.click();
+      const noteEl = document.querySelector('[data-testid="dfy-custom-style-note"]');
+      if (noteEl) {
+        setInputVal(noteEl, '短句汇报');
+        noteEl.dispatchEvent(new Event('blur', { bubbles: true }));
+      }
+      document.querySelector('[data-testid="dfy-custom-interval-15"]')?.click();
+      document.querySelector('[data-testid="dfy-custom-contact-quiet"]')?.click();
+      const capEl = document.querySelector('[data-testid="dfy-custom-cap-input"]');
+      if (capEl) {
+        setInputVal(capEl, '2');
+        capEl.dispatchEvent(new Event('blur', { bubbles: true }));
+      }
+      const quietToggle = document.querySelector('[data-testid="dfy-custom-quiet-toggle"]');
+      if (quietToggle && !quietToggle.checked) quietToggle.click();
+      await new Promise(r => setTimeout(r, 200));
+      const quietStart = document.querySelector('[data-testid="dfy-custom-quiet-start"]');
+      const quietEnd = document.querySelector('[data-testid="dfy-custom-quiet-end"]');
+      if (quietStart) {
+        setInputVal(quietStart, '22:30');
+        quietStart.dispatchEvent(new Event('blur', { bubbles: true }));
+      }
+      if (quietEnd) {
+        setInputVal(quietEnd, '07:30');
+        quietEnd.dispatchEvent(new Event('blur', { bubbles: true }));
+      }
+      await new Promise(r => setTimeout(r, 900));
+      return { hasSaveBtn };
+    })()`)
+    const stateAfterCustomSave = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+    report.screenshots.shot_m35_custom_prefs = await cdp.shot('shot_m35_custom_prefs.png')
+
+    const reqBeforeDirect = mockServer.getRequests().length
+    await clearComposer(cdp)
+    await typeAndSendInComposer(cdp, 'STYLE_CHECK')
+    await waitForCondition(
+      cdp,
+      `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('STYLE_ECHO: direct_calm')`,
+      15_000,
+      'direct_calm style echo',
+    )
+    const directStyleReq = mockServer.getRequests().find((r) => r.idx >= reqBeforeDirect && r.scenario === 'style_check')
+
+    // M3.5-4 (boot1): Locked-memory natural-language clarification + explicit override
+    const createdIdentity = await apiPost(cdp, '/__dafeiyu/companion/memories', {
+      layer: 'user',
+      canonicalKey: 'user:preferred_salutation',
+      title: '称呼偏好',
+      summary: '平时称呼用户为少爷。',
+      content: '平时称呼用户为少爷。',
+      importance: 'high',
+    })
+    const createdMemId = createdIdentity.body?.record?.id || ''
+    let lockedMemId = ''
+    let lockedClarifyOk = false
+    let lockedOverrideOk = false
+    if (createdMemId) {
+      const lockRes = await apiPost(
+        cdp,
+        `/__dafeiyu/companion/memories/${encodeURIComponent(createdMemId)}`,
+        { title: '称呼偏好', summary: '平时称呼用户为少爷。' },
+        'PATCH',
+      )
+      lockedMemId = lockRes.body?.current?.id || createdMemId
+      await fetch(`http://127.0.0.1:${mockServer.port}/__mock/config`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ lockedMemoryId: lockedMemId }),
+      })
+      await typeAndSendInComposer(cdp, 'LOCKED_MEM_AMBIGUOUS_CHECK')
+      await waitForCondition(
+        cdp,
+        `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('LOCKED_MEM_CLARIFY_RESULT:')`,
+        15_000,
+        'locked memory clarification reply',
+      )
+      const memsAfterClarify = (await apiGet(cdp, '/__dafeiyu/companion/memories?status=active')).body?.memories || []
+      const stillOld = memsAfterClarify.find((m) => m.id === lockedMemId)
+      lockedClarifyOk = Boolean(stillOld && stillOld.userLocked === true && stillOld.summary.includes('少爷'))
+
+      await typeAndSendInComposer(cdp, '以后改叫我小鲸，别叫少爷了')
+      await waitForCondition(
+        cdp,
+        `(document.querySelector('[data-dfy-companion-main]')?.innerText || '').includes('LOCKED_MEM_OVERRIDE_RESULT:')`,
+        15_000,
+        'locked memory override reply',
+      )
+      const memsAfterOverride = (await apiGet(cdp, '/__dafeiyu/companion/memories?status=active')).body?.memories || []
+      const newActiveLocked = memsAfterOverride.find(
+        (m) => m.canonicalKey === 'user:preferred_salutation' && m.status === 'active',
+      )
+      lockedOverrideOk = Boolean(
+        newActiveLocked &&
+          newActiveLocked.userLocked === true &&
+          newActiveLocked.summary.includes('小鲸'),
+      )
+    }
+
+    // M3.5-6: Review Focus #5 quiet-chrome visibility safety + FORBIDDEN_COPY sweep across all 3 tabs
+    const quietChromeSweep = await runQuietChromeAndCopySweep(cdp)
+    report.scenarios.quietChromeSafetyAndForbiddenCopy = quietChromeSweep
+    console.log(`[M3.5 quietChromeSafetyAndForbiddenCopy] ${quietChromeSweep.pass ? 'PASS' : 'FAIL'}`, JSON.stringify(quietChromeSweep))
+
+    // Restore viewport cleanly before cold restart
+    await clearViewport(cdp)
+
     report.boot1ConsoleErrors = cdp.errors
 
     // ================= COLD RESTART =================
@@ -2791,6 +3551,9 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
     killPidTree(boot1.proc.pid)
     boot1 = null
     await sleep(3000)
+
+    // Seed isolated M3.5 fixtures for boot2 (dirty memories for manual distill/undo + 3 quiet timeline events)
+    const seededBoot2 = seedIsolatedM35FixturesForBoot2(dshHome)
 
     boot2 = await launchIsolatedDesktop({
       desktopExe,
@@ -2819,6 +3582,7 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
 
     const state2 = (await apiGet(cdp2, '/__dafeiyu/companion/state')).body
     const reqCountBeforeRestartChat = mockServer.getRequests().length
+    await clearComposer(cdp2)
     await typeAndSendInComposer(cdp2, 'RESTART_CHECK')
     await waitForCondition(
       cdp2,
@@ -2827,7 +3591,10 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       'post-restart chat reply',
     )
     const restartProbe = await cdp2.eval(`(() => {
-      const headerTxt = document.querySelector('.dfy-companion-header')?.innerText || '';
+      const headerTxt =
+        document.querySelector('.dfy-companion-stage-bar')?.innerText ||
+        document.querySelector('.dfy-companion-header')?.innerText ||
+        '';
       const mainTxt = document.querySelector('[data-dfy-companion-main]')?.innerText || '';
       return {
         headerTxt,
@@ -2837,7 +3604,206 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
         forbiddenMainHits: ${JSON.stringify(FORBIDDEN_COPY)}.filter(t => mainTxt.includes(t)),
       };
     })()`)
+    await setViewport(cdp2, 1440, 900)
     report.screenshots.shot_07_cold_restart = await cdp2.shot('shot_07_cold_restart.png')
+
+    // ---------- M3.5 BOOT 2 ASSERTIONS ----------
+    // M3.5-5 (boot2): panel width + all 5 preferences survive cold restart
+    const panelPersistBoot2 = await cdp2.eval(`(() => {
+      const main = document.querySelector('[data-dfy-companion-main]');
+      const panel = document.querySelector('.dfy-companion-panel');
+      let storedRaw = null;
+      let stored = {};
+      try {
+        storedRaw = localStorage.getItem('dafeiyu.panel.ui.v1');
+        stored = JSON.parse(storedRaw || '{}');
+      } catch {}
+      return {
+        origin: location.origin,
+        panelOpen: Boolean(panel),
+        panelWidthRect: Math.round(panel?.getBoundingClientRect().width || 0),
+        cssVarPanelWidth: main ? getComputedStyle(main).getPropertyValue('--dfy-panel-width').trim() : '',
+        storedRaw,
+        storedPanelOpen: stored.panelOpen ?? null,
+        storedPanelWidthPx: stored.panelWidthPx ?? null,
+      };
+    })()`)
+    const boot2PrefsPass =
+      panelPersistBoot2.panelOpen &&
+      (panelPersistBoot2.storedPanelWidthPx >= 428 || panelPersistBoot2.panelWidthRect >= 428) &&
+      !customSaveProbe.hasSaveBtn &&
+      warmStyleReq?.detectedReplyStyle === 'warm_concise' &&
+      directStyleReq?.detectedReplyStyle === 'direct_calm' &&
+      directStyleReq?.detectedCustomNote === '短句汇报' &&
+      stateAfterCustomSave?.userDisplayName === '测试船长' &&
+      state2?.userDisplayName === '测试船长' &&
+      state2?.replyStyle?.preset === 'direct_calm' &&
+      state2?.replyStyle?.customNote === '短句汇报' &&
+      state2?.checkIntervalMinutes === 15 &&
+      state2?.proactiveContactLevel === 'quiet' &&
+      state2?.dailyProactiveMessageCap === 2 &&
+      state2?.quietHoursEnabled === true &&
+      state2?.quietHours?.start === '22:30' &&
+      state2?.quietHours?.end === '07:30'
+    report.scenarios.customPrefsColdRestart = {
+      pass: boot2PrefsPass,
+      hasSaveBtn: customSaveProbe.hasSaveBtn,
+      warmDetected: warmStyleReq?.detectedReplyStyle ?? null,
+      directDetected: directStyleReq?.detectedReplyStyle ?? null,
+      directNote: directStyleReq?.detectedCustomNote ?? null,
+      panelPersistBoot2,
+      persistedPrefs: {
+        userDisplayName: state2?.userDisplayName,
+        replyStyle: state2?.replyStyle,
+        checkIntervalMinutes: state2?.checkIntervalMinutes,
+        proactiveContactLevel: state2?.proactiveContactLevel,
+        dailyProactiveMessageCap: state2?.dailyProactiveMessageCap,
+        quietHoursEnabled: state2?.quietHoursEnabled,
+        quietHours: state2?.quietHours,
+      },
+    }
+    console.log(`[M3.5 customPrefsColdRestart] ${boot2PrefsPass ? 'PASS' : 'FAIL'}`, JSON.stringify(report.scenarios.customPrefsColdRestart))
+
+    // M3.5-3 (boot2): quiet_check_aggregate rendered & expandable in 动态 tab
+    await openPanelTab(cdp2, 'activity')
+    const aggProbe = await cdp2.eval(`(async () => {
+      const aggBtn = document.querySelector('[data-testid^="dfy-timeline-agg-"]');
+      if (!aggBtn) return { found: false, title: '', expandedTimes: 0 };
+      const title = (aggBtn.innerText || '').trim();
+      aggBtn.click();
+      await new Promise(r => setTimeout(r, 150));
+      const timesEl = document.querySelector('[data-testid^="dfy-timeline-agg-times-"]');
+      const expandedTimes = timesEl ? timesEl.querySelectorAll('.dfy-activity-timeline-time').length : 0;
+      return { found: true, title, expandedTimes };
+    })()`)
+    report.screenshots.shot_m35_boot2_activity_agg = await cdp2.shot('shot_m35_boot2_activity_agg.png')
+    const activityPass =
+      receiptJump.found &&
+      activityDedupProbe.crawlerMatches === 1 &&
+      activityDedupProbe.miniappMatches === 1 &&
+      activityDedupProbe.expandedCount >= 1 &&
+      checkedAllActive &&
+      doubleClickProtected &&
+      aggProbe.found &&
+      aggProbe.expandedTimes >= 3
+    report.scenarios.activityDedupGlobalCheck = {
+      pass: activityPass,
+      receiptJump,
+      activityDedupProbe,
+      checkedAllActive,
+      doubleClickProtected,
+      dualCheckRes,
+      aggProbe,
+    }
+    console.log(`[M3.5 activityDedupGlobalCheck] ${activityPass ? 'PASS' : 'FAIL'}`, JSON.stringify(report.scenarios.activityDedupGlobalCheck))
+
+    // M3.5-4 (boot2): Clean 记忆 4-section DOM + 2-step 整理历史记忆 preview/apply/undo + undo conflict safety
+    const memoryTabBoot2 = await openPanelTab(cdp2, 'memory')
+    const memorySections = await cdp2.eval(`Array.from(document.querySelectorAll('[data-memory-section]')).map(el => el.getAttribute('data-memory-section'))`)
+    const memoryDefaultClean = evaluateMemoryDefaultDomClean(memoryTabBoot2.text)
+
+    await cdp2.eval(`document.querySelector('[data-testid="dfy-memory-distill-open"]')?.click()`)
+    await waitForCondition(
+      cdp2,
+      `Boolean(document.querySelector('[data-testid="dfy-memory-distill-dialog"]') && document.querySelector('[data-testid="dfy-distill-apply-btn"]'))`,
+      10_000,
+      'distill preview dialog',
+    )
+    await waitForCondition(
+      cdp2,
+      `!(document.querySelector('[data-testid="dfy-distill-apply-btn"]').disabled)`,
+      10_000,
+      'distill preview ready to apply',
+    )
+    const distillPreviewText = await cdp2.eval(`document.querySelector('[data-testid="dfy-memory-distill-dialog"]')?.innerText || ''`)
+    report.screenshots.shot_m35_memory_distill_preview = await cdp2.shot('shot_m35_memory_distill_preview.png')
+
+    await cdp2.eval(`document.querySelector('[data-testid="dfy-distill-apply-btn"]')?.click()`)
+    await waitForCondition(
+      cdp2,
+      `Boolean(document.querySelector('[data-testid="dfy-distill-undo-btn"]'))`,
+      10_000,
+      'distill applied undo button',
+    )
+    await sleep(300)
+    const memoryAfterDistillText = await cdp2.eval(
+      `document.querySelector('[data-testid="dfy-memory-tab"]')?.innerText || ''`,
+    )
+    const memoryDefaultCleanAfterDistill = evaluateMemoryDefaultDomClean(memoryAfterDistillText)
+    report.screenshots.shot_m35_memory_distill_applied = await cdp2.shot('shot_m35_memory_distill_applied.png')
+
+    await cdp2.eval(`document.querySelector('[data-testid="dfy-distill-undo-btn"]')?.click()`)
+    await waitForCondition(
+      cdp2,
+      `!document.querySelector('[data-testid="dfy-memory-distill-dialog"]')`,
+      10_000,
+      'distill undo closed dialog',
+    )
+    await sleep(350)
+
+    // Undo conflict safety: apply distill via API, manually edit one record, undo -> manual edit must survive!
+    const apiApply = await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
+      mode: 'apply',
+      scope: 'dirty_only',
+      useModel: false,
+    })
+    const conflictBatchId = apiApply.body?.batchId || ''
+    let undoConflictRes = null
+    let conflictPatchRes = null
+    let manualEditPreserved = false
+    if (conflictBatchId) {
+      conflictPatchRes = await apiPost(
+        cdp2,
+        `/__dafeiyu/companion/memories/${encodeURIComponent(seededBoot2.dirtyMemoryIds[1])}`,
+        { title: '小程序构建配置', summary: '手工纠正后的小程序构建缓存说明。' },
+        'PATCH',
+      )
+      undoConflictRes = await apiPost(
+        cdp2,
+        `/__dafeiyu/companion/memories/distill/${encodeURIComponent(conflictBatchId)}/undo`,
+        {},
+      )
+      const memsAfterConflictUndo = (await apiGet(cdp2, '/__dafeiyu/companion/memories?status=active')).body?.memories || []
+      const preserved = memsAfterConflictUndo.find(
+        (m) => m.canonicalKey === 'project:m35-dirty-conflict' && m.status === 'active',
+      )
+      manualEditPreserved = Boolean(
+        preserved && preserved.userLocked === true && preserved.summary.includes('手工纠正后的小程序构建缓存说明'),
+      )
+    }
+
+    const memoryPass =
+      memorySections.length === 4 &&
+      memorySections.includes('about_you') &&
+      memorySections.includes('preferences') &&
+      memorySections.includes('projects') &&
+      memorySections.includes('recent') &&
+      memoryDefaultCleanAfterDistill.pass &&
+      !distillPreviewText.includes('0 Token') &&
+      distillPreviewText.includes('可免费清理') &&
+      lockedClarifyOk &&
+      lockedOverrideOk &&
+      Boolean(undoConflictRes?.body?.skippedConflicts?.length >= 1) &&
+      manualEditPreserved
+
+    report.scenarios.memoryCleanAndDistill = {
+      pass: memoryPass,
+      memorySections,
+      memoryDefaultCleanBeforeDistill: memoryDefaultClean,
+      memoryDefaultClean: memoryDefaultCleanAfterDistill,
+      distillPreviewHasZeroToken: distillPreviewText.includes('0 Token'),
+      lockedMemId,
+      lockedClarifyOk,
+      lockedOverrideOk,
+      conflictBatchId,
+      conflictPatchStatus: conflictPatchRes?.status ?? null,
+      undoConflictSkippedCount: undoConflictRes?.body?.skippedConflicts?.length ?? 0,
+      undoConflictSkipped: undoConflictRes?.body?.skippedConflicts ?? [],
+      manualEditPreserved,
+    }
+    console.log(`[M3.5 memoryCleanAndDistill] ${memoryPass ? 'PASS' : 'FAIL'}`, JSON.stringify(report.scenarios.memoryCleanAndDistill))
+
+    await clearViewport(cdp2)
 
     const postRestartReq = mockServer.getRequests()[reqCountBeforeRestartChat] ?? null
     const s5bPass =
@@ -4226,6 +5192,19 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         'real_04_cold_restart_catchup.png',
       )
 
+      // Non-destructive M3.5 Dot panel UI, narrow drawer fallback, quiet-chrome safety & copy sweep
+      const m35RealLayout = await runDotLayoutAndNarrowChecks(cdp2, {
+        dragTargetPx: 440,
+        takeShots: false,
+      })
+      const m35RealQuietAndCopy = await runQuietChromeAndCopySweep(cdp2)
+      await clearViewport(cdp2)
+      report.scenarios.M35_dotPanelChecks = {
+        pass: m35RealLayout.layoutPass && m35RealLayout.narrowPass && m35RealQuietAndCopy.pass,
+        layout: m35RealLayout,
+        quietChromeAndCopy: m35RealQuietAndCopy,
+      }
+
       report.boot2ConsoleErrors = cdp2.errors
       report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
 
@@ -4268,9 +5247,13 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     }
 
     report.overallPass =
-      ['R1_semanticMemory', 'R2_cmccFollowup', 'R3_disambiguation', 'R4_coldRestartCatchup'].every(
-        (key) => report.scenarios[key]?.pass === true,
-      ) && report.consoleErrors.length === 0
+      [
+        'R1_semanticMemory',
+        'R2_cmccFollowup',
+        'R3_disambiguation',
+        'R4_coldRestartCatchup',
+        'M35_dotPanelChecks',
+      ].every((key) => report.scenarios[key]?.pass === true) && report.consoleErrors.length === 0
 
     fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
     console.log(
