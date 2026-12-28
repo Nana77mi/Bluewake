@@ -1667,7 +1667,7 @@ export function detectDesktopExecutable(explicitPath = '') {
   )
 }
 
-function killPidTree(pid) {
+export function killPidTree(pid) {
   if (!pid) return
   try {
     if (process.platform === 'win32') {
@@ -1690,7 +1690,7 @@ function copyDirSync(src, dest) {
   }
 }
 
-function prepareIsolatedProfile({
+export function prepareIsolatedProfile({
   dshHome,
   userDataDir,
   shotsDir,
@@ -1956,7 +1956,7 @@ class CDPClient {
   }
 }
 
-async function waitForCondition(cdp, expr, timeoutMs = 15_000, label = 'condition') {
+export async function waitForCondition(cdp, expr, timeoutMs = 15_000, label = 'condition') {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
     const val = await cdp.eval(expr)
@@ -1978,7 +1978,7 @@ function withTimeout(promise, ms) {
   })
 }
 
-async function launchIsolatedDesktop({
+export async function launchIsolatedDesktop({
   desktopExe,
   dshHome,
   userDataDir,
@@ -2100,17 +2100,17 @@ async function launchIsolatedDesktop({
   return { proc, cdp, getStderr }
 }
 
-async function apiGet(cdp, urlPath) {
+export async function apiGet(cdp, urlPath) {
   return cdp.eval(`fetch(${JSON.stringify(urlPath)}, { credentials: 'same-origin' }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }))`)
 }
 
-async function apiPost(cdp, urlPath, body = {}, method = 'POST') {
+export async function apiPost(cdp, urlPath, body = {}, method = 'POST') {
   return cdp.eval(
     `fetch(${JSON.stringify(urlPath)}, { method: ${JSON.stringify(method)}, credentials: 'same-origin', headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' }, body: ${JSON.stringify(JSON.stringify(body))} }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }))`,
   )
 }
 
-async function clickSidebarDafeiyu(cdp) {
+export async function clickSidebarDafeiyu(cdp) {
   const clicked = await cdp.eval(`(() => {
     const candidates = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], a'));
     const match = candidates.find(el => {
@@ -2130,7 +2130,7 @@ async function clickSidebarDafeiyu(cdp) {
   return clicked
 }
 
-async function navigateAwayFromCompanion(cdp) {
+export async function navigateAwayFromCompanion(cdp) {
   return cdp.eval(`(() => {
     const btns = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], a'))
       .filter(el => {
@@ -2271,7 +2271,7 @@ async function restoreThemeMedia(cdp) {
   await sleep(150)
 }
 
-async function ensureRightPanelOpen(cdp) {
+export async function ensureRightPanelOpen(cdp) {
   const open = await cdp.eval(`Boolean(document.querySelector('.dfy-companion-panel'))`)
   if (!open) {
     await cdp.eval(`document.querySelector('[data-testid="dfy-panel-toggle"]')?.click()`)
@@ -2285,7 +2285,7 @@ async function ensureRightPanelOpen(cdp) {
   }
 }
 
-async function openPanelTab(cdp, tabId, shotName = '') {
+export async function openPanelTab(cdp, tabId, shotName = '') {
   await ensureRightPanelOpen(cdp)
   await cdp.eval(`(() => {
     const btn = document.querySelector('.dfy-companion-panel [data-tab=${JSON.stringify(tabId)}]');
@@ -4690,7 +4690,7 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
   }
 }
 
-async function waitForCompanionReady(cdp, timeoutMs = 20_000) {
+export async function waitForCompanionReady(cdp, timeoutMs = 20_000) {
   await waitForCondition(
     cdp,
     `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' })
@@ -4864,7 +4864,7 @@ export function extractFinalAssistantTextFromEvents(events, { afterIndex = 0 } =
   return ''
 }
 
-async function scrollCompanionToBottom(cdp) {
+export async function scrollCompanionToBottom(cdp) {
   for (let pass = 0; pass < 3; pass += 1) {
     await cdp
       .eval(`(() => {
@@ -5143,7 +5143,7 @@ async function answerAskUserQuestionOption(
   throw new Error(`Timed out waiting for reply after submitting ask_user_question (${timeoutMs}ms)`)
 }
 
-async function waitForComposerIdle(cdp, timeoutMs = 20_000, stableMs = 1500) {
+export async function waitForComposerIdle(cdp, timeoutMs = 20_000, stableMs = 1500) {
   const start = Date.now()
   let idleSince = 0
   while (Date.now() - start < timeoutMs) {
@@ -5192,7 +5192,7 @@ async function resolveSessionFinalAssistantText(dshHome, sessionId, beforeEventC
   return ''
 }
 
-async function sendAndWaitRealReply(
+export async function sendAndWaitRealReply(
   cdp,
   promptText,
   {
@@ -5333,7 +5333,7 @@ async function sendAndWaitRealReply(
   )
 }
 
-async function waitForInteractiveModelReady(cdp, timeoutMs = 600_000) {
+export async function waitForInteractiveModelReady(cdp, timeoutMs = 600_000) {
   let announced = false
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
