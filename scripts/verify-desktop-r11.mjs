@@ -292,7 +292,37 @@ async function main() {
     })
     const cdp = boot.cdp
     await waitForCompanionReady(cdp, 30_000)
+    await waitForCondition(
+      cdp,
+      `Array.from(document.querySelectorAll('button, [role="tab"], [role="button"]')).some(el => (el.textContent || el.getAttribute('aria-label') || '').trim().includes('大肥鱼'))`,
+      60_000,
+      'sidebar 大肥鱼 button',
+    )
+    await clickSidebarDafeiyu(cdp)
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[data-dfy-companion-main] [data-conversation-content] [data-composer-seat] [contenteditable="true"]'))`,
+      30_000,
+      'companion native conversation.content + composer',
+    )
     const activeModel = await waitForInteractiveModelReady(cdp, 600_000)
+    await sleep(600)
+
+    // Complete onboarding cleanly if fresh state
+    const initialBootState = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+    if (!initialBootState?.onboarded) {
+      await safeR11ApiPost(
+        cdp,
+        '/__dafeiyu/companion/consent',
+        {
+          onboarded: true,
+          sourceConsent: { dsh: true, codex: true, agy: true, github: false, folder: false },
+          globalBgProactiveEnabled: false,
+        },
+        'PATCH',
+      )
+      await sleep(500)
+    }
 
     // Configure strictly isolated allowlistRoots + synthetic Codex/AGY source directories
     const settingsRes = await safeR11ApiPost(
