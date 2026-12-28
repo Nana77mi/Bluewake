@@ -1,14 +1,23 @@
 import fs from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
+import { M3_DEFAULTS } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
 import type {
+  CompanionMeta,
   CompanionMode,
   CompanionSegment,
   KbConfigState,
+  SilentReason,
   SourceConsentState,
 } from '../shared/m3-schemas.js'
 import type { ModelRef, TurnOrigin } from '../shared/schemas.js'
+import { computeNextCheckAt } from './activity-view.js'
 import { getOptionalService, type DshRuntimeAdapter, type DshSystemPromptService } from './adapter.js'
+import {
+  formatDateInTimezone,
+  getMemoryDistillBudgetStatus,
+  getProactiveBudgetStatus,
+} from './budget.js'
 import type { M3Store } from './m3-storage.js'
 import { mountCompanionPolicy, type CompanionPolicyHost } from './policy.js'
 import type { Sentinel } from './sentinel.js'
@@ -24,11 +33,36 @@ export interface CompanionHistoryMessage {
   seq: number
 }
 
+export interface CompanionCheckTelemetry {
+  lastGlobalCheckAt?: string
+  nextGlobalCheckAt?: string
+  lastGlobalCheckOutcome?: string
+  lastGlobalSilentReason?: SilentReason
+  notifiedToday: number
+  activeChecking: boolean
+}
+
+export interface CompanionBudgetStatus {
+  proactiveUsed: number
+  proactiveCap: number
+  distillUsed: number
+  distillCap: number
+}
+
+export interface CompanionLegacyRemediationSummary {
+  ran: boolean
+  cleanedCount: number
+  archivedCount: number
+  skippedLockedCount: number
+  skippedTombstoneCount: number
+}
+
 export interface CompanionPublicState {
   mode: CompanionMode
   onboarded: boolean
   activeSegmentId: string | null
   segmentsCount: number
+  lastUserTurnNumber?: number
   unreadCount: number
   sourceConsent: SourceConsentState
   globalBgProactiveEnabled: boolean
@@ -48,6 +82,17 @@ export interface CompanionPublicState {
     failedCount: number
     updatedAt: string
   }
+  replyStyle: CompanionMeta['replyStyle']
+  checkIntervalMinutes: number
+  proactiveContactLevel: CompanionMeta['proactiveContactLevel']
+  dailyProactiveMessageCap: number
+  quietHoursEnabled: boolean
+  quietHours: CompanionMeta['quietHours']
+  memoryDistill: CompanionMeta['memoryDistill']
+  uiPrefs: CompanionMeta['uiPrefs']
+  checkTelemetry: CompanionCheckTelemetry
+  budgetStatus: CompanionBudgetStatus
+  legacyRemediationSummary?: CompanionLegacyRemediationSummary
 }
 
 export interface CompanionEnsureResult {
@@ -85,6 +130,9 @@ export interface CompanionRuntimeDeps {
   }) => void
   onUnreadChanged?: (unreadCount: number) => void
   onUserTurnStart?: (sessionId: string) => void | Promise<void>
+  getTimezone?: () => string
+  isCheckActive?: () => boolean
+  getLegacyRemediationSummary?: () => CompanionLegacyRemediationSummary | undefined
 }
 
 const DEFAULT_HISTORY_LIMIT = 20
@@ -264,9 +312,132 @@ interface CompanionTurnState {
   pendingNotices: PendingNoticeToken[]
   preFlippedSystem: boolean
   seenSessionEventChannel: boolean
+  latestUserUtterance?: string
+  currentTurnNumber?: number
+  pendingPreStartMessage: boolean
+  pendingPreStartTurnNumber?: number
 }
 
 type TurnEventChannel = 'session/event' | 'direct'
+
+function buildUserMessageDedupKey(sessionId: string, eventObj: unknown): string | null {
+  if (!eventObj || typeof eventObj !== 'object') return null
+  const rec = eventObj as Record<string, unknown>
+  const data =
+    rec.data && typeof rec.data === 'object'
+      ? (rec.data as Record<string, unknown>)
+      : undefined
+  const idPart = rec.eventId ?? data?.eventId ?? rec.id ?? data?.id
+  if (typeof idPart === 'string' || typeof idPart === 'number') {
+    return `${sessionId}:id:${String(idPart)}`
+  }
+  const seqVal = rec.seq ?? data?.seq
+  if (typeof seqVal === 'number' || typeof seqVal === 'string') {
+    return `${sessionId}:seq:${String(seqVal)}`
+  }
+  return null
+}
+
+function isDuplicateEventWithKey(
+  state: TurnDedupState,
+  eventObj: unknown,
+  key: string | null,
+): boolean {
+  if (eventObj && typeof eventObj === 'object') {
+    if (state.objects.has(eventObj)) return true
+    state.objects.add(eventObj)
+  }
+  if (!key) return false
+  if (state.keys.has(key)) return true
+  if (state.keys.size >= MAX_TURN_DEDUP_KEYS) {
+    const oldest = state.keys.values().next().value
+    if (oldest !== undefined) state.keys.delete(oldest)
+  }
+  state.keys.add(key)
+  return false
+}
+
+function extractEventTurnNumber(eventObj: unknown): number | undefined {
+  if (!eventObj || typeof eventObj !== 'object') return undefined
+  const rec = eventObj as Record<string, unknown>
+  const data =
+    rec.data && typeof rec.data === 'object'
+      ? (rec.data as Record<string, unknown>)
+      : undefined
+  const raw = rec.turn ?? data?.turn
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) {
+    return raw
+  }
+  return undefined
+}
+
+function isReminderSource(obj: unknown): boolean {
+  if (!obj || typeof obj !== 'object') return false
+  const source = (obj as Record<string, unknown>).source
+  if (!source || typeof source !== 'object') return false
+  return (source as Record<string, unknown>).form === 'reminder'
+}
+
+function isReminderEvent(eventObj: unknown): boolean {
+  if (!eventObj || typeof eventObj !== 'object') return false
+  const rec = eventObj as Record<string, unknown>
+  return (
+    isReminderSource(rec) ||
+    isReminderSource(rec.data) ||
+    isReminderSource(rec.trigger) ||
+    isReminderSource(rec.message) ||
+    (rec.data && typeof rec.data === 'object'
+      ? isReminderSource((rec.data as Record<string, unknown>).trigger) ||
+        isReminderSource((rec.data as Record<string, unknown>).message)
+      : false)
+  )
+}
+
+function extractUserMessageSource(eventObj: unknown): Record<string, unknown> | undefined {
+  if (!eventObj || typeof eventObj !== 'object') return undefined
+  const rec = eventObj as Record<string, unknown>
+  const data =
+    rec.data && typeof rec.data === 'object'
+      ? (rec.data as Record<string, unknown>)
+      : undefined
+  if (data?.source && typeof data.source === 'object') return data.source as Record<string, unknown>
+  if (rec.source && typeof rec.source === 'object') return rec.source as Record<string, unknown>
+  if (data?.message && typeof data.message === 'object') {
+    const msg = data.message as Record<string, unknown>
+    if (msg.source && typeof msg.source === 'object') return msg.source as Record<string, unknown>
+  }
+  return undefined
+}
+
+function extractUserMessageText(eventObj: unknown): string {
+  if (!eventObj || typeof eventObj !== 'object') return ''
+  const rec = eventObj as Record<string, unknown>
+  const data =
+    rec.data && typeof rec.data === 'object'
+      ? (rec.data as Record<string, unknown>)
+      : undefined
+  const dataMsg =
+    data?.message && typeof data.message === 'object'
+      ? (data.message as Record<string, unknown>)
+      : undefined
+  const rootMsg =
+    rec.message && typeof rec.message === 'object'
+      ? (rec.message as Record<string, unknown>)
+      : undefined
+  const dataTrigger =
+    data?.trigger && typeof data.trigger === 'object'
+      ? (data.trigger as Record<string, unknown>)
+      : undefined
+  const rawContent =
+    data?.content ??
+    rec.content ??
+    dataMsg?.content ??
+    rootMsg?.content ??
+    data?.text ??
+    rec.text ??
+    dataTrigger?.content
+  return extractTextFromContent(rawContent)
+}
 
 function buildTurnEventDedupKey(sessionId: string, eventObj: unknown): string | null {
   if (!eventObj || typeof eventObj !== 'object') return null
@@ -359,8 +530,10 @@ export class CompanionRuntime {
   private resumedFromDisk = false
   private readonly turnStates = new Map<string, CompanionTurnState>()
   private readonly userTurnEpochs = new Map<string, { seq: number; startedAtMs: number }>()
+  private readonly sessionInitialModelRefs = new Map<string, ModelRef>()
   private readonly turnStartDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
   private readonly turnEndDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
+  private readonly userMessageDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
 
   constructor(deps: CompanionRuntimeDeps) {
     this.deps = deps
@@ -374,23 +547,101 @@ export class CompanionRuntime {
         pendingNotices: [],
         preFlippedSystem: false,
         seenSessionEventChannel: false,
+        pendingPreStartMessage: false,
       }
       this.turnStates.set(sessionId, state)
     }
     return state
   }
 
+  private clearUserUtterance(state: CompanionTurnState): void {
+    state.latestUserUtterance = undefined
+    state.pendingPreStartMessage = false
+    state.pendingPreStartTurnNumber = undefined
+  }
+
   private clearTurnTracking(sessionId: string): void {
     this.turnStates.delete(sessionId)
     this.userTurnEpochs.delete(sessionId)
+    this.sessionInitialModelRefs.delete(sessionId)
   }
 
-  private bumpUserTurnEpoch(sessionId: string): void {
+  /**
+   * Synchronize a live companion session's model selection when the host default provider changes
+   * (for example, pre-login `deepseek-official` transitioning to authenticated `deepseek-account`
+   * after interactive sign-in), without overriding a user's manual model choice on the same provider.
+   */
+  syncSessionModelWithDefault(
+    sessionId: string,
+    opts?: { forceProviderHeal?: boolean },
+  ): boolean {
+    const liveDefault = this.deps.getModelRef?.()
+    if (!liveDefault?.provider || !liveDefault?.model) return false
+    const agent = this.deps.adapter.getAgent(sessionId)
+    if (!agent?.model?.select) return false
+    const current = agent.model.current?.()
+    if (
+      current &&
+      current.provider === liveDefault.provider &&
+      current.model === liveDefault.model &&
+      (current.reasoningEffort ?? undefined) === (liveDefault.reasoningEffort ?? undefined)
+    ) {
+      return false
+    }
+    const providerChanged = !current || current.provider !== liveDefault.provider
+    if (!providerChanged) return false
+    const initial = this.sessionInitialModelRefs.get(sessionId)
+    const currentMatchesInitial = Boolean(
+      current &&
+        initial &&
+        current.provider === initial.provider &&
+        current.model === initial.model &&
+        (current.reasoningEffort ?? undefined) === (initial.reasoningEffort ?? undefined),
+    )
+    const isPreLoginOfficialFallback =
+      current?.provider === 'deepseek-official' && liveDefault.provider !== 'deepseek-official'
+    if (
+      !current ||
+      currentMatchesInitial ||
+      isPreLoginOfficialFallback ||
+      opts?.forceProviderHeal === true
+    ) {
+      try {
+        agent.model.select({
+          provider: liveDefault.provider,
+          model: liveDefault.model,
+          ...(liveDefault.reasoningEffort ? { reasoningEffort: liveDefault.reasoningEffort } : {}),
+        })
+        this.sessionInitialModelRefs.set(sessionId, { ...liveDefault })
+        return true
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+
+  private bumpUserTurnEpoch(sessionId: string, explicitTurn?: number): number {
     const prev = this.userTurnEpochs.get(sessionId)
+    const seg = this.deps.m3Store.table('companion_segments').get(sessionId)
+    const persistedFloor = typeof seg?.turnCount === 'number' && Number.isFinite(seg.turnCount) ? seg.turnCount : 0
+    const nextSeq =
+      explicitTurn !== undefined
+        ? Math.max(prev?.seq ?? 0, persistedFloor, explicitTurn)
+        : Math.max(prev?.seq ?? 0, persistedFloor) + 1
     this.userTurnEpochs.set(sessionId, {
-      seq: (prev?.seq ?? 0) + 1,
+      seq: nextSeq,
       startedAtMs: Date.now(),
     })
+    if (seg && nextSeq > persistedFloor) {
+      void Promise.resolve(
+        this.deps.m3Store.table('companion_segments').put(sessionId, {
+          ...seg,
+          turnCount: nextSeq,
+        }),
+      ).catch(() => {})
+    }
+    return nextSeq
   }
 
   /** Return the current interactive user turn epoch (`seq` increments on every new user turn). */
@@ -398,11 +649,72 @@ export class CompanionRuntime {
     return this.userTurnEpochs.get(sessionId) ?? { seq: 0, startedAtMs: 0 }
   }
 
+  /** Return the host-captured utterance from the active user turn (never writable by tools/LLM). */
+  getLatestUserUtterance(sessionId: string): string | undefined {
+    const state = this.turnStates.get(sessionId)
+    if (!state || state.activeTurnOrigin === 'system') return undefined
+    if (state.activeTurnOrigin === 'idle' && !state.pendingPreStartMessage) return undefined
+    return state.latestUserUtterance
+  }
+
+  /** Return the active interactive turn number for anchoring chat cards such as commitment receipts. */
+  getCurrentTurnNumber(sessionId: string): number | undefined {
+    const state = this.turnStates.get(sessionId)
+    if (!state || state.activeTurnOrigin !== 'user') return undefined
+    return state.currentTurnNumber
+  }
+
+  /** Capture or clear `latestUserUtterance` from a real host `user/message` event. */
+  handleUserMessage(
+    sessionId: string,
+    eventObj?: unknown,
+    channel: TurnEventChannel = 'session/event',
+  ): void {
+    const state = this.getOrCreateTurnState(sessionId)
+    const dedupKey = buildUserMessageDedupKey(sessionId, eventObj)
+    if (channel === 'session/event') {
+      state.seenSessionEventChannel = true
+    } else if (state.seenSessionEventChannel && dedupKey === null) {
+      return
+    }
+    if (eventObj !== undefined && isDuplicateEventWithKey(this.userMessageDedup, eventObj, dedupKey)) {
+      return
+    }
+
+    const source = extractUserMessageSource(eventObj)
+    const kind = typeof source?.kind === 'string' && source.kind.trim() ? source.kind.trim() : undefined
+    if (
+      source?.form === 'reminder' ||
+      Boolean(kind && kind !== 'user') ||
+      isSystemNoticeSourceKind(kind) ||
+      state.activeTurnOrigin === 'system'
+    ) {
+      this.clearUserUtterance(state)
+      return
+    }
+    if (kind !== 'user') {
+      return
+    }
+
+    const text = extractUserMessageText(eventObj)
+    const turnNum = extractEventTurnNumber(eventObj)
+    state.latestUserUtterance = text || undefined
+    if (turnNum !== undefined) {
+      state.currentTurnNumber = turnNum
+    }
+    if (state.activeTurnOrigin === 'idle') {
+      state.pendingPreStartMessage = Boolean(text)
+      state.pendingPreStartTurnNumber = turnNum
+    }
+  }
+
   private beginProactiveTurn(sessionId: string): () => void {
     const state = this.getOrCreateTurnState(sessionId)
     const token: PendingNoticeToken = { cancelled: false, consumed: false }
     state.pendingNotices.push(token)
     if (state.activeTurnOrigin === 'idle') {
+      this.clearUserUtterance(state)
+      state.currentTurnNumber = undefined
       state.preFlippedSystem = true
       this.deps.adapter.setTurnOrigin(sessionId, 'system')
     }
@@ -443,25 +755,54 @@ export class CompanionRuntime {
       return
     }
 
+    if (isReminderEvent(eventObj)) {
+      this.clearUserUtterance(state)
+      state.currentTurnNumber = undefined
+      return
+    }
+
     const sourceKind = extractTurnSourceKind(eventObj)
+    const eventTurn = extractEventTurnNumber(eventObj)
+    const canKeepPreStartUtterance =
+      state.activeTurnOrigin === 'idle' &&
+      state.pendingPreStartMessage &&
+      (eventTurn === undefined ||
+        state.pendingPreStartTurnNumber === undefined ||
+        eventTurn === state.pendingPreStartTurnNumber)
+
     if (sourceKind === 'user') {
+      const payloadText = extractUserMessageText(eventObj)
+      if (payloadText) {
+        state.latestUserUtterance = payloadText
+      } else if (!canKeepPreStartUtterance) {
+        state.latestUserUtterance = undefined
+      }
+      state.pendingPreStartMessage = false
+      state.pendingPreStartTurnNumber = undefined
       state.activeTurnOrigin = 'user'
       state.preFlippedSystem = false
-      this.bumpUserTurnEpoch(sessionId)
+      const epochSeq = this.bumpUserTurnEpoch(sessionId, eventTurn)
+      state.currentTurnNumber = eventTurn ?? epochSeq
       // Preserve queued proactive notices so finishing this user turn never drops them.
       this.deps.adapter.setTurnOrigin(sessionId, 'user')
       void Promise.resolve(this.deps.onUserTurnStart?.(sessionId)).catch(() => {})
       return
     }
-    if (isSystemNoticeSourceKind(sourceKind)) {
-      const nextToken = state.pendingNotices.shift()
-      if (nextToken) nextToken.consumed = true
+    if (isSystemNoticeSourceKind(sourceKind) || Boolean(sourceKind && sourceKind !== 'user')) {
+      this.clearUserUtterance(state)
+      state.currentTurnNumber = undefined
+      if (isSystemNoticeSourceKind(sourceKind)) {
+        const nextToken = state.pendingNotices.shift()
+        if (nextToken) nextToken.consumed = true
+      }
       state.activeTurnOrigin = 'system'
       state.preFlippedSystem = false
       this.deps.adapter.setTurnOrigin(sessionId, 'system')
       return
     }
     if (state.activeTurnOrigin === 'idle' && state.pendingNotices.length > 0) {
+      this.clearUserUtterance(state)
+      state.currentTurnNumber = undefined
       const nextToken = state.pendingNotices.shift()
       if (nextToken) nextToken.consumed = true
       state.activeTurnOrigin = 'system'
@@ -470,9 +811,15 @@ export class CompanionRuntime {
       return
     }
     if (state.activeTurnOrigin === 'idle') {
+      if (!canKeepPreStartUtterance) {
+        state.latestUserUtterance = undefined
+      }
+      state.pendingPreStartMessage = false
+      state.pendingPreStartTurnNumber = undefined
       state.activeTurnOrigin = 'user'
       state.preFlippedSystem = false
-      this.bumpUserTurnEpoch(sessionId)
+      const epochSeq = this.bumpUserTurnEpoch(sessionId, eventTurn)
+      state.currentTurnNumber = eventTurn ?? epochSeq
       this.deps.adapter.setTurnOrigin(sessionId, 'user')
       void Promise.resolve(this.deps.onUserTurnStart?.(sessionId)).catch(() => {})
     }
@@ -492,6 +839,18 @@ export class CompanionRuntime {
     }
     if (eventObj !== undefined && isDuplicateTurnEvent(this.turnEndDedup, sessionId, eventObj)) {
       return
+    }
+
+    // Always clear host-captured user utterance and turnNumber on turn end to prevent cross-turn residue.
+    this.clearUserUtterance(state)
+    state.currentTurnNumber = undefined
+
+    // Self-heal pre-login provider mismatch if the turn ended with a missing credential error.
+    if (eventObj && typeof eventObj === 'object') {
+      const serialized = JSON.stringify(eventObj)
+      if (/MISSING_CREDENTIAL|no API key for provider route/i.test(serialized)) {
+        this.syncSessionModelWithDefault(sessionId, { forceProviderHeal: true })
+      }
     }
 
     if (state.activeTurnOrigin === 'user') {
@@ -663,6 +1022,8 @@ export class CompanionRuntime {
             if ((session?.id ?? sessionId) !== sessionId) return
             if (evt?.type === 'turn/start') {
               this.handleTurnStart(sessionId, evt, 'session/event')
+            } else if (evt?.type === 'user/message') {
+              this.handleUserMessage(sessionId, evt, 'session/event')
             } else if (evt?.type === 'turn/end') {
               this.handleTurnEnd(sessionId, evt, 'session/event')
             }
@@ -672,13 +1033,17 @@ export class CompanionRuntime {
           if (extractEventSessionId(arg0, sessionId) !== sessionId) return
           this.handleTurnStart(sessionId, arg1 ?? arg0, 'direct')
         })
+        const offUserMessage = onAgentEvent('user/message', (arg0: unknown, arg1: unknown) => {
+          if (extractEventSessionId(arg0, sessionId) !== sessionId) return
+          this.handleUserMessage(sessionId, arg1 ?? arg0, 'direct')
+        })
         const offTurnEnd = onAgentEvent('turn/end', (arg0: unknown, arg1: unknown) => {
           if (extractEventSessionId(arg0, sessionId) !== sessionId) return
           this.handleTurnEnd(sessionId, arg1 ?? arg0, 'direct')
         })
         this.deps.adapter.trackAgentDisposer(sessionId, () => {
           this.clearTurnTracking(sessionId)
-          for (const off of [offSessionEvt, offTurnStart, offTurnEnd]) {
+          for (const off of [offSessionEvt, offTurnStart, offUserMessage, offTurnEnd]) {
             try {
               off()
             } catch {
@@ -709,14 +1074,18 @@ export class CompanionRuntime {
     await fs.mkdir(this.deps.companionCwd, { recursive: true }).catch(() => {})
     const sessionId = createId('cmp')
 
+    const initialModelRef = this.deps.getModelRef?.()
     try {
       await this.deps.adapter.createCompanionSideSession({
         sessionId,
         cwd: this.deps.companionCwd,
         title: '大肥鱼',
-        modelRef: this.deps.getModelRef?.(),
+        modelRef: initialModelRef,
         setup: this.buildZeroPresetSetup(sessionId),
       })
+      if (initialModelRef?.provider && initialModelRef?.model) {
+        this.sessionInitialModelRefs.set(sessionId, { ...initialModelRef })
+      }
     } catch (err) {
       this.deps.adapter.unregisterOwnership(sessionId)
       throw err
@@ -778,15 +1147,21 @@ export class CompanionRuntime {
       }
 
       if (this.deps.adapter.getAgent(existingSeg.sessionId)) {
+        this.syncSessionModelWithDefault(existingSeg.sessionId)
         return { segment: existingSeg, resumed: this.resumedFromDisk }
       }
 
+      const resumeModelRef = this.deps.getModelRef?.()
       try {
         await this.deps.adapter.resumeCompanionSideSession({
           sessionId: existingSeg.sessionId,
-          modelRef: this.deps.getModelRef?.(),
+          modelRef: resumeModelRef,
           setup: this.buildZeroPresetSetup(existingSeg.sessionId),
         })
+        if (resumeModelRef?.provider && resumeModelRef?.model) {
+          this.sessionInitialModelRefs.set(existingSeg.sessionId, { ...resumeModelRef })
+        }
+        this.syncSessionModelWithDefault(existingSeg.sessionId)
         this.resumedFromDisk = true
         if (meta.lastRecoveryError !== undefined) {
           await this.deps.m3Store.updateCompanionMeta((cur) => {
@@ -833,6 +1208,7 @@ export class CompanionRuntime {
           .catch(() => {})
         await this.deps.adapter.disposeAgentHandle(previous.sessionId)
         this.deps.adapter.unregisterOwnership(previous.sessionId)
+        this.clearTurnTracking(previous.sessionId)
       }
 
       this.resumedFromDisk = false
@@ -863,6 +1239,7 @@ export class CompanionRuntime {
           }))
         await this.deps.adapter.disposeAgentHandle(previous.sessionId)
         this.deps.adapter.unregisterOwnership(previous.sessionId)
+        this.clearTurnTracking(previous.sessionId)
       }
 
       this.resumedFromDisk = false
@@ -1088,11 +1465,79 @@ export class CompanionRuntime {
         }
       : undefined
 
+    const timezone = this.deps.getTimezone?.() || 'UTC'
+    const nowMs = Date.now()
+    const today = formatDateInTimezone(nowMs, timezone)
+    const proactiveBudget = getProactiveBudgetStatus(
+      proactivity,
+      today,
+      M3_DEFAULTS.proactiveDailyTokenCap,
+    )
+    const distillBudget = getMemoryDistillBudgetStatus(
+      proactivity,
+      today,
+      latestMeta.memoryDistill.dailyTokenCap,
+    )
+
+    let nextGlobalCheckAt: string | undefined
+    if (latestMeta.globalBgProactiveEnabled) {
+      const computedNext = computeNextCheckAt({
+        lastCheckedAt: proactivity.lastGlobalCheckAt,
+        intervalMinutes: latestMeta.checkIntervalMinutes,
+        nowMs,
+      })
+      const storedNext = proactivity.nextGlobalCheckAt
+      const storedMs = storedNext ? Date.parse(storedNext) : Number.NaN
+      const computedMs = Date.parse(computedNext)
+      nextGlobalCheckAt =
+        Number.isFinite(storedMs) && storedMs > nowMs && storedMs <= computedMs
+          ? storedNext
+          : computedNext
+    }
+
+    const checkTelemetry: CompanionCheckTelemetry = {
+      ...(proactivity.lastGlobalCheckAt ? { lastGlobalCheckAt: proactivity.lastGlobalCheckAt } : {}),
+      ...(nextGlobalCheckAt ? { nextGlobalCheckAt } : {}),
+      ...(proactivity.lastGlobalCheckOutcome
+        ? { lastGlobalCheckOutcome: proactivity.lastGlobalCheckOutcome }
+        : {}),
+      ...(proactivity.lastGlobalSilentReason
+        ? { lastGlobalSilentReason: proactivity.lastGlobalSilentReason }
+        : {}),
+      notifiedToday: proactivity.proactiveNotificationsByDate[today] ?? 0,
+      activeChecking: Boolean(this.deps.isCheckActive?.()),
+    }
+
+    const budgetStatus: CompanionBudgetStatus = {
+      proactiveUsed: proactiveBudget.usedTokens,
+      proactiveCap: proactiveBudget.capTokens,
+      distillUsed: distillBudget.usedTokens,
+      distillCap: distillBudget.capTokens,
+    }
+
+    const legacyRemediationSummary = this.deps.getLegacyRemediationSummary?.()
+
+    const activeSegId = latestMeta.activeCompanionSegmentId ?? null
+    if (activeSegId) {
+      this.syncSessionModelWithDefault(activeSegId)
+    }
+    const activeSeg = activeSegId ? this.deps.m3Store.table('companion_segments').get(activeSegId) : undefined
+    const memEpoch = activeSegId ? this.userTurnEpochs.get(activeSegId)?.seq : undefined
+    const segTurnCount =
+      typeof activeSeg?.turnCount === 'number' && Number.isFinite(activeSeg.turnCount) && activeSeg.turnCount > 0
+        ? activeSeg.turnCount
+        : undefined
+    const lastUserTurnNumber =
+      memEpoch !== undefined && memEpoch > 0
+        ? Math.max(memEpoch, segTurnCount ?? 0)
+        : segTurnCount
+
     return {
       mode: latestMeta.mode,
       onboarded: latestMeta.onboarded,
-      activeSegmentId: latestMeta.activeCompanionSegmentId ?? null,
+      activeSegmentId: activeSegId,
       segmentsCount,
+      ...(lastUserTurnNumber !== undefined ? { lastUserTurnNumber } : {}),
       unreadCount: proactivity.unreadCount,
       sourceConsent: latestMeta.sourceConsent,
       globalBgProactiveEnabled: latestMeta.globalBgProactiveEnabled,
@@ -1102,6 +1547,17 @@ export class CompanionRuntime {
       ...(latestMeta.lastRecoveryError ? { recoveryError: latestMeta.lastRecoveryError } : {}),
       ...(latestMeta.userDisplayName ? { userDisplayName: latestMeta.userDisplayName } : {}),
       ...(catchupStatus ? { catchupStatus } : {}),
+      replyStyle: latestMeta.replyStyle,
+      checkIntervalMinutes: latestMeta.checkIntervalMinutes,
+      proactiveContactLevel: latestMeta.proactiveContactLevel,
+      dailyProactiveMessageCap: latestMeta.dailyProactiveMessageCap,
+      quietHoursEnabled: latestMeta.quietHoursEnabled,
+      quietHours: latestMeta.quietHours,
+      memoryDistill: latestMeta.memoryDistill,
+      uiPrefs: latestMeta.uiPrefs,
+      checkTelemetry,
+      budgetStatus,
+      ...(legacyRemediationSummary ? { legacyRemediationSummary } : {}),
     }
   }
 }

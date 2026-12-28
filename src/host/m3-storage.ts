@@ -12,6 +12,7 @@ import {
   matterItemSchema,
   memoryRecordSchema,
   proactivityStateSchema,
+  timelineEventSchema,
   type CompanionMeta,
   type ProactivityState,
 } from '../shared/m3-schemas.js'
@@ -26,6 +27,7 @@ export const m3DomainSchemas = {
   kb_sync_records: kbSyncRecordSchema,
   proactivity_state: proactivityStateSchema,
   companion_meta: companionMetaSchema,
+  timeline_events: timelineEventSchema,
 } as const
 
 export type M3Tables = {

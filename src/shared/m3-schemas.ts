@@ -1,5 +1,37 @@
 import { z } from 'zod'
-import { M2_DEFAULTS } from './constants.js'
+import { DEFAULTS, M2_DEFAULTS, M3_DEFAULTS } from './constants.js'
+
+export const replyStylePresetSchema = z.enum([
+  'warm_concise',
+  'direct_calm',
+  'lively_companion',
+])
+export type ReplyStylePreset = z.infer<typeof replyStylePresetSchema>
+
+export const proactiveContactLevelSchema = z.enum(['quiet', 'balanced', 'active'])
+export type ProactiveContactLevel = z.infer<typeof proactiveContactLevelSchema>
+
+export const memoryDistillTierSchema = z.enum(['raw', 'rule_v1', 'turn_inline', 'model_v1'])
+export type MemoryDistillTier = z.infer<typeof memoryDistillTierSchema>
+
+export const memorySpeakerAttributionSchema = z.enum([
+  'user_explicit',
+  'observed_work',
+  'assistant_inference',
+])
+export type MemorySpeakerAttribution = z.infer<typeof memorySpeakerAttributionSchema>
+
+export const silentReasonSchema = z.enum([
+  'no_new_signals',
+  'quiet_hours',
+  'cooldown',
+  'daily_message_cap',
+  'below_contact_threshold',
+  'false_alarm_verified',
+  'budget_capped',
+  'passive_lease',
+])
+export type SilentReason = z.infer<typeof silentReasonSchema>
 
 export const permissionLevelSchema = z.enum(['L0', 'L1', 'L2', 'L3', 'L4'])
 export type PermissionLevel = z.infer<typeof permissionLevelSchema>
@@ -108,6 +140,12 @@ export const memoryRecordSchema = z.object({
   importance: z.enum(['low', 'normal', 'high']).optional(),
   lastConversationThread: z.string().optional(),
   tombstone: z.boolean().optional(),
+  distillTier: memoryDistillTierSchema.optional(),
+  speakerAttribution: memorySpeakerAttributionSchema.optional(),
+  userLocked: z.boolean().optional(),
+  distilledContentHash: z.string().optional(),
+  tombstoneNormalizedTitle: z.string().optional(),
+  tombstoneContentHashes: z.array(z.string()).optional(),
 })
 export type MemoryRecord = z.infer<typeof memoryRecordSchema>
 
@@ -150,6 +188,13 @@ export const commitmentProbeSchema = z.object({
 })
 export type CommitmentProbe = z.infer<typeof commitmentProbeSchema>
 
+export const commitmentReminderPolicySchema = z.object({
+  checkIntervalMinutes: z.number().int().positive().optional(),
+  contactLevelOverride: z.enum(['inherit', 'priority']).optional(),
+  bypassQuietHours: z.boolean().optional(),
+})
+export type CommitmentReminderPolicy = z.infer<typeof commitmentReminderPolicySchema>
+
 export const commitmentTriggerSpecSchema = z.object({
   conditionSummary: z.string(),
   keywords: z.array(z.string()).optional(),
@@ -158,6 +203,7 @@ export const commitmentTriggerSpecSchema = z.object({
   dueAt: z.string().optional(),
   linkedWatcherId: z.string().optional(),
   probe: commitmentProbeSchema.optional(),
+  reminderPolicy: commitmentReminderPolicySchema.optional(),
 })
 export type CommitmentTriggerSpec = z.infer<typeof commitmentTriggerSpecSchema>
 
@@ -199,6 +245,8 @@ export const commitmentItemSchema = z.object({
   state: commitmentStateSchema,
   actionPolicy: commitmentActionPolicySchema,
   lastCheckedAt: z.string().optional(),
+  lastCheckOutcome: z.string().optional(),
+  lastSilentReason: silentReasonSchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 })
@@ -273,6 +321,34 @@ export const catchupCheckpointSchema = z.object({
 })
 export type CatchupCheckpoint = z.infer<typeof catchupCheckpointSchema>
 
+export const timelineEventKindSchema = z.enum([
+  'commitment_created',
+  'commitment_paused',
+  'commitment_resumed',
+  'commitment_ended',
+  'check_completed_quiet',
+  'proactive_finding',
+  'proactive_deferred',
+  'task_dispatched',
+  'task_finished',
+  'catchup_completed',
+])
+export type TimelineEventKind = z.infer<typeof timelineEventKindSchema>
+
+export const timelineEventSchema = z.object({
+  id: z.string(),
+  kind: timelineEventKindSchema,
+  title: z.string(),
+  detail: z.string().optional(),
+  sourceLabel: z.string(),
+  commitmentId: z.string().optional(),
+  matterId: z.string().optional(),
+  silentReason: silentReasonSchema.optional(),
+  notifiedUser: z.boolean(),
+  createdAt: z.string(),
+})
+export type TimelineEvent = z.infer<typeof timelineEventSchema>
+
 export const proactivityStateSchema = z.object({
   id: z.literal('state'),
   unreadCount: z.number().int().nonnegative(),
@@ -285,6 +361,14 @@ export const proactivityStateSchema = z.object({
   topicWeights: z.record(z.string(), z.number()),
   activeCatchupCheckpoint: catchupCheckpointSchema.optional(),
   proactiveTokensByDate: z.record(z.string(), z.number().nonnegative()),
+  memoryDistillTokensByDate: z.record(z.string(), z.number().nonnegative()).default({}),
+  proactiveNotificationsByDate: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  distilledContentHashes: z.record(z.string(), z.string()).default({}),
+  lastGlobalCheckAt: z.string().optional(),
+  nextGlobalCheckAt: z.string().optional(),
+  lastGlobalCheckOutcome: z.string().optional(),
+  lastGlobalSilentReason: silentReasonSchema.optional(),
+  thinkCooldownUntil: z.string().optional(),
 })
 export type ProactivityState = z.infer<typeof proactivityStateSchema>
 
@@ -300,6 +384,58 @@ export const companionMetaSchema = z.object({
   legacyWorkspaceHidden: z.boolean().default(true),
   legacyWorkspaceArchived: z.boolean().default(false),
   kbConfig: kbConfigStateSchema,
+  replyStyle: z
+    .object({
+      preset: replyStylePresetSchema.default('warm_concise'),
+      customNote: z.string().max(240).optional(),
+    })
+    .default({ preset: 'warm_concise' }),
+  checkIntervalMinutes: z.number().int().min(5).max(1440).default(60),
+  proactiveContactLevel: proactiveContactLevelSchema.default('balanced'),
+  dailyProactiveMessageCap: z
+    .number()
+    .int()
+    .min(1)
+    .max(30)
+    .default(M3_DEFAULTS.contactLevelDefaultCaps.balanced),
+  quietHoursEnabled: z.boolean().default(true),
+  quietHours: z
+    .object({
+      start: z.string().default(DEFAULTS.quietHours.start),
+      end: z.string().default(DEFAULTS.quietHours.end),
+    })
+    .default({ start: DEFAULTS.quietHours.start, end: DEFAULTS.quietHours.end }),
+  memoryDistill: z
+    .object({
+      enabled: z.boolean().default(false),
+      dailyTokenCap: z
+        .number()
+        .int()
+        .min(10_000)
+        .max(500_000)
+        .default(M3_DEFAULTS.memoryDistillDailyTokenCap),
+    })
+    .default({
+      enabled: false,
+      dailyTokenCap: M3_DEFAULTS.memoryDistillDailyTokenCap,
+    }),
+  uiPrefs: z
+    .object({
+      panelOpen: z.boolean().default(true),
+      panelWidthPx: z
+        .number()
+        .int()
+        .min(M3_DEFAULTS.panelWidthMin)
+        .max(M3_DEFAULTS.panelWidthMax)
+        .default(M3_DEFAULTS.panelWidthDefault),
+      showTechDetails: z.boolean().default(false),
+    })
+    .default({
+      panelOpen: true,
+      panelWidthPx: M3_DEFAULTS.panelWidthDefault,
+      showTechDetails: false,
+    }),
+  memoryGovernanceVersion: z.number().int().nonnegative().default(1),
   migratedFromM2At: z.string().optional(),
   lastRecoveryError: z.string().optional(),
   updatedAt: z.string(),
@@ -336,6 +472,22 @@ export function createDefaultCompanionMeta(
     legacyWorkspaceHidden: true,
     legacyWorkspaceArchived: false,
     kbConfig: createDefaultKbConfig(),
+    replyStyle: { preset: 'warm_concise' },
+    checkIntervalMinutes: 60,
+    proactiveContactLevel: 'balanced',
+    dailyProactiveMessageCap: M3_DEFAULTS.contactLevelDefaultCaps.balanced,
+    quietHoursEnabled: true,
+    quietHours: { ...DEFAULTS.quietHours },
+    memoryDistill: {
+      enabled: false,
+      dailyTokenCap: M3_DEFAULTS.memoryDistillDailyTokenCap,
+    },
+    uiPrefs: {
+      panelOpen: true,
+      panelWidthPx: M3_DEFAULTS.panelWidthDefault,
+      showTechDetails: false,
+    },
+    memoryGovernanceVersion: 1,
     updatedAt: new Date().toISOString(),
     ...overrides,
   }
@@ -353,6 +505,9 @@ export function createDefaultProactivityState(
     recentSignalHashes: {},
     topicWeights: {},
     proactiveTokensByDate: {},
+    memoryDistillTokensByDate: {},
+    proactiveNotificationsByDate: {},
+    distilledContentHashes: {},
     ...overrides,
   }
 }

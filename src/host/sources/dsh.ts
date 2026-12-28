@@ -7,6 +7,7 @@ import {
   isTimestampBeforeCutoff,
   MAX_SOURCE_EXCERPT_CHARS,
   parseSinceMs,
+  sanitizeWorkspacePath,
   toIsoTimestamp,
   truncateText,
 } from './index.js'
@@ -62,10 +63,11 @@ const ASSISTANT_EVENT_TYPES = new Set([
   'message/assistant',
   'output',
 ])
+const TOOL_EVENT_TYPES = new Set(['tool', 'tool_call', 'tool_result', 'message/tool'])
 
 function resolveEventRoleAndText(
   event: DshSessionEventLike,
-): { role: 'user' | 'assistant'; text: string } | null {
+): { role: 'user' | 'assistant' | 'tool'; text: string } | null {
   const rawType = typeof event.type === 'string' ? event.type.toLowerCase() : ''
   const rawRole = typeof event.role === 'string' ? event.role.toLowerCase() : ''
   const msgObj =
@@ -75,8 +77,10 @@ function resolveEventRoleAndText(
   const msgRole =
     msgObj && typeof msgObj.role === 'string' ? msgObj.role.toLowerCase() : ''
 
-  let role: 'user' | 'assistant' | null = null
-  if (rawRole === 'user' || msgRole === 'user' || USER_EVENT_TYPES.has(rawType)) {
+  let role: 'user' | 'assistant' | 'tool' | null = null
+  if (rawRole === 'tool' || msgRole === 'tool' || TOOL_EVENT_TYPES.has(rawType)) {
+    role = 'tool'
+  } else if (rawRole === 'user' || msgRole === 'user' || USER_EVENT_TYPES.has(rawType)) {
     role = 'user'
   } else if (
     rawRole === 'assistant' ||
@@ -99,6 +103,13 @@ function resolveEventRoleAndText(
 
 function isExcludedOrigin(origin: string | undefined): boolean {
   return typeof origin === 'string' && EXCLUDED_ORIGINS.has(origin)
+}
+
+function resolveWorkspacePath(rawCwd: unknown): { cwd?: string; workspacePath?: string } {
+  const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? rawCwd.trim() : undefined
+  if (!cwd) return {}
+  const workspacePath = sanitizeWorkspacePath(cwd)
+  return workspacePath ? { cwd, workspacePath } : { cwd }
 }
 
 /**
@@ -178,8 +189,10 @@ export function createDshSource(deps: {
           const prevLastSeq = prev?.lastSeq ?? -1
           let maxSeq = prevLastSeq
           const extractedLines: string[] = []
+          const speakerSegments: Array<{ speaker: 'user' | 'assistant' | 'tool'; text: string }> = []
           let latestEventTs: string | undefined
           let firstUserText: string | undefined
+          let latestUserText: string | undefined
 
           for (const ev of detail.events) {
             if (typeof ev.seq !== 'number' || ev.seq <= prevLastSeq) {
@@ -194,12 +207,17 @@ export function createDshSource(deps: {
             }
             const parsed = resolveEventRoleAndText(ev)
             if (!parsed) continue
-            if (parsed.role === 'user' && !firstUserText) {
-              firstUserText = parsed.text
+            speakerSegments.push({
+              speaker: parsed.role,
+              text: truncateText(parsed.text, 400),
+            })
+            if (parsed.role === 'user') {
+              if (!firstUserText) firstUserText = parsed.text
+              latestUserText = parsed.text
+              extractedLines.push(`User: ${parsed.text}`)
+            } else if (parsed.role === 'assistant') {
+              extractedLines.push(`Assistant: ${parsed.text}`)
             }
-            extractedLines.push(
-              `${parsed.role === 'user' ? 'User' : 'Assistant'}: ${parsed.text}`,
-            )
             if (evTs) {
               latestEventTs = evTs
             }
@@ -227,7 +245,7 @@ export function createDshSource(deps: {
             `DSH session ${id}`
 
           const rawExcerpt = truncateText(extractedLines.join('\n'), MAX_SOURCE_EXCERPT_CHARS)
-          const cwd = sessionInfo.cwd ?? entry.cwd
+          const { cwd, workspacePath } = resolveWorkspacePath(sessionInfo.cwd ?? entry.cwd)
 
           items.push({
             id: createId('act'),
@@ -235,7 +253,7 @@ export function createDshSource(deps: {
             sourceRef: `dsh:${id}`,
             timestamp: updatedAt,
             title: resolvedTitle,
-            summary: truncateText(extractedLines[extractedLines.length - 1]!, 200),
+            summary: truncateText(latestUserText ?? extractedLines[extractedLines.length - 1]!, 200),
             rawExcerpt,
             project: cwd,
             kind: 'session',
@@ -243,6 +261,8 @@ export function createDshSource(deps: {
               sessionId: id,
               lastSeq: maxSeq,
               ...(cwd ? { cwd } : {}),
+              ...(workspacePath ? { workspacePath } : {}),
+              speakerSegments: speakerSegments.slice(-20),
             },
           })
         } else {
@@ -258,19 +278,21 @@ export function createDshSource(deps: {
 
           const updatedAt = candidate.updatedAt ?? new Date().toISOString()
           const title = entry.title?.trim() || `DSH session ${id}`
+          const { cwd, workspacePath } = resolveWorkspacePath(entry.cwd)
           items.push({
             id: createId('act'),
             sourceId: 'dsh',
             sourceRef: `dsh:${id}`,
             timestamp: updatedAt,
             title,
-            summary: entry.cwd ? `Session activity in ${entry.cwd}` : 'Session updated',
-            project: entry.cwd,
+            summary: cwd ? `Session activity in ${cwd}` : 'Session updated',
+            project: cwd,
             kind: 'session_meta',
             metadata: {
               sessionId: id,
               metadataOnly: true,
-              ...(entry.cwd ? { cwd: entry.cwd } : {}),
+              ...(cwd ? { cwd } : {}),
+              ...(workspacePath ? { workspacePath } : {}),
             },
           })
         }

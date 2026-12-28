@@ -5,6 +5,7 @@ import {
   catchupCheckpointItemSchema,
   catchupCheckpointSchema,
   commitmentItemSchema,
+  commitmentReminderPolicySchema,
   commitmentTriggerSpecSchema,
   companionCardSchema,
   companionMetaSchema,
@@ -17,13 +18,20 @@ import {
   kbConfigStateSchema,
   kbSyncRecordSchema,
   matterItemSchema,
+  memoryDistillTierSchema,
   memoryLayerSchema,
   memoryProvenanceSchema,
   memoryRecordSchema,
+  memorySpeakerAttributionSchema,
   memoryStatusSchema,
   permissionLevelSchema,
+  proactiveContactLevelSchema,
   proactivityStateSchema,
+  replyStylePresetSchema,
+  silentReasonSchema,
   sourceConsentStateSchema,
+  timelineEventKindSchema,
+  timelineEventSchema,
 } from '../src/shared/m3-schemas.js'
 import {
   M3Store,
@@ -176,6 +184,28 @@ describe('M3 constants and sensitive path rules', () => {
         normal: 45,
       },
       doubleEscWindowMs: 400,
+      memoryDistillDailyTokenCap: 100_000,
+      memoryDistillMaxBatchItems: 8,
+      memoryDistillMaxInputTokens: 4_000,
+      memoryDistillMaxOutputTokens: 600,
+      manualCheckDebounceMs: 5_000,
+      timelineMaxEvents: 200,
+      timelineRetentionDays: 30,
+      panelWidthDefault: 340,
+      panelWidthMin: 280,
+      panelWidthMax: 480,
+      stageMinWidthPx: 420,
+      narrowBreakpointPx: 820,
+      contactLevelCooldownMinutes: {
+        quiet: 360,
+        balanced: 120,
+        active: 45,
+      },
+      contactLevelDefaultCaps: {
+        quiet: 2,
+        balanced: 5,
+        active: 12,
+      },
     })
 
     expect(SLOTS.conversationChatTurnTail).toBe('conversation.chat.turnTail')
@@ -464,15 +494,162 @@ describe('M3 Zod schemas and default factories', () => {
         updatedAt: '2026-12-24T00:00:00.000Z',
         windowStart: '2026-12-23T00:00:00.000Z',
         windowEnd: '2026-12-24T00:00:00.000Z',
-        completed: false,
-        items: [cpItem],
+      completed: false,
+      items: [cpItem],
+    }).success,
+  ).toBe(true)
+  })
+
+  it('parses legacy minimal M3 records with exact M3.5 defaults, validates bounds, and supports new enum/timeline schemas', () => {
+    // New M3.5 enum schemas
+    expect(replyStylePresetSchema.parse('warm_concise')).toBe('warm_concise')
+    expect(replyStylePresetSchema.parse('direct_calm')).toBe('direct_calm')
+    expect(replyStylePresetSchema.parse('lively_companion')).toBe('lively_companion')
+    expect(proactiveContactLevelSchema.parse('quiet')).toBe('quiet')
+    expect(proactiveContactLevelSchema.parse('balanced')).toBe('balanced')
+    expect(proactiveContactLevelSchema.parse('active')).toBe('active')
+    expect(memoryDistillTierSchema.parse('rule_v1')).toBe('rule_v1')
+    expect(memorySpeakerAttributionSchema.parse('user_explicit')).toBe('user_explicit')
+    expect(silentReasonSchema.parse('quiet_hours')).toBe('quiet_hours')
+    expect(timelineEventKindSchema.parse('check_completed_quiet')).toBe('check_completed_quiet')
+    expect(
+      commitmentReminderPolicySchema.parse({
+        checkIntervalMinutes: 15,
+        contactLevelOverride: 'priority',
+        bypassQuietHours: true,
+      }),
+    ).toEqual({
+      checkIntervalMinutes: 15,
+      contactLevelOverride: 'priority',
+      bypassQuietHours: true,
+    })
+
+    // Legacy minimal CompanionMeta (without any M3.5 fields)
+    const legacyMeta = companionMetaSchema.parse({
+      id: 'companion',
+      mode: 'companion',
+      onboarded: true,
+      sourceConsent: {},
+      kbConfig: {},
+      updatedAt: '2026-12-24T00:00:00.000Z',
+    })
+    expect(legacyMeta.replyStyle).toEqual({ preset: 'warm_concise' })
+    expect(legacyMeta.checkIntervalMinutes).toBe(60)
+    expect(legacyMeta.proactiveContactLevel).toBe('balanced')
+    expect(legacyMeta.dailyProactiveMessageCap).toBe(5)
+    expect(legacyMeta.quietHoursEnabled).toBe(true)
+    expect(legacyMeta.quietHours).toEqual({ start: '23:00', end: '08:00' })
+    expect(legacyMeta.memoryDistill).toEqual({ enabled: false, dailyTokenCap: 100_000 })
+    expect(legacyMeta.uiPrefs).toEqual({
+      panelOpen: true,
+      panelWidthPx: 340,
+      showTechDetails: false,
+    })
+    expect(legacyMeta.memoryGovernanceVersion).toBe(1)
+
+    // Partial nested objects in legacy/partial CompanionMeta also fill defaults cleanly
+    const partialMeta = companionMetaSchema.parse({
+      id: 'companion',
+      mode: 'companion',
+      onboarded: false,
+      sourceConsent: {},
+      kbConfig: {},
+      replyStyle: { customNote: '先给结论' },
+      quietHours: { start: '22:30' },
+      memoryDistill: { enabled: true },
+      uiPrefs: { panelOpen: false },
+      updatedAt: '2026-12-24T00:00:00.000Z',
+    })
+    expect(partialMeta.replyStyle).toEqual({ preset: 'warm_concise', customNote: '先给结论' })
+    expect(partialMeta.quietHours).toEqual({ start: '22:30', end: '08:00' })
+    expect(partialMeta.memoryDistill).toEqual({ enabled: true, dailyTokenCap: 100_000 })
+    expect(partialMeta.uiPrefs).toEqual({
+      panelOpen: false,
+      panelWidthPx: 340,
+      showTechDetails: false,
+    })
+
+    // Default factory parity
+    const defaultMeta = createDefaultCompanionMeta()
+    expect(defaultMeta.replyStyle).toEqual({ preset: 'warm_concise' })
+    expect(defaultMeta.checkIntervalMinutes).toBe(60)
+    expect(defaultMeta.proactiveContactLevel).toBe('balanced')
+    expect(defaultMeta.dailyProactiveMessageCap).toBe(5)
+    expect(defaultMeta.quietHoursEnabled).toBe(true)
+    expect(defaultMeta.quietHours).toEqual({ start: '23:00', end: '08:00' })
+    expect(defaultMeta.memoryDistill).toEqual({ enabled: false, dailyTokenCap: 100_000 })
+    expect(defaultMeta.uiPrefs).toEqual({
+      panelOpen: true,
+      panelWidthPx: 340,
+      showTechDetails: false,
+    })
+    expect(defaultMeta.memoryGovernanceVersion).toBe(1)
+
+    // Legacy minimal ProactivityState (without any M3.5 fields)
+    const legacyProactivity = proactivityStateSchema.parse({
+      id: 'state',
+      unreadCount: 0,
+      consecutiveSilentCount: 0,
+      currentHeartbeatMinutes: 120,
+      matterCooldowns: {},
+      recentSignalHashes: {},
+      topicWeights: {},
+      proactiveTokensByDate: {},
+    })
+    expect(legacyProactivity.memoryDistillTokensByDate).toEqual({})
+    expect(legacyProactivity.proactiveNotificationsByDate).toEqual({})
+    expect(legacyProactivity.distilledContentHashes).toEqual({})
+    expect(createDefaultProactivityState().memoryDistillTokensByDate).toEqual({})
+    expect(createDefaultProactivityState().proactiveNotificationsByDate).toEqual({})
+    expect(createDefaultProactivityState().distilledContentHashes).toEqual({})
+
+    // Legacy minimal MemoryRecord and CommitmentItem (without M3.5 fields)
+    expect(
+      memoryRecordSchema.safeParse({
+        id: 'mem_legacy',
+        layer: 'project',
+        canonicalKey: 'project:app',
+        status: 'active',
+        provenance: [],
+        createdAt: '2026-12-24T00:00:00.000Z',
+        updatedAt: '2026-12-24T00:00:00.000Z',
+        title: 'App',
+        summary: 'App summary',
+        content: 'App content',
       }).success,
     ).toBe(true)
+    expect(
+      commitmentItemSchema.safeParse({
+        id: 'com_legacy',
+        actor: 'user_asked',
+        statement: 'Check build status',
+        kind: 'watch_condition',
+        triggerSpec: { conditionSummary: 'Build fails' },
+        state: 'active',
+        actionPolicy: 'notify_only',
+        createdAt: '2026-12-24T00:00:00.000Z',
+        updatedAt: '2026-12-24T00:00:00.000Z',
+      }).success,
+    ).toBe(true)
+
+    // Out-of-bounds values must fail Zod validation
+    const baseMetaInput = {
+      id: 'companion' as const,
+      mode: 'companion' as const,
+      onboarded: false,
+      sourceConsent: {},
+      kbConfig: {},
+      updatedAt: '2026-12-24T00:00:00.000Z',
+    }
+    expect(companionMetaSchema.safeParse({ ...baseMetaInput, checkIntervalMinutes: 4 }).success).toBe(false)
+    expect(companionMetaSchema.safeParse({ ...baseMetaInput, dailyProactiveMessageCap: 31 }).success).toBe(false)
+    expect(companionMetaSchema.safeParse({ ...baseMetaInput, uiPrefs: { panelWidthPx: 200 } }).success).toBe(false)
+    expect(companionMetaSchema.safeParse({ ...baseMetaInput, memoryDistill: { dailyTokenCap: 5_000 } }).success).toBe(false)
   })
 })
 
 describe('dafeiyu_m3_v1 isolated storage domain and M3Store', () => {
-  it('defines dafeiyu_m3_v1 with exactly 8 tables isolated from dafeiyu_v1', async () => {
+  it('defines dafeiyu_m3_v1 with exactly 9 tables isolated from dafeiyu_v1', async () => {
     expect(m3DomainSpec.name).toBe('dafeiyu_m3_v1')
     expect(m3DomainSpec.version).toBe(1)
     expect(Object.keys(m3DomainSchemas).sort()).toEqual([
@@ -484,6 +661,7 @@ describe('dafeiyu_m3_v1 isolated storage domain and M3Store', () => {
       'matters',
       'memories',
       'proactivity_state',
+      'timeline_events',
     ])
 
     const tmp = await createTempDshHome()
@@ -521,6 +699,23 @@ describe('dafeiyu_m3_v1 isolated storage domain and M3Store', () => {
 
       // M2 store remains completely untouched
       expect(m2Store.getSettings().displayName).toBe('M2-Preserved')
+
+      // timeline_events table persists and retrieves TimelineEvent isolated from dafeiyu_v1
+      const timelineEvent = timelineEventSchema.parse({
+        id: 'tl_1',
+        kind: 'check_completed_quiet',
+        title: 'Routine check completed during quiet hours',
+        sourceLabel: 'Background check',
+        commitmentId: 'com_1',
+        silentReason: 'quiet_hours',
+        notifiedUser: false,
+        createdAt: '2026-12-25T00:30:00.000Z',
+      })
+      await m3Domain.table('timeline_events').put(timelineEvent.id, timelineEvent)
+      expect(m3Domain.table('timeline_events').get('tl_1')).toEqual(timelineEvent)
+      expect(m3Domain.table('timeline_events').list()).toEqual([timelineEvent])
+      expect(m2Store.getSettings().displayName).toBe('M2-Preserved')
+
       await m3Store.close()
       await m2Domain.close()
     } finally {

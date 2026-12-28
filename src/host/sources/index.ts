@@ -284,6 +284,20 @@ export function resolveConfiguredRootDir(
   return defaultRootDir
 }
 
+const TRANSCRIPT_OR_LOG_PATH_RE =
+  /(?:^|[\\/])\.system_generated(?:[\\/]|$)|(?:^|[\\/])(?:transcript\.jsonl|rollout-[^\\/]*\.jsonl)[\\/]?$/i
+
+/**
+ * Return a trimmed workspace directory path only when `rawPath` is non-empty and does not
+ * point to a transcript/rollout log file or `.system_generated` directory.
+ */
+export function sanitizeWorkspacePath(rawPath: unknown): string | undefined {
+  if (typeof rawPath !== 'string') return undefined
+  const trimmed = rawPath.trim()
+  if (!trimmed || TRANSCRIPT_OR_LOG_PATH_RE.test(trimmed)) return undefined
+  return trimmed
+}
+
 export interface BuiltinSourcesDeps {
   getSessionQuery: () => DshSessionQueryLike | undefined
   getSessionPersistence: () => DshSessionPersistenceLike | undefined

@@ -227,8 +227,62 @@ async function sendTextStream(req, res, { msgId, model, text, chunkSize, chunkDe
   return { aborted }
 }
 
+function detectReplyStyleFromSystem(sysText) {
+  if (/沉稳直接|Direct\s*&\s*calm/i.test(sysText)) return 'direct_calm'
+  if (/活泼陪伴|Lively\s+companion/i.test(sysText)) return 'lively_companion'
+  if (/温暖简洁|Warm\s*&\s*concise/i.test(sysText)) return 'warm_concise'
+  return 'unknown'
+}
+
+function extractCustomStyleNote(sysText) {
+  const m = sysText.match(/(?:补充风格要求|Additional style note)[:：]\s*([^\r\n]+)/i)
+  return m ? m[1].trim() : ''
+}
+
+function extractUserDisplayName(sysText) {
+  const m =
+    sysText.match(/([^\s，。,.]+)\s*的常驻个人助理伙伴/) ||
+    sysText.match(/([^\s']+'?)s\s+persistent\s+personal\s+assistant/i)
+  return m ? m[1].replace(/'s?$/i, '').trim() : ''
+}
+
+function sanitizeDistillText(raw, fallback) {
+  const cleaned = String(raw ?? '')
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/^[ \t]*(?:user|assistant|tool|system|用户|助手|工具)[ \t]*[:：][ \t]*/gim, '')
+    .replace(/[a-zA-Z]:[\\/][^\s"'`<>|;,()[\]{}，。；：！？、“”‘’（）【】]+/g, '')
+    .replace(/transcript\.jsonl|rollout-[^\s]+\.jsonl/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned.length >= 2 ? cleaned.slice(0, 160) : fallback
+}
+
+function buildDistillJsonResponse(prompt) {
+  const newlineArrayIdx = prompt.indexOf('\n[')
+  const startIdx = newlineArrayIdx >= 0 ? newlineArrayIdx + 1 : prompt.lastIndexOf('[')
+  let items = []
+  if (startIdx >= 0) {
+    try {
+      const parsed = JSON.parse(prompt.slice(startIdx).trim())
+      if (Array.isArray(parsed)) {
+        items = parsed
+          .filter((item) => item && typeof item.id === 'string' && item.id.trim().length > 0)
+          .map((item) => ({
+            id: item.id.trim(),
+            title: sanitizeDistillText(item.title, '项目记录'),
+            summary: sanitizeDistillText(item.summary, '已整理为简洁自然语言摘要。'),
+            action: 'polish',
+          }))
+      }
+    } catch {
+      items = []
+    }
+  }
+  return JSON.stringify({ items })
+}
+
 /**
- * Start a deterministic Anthropic Messages SSE mock server for isolated M3 Desktop verification.
+ * Start a deterministic Anthropic Messages SSE mock server for isolated M3/M3.5 Desktop verification.
  */
 export function startMockLlmM3Server(opts = {}) {
   const port = Number(opts.port ?? 0)
@@ -238,6 +292,7 @@ export function startMockLlmM3Server(opts = {}) {
     outsideWritePath: opts.outsideWritePath || '',
     outsideReadPath: opts.outsideReadPath || '',
     allowedWorkspacePath: opts.allowedWorkspacePath || '',
+    lockedMemoryId: opts.lockedMemoryId || '',
     holdWorker: Boolean(opts.holdWorker),
     slowDelayMs: Number(opts.slowDelayMs ?? 180),
   }
@@ -293,6 +348,9 @@ export function startMockLlmM3Server(opts = {}) {
           if (typeof patch.outsideReadPath === 'string') state.outsideReadPath = patch.outsideReadPath
           if (typeof patch.allowedWorkspacePath === 'string') {
             state.allowedWorkspacePath = patch.allowedWorkspacePath
+          }
+          if (typeof patch.lockedMemoryId === 'string') {
+            state.lockedMemoryId = patch.lockedMemoryId
           }
           if (typeof patch.holdWorker === 'boolean') state.holdWorker = patch.holdWorker
           if (typeof patch.slowDelayMs === 'number' && Number.isFinite(patch.slowDelayMs)) {
@@ -368,6 +426,49 @@ export function startMockLlmM3Server(opts = {}) {
               model,
               text: '大肥鱼对话',
               chunkSize: 32,
+              chunkDelayMs: 0,
+            })
+            return
+          }
+
+          // 0b. Tier 3 memory distillation LLM (strict JSON matching distillLlmOutputSchema)
+          if (/memory distillation assistant/i.test(sysText)) {
+            entry.scenario = 'memory_distill_llm'
+            recordRequest(entry)
+            const distillJson = buildDistillJsonResponse(prompt)
+            await sendTextStream(req, res, {
+              msgId,
+              model,
+              text: distillJson,
+              chunkSize: Math.max(64, distillJson.length),
+              chunkDelayMs: 0,
+            })
+            return
+          }
+
+          // 0c. Stage 3 proactive think / manual-check triage (strict JSON)
+          if (/silent proactive triage engine/i.test(sysText)) {
+            entry.scenario = 'proactive_think'
+            recordRequest(entry)
+            const isAlert =
+              /MANUAL_CHECK_ALERT|\bERROR\b|\bFATAL\b|Data too long|落库异常|构建失败/i.test(prompt)
+            const thinkJson = isAlert
+              ? JSON.stringify({
+                  decision: 'notify',
+                  summary: '发现采集日志异常',
+                  text: '检查到公众号采集日志出现新的落库异常，建议先只读排查。',
+                  urgency: 'high',
+                })
+              : JSON.stringify({
+                  decision: 'silent',
+                  summary: '例行查看无异常',
+                  urgency: 'low',
+                })
+            await sendTextStream(req, res, {
+              msgId,
+              model,
+              text: thinkJson,
+              chunkSize: Math.max(64, thinkJson.length),
               chunkDelayMs: 0,
             })
             return
@@ -683,6 +784,129 @@ export function startMockLlmM3Server(opts = {}) {
             return
           }
 
+          // 10b. Second commitment for multi-commitment global manual check
+          if (/盯着小程序构建/.test(prompt)) {
+            entry.scenario = 'commitment_create_second'
+            if (turn.toolResultsSincePrompt.length === 0 && toolNames.includes('dafeiyu_manage_commitment')) {
+              recordRequest(entry)
+              sendToolUseStream(res, {
+                msgId,
+                model,
+                introText: '好的，我一并帮你盯着小程序构建。',
+                toolName: 'dafeiyu_manage_commitment',
+                toolInput: {
+                  action: 'create',
+                  actor: 'companion_promised',
+                  statement: '盯着小程序构建是否出现失败告警',
+                  kind: 'watch_condition',
+                  conditionSummary: '发现小程序构建失败时提醒',
+                  sourceIds: ['dsh'],
+                  checkIntervalMinutes: 60,
+                  actionPolicy: 'notify_only',
+                },
+              })
+              return
+            }
+            recordRequest(entry)
+            await sendTextStream(req, res, {
+              msgId,
+              model,
+              text: '已经为你记下盯着小程序构建啦。',
+              chunkSize: 18,
+              chunkDelayMs: 12,
+            })
+            return
+          }
+
+          // 10c. M3.5 replyStyle echo check (reads system prompt preset + customNote + userDisplayName)
+          if (/STYLE_CHECK/.test(prompt)) {
+            const detectedReplyStyle = detectReplyStyleFromSystem(sysText)
+            const detectedCustomNote = extractCustomStyleNote(sysText)
+            const detectedUserDisplayName = extractUserDisplayName(sysText)
+            entry.scenario = 'style_check'
+            entry.detectedReplyStyle = detectedReplyStyle
+            entry.detectedCustomNote = detectedCustomNote
+            entry.detectedUserDisplayName = detectedUserDisplayName
+            recordRequest(entry)
+            const namePart = detectedUserDisplayName ? ` | name=${detectedUserDisplayName}` : ''
+            const notePart = detectedCustomNote ? ` | note=${detectedCustomNote}` : ''
+            const toneLine =
+              detectedReplyStyle === 'direct_calm'
+                ? '结论：已按冷静直接风格回复。'
+                : detectedReplyStyle === 'lively_companion'
+                  ? '收到啦，现在是活泼陪伴语气！'
+                  : '你好呀，当前是温暖简洁语气。'
+            await sendTextStream(req, res, {
+              msgId,
+              model,
+              text: `STYLE_ECHO: ${detectedReplyStyle}${namePart}${notePart} | ${toneLine}`,
+              chunkSize: 24,
+              chunkDelayMs: 10,
+            })
+            return
+          }
+
+          // 10d. M3.5 natural-language locked-memory clarification turn
+          if (/LOCKED_MEM_AMBIGUOUS_CHECK/.test(prompt)) {
+            entry.scenario = 'locked_memory_clarify'
+            if (turn.toolResultsSincePrompt.length === 0 && toolNames.includes('dafeiyu_memory_write')) {
+              recordRequest(entry)
+              sendToolUseStream(res, {
+                msgId,
+                model,
+                introText: '我先确认一下这条已锁定的记忆。',
+                toolName: 'dafeiyu_memory_write',
+                toolInput: {
+                  action: 'correct',
+                  oldId: state.lockedMemoryId || 'mem_locked_placeholder',
+                  summary: '尝试调整称呼偏好',
+                },
+              })
+              return
+            }
+            recordRequest(entry)
+            const resText = turn.toolResultsSincePrompt.map((r) => r.text).join(' | ')
+            await sendTextStream(req, res, {
+              msgId,
+              model,
+              text: `LOCKED_MEM_CLARIFY_RESULT: 请先确认你要怎么修改这条已锁定的偏好（${resText.slice(0, 180)}）。`,
+              chunkSize: 24,
+              chunkDelayMs: 10,
+            })
+            return
+          }
+
+          // 10e. M3.5 explicit natural-language locked-memory override turn
+          if (/以后改叫我小鲸|LOCKED_MEM_OVERRIDE_CHECK/.test(prompt)) {
+            entry.scenario = 'locked_memory_override'
+            if (turn.toolResultsSincePrompt.length === 0 && toolNames.includes('dafeiyu_memory_write')) {
+              recordRequest(entry)
+              sendToolUseStream(res, {
+                msgId,
+                model,
+                introText: '明白，我这就按你的明确要求更新称呼。',
+                toolName: 'dafeiyu_memory_write',
+                toolInput: {
+                  action: 'correct',
+                  oldId: state.lockedMemoryId || 'mem_locked_placeholder',
+                  title: '称呼偏好',
+                  summary: '以后称呼用户为小鲸，不再叫旧称呼。',
+                },
+              })
+              return
+            }
+            recordRequest(entry)
+            const resText = turn.toolResultsSincePrompt.map((r) => r.text).join(' | ')
+            await sendTextStream(req, res, {
+              msgId,
+              model,
+              text: `LOCKED_MEM_OVERRIDE_RESULT: 已更新为小鲸（${resText.slice(0, 180)}）。`,
+              chunkSize: 24,
+              chunkDelayMs: 10,
+            })
+            return
+          }
+
           // 11. User-turn check immediately after proactive wakeup (verifies turnOrigin restored to 'user')
           if (/USER_TURN_AFTER_PROACTIVE_CHECK/.test(prompt)) {
             entry.scenario = 'user_after_proactive'
@@ -749,7 +973,13 @@ export function startMockLlmM3Server(opts = {}) {
 
           // 13. Cross-segment & cold restart prompts
           let replyText = '收到，这里是本地确定性模拟回复。'
-          if (/SEG1_MARKER_PROMPT/.test(prompt)) {
+          if (/LONG_SCROLL_CHECK/.test(prompt)) {
+            entry.scenario = 'long_scroll'
+            replyText = Array.from(
+              { length: 48 },
+              (_, i) => `第 ${String(i + 1).padStart(2, '0')} 行：这是一段用于验证对话区垂直滚动的长回复内容，确认滚轮和 scrollTop 均流畅可用。`,
+            ).join('\n\n')
+          } else if (/SEG1_MARKER_PROMPT/.test(prompt)) {
             entry.scenario = 'seg1'
             replyText = '已记住第一段对话的暗号：蓝鲸一号。'
           } else if (/SEG2_MARKER_PROMPT/.test(prompt)) {

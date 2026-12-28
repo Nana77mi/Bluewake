@@ -4,7 +4,11 @@ import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  AutonomousTokenBudgetCoordinator,
+  getGlobalAutonomousTokenUsage,
+  getMemoryDistillBudgetStatus,
   getProactiveBudgetStatus,
+  recordMemoryDistillTokens,
   recordProactiveTokens,
 } from '../src/host/budget.js'
 import {
@@ -17,6 +21,7 @@ import { M3Store, createInMemoryM3Domain } from '../src/host/m3-storage.js'
 import { MemoryEngine } from '../src/host/memory-engine.js'
 import {
   ProactivityEngine,
+  buildProactiveThinkSystemPrompt,
   isAllowedReadonlyGitArgv,
   validateProbeFileGlobs,
   type ObservedSignal,
@@ -25,7 +30,7 @@ import {
 import { DafeiyuPaths, DafeiyuStore, createInMemoryDomain } from '../src/host/storage.js'
 import type { SubprocessRunner } from '../src/host/subprocess.js'
 import { SEEDED_WATCHER_IDS } from '../src/host/templates.js'
-import { M3_DEFAULTS } from '../src/shared/constants.js'
+import { DEFAULTS, M3_DEFAULTS } from '../src/shared/constants.js'
 import {
   createDefaultProactivityState,
   type CatchupCheckpoint,
@@ -147,6 +152,334 @@ describe('proactive daily token budget helpers', () => {
 
     expect(legacyStore.table('daily_budgets').list()).toHaveLength(0)
   })
+
+  it('tracks isolated Tier 3 memoryDistillTokensByDate thresholds without mutating dafeiyu_v1', async () => {
+    const tmp = await makeTempEnv()
+    const legacyStore = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(tmp.dshHome))
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    const date = '2026-12-25'
+
+    expect(M3_DEFAULTS.memoryDistillDailyTokenCap).toBe(100_000)
+    expect(getMemoryDistillBudgetStatus(m3Store.getProactivityState(), date)).toEqual({
+      date,
+      usedTokens: 0,
+      capTokens: 100_000,
+      ratio: 0,
+      manualOnly: false,
+      paused: false,
+    })
+
+    await recordMemoryDistillTokens(m3Store, 80_000, date)
+    const warn = getMemoryDistillBudgetStatus(m3Store.getProactivityState(), date)
+    expect(warn.usedTokens).toBe(80_000)
+    expect(warn.ratio).toBeCloseTo(0.8)
+    expect(warn.manualOnly).toBe(true)
+    expect(warn.paused).toBe(false)
+
+    await recordMemoryDistillTokens(m3Store, 20_000, date)
+    const paused = getMemoryDistillBudgetStatus(m3Store.getProactivityState(), date)
+    expect(paused.usedTokens).toBe(100_000)
+    expect(paused.ratio).toBe(1)
+    expect(paused.manualOnly).toBe(true)
+    expect(paused.paused).toBe(true)
+
+    expect(legacyStore.table('daily_budgets').list()).toHaveLength(0)
+  })
+
+  it('computes read-only global autonomous token usage across legacy, proactive, and distill buckets', () => {
+    const date = '2026-12-25'
+    expect(DEFAULTS.autonomousDailyTokenCap).toBe(2_000_000)
+
+    const over = getGlobalAutonomousTokenUsage({
+      legacyAutonomousTokens: 1_750_000,
+      proactivityState: createDefaultProactivityState({
+        proactiveTokensByDate: { [date]: 200_000 },
+        memoryDistillTokensByDate: { [date]: 60_000 },
+      }),
+      date,
+    })
+    expect(over).toEqual({
+      usedTokens: 2_010_000,
+      capTokens: 2_000_000,
+      paused: true,
+    })
+
+    const under = getGlobalAutonomousTokenUsage({
+      legacyAutonomousTokens: 1_750_000,
+      proactivityState: createDefaultProactivityState({
+        proactiveTokensByDate: { [date]: 200_000 },
+        memoryDistillTokensByDate: { [date]: 49_999 },
+      }),
+      date,
+    })
+    expect(under).toEqual({
+      usedTokens: 1_999_999,
+      capTokens: 2_000_000,
+      paused: false,
+    })
+  })
+})
+
+describe('AutonomousTokenBudgetCoordinator atomic reservation and settlement', () => {
+  const date = '2026-12-25'
+
+  it('serializes concurrent reservations so racing calls never exceed bucket or global caps', async () => {
+    const tmp = await makeTempEnv()
+    const legacyStore = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(tmp.dshHome))
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await recordProactiveTokens(m3Store, 4_000, date)
+
+    const bucketCoordinator = new AutonomousTokenBudgetCoordinator({
+      m3Store,
+      getLegacyAutonomousTokens: () => 0,
+    })
+
+    const bucketResults = await Promise.all([
+      bucketCoordinator.reserve({
+        bucket: 'proactive',
+        date,
+        estimatedMaxTokens: 5_000,
+        bucketCap: 10_000,
+      }),
+      bucketCoordinator.reserve({
+        bucket: 'proactive',
+        date,
+        estimatedMaxTokens: 5_000,
+        bucketCap: 10_000,
+      }),
+    ])
+    const bucketAdmitted = bucketResults.filter((r) => r.ok)
+    const bucketRejected = bucketResults.filter((r) => !r.ok)
+    expect(bucketAdmitted).toHaveLength(1)
+    expect(bucketRejected).toHaveLength(1)
+    expect(bucketRejected[0]!.ok ? null : bucketRejected[0]!.reason).toBe('bucket_paused')
+    if (bucketAdmitted[0]!.ok) {
+      await bucketAdmitted[0]!.reservation.release()
+    }
+
+    // Cross-bucket race against globalCap = 2_000_000
+    const globalCoordinator = new AutonomousTokenBudgetCoordinator({
+      m3Store,
+      getLegacyAutonomousTokens: async () => 1_990_000,
+    })
+    const globalResults = await Promise.all([
+      globalCoordinator.reserve({
+        bucket: 'proactive',
+        date,
+        estimatedMaxTokens: 5_000,
+        bucketCap: 300_000,
+        globalCap: 2_000_000,
+      }),
+      globalCoordinator.reserve({
+        bucket: 'memory_distill',
+        date,
+        estimatedMaxTokens: 5_000,
+        bucketCap: 100_000,
+        globalCap: 2_000_000,
+      }),
+    ])
+    const globalAdmitted = globalResults.filter((r) => r.ok)
+    const globalRejected = globalResults.filter((r) => !r.ok)
+    expect(globalAdmitted).toHaveLength(1)
+    expect(globalRejected).toHaveLength(1)
+    expect(globalRejected[0]!.ok ? null : globalRejected[0]!.reason).toBe('global_cap_paused')
+
+    expect(legacyStore.table('daily_budgets').list()).toHaveLength(0)
+  })
+
+  it('enforces 80% soft cap atomically using persisted + in-flight tokens except high-urgency proactive calls', async () => {
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await recordMemoryDistillTokens(m3Store, 78_000, date)
+    await recordProactiveTokens(m3Store, 240_000, date)
+
+    const coordinator = new AutonomousTokenBudgetCoordinator({
+      m3Store,
+      getLegacyAutonomousTokens: () => 0,
+    })
+
+    // First distill call pushes persisted + in-flight to 80_000 (80% of 100_000) -> second blocked by soft cap
+    const d1 = await coordinator.reserve({
+      bucket: 'memory_distill',
+      date,
+      estimatedMaxTokens: 2_000,
+      bucketCap: 100_000,
+      requireBelowSoftCap: true,
+    })
+    expect(d1.ok).toBe(true)
+
+    const d2 = await coordinator.reserve({
+      bucket: 'memory_distill',
+      date,
+      estimatedMaxTokens: 1_000,
+      bucketCap: 100_000,
+      requireBelowSoftCap: true,
+    })
+    expect(d2).toEqual({ ok: false, reason: 'bucket_soft_cap' })
+
+    // Proactive at 80%: normal urgency blocked, high urgency allowed
+    const pNormal = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 5_000,
+      bucketCap: 300_000,
+      requireBelowSoftCap: true,
+      urgency: 'normal',
+    })
+    expect(pNormal).toEqual({ ok: false, reason: 'bucket_soft_cap' })
+
+    const pHigh = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 5_000,
+      bucketCap: 300_000,
+      requireBelowSoftCap: true,
+      urgency: 'high',
+    })
+    expect(pHigh.ok).toBe(true)
+
+    if (d1.ok) await d1.reservation.release()
+    if (pHigh.ok) await pHigh.reservation.release()
+  })
+
+  it('settles actual usage, charges deterministic fallback when usage is missing, handles failure/abort idempotently, and never leaks in-flight on persist error', async () => {
+    const tmp = await makeTempEnv()
+    const legacyStore = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(tmp.dshHome))
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await recordProactiveTokens(m3Store, 3_000, date)
+
+    const coordinator = new AutonomousTokenBudgetCoordinator({
+      m3Store,
+      getLegacyAutonomousTokens: () => 0,
+    })
+
+    // 1. Normal settle frees unused headroom (3_000 + 1_200 = 4_200, freeing 3_800 so a 5_000 reserve fits in 10_000)
+    const r1 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 5_000,
+      bucketCap: 10_000,
+    })
+    expect(r1.ok).toBe(true)
+    if (!r1.ok) return
+    expect(r1.reservation.bucket).toBe('proactive')
+    expect(r1.reservation.date).toBe(date)
+    expect(r1.reservation.reservedTokens).toBe(5_000)
+
+    const s1 = await r1.reservation.settle({ actualTokens: 1_200 })
+    expect(s1).toEqual({ chargedTokens: 1_200, releasedTokens: 3_800 })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(4_200)
+
+    // Calling settle/release concurrently or again is strictly idempotent
+    const [s1Dup, _relDup] = await Promise.all([
+      r1.reservation.settle({ actualTokens: 9_999 }),
+      r1.reservation.release(),
+    ])
+    expect(s1Dup).toEqual({ chargedTokens: 0, releasedTokens: 0 })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(4_200)
+
+    // Subsequent 5_000 reservation now succeeds (4_200 + 5_000 = 9_200 <= 10_000)
+    const r2 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 5_000,
+      bucketCap: 10_000,
+    })
+    expect(r2.ok).toBe(true)
+    if (!r2.ok) return
+
+    // 2. Missing usage on non-failed call charges deterministic fallbackEstimateTokens (never 0)
+    const s2 = await r2.reservation.settle({
+      actualTokens: undefined,
+      fallbackEstimateTokens: 2_400,
+      failed: false,
+    })
+    expect(s2).toEqual({ chargedTokens: 2_400, releasedTokens: 2_600 })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(6_600)
+
+    // 3. Zero/NaN usage with omitted fallback defaults to reservedTokens; explicit 0 fallback clamps >= 1
+    const d1 = await coordinator.reserve({
+      bucket: 'memory_distill',
+      date,
+      estimatedMaxTokens: 1_500,
+      bucketCap: 100_000,
+    })
+    expect(d1.ok).toBe(true)
+    if (!d1.ok) return
+    expect(await d1.reservation.settle({ actualTokens: 0 })).toEqual({
+      chargedTokens: 1_500,
+      releasedTokens: 0,
+    })
+
+    const d2 = await coordinator.reserve({
+      bucket: 'memory_distill',
+      date,
+      estimatedMaxTokens: 1_500,
+      bucketCap: 100_000,
+    })
+    expect(d2.ok).toBe(true)
+    if (!d2.ok) return
+    expect(
+      await d2.reservation.settle({ actualTokens: Number.NaN, fallbackEstimateTokens: 0 }),
+    ).toEqual({ chargedTokens: 1, releasedTokens: 1_499 })
+    expect(m3Store.getProactivityState().memoryDistillTokensByDate[date]).toBe(1_501)
+
+    // 4. Failure charges only partialUsageTokens (or 0 when omitted) and releases full reservation
+    const r3 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 3_000,
+      bucketCap: 10_000,
+    })
+    expect(r3.ok).toBe(true)
+    if (!r3.ok) return
+    expect(await r3.reservation.settle({ failed: true })).toEqual({
+      chargedTokens: 0,
+      releasedTokens: 3_000,
+    })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(6_600)
+
+    const r4 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 3_000,
+      bucketCap: 10_000,
+    })
+    expect(r4.ok).toBe(true)
+    if (!r4.ok) return
+    expect(await r4.reservation.settle({ failed: true, partialUsageTokens: 400 })).toEqual({
+      chargedTokens: 400,
+      releasedTokens: 2_600,
+    })
+    expect(m3Store.getProactivityState().proactiveTokensByDate[date]).toBe(7_000)
+
+    // 5. Persist error still releases in-flight tokens and keeps settlement idempotent
+    const r5 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 3_000,
+      bucketCap: 10_000,
+    })
+    expect(r5.ok).toBe(true)
+    if (!r5.ok) return
+    const updateSpy = vi
+      .spyOn(m3Store, 'updateProactivityState')
+      .mockRejectedValueOnce(new Error('disk full'))
+    await expect(r5.reservation.settle({ actualTokens: 1_000 })).rejects.toThrow('disk full')
+    await r5.reservation.release()
+    updateSpy.mockRestore()
+
+    // Full 3_000 headroom is still available because in-flight was released in finally
+    const r6 = await coordinator.reserve({
+      bucket: 'proactive',
+      date,
+      estimatedMaxTokens: 3_000,
+      bucketCap: 10_000,
+    })
+    expect(r6.ok).toBe(true)
+    if (r6.ok) await r6.reservation.release()
+
+    expect(legacyStore.table('daily_budgets').list()).toHaveLength(0)
+  })
 })
 
 describe('ProactivityEngine 0-token Stage 1+2 gating', () => {
@@ -194,6 +527,7 @@ describe('ProactivityEngine 0-token Stage 1+2 gating', () => {
     await m3Store.updateCompanionMeta((cur) => ({
       ...cur,
       globalBgProactiveEnabled: true,
+      proactiveContactLevel: 'active',
       sourceConsent: { ...cur.sourceConsent, dsh: true },
     }))
     const companion = makeFakeCompanion(m3Store)
@@ -540,7 +874,7 @@ describe('ProactivityEngine isolation, security, verify_readonly, and circuit br
     expect(m3Store.getProactivityState().unreadCount).toBe(0)
   })
 
-  it('doubles heartbeat on 5 consecutive silent think cycles (capped at 360m), resets on user turn, and adapts feedback cooldown/weights', async () => {
+  it('backs off thinkCooldownUntil on 5 consecutive silent think cycles (capped at 360m) without altering check cadence, resets on user turn, and adapts feedback cooldown/weights', async () => {
     const tmp = await makeTempEnv()
     const m3Store = new M3Store(createInMemoryM3Domain())
     await m3Store.updateProactivityState(() =>
@@ -548,6 +882,8 @@ describe('ProactivityEngine isolation, security, verify_readonly, and circuit br
     )
     await m3Store.updateCompanionMeta((cur) => ({
       ...cur,
+      checkIntervalMinutes: 30,
+      proactiveContactLevel: 'active',
       globalBgProactiveEnabled: true,
       sourceConsent: { ...cur.sourceConsent, dsh: true },
     }))
@@ -594,22 +930,34 @@ describe('ProactivityEngine isolation, security, verify_readonly, and circuit br
       currentNow += 60_000
     }
     expect(m3Store.getProactivityState().consecutiveSilentCount).toBe(5)
-    expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(60)
+    expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(30)
+    expect(m3Store.getCompanionMeta().checkIntervalMinutes).toBe(30)
+    expect(m3Store.getProactivityState().thinkCooldownUntil).toBeDefined()
+    expect(
+      Date.parse(m3Store.getProactivityState().thinkCooldownUntil!) - (currentNow - 60_000),
+    ).toBe(60 * 60_000)
     expect(m3Store.getProactivityState().proactiveTokensByDate['2026-12-24']).toBe(2500)
 
-    // Verify cap at 360m
+    // Verify thinkCooldownUntil cap at 360m without mutating checkIntervalMinutes or currentHeartbeatMinutes
     await m3Store.updateProactivityState((cur) => ({
       ...cur,
-      consecutiveSilentCount: 4,
-      currentHeartbeatMinutes: 240,
+      consecutiveSilentCount: 19,
+      thinkCooldownUntil: undefined,
     }))
     await engine.runCycle({ kind: 'heartbeat' })
-    expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(360)
+    expect(m3Store.getProactivityState().consecutiveSilentCount).toBe(20)
+    expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(30)
+    expect(m3Store.getCompanionMeta().checkIntervalMinutes).toBe(30)
+    expect(Date.parse(m3Store.getProactivityState().thinkCooldownUntil!) - currentNow).toBe(
+      360 * 60_000,
+    )
 
-    // User interactive turn resets counter & heartbeat to 30m
+    // User interactive turn resets silent counter & thinkCooldownUntil while leaving check cadence untouched
     await engine.onUserInteractiveTurn()
     expect(m3Store.getProactivityState().consecutiveSilentCount).toBe(0)
+    expect(m3Store.getProactivityState().thinkCooldownUntil).toBeUndefined()
     expect(m3Store.getProactivityState().currentHeartbeatMinutes).toBe(30)
+    expect(m3Store.getCompanionMeta().checkIntervalMinutes).toBe(30)
 
     // Feedback exponential cooldown: 2h -> 6h -> 24h
     await engine.recordFeedback('mtr_1', 'dismissed')
@@ -869,6 +1217,7 @@ describe('CatchupManager sleep/restart detection, checkpoint resume, and honesty
     await m3Store.updateCompanionMeta((cur) => ({
       ...cur,
       globalBgProactiveEnabled: true,
+      proactiveContactLevel: 'active',
       sourceConsent: { ...cur.sourceConsent, dsh: true },
     }))
     const companion = makeFakeCompanion(m3Store)
@@ -1396,7 +1745,12 @@ describe('Fix Round 1 regressions', () => {
       const ensured = await svc.companion.ensureActiveSession()
       expect(ensured.segment).not.toBeNull()
 
-      // Fix #1: periodic heartbeat honors currentHeartbeatMinutes & due commitments
+      // Fix #1 (updated for M3.5): periodic heartbeat strictly honors meta.checkIntervalMinutes
+      // (never stretched by proactivityState.currentHeartbeatMinutes silent backoff) & due commitments
+      await svc.m3Store.updateCompanionMeta((cur) => ({
+        ...cur,
+        checkIntervalMinutes: 30,
+      }))
       await svc.m3Store.updateProactivityState((cur) => ({
         ...cur,
         currentHeartbeatMinutes: 30,
@@ -1429,10 +1783,20 @@ describe('Fix Round 1 regressions', () => {
       await svc.tickCompanionProactivity(baseNowMs + 30 * 60_000)
       expect(cycleSpy).toHaveBeenCalledWith({ kind: 'heartbeat' })
 
-      // Backoff to 60m -> +30m does NOT trigger heartbeat, +60m DOES
+      // Backoff in currentHeartbeatMinutes=60 must NOT stretch heartbeat cadence
       await svc.m3Store.updateProactivityState((cur) => ({
         ...cur,
         currentHeartbeatMinutes: 60,
+      }))
+      cycleSpy.mockClear()
+      ;(svc as any).lastCompanionHeartbeatAt = baseNowMs
+      await svc.tickCompanionProactivity(baseNowMs + 30 * 60_000)
+      expect(cycleSpy).toHaveBeenCalledWith({ kind: 'heartbeat' })
+
+      // Explicit meta.checkIntervalMinutes=60 delays +30m and triggers at +60m
+      await svc.m3Store.updateCompanionMeta((cur) => ({
+        ...cur,
+        checkIntervalMinutes: 60,
       }))
       cycleSpy.mockClear()
       ;(svc as any).lastCompanionHeartbeatAt = baseNowMs
@@ -1761,5 +2125,176 @@ describe('Fix Round 1 regressions', () => {
     } finally {
       await svc.stop()
     }
+  })
+
+  it('scopes manual check think context to the target commitment and defines clear verify_readonly vs notify prompt policy', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { ...cur.sourceConsent, codex: true },
+    }))
+    const companion = makeFakeCompanion(m3Store)
+
+    await m3Store.table('commitments').put(
+      'cmt_log',
+      makeCommitment({
+        id: 'cmt_log',
+        statement: '持续关注 cmcc-crawler 的 logs/crawler.log',
+        targetWorkspace: tmp.projectDir,
+        triggerSpec: {
+          conditionSummary: 'logs/crawler.log 超长报错',
+          probe: {
+            kind: 'workspace_file_tail',
+            targetWorkspace: tmp.projectDir,
+            fileGlobs: ['logs/crawler.log'],
+          },
+        },
+      }),
+    )
+    await m3Store.table('commitments').put(
+      'cmt_sources',
+      makeCommitment({
+        id: 'cmt_sources',
+        statement: '长期关注 Codex 工作进展',
+        triggerSpec: {
+          conditionSummary: '出现反复报错或任务停滞时提醒',
+          sourceIds: ['codex'],
+          keywords: [],
+          probe: { kind: 'activity_sources' },
+        },
+      }),
+    )
+
+    const seenContexts: string[] = []
+    const seenCommitments: string[][] = []
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => undefined,
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      collectConsentedSources: async () => ({
+        items: [
+          {
+            id: 'act_err',
+            sourceId: 'codex',
+            sourceRef: 'codex:err-1',
+            timestamp: '2026-12-24T04:00:00.000Z',
+            title: 'repeated_error',
+            summary: '支付回调连续 4 次 ECONNRESET 落库失败',
+          },
+        ],
+        bySource: {},
+      }),
+      think: async ({ contextText, commitments }) => {
+        seenContexts.push(contextText)
+        seenCommitments.push(commitments.map((c) => c.id))
+        return {
+          decision: 'notify',
+          summary: '支付回调连续报错',
+          text: '支付回调入库服务连续 4 次 ECONNRESET 报错，需尽快处理。',
+          urgency: 'high',
+          tokensUsed: 250,
+        }
+      },
+      now: () => Date.parse('2026-12-24T04:05:00.000Z'),
+    })
+
+    const res = await engine.runManualCheck({ commitmentId: 'cmt_sources' })
+    expect(res.findings).toHaveLength(1)
+    expect(seenCommitments).toEqual([['cmt_sources']])
+    expect(seenContexts[0]).toContain('长期关注 Codex 工作进展')
+    expect(seenContexts[0]).not.toContain('logs/crawler.log')
+
+    const sysPrompt = buildProactiveThinkSystemPrompt('balanced')
+    expect(sysPrompt).toContain('verify_readonly')
+    expect(sysPrompt).toContain('targetWorkspace')
+    expect(sysPrompt).toContain('notify')
+    expect(sysPrompt).toContain('silent')
+  })
+
+  it('marks all Stage 3 budgetCandidates in recentSignalHashes after multi-signal notify and logs quiet check on deduped second cycle', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      globalBgProactiveEnabled: true,
+      checkIntervalMinutes: 15,
+      proactiveContactLevel: 'balanced',
+      sourceConsent: { ...cur.sourceConsent, codex: true, agy: true },
+    }))
+    const companion = makeFakeCompanion(m3Store)
+    let nowMs = Date.parse('2026-12-28T06:00:00.000Z')
+    const thinkSpy = vi.fn(async () => ({
+      decision: 'notify' as const,
+      summary: '发现连续报错与停滞任务',
+      text: '支付对账连续报错且订单归档任务停滞超 3 小时。',
+      urgency: 'high' as const,
+      tokensUsed: 380,
+    }))
+
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => undefined,
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      collectConsentedSources: async () => ({
+        items: [
+          {
+            id: 'act_normal',
+            sourceId: 'codex',
+            sourceRef: 'codex:r11-normal',
+            timestamp: '2026-12-28T05:55:00.000Z',
+            title: '样式微调',
+            summary: '按钮间距微调完成，单测全部通过。',
+          },
+          {
+            id: 'act_err',
+            sourceId: 'codex',
+            sourceRef: 'codex:r11-err',
+            timestamp: '2026-12-28T05:56:00.000Z',
+            title: '支付对账重复报错',
+            summary: '连续 5 次抛出 ETIMEDOUT 写入失败，阻塞结算。',
+          },
+          {
+            id: 'act_stall',
+            sourceId: 'agy',
+            sourceRef: 'agy:r11-stall',
+            timestamp: '2026-12-28T05:57:00.000Z',
+            title: '归档迁移停滞',
+            summary: '核心迁移脚本卡住停滞 3.5 小时无输出。',
+          },
+        ],
+        bySource: {},
+      }),
+      think: thinkSpy,
+      now: () => nowMs,
+    })
+
+    // Cycle 1: notifies once for BOTH urgent signals, marks BOTH hashes
+    const c1 = await engine.runCycle({ kind: 'heartbeat' })
+    expect(c1.outcome).toBe('notified')
+    expect(c1.thinkCalled).toBe(true)
+    expect(companion.delivered).toHaveLength(1)
+    expect(Object.keys(m3Store.getProactivityState().recentSignalHashes)).toHaveLength(2)
+
+    // Cycle 2 (after 25 min, even past global cooldown): BOTH signals are deduped -> 0 tokens, no duplicate push, quiet timeline logged
+    nowMs += 25 * 60_000
+    const c2 = await engine.runCycle({ kind: 'heartbeat' })
+    expect(c2.outcome).toBe('silent')
+    expect(c2.reason).toBe('below_contact_threshold') // only act_normal (low urgency) remains after act_err & act_stall dedup!
+    expect(c2.thinkCalled).toBe(false)
+    expect(c2.tokensUsed).toBe(0)
+    expect(thinkSpy).toHaveBeenCalledTimes(1)
+    expect(companion.delivered).toHaveLength(1)
+    expect(m3Store.table('timeline_events').list().some((e) => e.kind === 'check_completed_quiet')).toBe(true)
   })
 })

@@ -856,10 +856,10 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     miniHost.mount(mainComp, {})
     await flushAsync()
 
-    const settingsBtn = miniHost.findAll(
-      (n) => n.type === 'button' && miniHost.textOf(n) === '设置',
+    const customTab = miniHost.findAll(
+      (n) => n.type === 'button' && n.props?.['data-tab'] === 'custom',
     )[0]!
-    settingsBtn.props.onClick()
+    customTab.props.onClick()
 
     const toggleWsBtn = miniHost.findAll(
       (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-legacy-ws-toggle',
@@ -1045,6 +1045,135 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     store.dispose()
   })
 
+  it('Polish R1 #1: prevents duplicate commitment_receipt pills when Harness omits props.turn', async () => {
+    const { selectCompanionTurnTailCards } = await import('../src/client/companion-cards.js')
+
+    const cards = [
+      {
+        id: 'rcpt_old_turn',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        turn: 1,
+        commitmentId: 'cmt_old',
+        title: '旧回合跟进',
+        summary: '每小时',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:01:00Z',
+      },
+      {
+        id: 'rcpt_new_a',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        turn: 5,
+        commitmentId: 'cmt_same',
+        title: '较早版本跟进',
+        summary: '每小时',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:05:00Z',
+      },
+      {
+        id: 'rcpt_new_b',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        turn: 5,
+        commitmentId: 'cmt_same',
+        title: '最新跟进',
+        summary: '每 30 分钟',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:06:00Z',
+      },
+      {
+        id: 'rcpt_new_other',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        turn: 5,
+        commitmentId: 'cmt_other',
+        title: '另一条同回合跟进',
+        summary: '每天',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:05:30Z',
+      },
+    ]
+
+    // Non-latest turn with turn=undefined -> MUST be empty (no duplicates across earlier turns)
+    expect(
+      selectCompanionTurnTailCards({
+        mode: 'companion',
+        activeSegmentId: 'cmp_1',
+        sessionId: 'cmp_1',
+        turn: undefined,
+        isLatestTurn: false,
+        cards,
+      }),
+    ).toEqual([])
+
+    // Latest turn with turn=undefined -> highest card.turn wins, deduped by commitmentId keeping newest createdAt
+    const latest = selectCompanionTurnTailCards({
+      mode: 'companion',
+      activeSegmentId: 'cmp_1',
+      sessionId: 'cmp_1',
+      turn: undefined,
+      isLatestTurn: true,
+      cards,
+    })
+    expect(latest.map((c) => c.id)).toEqual(['rcpt_new_b', 'rcpt_new_other'])
+
+    // Explicit opts.turn still matches exact card.turn identically
+    const turn1 = selectCompanionTurnTailCards({
+      mode: 'companion',
+      activeSegmentId: 'cmp_1',
+      sessionId: 'cmp_1',
+      turn: 1,
+      isLatestTurn: false,
+      cards,
+    })
+    expect(turn1.map((c) => c.id)).toEqual(['rcpt_old_turn'])
+
+    // Unturned receipts also deduplicate by commitmentId keeping newest createdAt on latest only
+    const unturned = [
+      {
+        id: 'u1',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        commitmentId: 'cmt_u',
+        title: '旧版',
+        summary: '每小时',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:01:00Z',
+      },
+      {
+        id: 'u2',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        commitmentId: 'cmt_u',
+        title: '新版',
+        summary: '每 30 分钟',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:02:00Z',
+      },
+    ]
+    expect(
+      selectCompanionTurnTailCards({
+        mode: 'companion',
+        activeSegmentId: 'cmp_1',
+        sessionId: 'cmp_1',
+        turn: undefined,
+        isLatestTurn: false,
+        cards: unturned,
+      }),
+    ).toEqual([])
+    expect(
+      selectCompanionTurnTailCards({
+        mode: 'companion',
+        activeSegmentId: 'cmp_1',
+        sessionId: 'cmp_1',
+        turn: undefined,
+        isLatestTurn: true,
+        cards: unturned,
+      }).map((c) => c.id),
+    ).toEqual(['u2'])
+  })
+
   it('suppresses technical jargon across header, history ledger, recovery banner, matters drawer, and memory drawer', async () => {
     const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
     const { createCompanionMain } = await import('../src/client/companion-main.js')
@@ -1110,6 +1239,35 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
       if (url.endsWith('/__dafeiyu/companion/recover')) {
         return new Response(JSON.stringify({ ok: true, segment: { id: 'cmp_2' } }), { status: 200 })
       }
+      if (url.includes('/__dafeiyu/companion/memories')) {
+        return new Response(
+          JSON.stringify({
+            memories: [
+              {
+                id: 'mem_jargon_1',
+                layer: 'user',
+                canonicalKey: 'user:display-name',
+                status: 'active',
+                title: '称呼',
+                summary: '希望叫小鲸',
+                content: '希望叫小鲸',
+                provenance: [
+                  {
+                    sourceKind: 'user_edit',
+                    sourceRef: 'ui:1',
+                    observedAt: '2026-12-23T10:00:00Z',
+                    confidence: 1,
+                    userConfirmed: true,
+                  },
+                ],
+                createdAt: '2026-12-23T10:00:00Z',
+                updatedAt: '2026-12-23T10:00:00Z',
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
       if (url.endsWith('/__dafeiyu/state')) {
         return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
       }
@@ -1132,21 +1290,24 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     expect(mainText).not.toContain('Corrupt zstd frame')
     expect(mainText).toContain('重新连接对话')
 
-    // Matters drawer
-    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === '事项')[0]!.props.onClick()
+    // Matters alias routes cleanly to Activity tab in the Dot right panel
+    store.setActiveDrawer('matters')
+    expect(store.getSnapshot().activePanelTab).toBe('activity')
     const mattersText = miniHost.textOf(
-      miniHost.findAll((n) => n.props?.className === 'dfy-companion-drawer')[0],
+      miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')[0],
     )
-    expect(mattersText).toContain('事项与答应你的事')
-    assertNoForbiddenJargon(mattersText, 'matters drawer')
+    expect(mattersText).toContain('正在跟进')
+    assertNoForbiddenJargon(mattersText, 'activity panel')
 
-    // Memory drawer
-    miniHost.findAll((n) => n.type === 'button' && miniHost.textOf(n) === '记忆')[0]!.props.onClick()
+    // Memory alias routes cleanly to Memory tab in the Dot right panel
+    store.setActiveDrawer('memory')
+    expect(store.getSnapshot().activePanelTab).toBe('memory')
+    await flushAsync()
     const memoryText = miniHost.textOf(
-      miniHost.findAll((n) => n.props?.className === 'dfy-companion-drawer')[0],
+      miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')[0],
     )
-    expect(memoryText).toContain('大肥鱼记住了什么')
-    assertNoForbiddenJargon(memoryText, 'memory drawer')
+    expect(memoryText).toContain('关于你')
+    assertNoForbiddenJargon(memoryText, 'memory panel')
     miniHost.unmount()
 
     // History ledger & cursor pagination (beforeSegmentSeq + beforeSeq)
@@ -1174,14 +1335,28 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     store.dispose()
   })
 
-  it('bounds and makes .dfy-companion-history and .dfy-companion-welcome scrollable inside overflow-hidden body', async () => {
+  it('lets .dfy-companion-views expand inside DSH [data-conversation-scroll] so chat scrolls while locking only on composer overlay', async () => {
     const stylesSource = await fs.readFile(path.join(process.cwd(), 'src/client/styles.ts'), 'utf8')
     const viewsBlock = stylesSource.match(/\.dfy-companion-views\s*\{[^}]*\}/)?.[0] ?? ''
+    const overlayBlock =
+      stylesSource.match(
+        /\.dfy-companion-views:has\(\[data-conversation-composer-overlay\]\)\s*\{[^}]*\}/,
+      )?.[0] ?? ''
     const welcomeBlock = stylesSource.match(/\.dfy-companion-welcome\s*\{[^}]*\}/)?.[0] ?? ''
     const historyBlock = stylesSource.match(/\.dfy-companion-history\s*\{[^}]*\}/)?.[0] ?? ''
 
-    expect(viewsBlock).toContain('min-height: 0')
-    expect(viewsBlock).toContain('overflow: hidden')
+    // Inside DSH's [data-conversation-scroll] (.an3WzG_scrollBody), ChatView disables inner scroll
+    // (overflow: clip visible) and relies on the outer scrollBody growing vertically. Shrinking or
+    // clipping .dfy-companion-views traps messages behind the sticky composer and disables scrolling.
+    expect(viewsBlock).toContain('flex: 1 0 auto')
+    expect(viewsBlock).toContain('min-height: auto')
+    expect(viewsBlock).not.toContain('min-height: 0')
+    expect(viewsBlock).not.toContain('overflow: hidden')
+
+    // Match DSH's native overlay rule only when a composer overlay is active
+    expect(overlayBlock).toContain('flex: 1 1 0')
+    expect(overlayBlock).toContain('min-height: 0')
+    expect(overlayBlock).toContain('overflow: hidden')
 
     expect(welcomeBlock).toContain('overflow-y: auto')
     expect(welcomeBlock).toContain('max-height:')
@@ -1488,6 +1663,390 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
       expect(zhJson.companion.drawers[key]).toContain('本地文件')
       assertNoForbiddenJargon(enJson.companion.drawers[key], fullKey)
       assertNoForbiddenJargon(zhJson.companion.drawers[key], fullKey)
+    }
+  })
+
+  it('Review Focus #5: enforces zero literal colors, zero CSS-module hashes, zero pet refs, safe native chat selectors, and reduced-motion guard in styles.ts', async () => {
+    const stylesSource = await fs.readFile(path.join(process.cwd(), 'src/client/styles.ts'), 'utf8')
+
+    // Zero literal colors anywhere in styles.ts (rules or comments)
+    expect(stylesSource).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+    expect(stylesSource).not.toMatch(/\brgba?\s*\(/i)
+    expect(stylesSource).not.toMatch(/\bhsla?\s*\(/i)
+
+    // Zero Harness CSS-module hash selectors (e.g. .V4vHZW_foo, .an3WzG_scrollBody)
+    expect(stylesSource).not.toMatch(/\.[A-Za-z0-9]{6}_/)
+
+    // Zero third-party desktop pet selectors or references
+    expect(stylesSource).not.toMatch(/\b(clawd|shimeji|tamagotchi|live2d|desktop[-_]?pet)\b/i)
+
+    // 3-column Dot layout & drag resizer & panel width token & drawer overlay
+    const mainBlock = stylesSource.match(/\.dfy-companion-main\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(mainBlock).toContain('display: flex')
+    expect(mainBlock).toContain('flex-direction: row')
+    expect(stylesSource).toMatch(/\.dfy-companion-stage\s*\{[^}]*flex:\s*1 1 auto/)
+    expect(stylesSource).toMatch(/\.dfy-companion-resizer\s*\{[^}]*cursor:\s*col-resize/)
+    expect(stylesSource).toMatch(
+      /\.dfy-companion-panel\s*\{[^}]*width:\s*var\(--dfy-panel-width,\s*340px\)/,
+    )
+    expect(stylesSource).toMatch(/\[data-panel-mode="drawer"\]\s+\.dfy-companion-panel\s*\{/)
+    expect(stylesSource).toMatch(
+      /\.dfy-companion-drawer-backdrop\s*\{[^}]*background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-bg-layer-1\)\s*48%,\s*transparent\);[^}]*backdrop-filter:\s*blur\(2px\)/,
+    )
+
+    // Preserved .dfy-companion-views scroll contract
+    expect(stylesSource).toMatch(
+      /\.dfy-companion-views\s*\{[^}]*flex:\s*1 0 auto;[^}]*min-height:\s*auto;/,
+    )
+    expect(stylesSource).toMatch(
+      /\.dfy-companion-views:has\(\[data-conversation-composer-overlay\]\)\s*\{[^}]*overflow:\s*hidden;/,
+    )
+
+    // Scoped native chat progressive enhancement selectors
+    const userBubbleBlock =
+      stylesSource.match(
+        /\[data-dfy-companion-main\]\s+\[data-chat-flow-kind="user"\]\s+\[data-message-bubble\]\s*\{[^}]*\}/,
+      )?.[0] ?? ''
+    expect(userBubbleBlock).toContain('border-radius: 18px')
+    expect(userBubbleBlock).toContain('max-width: 100%')
+    expect(userBubbleBlock).not.toContain('max-width: 80%')
+    expect(stylesSource).toContain(
+      '[data-dfy-companion-main] [data-chat-group-part="response"]:not(:has(pre, table, ul, ol, h1, h2, h3, blockquote, p + p + p))',
+    )
+    const activeTabBlock =
+      stylesSource.match(/\.dfy-companion-tab--active\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(activeTabBlock).toContain('background: var(--dsw-alias-bg-module-platform)')
+    expect(activeTabBlock).toContain('box-shadow: none')
+    expect(activeTabBlock).toContain('font-weight: 600')
+
+    // Quiet chrome folding keeps running, expanded, errors, max-tokens, overlays, and alerts visible
+    expect(stylesSource).toMatch(
+      /\[data-dfy-quiet-chrome="true"\]\s+\[data-composer-stat\]\s*\{\s*display:\s*none;/,
+    )
+    const turnProcessSelector =
+      '[data-dfy-quiet-chrome="true"] [data-chat-flow-kind="turn-process"]:not(:has('
+    const tpIdx = stylesSource.indexOf(turnProcessSelector)
+    expect(tpIdx).toBeGreaterThan(-1)
+    const tpHeader = stylesSource.slice(tpIdx, stylesSource.indexOf('{', tpIdx))
+    for (const excluded of [
+      '[data-chat-running]',
+      '[aria-expanded="true"]',
+      '[data-chat-flow-kind="turn-error"]',
+      '[data-chat-flow-kind="turn-max-tokens"]',
+      '[data-conversation-composer-overlay]',
+      '[role="alert"]',
+    ]) {
+      expect(tpHeader, `quiet-chrome turn-process must exclude ${excluded}`).toContain(excluded)
+    }
+    const selfNotIdx = tpHeader.indexOf(')):not(')
+    expect(selfNotIdx, 'quiet-chrome turn-process must also chain self-attribute :not(...) exclusions').toBeGreaterThan(-1)
+    const selfNotClause = tpHeader.slice(selfNotIdx + 2)
+    for (const excluded of [
+      '[data-chat-running]',
+      '[aria-expanded="true"]',
+      '[role="alert"]',
+      '[data-chat-flow-kind="turn-error"]',
+      '[data-chat-flow-kind="turn-max-tokens"]',
+      '[data-conversation-composer-overlay]',
+    ]) {
+      expect(selfNotClause, `quiet-chrome turn-process self :not() must exclude ${excluded}`).toContain(excluded)
+    }
+
+    // Core Dot UI selectors from Tasks 10–12 must be styled
+    for (const selector of [
+      '.dfy-companion-stage-bar',
+      '.dfy-companion-more-btn',
+      '.dfy-companion-menu',
+      '.dfy-companion-panel-toggle',
+      '.dfy-companion-toggle-dot',
+      '.dfy-companion-avatar-img',
+      '.dfy-companion-panel-status-dot',
+      '.dfy-companion-tabs',
+      '.dfy-companion-tab--active',
+      '.dfy-companion-tab-dot',
+      '.dfy-activity-row',
+      '.dfy-activity-timeline-item',
+      '.dfy-activity-undo-toast',
+      '.dfy-memory-row',
+      '.dfy-memory-row-actions',
+      '.dfy-memory-distill-modal',
+      '.dfy-custom-row',
+      '.dfy-custom-pills',
+      '.dfy-custom-pill--active',
+      '.dfy-custom-stepper',
+      '.dfy-custom-saved-badge',
+      '.dfy-custom-advanced',
+      '.dfy-companion-receipt-pill',
+      '.dfy-companion-turn-card--light',
+    ]) {
+      expect(stylesSource, `styles.ts should define ${selector}`).toContain(selector)
+    }
+
+    // Whale breathing animation exists and is disabled under prefers-reduced-motion: reduce
+    expect(stylesSource).toContain('@keyframes dfy-whale-breathe')
+    const reducedMotionMatch = stylesSource.match(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/,
+    )
+    expect(reducedMotionMatch).not.toBeNull()
+    expect(reducedMotionMatch![1]).toContain('.dfy-companion-avatar-img')
+    expect(reducedMotionMatch![1]).toContain('animation: none')
+  })
+
+  it('Fix R1: lifts distill modal above drawer stacking context, stops reduced-motion working dot pulse, and restores stepper focus-within ring', async () => {
+    const stylesSource = await fs.readFile(path.join(process.cwd(), 'src/client/styles.ts'), 'utf8')
+
+    // 1. .dfy-memory-distill-backdrop uses z-index: 1000 and drawer elevates stacking context when modal is open
+    const distillBackdropBlock =
+      stylesSource.match(/\.dfy-memory-distill-backdrop\s*\{[^}]*position:\s*fixed[^}]*\}/)?.[0] ??
+      ''
+    expect(distillBackdropBlock).toMatch(/z-index:\s*1000\b/)
+    expect(distillBackdropBlock).not.toMatch(/z-index:\s*60\b/)
+    expect(stylesSource).toMatch(
+      /\[data-panel-mode="drawer"\]\s+\.dfy-companion-panel:has\(\.dfy-memory-distill-backdrop\)\s*\{[^}]*z-index:\s*1000\b/,
+    )
+
+    // 2. prefers-reduced-motion matches full (0,3,0) working status dot selector
+    const reducedMotionMatch = stylesSource.match(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/,
+    )
+    expect(reducedMotionMatch).not.toBeNull()
+    expect(reducedMotionMatch![1]).toContain(
+      '.dfy-companion-panel-status[data-status-tone="working"] .dfy-companion-panel-status-dot',
+    )
+    expect(reducedMotionMatch![1]).toContain('animation: none')
+
+    // 3. .dfy-custom-stepper:focus-within provides a visible token-based focus indicator
+    const stepperFocusBlock =
+      stylesSource.match(/\.dfy-custom-stepper:focus-within\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(stepperFocusBlock).toContain('var(--dsw-alias-state-business-primary)')
+    expect(stepperFocusBlock).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\(/i)
+  })
+
+  it('Review Focus #5: degrades cleanly when conversation.content renders plain DOM with zero data-* attributes', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const sessionHandle = {
+      id: 'cmp_plain',
+      isRunning: false,
+      cancel: vi.fn(),
+      release: vi.fn(),
+    }
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(
+          JSON.stringify(
+            createCompanionStateResponse({ onboarded: true, activeSegmentId: 'cmp_plain' }),
+          ),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(
+          JSON.stringify({
+            followUps: [],
+            standaloneMatters: [],
+            globalCheck: { enabled: false, notifiedToday: 0, dailyMessageCap: 5 },
+            timelineGroups: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/memories')) {
+        return new Response(JSON.stringify({ memories: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/cards')) {
+        return new Response(JSON.stringify({ cards: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const Main = createCompanionMain(store, {
+      getOptionalService: (<T,>(name: string): T | undefined =>
+        (name === 'sessions' ? { retain: () => sessionHandle } : undefined) as T | undefined),
+    })
+
+    const PlainSessionProvider = (p: any) =>
+      miniHost.react.createElement('div', null, p.children)
+
+    // Plain mock conversation.content containing ZERO data-* attributes
+    const renderPlainSlot = () =>
+      miniHost.react.createElement(
+        'section',
+        null,
+        miniHost.react.createElement('article', null, miniHost.react.createElement('p', null, '你好，普通结构消息')),
+        miniHost.react.createElement('div', null, miniHost.react.createElement('textarea', null)),
+      )
+
+    expect(() => {
+      miniHost.mount(Main, {
+        SessionProvider: PlainSessionProvider,
+        renderSlot: renderPlainSlot,
+      })
+    }).not.toThrow()
+    await flushAsync()
+
+    const renderedText = miniHost.textOf(miniHost.getTree())
+    expect(renderedText).toContain('你好，普通结构消息')
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('verifies 4-way locale parity across all companion.* keys and zero FORBIDDEN_COPY across all 3 default Dot views', async () => {
+    const fsSync = await import('node:fs')
+    const { DafeiyuApiClient, createDafeiyuClientStore, FALLBACK_EN, FALLBACK_ZH } =
+      await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const enJson = JSON.parse(
+      fsSync.readFileSync(path.resolve(process.cwd(), 'locale/en.json'), 'utf8'),
+    )
+    const zhJson = JSON.parse(
+      fsSync.readFileSync(path.resolve(process.cwd(), 'locale/zh.json'), 'utf8'),
+    )
+
+    function flattenKeys(obj: Record<string, unknown>, prefix = ''): Record<string, string> {
+      const out: Record<string, string> = {}
+      for (const [k, v] of Object.entries(obj)) {
+        const nextKey = prefix ? `${prefix}.${k}` : k
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          Object.assign(out, flattenKeys(v as Record<string, unknown>, nextKey))
+        } else {
+          out[nextKey] = String(v)
+        }
+      }
+      return out
+    }
+
+    const enCompanion = flattenKeys(enJson.companion, 'companion')
+    const zhCompanion = flattenKeys(zhJson.companion, 'companion')
+    const fbEnCompanion = Object.fromEntries(
+      Object.entries(FALLBACK_EN).filter(([k]) => k.startsWith('companion.')),
+    )
+    const fbZhCompanion = Object.fromEntries(
+      Object.entries(FALLBACK_ZH).filter(([k]) => k.startsWith('companion.')),
+    )
+
+    const allKeys = Array.from(
+      new Set([
+        ...Object.keys(enCompanion),
+        ...Object.keys(zhCompanion),
+        ...Object.keys(fbEnCompanion),
+        ...Object.keys(fbZhCompanion),
+      ]),
+    ).sort()
+    expect(allKeys.length).toBeGreaterThan(250)
+
+    for (const key of allKeys) {
+      expect(enCompanion[key], `en.json missing ${key}`).toBeDefined()
+      expect(zhCompanion[key], `zh.json missing ${key}`).toBeDefined()
+      expect(fbEnCompanion[key], `FALLBACK_EN parity mismatch for ${key}`).toBe(enCompanion[key])
+      expect(fbZhCompanion[key], `FALLBACK_ZH parity mismatch for ${key}`).toBe(zhCompanion[key])
+    }
+
+    // Check zero FORBIDDEN_COPY across all 3 default rendered Dot panel views (outside collapsed <details>)
+    const EXTENDED_FORBIDDEN = [
+      ...FORBIDDEN_JARGON,
+      '本地预筛',
+      'AgentKB',
+      'Jaccard',
+      'SHA-256',
+      'Stage',
+      'Tier',
+    ]
+
+    function textExcludingDetails(node: any): string {
+      if (node === null || node === undefined || typeof node === 'boolean') return ''
+      if (typeof node === 'string' || typeof node === 'number') return String(node)
+      if (Array.isArray(node)) return node.map(textExcludingDetails).join('')
+      if (node.type === 'details') return ''
+      return textExcludingDetails(node.props?.children)
+    }
+
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(
+          JSON.stringify(createCompanionStateResponse({ onboarded: true })),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        return new Response(
+          JSON.stringify({
+            followUps: [
+              {
+                id: 'cmt_1',
+                kind: 'commitment',
+                title: '关注 PR 合并状态',
+                status: 'active',
+                scopeLabel: 'dsh-dafeiyu',
+                conditionSummary: '出现新评论时提醒',
+                checkIntervalMinutes: 30,
+                lastSilentReason: 'no_change',
+              },
+            ],
+            standaloneMatters: [],
+            globalCheck: { enabled: false, notifiedToday: 0, dailyMessageCap: 5 },
+            timelineGroups: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/memories')) {
+        return new Response(JSON.stringify({ memories: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/cards')) {
+        return new Response(JSON.stringify({ cards: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 })
+    })
+
+    for (const localeCode of ['zh', 'en'] as const) {
+      const store = createDafeiyuClientStore({
+        api: new DafeiyuApiClient(fetchStub as any),
+        locale: { current: localeCode },
+      })
+      await store.refresh()
+      await store.refreshCompanionState()
+      const Main = createCompanionMain(store, { getOptionalService: () => undefined })
+      miniHost.mount(Main, {})
+      await flushAsync()
+
+      for (const tabId of ['activity', 'memory', 'custom'] as const) {
+        const tabBtn = miniHost.findAll(
+          (n) => n.type === 'button' && n.props?.['data-tab'] === tabId,
+        )[0]!
+        tabBtn.props.onClick()
+        await flushAsync()
+        const panelNode = miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')[0]!
+        const visibleText = textExcludingDetails(panelNode)
+        for (const term of EXTENDED_FORBIDDEN) {
+          expect(
+            visibleText,
+            `Forbidden copy "${term}" leaked in ${localeCode}/${tabId} default view`,
+          ).not.toContain(term)
+        }
+      }
+
+      miniHost.unmount()
+      store.dispose()
     }
   })
 })

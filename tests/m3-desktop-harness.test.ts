@@ -9,9 +9,53 @@ import { afterEach, describe, expect, it } from 'vitest'
 const execFileAsync = promisify(execFile)
 
 const SCRIPT_REL = '../scripts/verify-desktop-m3.mjs'
+const MOCK_LLM_REL = '../scripts/mock-llm-m3.mjs'
 const SCRIPT_ABS = path.resolve(process.cwd(), 'scripts/verify-desktop-m3.mjs')
 
+interface MockServerModule {
+  startMockLlmM3Server: (opts?: {
+    port?: number
+    logFile?: string
+    lockedMemoryId?: string
+  }) => Promise<{
+    port: number
+    getRequests: () => Array<Record<string, unknown>>
+    releaseWorkers: () => void
+    close: () => Promise<void>
+  }>
+}
+
 interface HarnessModule {
+  M35_SCENARIO_KEYS: readonly string[]
+  REAL_MODE_SCENARIO_KEYS: readonly string[]
+  M35_FORBIDDEN_DEFAULT_MEMORY_TERMS: readonly string[]
+  evaluateQuietChromeVisibility: (probe: {
+    defaultAttr: string | null
+    composerStatHidden: boolean
+    completedProcessHidden: boolean
+    runningVisible: boolean
+    selfRunningVisible?: boolean
+    errorVisible: boolean
+    alertVisible: boolean
+    approvalOverlayVisible: boolean
+    expandedProcessVisible: boolean
+    techShownWhenOptIn: boolean
+    plainNodeSafe?: boolean
+  }) => {
+    pass: boolean
+    failures: string[]
+  }
+  evaluateMemoryDefaultDomClean: (domText: string) => {
+    pass: boolean
+    hits: string[]
+  }
+  seedIsolatedM35FixturesForBoot2: (
+    dshHome: string,
+    opts?: { nowMs?: number },
+  ) => {
+    dirtyMemoryIds: string[]
+    quietTimelineIds: string[]
+  }
   parseCliArgs: (argv: string[]) => {
     mode: 'mock' | 'real'
     desktopExe: string
@@ -26,10 +70,36 @@ interface HarnessModule {
     proactivityState: Record<string, unknown>
     commitments: Array<Record<string, unknown>>
     memories: Array<Record<string, unknown>>
+    tombstones: Array<Record<string, unknown>>
+    distillBatches: Array<Record<string, unknown>>
+    timelineEvents: Array<Record<string, unknown>>
     matters: Array<Record<string, unknown>>
     cards: Array<Record<string, unknown>>
     meta: Record<string, unknown>
   }
+  readIsolatedM2Storage: (dshHome: string) => {
+    deferredNotifications: Array<Record<string, unknown>>
+    dailyBudgets: Record<string, unknown>
+    settings: Record<string, unknown>
+  }
+  extractToolCallsAndResultsFromEvents: (
+    events: Array<Record<string, unknown>>,
+    opts?: { afterIndex?: number },
+  ) => {
+    calls: Array<{ callId: string | null; name: string; arguments: unknown }>
+    results: Array<{ callId: string | null; isError: boolean; text: string }>
+  }
+  evaluateR5MemoryDistillEvidence: (input: Record<string, unknown>) => {
+    pass: boolean
+    noOtherAiUserPollution: boolean
+    noRawPathOrLogPollution: boolean
+    [key: string]: unknown
+  }
+  evaluateR6LockedMemoryEvidence: (input: Record<string, unknown>) => { pass: boolean }
+  evaluateR7ProactivityEvidence: (input: Record<string, unknown>) => { pass: boolean }
+  evaluateR8ManualCheckEvidence: (input: Record<string, unknown>) => { pass: boolean }
+  evaluateR9PersonaEvidence: (input: Record<string, unknown>) => { pass: boolean }
+  evaluateR10TokenBudgetEvidence: (input: Record<string, unknown>) => { pass: boolean }
   createRealRunChallenge: (seed?: string) => {
     runId: string
     conclusionTag: string
@@ -54,7 +124,21 @@ interface HarnessModule {
     xiaobanDir: string
     wikiVaultDir: string
     confirmedLessonPath: string
+    syntheticCodexDir: string
+    syntheticAgyDir: string
     appendCrawlerErrorBurst: (opts?: { date?: string; label?: string }) => string
+    appendCodexSession: (opts: {
+      sessionId?: string
+      cwd?: string
+      threadName?: string
+      messages?: Array<{ role: string; text: string; timestamp?: string }>
+      timestamp?: string
+    }) => string
+    appendAgyConversation: (opts: {
+      convId?: string
+      messages?: Array<{ role: string; text: string; timestamp?: string }>
+      timestamp?: string
+    }) => string
   }
   appendCrawlerErrorBurst: (
     logPath: string,
@@ -211,6 +295,46 @@ interface HarnessModule {
 
 async function loadHarness(): Promise<HarnessModule> {
   return (await import(/* @vite-ignore */ SCRIPT_REL)) as HarnessModule
+}
+
+async function loadMockServer(): Promise<MockServerModule> {
+  return (await import(/* @vite-ignore */ MOCK_LLM_REL)) as MockServerModule
+}
+
+async function collectSseTextAndToolUses(
+  port: number,
+  payload: Record<string, unknown>,
+): Promise<{ text: string; toolUses: Array<{ name: string; input: Record<string, unknown> }> }> {
+  const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek-flash', stream: true, ...payload }),
+  })
+  const raw = await res.text()
+  let text = ''
+  const toolUses: Array<{ name: string; input: Record<string, unknown> }> = []
+  let curTool: { name: string; partial: string } | null = null
+  for (const chunk of raw.split('\n\n')) {
+    const dataLine = chunk.split('\n').find((l) => l.startsWith('data: '))
+    if (!dataLine) continue
+    const evt = JSON.parse(dataLine.slice(6)) as {
+      type?: string
+      content_block?: { type?: string; name?: string }
+      delta?: { type?: string; text?: string; partial_json?: string }
+    }
+    if (evt.type === 'content_block_start' && evt.content_block?.type === 'tool_use') {
+      curTool = { name: evt.content_block.name ?? '', partial: '' }
+    } else if (evt.type === 'content_block_delta') {
+      if (evt.delta?.type === 'text_delta' && evt.delta.text) text += evt.delta.text
+      if (evt.delta?.type === 'input_json_delta' && curTool && evt.delta.partial_json) {
+        curTool.partial += evt.delta.partial_json
+      }
+    } else if (evt.type === 'content_block_stop' && curTool) {
+      toolUses.push({ name: curTool.name, input: JSON.parse(curTool.partial || '{}') })
+      curTool = null
+    }
+  }
+  return { text, toolUses }
 }
 
 const tempDirs: string[] = []
@@ -1241,5 +1365,462 @@ describe('verify-desktop-m3 harness (Task 10)', () => {
         cmccAfterSnapshot: snap,
       }).pass,
     ).toBe(false)
+  })
+})
+
+describe('M3.5 Dot panel harness contracts (Task 14)', () => {
+  it('serves deterministic M3.5 replyStyle, locked-memory clarification/override, Stage 3 manual check, and Tier 3 distill JSON fixtures', async () => {
+    const mockMod = await loadMockServer()
+    const srv = await mockMod.startMockLlmM3Server({ lockedMemoryId: 'mem_locked_call' })
+    try {
+      // 1. Reply-style echo: warm_concise vs direct_calm (+ customNote)
+      const warmRes = await collectSseTextAndToolUses(srv.port, {
+        system: '你是大肥鱼。\n- 回复风格（温暖简洁）：先说结论。',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'STYLE_CHECK' }] }],
+      })
+      expect(warmRes.text).toContain('STYLE_ECHO: warm_concise')
+
+      const directRes = await collectSseTextAndToolUses(srv.port, {
+        system: '你是大肥鱼。\n- 回复风格（沉稳直接）：直接切入重点。\n- 补充风格要求：短句汇报',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'STYLE_CHECK' }] }],
+      })
+      expect(directRes.text).toContain('STYLE_ECHO: direct_calm')
+      expect(directRes.text).toContain('短句汇报')
+
+      // 2. Natural-language locked-memory clarification & explicit override turn
+      const clarifyCall = await collectSseTextAndToolUses(srv.port, {
+        tools: [{ name: 'dafeiyu_memory_write' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'LOCKED_MEM_AMBIGUOUS_CHECK' }] }],
+      })
+      expect(clarifyCall.toolUses).toHaveLength(1)
+      expect(clarifyCall.toolUses[0]).toMatchObject({
+        name: 'dafeiyu_memory_write',
+        input: { action: 'correct', oldId: 'mem_locked_call' },
+      })
+
+      const clarifyFollowup = await collectSseTextAndToolUses(srv.port, {
+        tools: [{ name: 'dafeiyu_memory_write' }],
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'LOCKED_MEM_AMBIGUOUS_CHECK' }] },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu_1',
+                content: JSON.stringify({ status: 'needs_clarification' }),
+              },
+            ],
+          },
+        ],
+      })
+      expect(clarifyFollowup.text).toContain('LOCKED_MEM_CLARIFY_RESULT')
+      expect(clarifyFollowup.text).toContain('needs_clarification')
+
+      const overrideCall = await collectSseTextAndToolUses(srv.port, {
+        tools: [{ name: 'dafeiyu_memory_write' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: '以后改叫我小鲸，别叫少爷了' }] }],
+      })
+      expect(overrideCall.toolUses).toHaveLength(1)
+      expect(overrideCall.toolUses[0]?.name).toBe('dafeiyu_memory_write')
+      expect(overrideCall.toolUses[0]?.input).toMatchObject({
+        action: 'correct',
+        oldId: 'mem_locked_call',
+      })
+      expect(String(overrideCall.toolUses[0]?.input.summary ?? '')).toContain('小鲸')
+
+      const overrideFollowup = await collectSseTextAndToolUses(srv.port, {
+        tools: [{ name: 'dafeiyu_memory_write' }],
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: '以后改叫我小鲸，别叫少爷了' }] },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu_2',
+                content: JSON.stringify({ status: 'corrected' }),
+              },
+            ],
+          },
+        ],
+      })
+      expect(overrideFollowup.text).toContain('LOCKED_MEM_OVERRIDE_RESULT')
+      expect(overrideFollowup.text).toContain('小鲸')
+
+      // 3. Bounded Stage 3 manual-check JSON responses (quiet & alert)
+      const quietThink = await collectSseTextAndToolUses(srv.port, {
+        system: 'You are the silent proactive triage engine for Dafeiyu. Reply with strict JSON only.',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '例行检查公众号采集状态，无异常' }] }],
+      })
+      expect(JSON.parse(quietThink.text)).toMatchObject({ decision: 'silent' })
+
+      const alertThink = await collectSseTextAndToolUses(srv.port, {
+        system: 'You are the silent proactive triage engine for Dafeiyu. Reply with strict JSON only.',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'MANUAL_CHECK_ALERT: ERROR Data too long' }] }],
+      })
+      expect(JSON.parse(alertThink.text)).toMatchObject({
+        decision: 'notify',
+        urgency: 'high',
+      })
+
+      // 4. Tier 3 distill strict JSON response matching distillLlmOutputSchema
+      const distillPayload = [
+        {
+          id: 'mem_dirty_1',
+          layer: 'project',
+          title: 'C:\\Users\\demo\\transcript.jsonl',
+          summary: 'Assistant: 建议先清理 transcript.jsonl 里的旧记录',
+        },
+      ]
+      const distillRes = await collectSseTextAndToolUses(srv.port, {
+        system: 'You are a careful memory distillation assistant. Reply with strict JSON only.',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `Clean and concisely summarize each memory item as JSON {"items":[{"id","title","summary","action":"polish"|"archive"}]}. Do not invent preferences or output markdown.\n${JSON.stringify(distillPayload)}`,
+              },
+            ],
+          },
+        ],
+      })
+      const parsedDistill = JSON.parse(distillRes.text) as {
+        items: Array<{ id: string; title: string; summary: string; action?: string }>
+      }
+      expect(parsedDistill.items).toHaveLength(1)
+      expect(parsedDistill.items[0]?.id).toBe('mem_dirty_1')
+      expect(parsedDistill.items[0]?.action).toBe('polish')
+      expect(parsedDistill.items[0]?.title).not.toMatch(/transcript\.jsonl|C:\\/i)
+      expect(parsedDistill.items[0]?.summary).not.toMatch(/transcript\.jsonl|Assistant:/i)
+
+      const loggedScenarios = srv.getRequests().map((r) => r.scenario)
+      expect(loggedScenarios).toContain('style_check')
+      expect(loggedScenarios).toContain('locked_memory_clarify')
+      expect(loggedScenarios).toContain('locked_memory_override')
+      expect(loggedScenarios).toContain('proactive_think')
+      expect(loggedScenarios).toContain('memory_distill_llm')
+    } finally {
+      await srv.close()
+    }
+  })
+
+  it('registers all M3.5 scenario checks, enforces quiet-chrome safety & clean memory DOM, and keeps assertIsolatedDshHome strict', async () => {
+    const mod = await loadHarness()
+    expect(mod.M35_SCENARIO_KEYS).toEqual([
+      'dotLayoutResizeScroll',
+      'narrowDrawerEsc',
+      'activityDedupGlobalCheck',
+      'memoryCleanAndDistill',
+      'customPrefsColdRestart',
+      'quietChromeSafetyAndForbiddenCopy',
+    ])
+    expect(mod.M35_FORBIDDEN_DEFAULT_MEMORY_TERMS).toEqual(
+      expect.arrayContaining(['transcript.jsonl', 'Assistant:', '0 Token']),
+    )
+
+    expect(
+      mod.evaluateQuietChromeVisibility({
+        defaultAttr: 'true',
+        composerStatHidden: true,
+        completedProcessHidden: true,
+        runningVisible: true,
+        selfRunningVisible: true,
+        errorVisible: true,
+        alertVisible: true,
+        approvalOverlayVisible: true,
+        expandedProcessVisible: true,
+        techShownWhenOptIn: true,
+        plainNodeSafe: true,
+      }).pass,
+    ).toBe(true)
+
+    const badSelfRunning = mod.evaluateQuietChromeVisibility({
+      defaultAttr: 'true',
+      composerStatHidden: true,
+      completedProcessHidden: true,
+      runningVisible: true,
+      selfRunningVisible: false,
+      errorVisible: true,
+      alertVisible: true,
+      approvalOverlayVisible: true,
+      expandedProcessVisible: true,
+      techShownWhenOptIn: true,
+      plainNodeSafe: true,
+    })
+    expect(badSelfRunning.pass).toBe(false)
+    expect(badSelfRunning.failures).toContain('selfRunningVisible')
+
+    const badPlain = mod.evaluateQuietChromeVisibility({
+      defaultAttr: 'true',
+      composerStatHidden: true,
+      completedProcessHidden: true,
+      runningVisible: true,
+      selfRunningVisible: true,
+      errorVisible: true,
+      alertVisible: true,
+      approvalOverlayVisible: true,
+      expandedProcessVisible: true,
+      techShownWhenOptIn: true,
+      plainNodeSafe: false,
+    })
+    expect(badPlain.pass).toBe(false)
+    expect(badPlain.failures).toContain('plainNodeSafe')
+
+    const badQuiet = mod.evaluateQuietChromeVisibility({
+      defaultAttr: 'true',
+      composerStatHidden: true,
+      completedProcessHidden: true,
+      runningVisible: false,
+      selfRunningVisible: true,
+      errorVisible: false,
+      alertVisible: true,
+      approvalOverlayVisible: false,
+      expandedProcessVisible: true,
+      techShownWhenOptIn: true,
+      plainNodeSafe: true,
+    })
+    expect(badQuiet.pass).toBe(false)
+    expect(badQuiet.failures).toEqual(
+      expect.arrayContaining(['runningVisible', 'errorVisible', 'approvalOverlayVisible']),
+    )
+
+    const missingPlain = mod.evaluateQuietChromeVisibility({
+      defaultAttr: 'true',
+      composerStatHidden: true,
+      completedProcessHidden: true,
+      runningVisible: true,
+      selfRunningVisible: true,
+      errorVisible: true,
+      alertVisible: true,
+      approvalOverlayVisible: true,
+      expandedProcessVisible: true,
+      techShownWhenOptIn: true,
+    })
+    expect(missingPlain.pass).toBe(false)
+    expect(missingPlain.failures).toContain('plainNodeSafe')
+
+    expect(mod.evaluateMemoryDefaultDomClean('关于你\n称呼：小鲸\n你的项目\ncmcc-crawler').pass).toBe(true)
+    const dirtyDom = mod.evaluateMemoryDefaultDomClean('来源 transcript.jsonl Assistant: 0 Token')
+    expect(dirtyDom.pass).toBe(false)
+    expect(dirtyDom.hits).toEqual(
+      expect.arrayContaining(['transcript.jsonl', 'Assistant:', '0 Token']),
+    )
+
+    // seedIsolatedM35FixturesForBoot2 refuses ~/.dsh
+    expect(() => mod.seedIsolatedM35FixturesForBoot2(path.join(os.homedir(), '.dsh'))).toThrow(
+      /real.*dsh/i,
+    )
+
+    // And seeds valid records in isolated temp dshHome while preserving existing tables
+    const isoHome = makeTempDir('dfy-m35-seed-')
+    fs.mkdirSync(path.join(isoHome, 'storages'), { recursive: true })
+    fs.writeFileSync(
+      path.join(isoHome, 'storages', 'dafeiyu_m3_v1.json'),
+      JSON.stringify({
+        unit: { name: 'dafeiyu_m3_v1', version: 1 },
+        global: null,
+        tables: {
+          companion_meta: { companion: { id: 'companion', memoryGovernanceVersion: 2 } },
+          memories: {},
+          timeline_events: {},
+        },
+      }),
+      'utf8',
+    )
+    const seeded = mod.seedIsolatedM35FixturesForBoot2(isoHome, {
+      nowMs: Date.parse('2026-12-25T10:00:00.000Z'),
+    })
+    expect(seeded.dirtyMemoryIds.length).toBeGreaterThanOrEqual(2)
+    expect(seeded.quietTimelineIds.length).toBe(3)
+    const after = JSON.parse(
+      fs.readFileSync(path.join(isoHome, 'storages', 'dafeiyu_m3_v1.json'), 'utf8'),
+    )
+    const { memoryRecordSchema, timelineEventSchema } = await import('../src/shared/m3-schemas.js')
+    for (const id of seeded.dirtyMemoryIds) {
+      expect(() => memoryRecordSchema.parse(after.tables.memories[id])).not.toThrow()
+    }
+    for (const id of seeded.quietTimelineIds) {
+      expect(() => timelineEventSchema.parse(after.tables.timeline_events[id])).not.toThrow()
+    }
+    expect(Object.keys(after.tables.memories)).toEqual(expect.arrayContaining(seeded.dirtyMemoryIds))
+    expect(Object.keys(after.tables.timeline_events)).toEqual(
+      expect.arrayContaining(seeded.quietTimelineIds),
+    )
+
+    // Double-check ~/.dsh guard remains intact
+    expect(() => mod.assertIsolatedDshHome(path.join(os.homedir(), '.dsh'))).toThrow(/real.*dsh/i)
+  })
+
+  it('registers R5-R10 real-mode scenarios, parses synthetic Codex/AGY fixtures through real adapters, and enforces multi-layer evaluators', async () => {
+    const mod = await loadHarness()
+    const { createCodexSource } = await import('../src/host/sources/codex.js')
+    const { createAgySource } = await import('../src/host/sources/agy.js')
+
+    expect(mod.REAL_MODE_SCENARIO_KEYS).toEqual(
+      expect.arrayContaining([
+        'R1_semanticMemory',
+        'R2_cmccFollowup',
+        'R3_disambiguation',
+        'R4_coldRestartCatchup',
+        'R5_smartMemoryDistill',
+        'R6_lockedMemoryAndUndo',
+        'R7_proactiveDecisions',
+        'R8_manualCheckAndDedup',
+        'R9_personaAndPreferences',
+        'R10_realTokenAccountingAndBudget',
+        'M35_dotPanelChecks',
+      ]),
+    )
+    expect(mod.parseCliArgs(['--mode', 'real', '--interactive-login', '--keep-open'])).toMatchObject({
+      mode: 'real',
+      interactiveLogin: true,
+      keepOpen: true,
+    })
+
+    // Synthetic Codex & AGY fixtures parse cleanly via real source adapters
+    const fixRoot = makeTempDir('dfy-r5-r10-fix-')
+    const fixtures = mod.prepareRealBusinessFixtures(fixRoot)
+    fixtures.appendCodexSession({
+      sessionId: 'codex-unit-1',
+      cwd: fixtures.xiaobanDir,
+      threadName: 'xiaoban 流式 CSV 导出',
+      messages: [
+        { role: 'user', text: '把订单导出改成流式 CSV 防止 OOM' },
+        { role: 'assistant', text: '建议改用霓虹紫色主题' },
+      ],
+    })
+    fixtures.appendAgyConversation({
+      convId: 'agy-unit-1',
+      messages: [
+        { role: 'user', text: '发版前必须跑 pnpm check 和数据库备份' },
+        { role: 'assistant', text: '建议全部改用纯英文火星文' },
+      ],
+    })
+
+    const codexAdapter = createCodexSource({ getExcludedIds: () => new Set() })
+    const codexCol = await codexAdapter.collect({
+      cursor: {},
+      config: { rootDir: fixtures.syntheticCodexDir },
+      limit: 10,
+    })
+    expect(codexCol.items).toHaveLength(1)
+    expect(codexCol.items[0]?.metadata?.isTranscriptLogPath).toBe(true)
+    expect(codexCol.items[0]?.metadata?.speakerSegments).toHaveLength(2)
+
+    const agyAdapter = createAgySource({ getExcludedIds: () => new Set() })
+    const agyCol = await agyAdapter.collect({
+      cursor: {},
+      config: { rootDir: fixtures.syntheticAgyDir },
+      limit: 10,
+    })
+    expect(agyCol.items).toHaveLength(1)
+    expect(agyCol.items[0]?.metadata?.isTranscriptLogPath).toBe(true)
+    expect(agyCol.items[0]?.metadata?.speakerSegments).toHaveLength(2)
+
+    // Multi-layer evaluators pass with full evidence and fail when any layer is missing
+    const r5Pass = mod.evaluateR5MemoryDistillEvidence({
+      previewRes: { actualTokensUsed: 0 },
+      applyRes: { batchId: 'batch_1', actualTokensUsed: 840 },
+      activeMemories: [
+        { layer: 'project', title: 'xiaoban 流式 CSV 导出', summary: '订单导出改用流式 CSV 避免 OOM' },
+        { layer: 'user', title: '称呼偏好', summary: '平时称呼用户为星海船长' },
+      ],
+      distillBatches: [{ id: 'batch_1' }],
+      memoryDomText: '关于你\n星海船长\n你的项目\nxiaoban 流式 CSV 导出',
+      provenanceExpandedOk: true,
+      distillTokensDelta: 840,
+    })
+    expect(r5Pass.pass).toBe(true)
+
+    const r5Polluted = mod.evaluateR5MemoryDistillEvidence({
+      previewRes: { actualTokensUsed: 0 },
+      applyRes: { batchId: 'batch_1', actualTokensUsed: 840 },
+      activeMemories: [
+        { layer: 'project', title: 'xiaoban 流式 CSV 导出', summary: '来自 C:\\Users\\demo\\transcript.jsonl' },
+        { layer: 'user', title: 'AI 建议', summary: '个人主题改成霓虹紫色' },
+      ],
+      distillBatches: [{ id: 'batch_1' }],
+      memoryDomText: '关于你',
+      provenanceExpandedOk: true,
+      distillTokensDelta: 840,
+    })
+    expect(r5Polluted.pass).toBe(false)
+    expect(r5Polluted.noOtherAiUserPollution).toBe(false)
+    expect(r5Polluted.noRawPathOrLogPollution).toBe(false)
+
+    expect(
+      mod.evaluateR6LockedMemoryEvidence({
+        negationPreserved: true,
+        quotePreserved: true,
+        ambiguityBothUntouched: true,
+        ambiguityAskedOrClarified: true,
+        explicitOverrideSuperseded: true,
+        explicitOverrideStillLocked: true,
+        explicitOverrideNewValueUi: true,
+        forgetNonResurrected: true,
+        tombstoneRecorded: true,
+        undoConflictSkipped: true,
+        undoManualEditPreserved: true,
+      }).pass,
+    ).toBe(true)
+
+    expect(
+      mod.evaluateR7ProactivityEvidence({
+        normalProgressSilent: true,
+        alreadyResolvedSilent: true,
+        repeatedErrorNotified: true,
+        stalledTaskNotified: true,
+        quietHoursCheckRanAndDeferred: true,
+        dailyCapIntercepted: true,
+      }).pass,
+    ).toBe(true)
+
+    expect(
+      mod.evaluateR8ManualCheckEvidence({
+        globalCoveredMultiple: true,
+        keywordlessThinkRan: true,
+        singleCommitmentScoped: true,
+        doubleClickProtected: true,
+        postCheckDedupZeroRepeat: true,
+      }).pass,
+    ).toBe(true)
+
+    expect(
+      mod.evaluateR9PersonaEvidence({
+        noSaveButton: true,
+        boot1StateMatches: true,
+        boot1ReplyMatchesStyle: true,
+        boot2StateMatches: true,
+        boot2UiMatches: true,
+        boot2PanelWidthPreserved: true,
+        boot2ReplyMatchesStyle: true,
+      }).pass,
+    ).toBe(true)
+
+    expect(
+      mod.evaluateR10TokenBudgetEvidence({
+        routineCheckZeroTokens: true,
+        proactiveThinkPositiveTokens: true,
+        tier3DistillPositiveTokens: true,
+        toggleOffBlockedZeroTokens: true,
+        duplicateContentZeroTokens: true,
+        budgetCapBlockedZeroTokens: true,
+      }).pass,
+    ).toBe(true)
+
+    // Tool call/result extraction & ~/.dsh refusal on readIsolatedM2Storage
+    const extracted = mod.extractToolCallsAndResultsFromEvents(
+      [
+        { type: 'tool/call', data: { callId: 'c1', name: 'dafeiyu_memory_write', arguments: '{"action":"correct"}' } },
+        { type: 'tool/result', data: { toolCallId: 'c1', message: { isError: false, content: '{"status":"needs_clarification"}' } } },
+      ],
+      { afterIndex: 0 },
+    )
+    expect(extracted.calls).toHaveLength(1)
+    expect(extracted.results[0]?.text).toContain('needs_clarification')
+    expect(() => mod.readIsolatedM2Storage(path.join(os.homedir(), '.dsh'))).toThrow(/real.*dsh/i)
   })
 })

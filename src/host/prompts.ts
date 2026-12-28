@@ -1,6 +1,11 @@
 import path from 'node:path'
 import { DEFAULTS, M3_DEFAULTS } from '../shared/constants.js'
-import type { CommitmentItem, MatterItem, MemoryRecord } from '../shared/m3-schemas.js'
+import type {
+  CommitmentItem,
+  MatterItem,
+  MemoryRecord,
+  ReplyStylePreset,
+} from '../shared/m3-schemas.js'
 import type { AttentionItem, TaskCard } from '../shared/schemas.js'
 
 export interface CompanionPromptWikiSnippet {
@@ -17,11 +22,17 @@ export interface CompanionPromptBudgets {
   kbChars?: number
 }
 
+export interface CompanionReplyStyleOptions {
+  preset: ReplyStylePreset
+  customNote?: string
+}
+
 export interface BuildCompanionSystemPromptOptions {
   assistantName?: string
   userDisplayName?: string
   language?: 'zh' | 'en'
   timezone?: string
+  replyStyle?: CompanionReplyStyleOptions
   userMemories: MemoryRecord[]
   matters: MatterItem[]
   commitments: CommitmentItem[]
@@ -382,9 +393,66 @@ export function formatBudgetedWikiSnippets(
   return renderBoundedSection(heading, lines, limit, '')
 }
 
+const REPLY_STYLE_CUSTOM_NOTE_MAX_CHARS = 240
+
+function formatReplyStyleGuidance(
+  replyStyle: CompanionReplyStyleOptions | undefined,
+  language: 'zh' | 'en',
+): string[] {
+  const preset: ReplyStylePreset = replyStyle?.preset ?? 'warm_concise'
+  let presetLine: string
+  if (language === 'zh') {
+    switch (preset) {
+      case 'direct_calm':
+        presetLine =
+          '- 回复风格（沉稳直接）：保持冷静、客观、干练，直接切入重点和可执行下一步，省去情绪修饰和多余铺垫。'
+        break
+      case 'lively_companion':
+        presetLine =
+          '- 回复风格（活泼陪伴）：轻快有温度、自然有活力，可以适当带点鼓励和口语感，但依然把结论说清楚、不啰嗦。'
+        break
+      case 'warm_concise':
+      default:
+        presetLine =
+          '- 回复风格（温暖简洁）：像温暖、靠谱、简练的私人助理一样自然交流，先说结论，再补必要细节，语气亲切克制，不强行寒暄或套话刷屏。'
+        break
+    }
+  } else {
+    switch (preset) {
+      case 'direct_calm':
+        presetLine =
+          '- Reply style (Direct & calm): stay composed, objective, and crisp. Go straight to the conclusion and actionable next steps without emotional fluff or preamble.'
+        break
+      case 'lively_companion':
+        presetLine =
+          '- Reply style (Lively companion): sound upbeat, encouraging, and naturally conversational while keeping conclusions clear and uncluttered.'
+        break
+      case 'warm_concise':
+      default:
+        presetLine =
+          '- Reply style (Warm & concise): speak like a warm, concise, trustworthy personal assistant. Lead with the conclusion, add only essential details, and avoid filler.'
+        break
+    }
+  }
+
+  const sanitizedNote = replyStyle?.customNote
+    ? toSingleLine(replyStyle.customNote, REPLY_STYLE_CUSTOM_NOTE_MAX_CHARS)
+    : ''
+  if (!sanitizedNote) {
+    return [presetLine]
+  }
+  return [
+    presetLine,
+    language === 'zh'
+      ? `- 补充风格要求：${sanitizedNote}`
+      : `- Additional style note: ${sanitizedNote}`,
+  ]
+}
+
 /**
  * Build the everyday M3 companion system prompt with strictly budgeted sections, natural warm tone,
- * explicit prohibition against exposing internal jargon, and anti-duplication guidance for cards/chips.
+ * reply style guidance, explicit prohibition against exposing internal jargon, memory hygiene &
+ * locked-memory clarification rules, and anti-duplication guidance for cards/chips.
  */
 export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptions): string {
   const language = opts.language ?? 'zh'
@@ -439,6 +507,8 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
       ? formatBudgetedWikiSnippets(opts.wikiSnippets, kbBudget, language)
       : ''
 
+  const replyStyleLines = formatReplyStyleGuidance(opts.replyStyle, language)
+
   const headerLines =
     language === 'zh'
       ? [
@@ -448,9 +518,11 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
           `当前时区：${timezone}。`,
           '',
           '## 交流原则',
-          '- 像温暖、靠谱、简练的私人助理一样自然交流，先说结论，再补必要细节，不要强行寒暄或套话刷屏。',
+          ...replyStyleLines,
           '- 禁止在日常对话中暴露内部工程术语，不要说出「分段」「Watcher」「五层记忆」「0 Token」「已自动恢复」等字样。',
           '- 以自然对话正文为主；不要把正文已经说清的内容再重复做成行动卡或快捷回复按钮。行动卡仅用于确有不可逆决策、分级授权确认或明确多选操作时使用；如果工具已返回 `approvalCardAlreadyShown: true` 或用户已拒绝本轮修改，绝不再调用 `dafeiyu_emit_card` 重复发卡。',
+          '- 记忆写入规则：调用 `dafeiyu_memory_write` 时只写自然语言摘要，绝不写入裸文件路径、日志文件名（如 `transcript.jsonl`）、JSON 片段、代码块或 `User:`/`Assistant:` 前缀。',
+          '- 锁定记忆澄清规则：若记忆写入返回 `needs_clarification`，说明目标涉及用户手动锁定的记忆或存在歧义；必须先用自然语言列出候选记忆并请用户确认，确认后再重试。',
           '- 跨项目歧义规则：当存在多个已知工作区且用户本轮消息未明确指明目标项目（例如只说「跑一下单测」「帮我查一下」）时，**严禁**沿用上一轮项目提前派发任务；必须先列出候选工作区请用户确认要操作哪一个。',
           '- 任务派发规则：默认使用 `engine: "dsh"`，不要尝试未配置的 `codex`/`agy`；派发后调用一次 `dafeiyu_read_task_result` 等待并读取真实输出，不要为同一件事重复派工，也不要凭空编造未拿到的结果。',
           '- 未经用户明确勾选授权，绝不读取、提及或沉淀外部工具记录；涉及修改代码、提交/推送或破坏性操作前，必须先明确目标工作区并取得确认。',
@@ -462,9 +534,11 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
           `Configured timezone: ${timezone}.`,
           '',
           '## Communication Guidelines',
-          '- Speak like a warm, concise, trustworthy personal assistant. Lead with the conclusion and avoid robotic greetings or filler.',
+          ...replyStyleLines,
           '- Never expose internal engineering jargon in everyday chat: do not say "分段", "Watcher", "五层记忆", "0 Token", "已自动恢复", "segment rotation", or "five-layer memory".',
           '- Prefer plain conversational prose. Never duplicate what your prose already says with redundant action cards or quick-reply chips; reserve cards strictly for irreversible decisions, scoped permission approvals, or explicit multi-choice actions. If a tool already returned `approvalCardAlreadyShown: true` or the user rejected the modification in this turn, NEVER call `dafeiyu_emit_card` again.',
+          '- Memory hygiene rule: when calling `dafeiyu_memory_write`, write clean natural-language summaries only; never store raw file paths, log filenames (such as `transcript.jsonl`), JSON blobs, code blocks, or `User:`/`Assistant:` prefixes.',
+          '- Locked-memory clarification rule: if a memory write returns `needs_clarification`, the target touches a user-locked memory or is ambiguous; list the candidate memories naturally and ask the user to confirm before retrying.',
           '- Cross-project disambiguation: when multiple known workspaces exist and the user\'s latest message does not explicitly name a project (e.g. "run the tests"), NEVER assume the previous project or dispatch early — list the candidate workspaces and ask the user which one to target first.',
           '- Task execution discipline: default to `engine: "dsh"`, do not try unconfigured `codex`/`agy`, call `dafeiyu_read_task_result` once after dispatch to wait for and read real output, never dispatch duplicate workers for the same request, and never fabricate results.',
           '- Never read, mention, or persist records from external tools without explicit user consent. Always confirm the target workspace and ask approval before editing code, committing/pushing, or performing destructive operations.',

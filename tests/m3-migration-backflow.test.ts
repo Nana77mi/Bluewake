@@ -1036,7 +1036,9 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
     const { DafeiyuApiClient, createDafeiyuClientStore, FALLBACK_EN, FALLBACK_ZH } = await import(
       '../src/client/api.js'
     )
-    const { createCompanionDrawers } = await import('../src/client/companion-drawers.js')
+    const { createCompanionActivityTab } = await import('../src/client/companion-activity-tab.js')
+    const { createCompanionMemoryTab } = await import('../src/client/companion-memory-tab.js')
+    const { createCompanionCustomTab } = await import('../src/client/companion-custom-tab.js')
     const { createCompanionTurnTail } = await import('../src/client/companion-cards.js')
 
     // 4-way locale parity check
@@ -1194,6 +1196,41 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
           { status: 200 },
         )
       }
+      if (url.endsWith('/__dafeiyu/companion/activity-view') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            followUps: commitmentsDb.map((c) => ({
+              id: c.id,
+              kind: 'commitment',
+              title: c.statement,
+              status: c.state === 'paused' ? 'paused' : 'active',
+              checkIntervalMinutes: 60,
+              scopeLabel: 'companion',
+              conditionSummary: c.triggerSpec.conditionSummary,
+              nextCheckInQuietHours: false,
+            })),
+            standaloneMatters: mattersDb.map((m) => ({
+              id: m.id,
+              kind: 'matter',
+              title: m.title,
+              status: m.state === 'blocked' ? 'blocked' : 'active',
+              checkIntervalMinutes: 60,
+              scopeLabel: 'companion',
+              conditionSummary: m.summary,
+              nextCheckInQuietHours: false,
+            })),
+            globalCheck: {
+              enabled: true,
+              intervalMinutes: 60,
+              nextCheckInQuietHours: false,
+              notifiedToday: 0,
+              dailyMessageCap: 5,
+            },
+            timelineGroups: [],
+          }),
+          { status: 200 },
+        )
+      }
       if (url.includes('/__dafeiyu/companion/matters') && method === 'GET') {
         return new Response(JSON.stringify({ matters: mattersDb }), { status: 200 })
       }
@@ -1276,17 +1313,20 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
     ).toBe(true)
     mini.unmount()
 
-    // Matters drawer: live list + pause commitment + complete matter
-    const Drawers = createCompanionDrawers(store)
-    store.setActiveDrawer('matters')
-    mini.mount(Drawers)
+    // Activity tab: live list + expand + pause commitment
+    const ActivityTab = createCompanionActivityTab(store)
+    await store.refreshCompanionActivityView()
+    mini.mount(ActivityTab)
     await flushAsync()
     mini.rerender()
     const mattersText = mini.textOf()
     expect(mattersText).toContain('有新报错时提醒你')
     expect(mattersText).toContain('修复回调延迟')
-    assertNoForbiddenJargon(mattersText, 'matters drawer')
+    assertNoForbiddenJargon(mattersText, 'activity tab')
 
+    const rowHead = mini.findAll((n) => n.props?.className === 'dfy-activity-row-head')[0]!
+    rowHead.props.onClick()
+    mini.rerender()
     const pauseBtn = mini.findAll((n) => n.type === 'button' && mini.textOf(n) === '暂停')[0]!
     await pauseBtn.props.onClick()
     await flushAsync()
@@ -1298,33 +1338,23 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
           req.body?.state === 'paused',
       ),
     ).toBe(true)
-
-    const completeBtn = mini.findAll((n) => n.type === 'button' && mini.textOf(n) === '标记完成')[0]!
-    await completeBtn.props.onClick()
-    await flushAsync()
-    expect(
-      requests.some(
-        (req) =>
-          req.method === 'PATCH' &&
-          req.url.endsWith('/__dafeiyu/companion/matters/mtr_1') &&
-          req.body?.state === 'done',
-      ),
-    ).toBe(true)
     mini.unmount()
 
-    // Memory drawer: plain labels, source badges, inline edit, forget
-    store.setActiveDrawer('memory')
-    mini.mount(Drawers)
+    // Memory tab: 4 natural sections, inline edit (纠正), forget
+    const MemoryTab = createCompanionMemoryTab(store)
+    mini.mount(MemoryTab)
     await flushAsync()
     mini.rerender()
     const memText = mini.textOf()
     expect(memText).toContain('关于你')
-    expect(memText).toContain('项目')
+    expect(memText).toContain('你的偏好')
+    expect(memText).toContain('你的项目')
+    expect(memText).toContain('最近的经历')
     expect(memText).toContain('回复风格偏好')
     expect(memText).toContain('Alpha 服务')
-    assertNoForbiddenJargon(memText, 'memory drawer')
+    assertNoForbiddenJargon(memText, 'memory tab')
 
-    const editBtn = mini.findAll((n) => n.type === 'button' && mini.textOf(n) === '修改')[0]!
+    const editBtn = mini.findAll((n) => n.type === 'button' && mini.textOf(n) === '纠正')[0]!
     editBtn.props.onClick()
     mini.rerender()
     const summaryArea = mini.findAll((n) => n.type === 'textarea')[0]!
@@ -1350,17 +1380,17 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
     ).toBe(true)
     mini.unmount()
 
-    // Settings drawer: honest catch-up incomplete status, KB sync revoke, collapsed legacy compatibility
-    store.setActiveDrawer('settings')
-    mini.mount(Drawers)
+    // Custom tab: honest catch-up incomplete status, KB sync revoke, collapsed advanced settings
+    const CustomTab = createCompanionCustomTab(store)
+    mini.mount(CustomTab)
     await flushAsync()
     mini.rerender()
     const settingsText = mini.textOf()
     expect(settingsText).toContain('2')
     expect(settingsText).toContain('1')
     expect(settingsText).toContain('candidates/2026-12-24-alpha.md')
-    expect(settingsText).toContain('高级与旧版数据兼容')
-    assertNoForbiddenJargon(settingsText, 'settings drawer')
+    expect(settingsText).toContain('高级设置')
+    assertNoForbiddenJargon(settingsText, 'custom tab')
 
     const revokeBtn = mini.findAll((n) => n.type === 'button' && mini.textOf(n) === '撤回')[0]!
     await revokeBtn.props.onClick()
@@ -1382,7 +1412,10 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
     // Ensure companion client modules never use dangerouslySetInnerHTML
     for (const file of [
       'src/client/companion-cards.ts',
-      'src/client/companion-drawers.ts',
+      'src/client/companion-activity-tab.ts',
+      'src/client/companion-memory-tab.ts',
+      'src/client/companion-custom-tab.ts',
+      'src/client/companion-panel.ts',
       'src/client/companion-main.ts',
     ]) {
       const src = await fs.readFile(path.resolve(process.cwd(), file), 'utf8')

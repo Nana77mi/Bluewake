@@ -15,6 +15,7 @@ const h = React.createElement
 export const ACTIONABLE_CARD_KINDS: ReadonlySet<CompanionActionableCardKind> = new Set([
   'consent',
   'followup',
+  'commitment_receipt',
   'l2_confirm',
   'l3_confirm',
   'workspace_confirm',
@@ -217,9 +218,18 @@ function buildServerCardActions(
   return actions
 }
 
+function parseCardCreatedAtMs(card: CompanionClientCard): number {
+  if (typeof card.createdAt !== 'string' || !card.createdAt.trim()) return -Infinity
+  const ms = Date.parse(card.createdAt)
+  return Number.isFinite(ms) ? ms : -Infinity
+}
+
 /**
  * Filter pending actionable cards strictly for the active companion session and matching turn.
  * Cards without an explicit `turn` anchor render only on the single latest turn (`isLatestTurn`).
+ * When the host omits `opts.turn`, all cards anchor to `isLatestTurn`, `commitment_receipt`
+ * pills are constrained to `latestTurn` (when supplied) so stale pills never migrate onto later
+ * unrelated turns, and duplicate pills for the same `commitmentId` collapse to the newest one.
  */
 export function selectCompanionTurnTailCards(opts: {
   mode: 'companion' | 'legacy_m2'
@@ -227,6 +237,7 @@ export function selectCompanionTurnTailCards(opts: {
   sessionId: string | undefined
   turn: number | undefined
   isLatestTurn?: boolean
+  latestTurn?: number
   cards: readonly CompanionClientCard[]
 }): CompanionClientCard[] {
   if (opts.mode !== 'companion') return []
@@ -234,18 +245,69 @@ export function selectCompanionTurnTailCards(opts: {
     return []
   }
   const isLatest = opts.isLatestTurn ?? true
-  return opts.cards.filter((card) => {
+  const eligible = opts.cards.filter((card) => {
     if (card.sessionId !== opts.sessionId) return false
     if (!ACTIONABLE_CARD_KINDS.has(card.kind)) return false
     if (card.status !== undefined && card.status !== 'open') return false
-    if (card.turn !== undefined) {
-      if (opts.turn !== undefined && card.turn !== opts.turn) {
-        return false
-      }
-      return true
+    if (card.turn !== undefined && opts.turn !== undefined) {
+      return card.turn === opts.turn
+    }
+    if (
+      card.kind === 'commitment_receipt' &&
+      opts.turn === undefined &&
+      isLatest &&
+      card.turn !== undefined &&
+      opts.latestTurn !== undefined
+    ) {
+      return card.turn === opts.latestTurn
     }
     return isLatest
   })
+
+  if (opts.turn !== undefined || !isLatest) {
+    return eligible
+  }
+
+  let receipts = eligible.filter((card) => card.kind === 'commitment_receipt')
+  if (receipts.length <= 1) {
+    return eligible
+  }
+
+  const hasTurnedReceipt = receipts.some((r) => typeof r.turn === 'number' && Number.isFinite(r.turn))
+  if (hasTurnedReceipt) {
+    let maxTurn = -Infinity
+    for (const r of receipts) {
+      if (typeof r.turn === 'number' && Number.isFinite(r.turn) && r.turn > maxTurn) {
+        maxTurn = r.turn
+      }
+    }
+    receipts = receipts.filter(
+      (r) => typeof r.turn === 'number' && Number.isFinite(r.turn) && r.turn === maxTurn,
+    )
+  }
+
+  const winnerByCommitment = new Map<string, { card: CompanionClientCard; createdMs: number }>()
+  const winningIds = new Set<string>()
+  for (const card of receipts) {
+    const cmtId =
+      typeof card.commitmentId === 'string' && card.commitmentId.length > 0
+        ? card.commitmentId
+        : null
+    if (!cmtId) {
+      winningIds.add(card.id)
+      continue
+    }
+    const createdMs = parseCardCreatedAtMs(card)
+    const prev = winnerByCommitment.get(cmtId)
+    if (!prev || createdMs >= prev.createdMs) {
+      winnerByCommitment.set(cmtId, { card, createdMs })
+    }
+  }
+  for (const entry of winnerByCommitment.values()) {
+    winningIds.add(entry.card.id)
+  }
+
+  return eligible.filter((card) => card.kind !== 'commitment_receipt' || winningIds.has(card.id))
 }
 
 interface TurnTailSlotEntry {
@@ -393,6 +455,7 @@ export function createCompanionTurnTail(
       sessionId,
       turn,
       isLatestTurn,
+      latestTurn: snap.companionState?.lastUserTurnNumber,
       cards: snap.companionCards,
     })
 
@@ -429,6 +492,42 @@ export function createCompanionTurnTail(
       'div',
       { className: 'dfy-companion-turn-cards' },
       ...cards.map((card) => {
+        if (card.kind === 'commitment_receipt') {
+          const payloadMinutes = card.payload?.checkIntervalMinutes
+          const fallbackInterval =
+            typeof payloadMinutes === 'number' && Number.isFinite(payloadMinutes) && payloadMinutes > 0
+              ? payloadMinutes === 60
+                ? t('companion.activity.intervalHourly')
+                : payloadMinutes === 1440
+                  ? t('companion.activity.intervalDaily')
+                  : payloadMinutes > 60 && payloadMinutes % 60 === 0
+                    ? t('companion.activity.intervalHours', { hours: payloadMinutes / 60 })
+                    : t('companion.activity.intervalMinutes', { minutes: Math.round(payloadMinutes) })
+              : null
+          const pillMeta = card.summary?.trim() || fallbackInterval
+          return h(
+            'button',
+            {
+              key: card.id,
+              type: 'button',
+              className: 'dfy-companion-receipt-pill',
+              'data-card-id': card.id,
+              'data-card-kind': 'commitment_receipt',
+              onClick: () => {
+                store.setPanelOpen(true)
+                store.setActivePanelTab('activity', card.commitmentId ?? null)
+              },
+            },
+            h('span', { className: 'dfy-companion-receipt-icon', 'aria-hidden': true }, '◷'),
+            h('span', { className: 'dfy-companion-receipt-title' }, card.title),
+            pillMeta
+              ? h('span', { className: 'dfy-companion-receipt-meta' }, ` · ${pillMeta}`)
+              : null,
+            h('span', { className: 'dfy-companion-receipt-chevron', 'aria-hidden': true }, '›'),
+          )
+        }
+
+        const isLightCard = card.kind === 'followup' || card.kind === 'workspace_confirm'
         const wsTag = formatWorkspaceTag(card.targetWorkspace)
         const kbVaultDir =
           card.kind === 'kb_auth'
@@ -454,7 +553,9 @@ export function createCompanionTurnTail(
           'div',
           {
             key: card.id,
-            className: 'dfy-companion-turn-card',
+            className: isLightCard
+              ? 'dfy-companion-turn-card dfy-companion-turn-card--light'
+              : 'dfy-companion-turn-card',
             'data-card-id': card.id,
             'data-card-kind': card.kind,
           },

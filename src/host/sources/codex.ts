@@ -14,6 +14,7 @@ import {
   parseSinceMs,
   readAllJsonlIncremental,
   resolveConfiguredRootDir,
+  sanitizeWorkspacePath,
   toIsoTimestamp,
   truncateText,
 } from './index.js'
@@ -219,7 +220,9 @@ export function createCodexSource(deps: {
         let isSubagent = inc.truncated ? false : Boolean(prev?.isSubagent)
 
         const extractedLines: string[] = []
+        const speakerSegments: Array<{ speaker: 'user' | 'assistant' | 'tool'; text: string }> = []
         let firstUserText: string | undefined
+        let latestUserText: string | undefined
         let latestTs: string | undefined
 
         for (const rawLine of inc.lines) {
@@ -262,9 +265,14 @@ export function createCodexSource(deps: {
           ) {
             const text = extractTextContent(payload.content)
             if (text && !isTimestampBeforeCutoff(entryTs, sinceMs)) {
-              if (payload.role === 'user' && !firstUserText) {
-                firstUserText = text
+              if (payload.role === 'user') {
+                if (!firstUserText) firstUserText = text
+                latestUserText = text
               }
+              speakerSegments.push({
+                speaker: payload.role,
+                text: truncateText(text, 400),
+              })
               extractedLines.push(
                 `${payload.role === 'user' ? 'User' : 'Assistant'}: ${text}`,
               )
@@ -277,6 +285,10 @@ export function createCodexSource(deps: {
                 : ''
             if (lastMsg && !isTimestampBeforeCutoff(entryTs, sinceMs)) {
               extractedLines.push(`Assistant: ${lastMsg}`)
+              speakerSegments.push({
+                speaker: 'assistant',
+                text: truncateText(lastMsg, 400),
+              })
               if (entryTs) latestTs = entryTs
             }
           }
@@ -300,6 +312,7 @@ export function createCodexSource(deps: {
           (firstUserText ? firstNonEmptyLine(firstUserText) : undefined) ||
           path.basename(file.filePath, '.jsonl')
         const timestamp = latestTs ?? indexed?.updatedAt ?? new Date(inc.mtimeMs).toISOString()
+        const safeWorkspacePath = sanitizeWorkspacePath(cwd)
 
         items.push({
           id: createId('act'),
@@ -307,7 +320,7 @@ export function createCodexSource(deps: {
           sourceRef: `codex:${sessionId ?? file.relKey}`,
           timestamp,
           title,
-          summary: truncateText(extractedLines[extractedLines.length - 1]!, 200),
+          summary: truncateText(latestUserText ?? extractedLines[extractedLines.length - 1]!, 200),
           rawExcerpt: truncateText(extractedLines.join('\n'), MAX_SOURCE_EXCERPT_CHARS),
           urlOrPath: file.filePath,
           ...(cwd ? { project: cwd } : {}),
@@ -315,8 +328,11 @@ export function createCodexSource(deps: {
           metadata: {
             ...(sessionId ? { sessionId } : {}),
             ...(cwd ? { cwd } : {}),
+            ...(safeWorkspacePath ? { workspacePath: safeWorkspacePath } : {}),
             file: file.relKey,
             offset: inc.nextOffset,
+            speakerSegments: speakerSegments.slice(-20),
+            isTranscriptLogPath: true,
           },
         })
       }

@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { M3_DEFAULTS } from '../src/shared/constants.js'
 import { API_PREFIX } from '../src/shared/constants.js'
 import { DshRuntimeAdapter, createDshUserMessage, type DshWebRoute } from '../src/host/adapter.js'
 import { CompanionRuntime } from '../src/host/companion-runtime.js'
@@ -277,6 +278,7 @@ function makeMockCtx(opts?: {
 function createHarness(opts?: Parameters<typeof makeMockCtx>[0] & {
   systemPromptText?: string
   isLeaseOwner?: () => boolean
+  getModelRef?: () => { provider: string; model: string; reasoningEffort?: string } | undefined
   registerCompanionTools?: (agentCtx: any, sessionId: string) => () => void
   onSegmentRotated?: (info: any) => void
   onUnreadChanged?: (count: number) => void
@@ -307,6 +309,7 @@ function createHarness(opts?: Parameters<typeof makeMockCtx>[0] & {
     getLeaseOwnerPid: () => 4242,
     getAllowlistRoots: () => [companionCwd],
     getSystemPromptText: () => opts?.systemPromptText ?? '你是大肥鱼，用户的独立常驻伙伴。',
+    getModelRef: opts?.getModelRef,
     registerCompanionTools: opts?.registerCompanionTools,
     mountZeroPresetSupport: async () => {},
     onSegmentRotated: opts?.onSegmentRotated,
@@ -1680,5 +1683,521 @@ describe('M3 Companion Runtime (Task 2)', () => {
     expect(res.text).not.toContain('internal thought')
     expect(res.usage?.inputTokens).toBe(120)
     expect(res.usage?.outputTokens).toBe(30)
+  })
+
+  it('captures host-only latestUserUtterance and turnNumber on user turns and prevents cross-turn residue', async () => {
+    const h = createHarness()
+    const ensured = await h.runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    // Turn 1: standard turn/start -> user/message -> turn/end
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 1,
+      data: { turn: 1, source: { kind: 'user' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(1)
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 2,
+      data: {
+        turn: 1,
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '以后改叫我小鲸，别叫少爷了' }],
+      },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('以后改叫我小鲸，别叫少爷了')
+
+    // Reminders and non-user messages must NOT overwrite latestUserUtterance, and must clear any pending utterance
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 3,
+      data: {
+        turn: 1,
+        source: { kind: 'user', form: 'reminder' },
+        content: [{ type: 'text', text: 'system reminder text' }],
+      },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    // Ending Turn 1 clears latestUserUtterance immediately
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 4,
+      data: { turn: 1 },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    // Turn 2: replaces utterance cleanly with Turn 2 message
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 5,
+      data: { turn: 2, source: { kind: 'user' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(2)
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 6,
+      data: {
+        turn: 2,
+        source: { kind: 'user' },
+        content: '今天天气不错',
+      },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('今天天气不错')
+
+    // Empty / image-only user message clears previous utterance instead of leaving residue
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 7,
+      data: {
+        turn: 2,
+        source: { kind: 'user' },
+        content: [{ type: 'image', url: 'https://example.com/a.png' }],
+      },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    // turn/start carrying user message text directly works, and next turn without turn/end still clears it
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 8,
+      data: {
+        turn: 3,
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '把语气改成更简短' }],
+      },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(3)
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('把语气改成更简短')
+
+    // Proactive / system turn clears utterance immediately
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: 'bg',
+      text: 'bg body',
+      incrementUnread: false,
+    })
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 9,
+      data: { turn: 4, source: { kind: 'dafeiyu-proactive' } },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    // Non-user message during system turn stays undefined
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 10,
+      data: {
+        turn: 4,
+        source: { kind: 'dafeiyu-proactive' },
+        content: [{ type: 'text', text: '以后改叫我小鲸，别叫少爷了' }],
+      },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 11,
+      data: { turn: 4 },
+    })
+
+    // user/message arriving immediately before matching turn/start preserves utterance for that turn
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 12,
+      data: {
+        turn: 5,
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '先记住我喜欢简洁回复' }],
+      },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('先记住我喜欢简洁回复')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 13,
+      data: { turn: 5, source: { kind: 'user' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(5)
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('先记住我喜欢简洁回复')
+
+    // Turn 6 start without intervening turn/end clears Turn 5 utterance
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 14,
+      data: { turn: 6, source: { kind: 'user' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(6)
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    // Segment rotation clears turn tracking for archived session
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 15,
+      data: {
+        turn: 6,
+        source: { kind: 'user' },
+        content: '临时消息',
+      },
+    })
+    await h.runtime.rotateCompanionSegment('manual')
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+  })
+
+  it('enriches CompanionPublicState with preferences, checkTelemetry, budgetStatus, and legacyRemediationSummary', async () => {
+    const h = createHarness()
+    const remediation = {
+      ran: true,
+      cleanedCount: 2,
+      archivedCount: 1,
+      skippedLockedCount: 1,
+      skippedTombstoneCount: 0,
+    }
+    const runtime = new CompanionRuntime({
+      m3Store: h.m3Store,
+      legacyStore: h.legacyStore,
+      adapter: h.adapter,
+      companionCwd: h.companionCwd,
+      legacyWorkspaceDir: h.paths.workspaceDir,
+      sentinel: h.sentinel,
+      getSystemPromptText: () => 'prompt',
+      mountZeroPresetSupport: async () => {},
+      getTimezone: () => 'UTC',
+      isCheckActive: () => true,
+      getLegacyRemediationSummary: () => remediation,
+    })
+
+    const today = new Date().toISOString().slice(0, 10)
+    const lastCheckAt = new Date(Date.now() - 10 * 60_000).toISOString()
+    await h.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      replyStyle: { preset: 'direct_calm', customNote: '简短直接' },
+      checkIntervalMinutes: 30,
+      proactiveContactLevel: 'active',
+      dailyProactiveMessageCap: 10,
+      quietHoursEnabled: false,
+      quietHours: { start: '22:30', end: '07:30' },
+      memoryDistill: { enabled: true, dailyTokenCap: 150_000 },
+      uiPrefs: { panelOpen: true, panelWidthPx: 380, showTechDetails: true },
+      globalBgProactiveEnabled: true,
+    }))
+    await h.m3Store.updateProactivityState((cur) => ({
+      ...cur,
+      proactiveTokensByDate: { [today]: 12_345 },
+      memoryDistillTokensByDate: { [today]: 4_567 },
+      proactiveNotificationsByDate: { [today]: 3 },
+      lastGlobalCheckAt: lastCheckAt,
+      lastGlobalCheckOutcome: '例行查看，无异常变化',
+      lastGlobalSilentReason: 'no_new_signals',
+    }))
+
+    const state = await runtime.getPublicState()
+    expect(state.replyStyle).toEqual({ preset: 'direct_calm', customNote: '简短直接' })
+    expect(state.checkIntervalMinutes).toBe(30)
+    expect(state.proactiveContactLevel).toBe('active')
+    expect(state.dailyProactiveMessageCap).toBe(10)
+    expect(state.quietHoursEnabled).toBe(false)
+    expect(state.quietHours).toEqual({ start: '22:30', end: '07:30' })
+    expect(state.memoryDistill).toEqual({ enabled: true, dailyTokenCap: 150_000 })
+    expect(state.uiPrefs).toEqual({ panelOpen: true, panelWidthPx: 380, showTechDetails: true })
+    expect(state.checkTelemetry).toMatchObject({
+      lastGlobalCheckAt: lastCheckAt,
+      lastGlobalCheckOutcome: '例行查看，无异常变化',
+      lastGlobalSilentReason: 'no_new_signals',
+      notifiedToday: 3,
+      activeChecking: true,
+    })
+    expect(state.checkTelemetry.nextGlobalCheckAt).toBeTruthy()
+    expect(state.budgetStatus).toEqual({
+      proactiveUsed: 12_345,
+      proactiveCap: M3_DEFAULTS.proactiveDailyTokenCap,
+      distillUsed: 4_567,
+      distillCap: 150_000,
+    })
+    expect(state.legacyRemediationSummary).toEqual(remediation)
+  })
+
+  it('ignores reminder turn/start payloads, clears currentTurnNumber outside active user turns, and omits stale nextGlobalCheckAt when disabled', async () => {
+    const h = createHarness()
+    const ensured = await h.runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+
+    // Active user turn sets turnNumber and utterance
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 1,
+      data: { turn: 7, source: { kind: 'user' } },
+    })
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 2,
+      data: { turn: 7, source: { kind: 'user' }, content: '正常用户消息' },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(7)
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('正常用户消息')
+
+    // Reminder turn/start must NEVER capture reminder text and must clear pending utterance/turnNumber
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 3,
+      data: {
+        turn: 8,
+        source: { kind: 'user', form: 'reminder' },
+        content: [{ type: 'text', text: '以后改叫我小鲸，别叫少爷了' }],
+      },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    // Start a fresh real user turn, then end it -> currentTurnNumber must be undefined outside active user turn
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 4,
+      data: { turn: 9, source: { kind: 'user' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(9)
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 5,
+      data: { turn: 9 },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    // Pre-start user/message while idle must NOT expose turnNumber before turn/start flips activeTurnOrigin to 'user'
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 6,
+      data: { turn: 10, source: { kind: 'user' }, content: '待开始消息' },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    // System turn/start clears turnNumber even without prior turn/end
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 7,
+      data: { turn: 10, source: { kind: 'user' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBe(10)
+
+    await h.runtime.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: 'bg',
+      text: 'bg body',
+      incrementUnread: false,
+    })
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 8,
+      data: { turn: 11, source: { kind: 'dafeiyu-proactive' } },
+    })
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    // Disabled global monitoring must NOT expose stale persisted nextGlobalCheckAt
+    const staleNext = new Date(Date.now() + 30 * 60_000).toISOString()
+    await h.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      globalBgProactiveEnabled: false,
+    }))
+    await h.m3Store.updateProactivityState((cur) => ({
+      ...cur,
+      nextGlobalCheckAt: staleNext,
+    }))
+    const state = await h.runtime.getPublicState()
+    expect(state.checkTelemetry.nextGlobalCheckAt).toBeUndefined()
+  })
+
+  it('clears pending utterance and enforces system turn origin for generic source.kind === "system" and reminder messages', async () => {
+    const h = createHarness()
+    const ensured = await h.runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+
+    // 1. Pre-start user/message followed by source.kind === 'system' user/message clears utterance & pendingPreStartMessage
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 101,
+      data: { turn: 20, source: { kind: 'user' }, content: '请记住我喜欢深色模式' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('请记住我喜欢深色模式')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 102,
+      data: { turn: 20, source: { kind: 'system' }, content: 'system injected prompt' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    // Subsequent turn/start with no explicit sourceKind must NOT resurrect stale pre-start utterance
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 103,
+      data: { turn: 20 },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 104,
+      data: { turn: 20 },
+    })
+
+    // 2. Pre-start user/message followed by source.form === 'reminder' clears utterance & pendingPreStartMessage
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 105,
+      data: { turn: 21, source: { kind: 'user' }, content: '记住我叫小鲸' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('记住我叫小鲸')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 106,
+      data: { turn: 21, source: { kind: 'user', form: 'reminder' }, content: 'scheduled reminder' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 107,
+      data: { turn: 21 },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 108,
+      data: { turn: 21 },
+    })
+
+    // 3. turn/start with source.kind === 'system' (or other non-'user' source) enforces system origin and clears pending utterance
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 109,
+      data: { turn: 22, source: { kind: 'user' }, content: '不要被系统回合继承' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('不要被系统回合继承')
+    h.adapter.setTurnOrigin(sessionId, 'user')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 110,
+      data: { turn: 22, source: { kind: 'system' } },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 111,
+      data: { turn: 22 },
+    })
+    h.adapter.setTurnOrigin(sessionId, 'user')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 112,
+      data: { turn: 23, source: { kind: 'cron-job' } },
+    })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 113,
+      data: { turn: 23 },
+    })
+
+    // 4. Pre-start user/message followed by arbitrary non-'user' user/message (e.g. 'cron-job') clears pending utterance even before source-less turn/start
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 114,
+      data: { turn: 24, source: { kind: 'user' }, content: '不要被定时任务继承' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('不要被定时任务继承')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 115,
+      data: { turn: 24, source: { kind: 'cron-job' }, content: 'cron payload' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 116,
+      data: { turn: 24 },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+  })
+
+  it('syncs pre-login deepseek-official companion session to authenticated deepseek-account without clobbering manual same-provider switches', async () => {
+    let defaultModel: { provider: string; model: string; reasoningEffort?: string } = {
+      provider: 'deepseek-official',
+      model: 'deepseek-flash',
+    }
+    const h = createHarness({
+      getModelRef: () => defaultModel,
+    })
+    const ensured = await h.runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+
+    let selectedModel: { provider: string; model: string; reasoningEffort?: string } = {
+      provider: 'deepseek-official',
+      model: 'deepseek-flash',
+    }
+    const selectSpy = vi.fn((next: { provider: string; model: string; reasoningEffort?: string }) => {
+      selectedModel = { ...next }
+    })
+    rec.agent.model = {
+      current: () => ({ ...selectedModel }),
+      select: selectSpy,
+    }
+
+    // 1. User logs in interactively -> default model provider flips from deepseek-official to deepseek-account
+    defaultModel = {
+      provider: 'deepseek-account',
+      model: 'deepseek-flash',
+      reasoningEffort: 'high',
+    }
+    await h.runtime.getPublicState()
+    expect(selectSpy).toHaveBeenCalledTimes(1)
+    expect(selectSpy).toHaveBeenCalledWith({
+      provider: 'deepseek-account',
+      model: 'deepseek-flash',
+      reasoningEffort: 'high',
+    })
+    expect(selectedModel).toEqual(defaultModel)
+
+    // 2. User manually switches model within deepseek-account (Flash -> Pro): must NOT be clobbered
+    selectedModel = {
+      provider: 'deepseek-account',
+      model: 'deepseek-pro',
+      reasoningEffort: 'high',
+    }
+    selectSpy.mockClear()
+    await h.runtime.getPublicState()
+    expect(selectSpy).not.toHaveBeenCalled()
+    expect(selectedModel.model).toBe('deepseek-pro')
+
+    // 3. MISSING_CREDENTIAL turn/end error self-heals a stale provider back to live default provider
+    selectedModel = { provider: 'stale-provider', model: 'stale-model' }
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 201,
+      data: {
+        turn: 1,
+        reason: {
+          kind: 'error',
+          error: { message: 'MISSING_CREDENTIAL: no API key for provider route "stale-provider"' },
+        },
+      },
+    })
+    expect(selectSpy).toHaveBeenCalledTimes(1)
+    expect(selectedModel).toEqual(defaultModel)
   })
 })

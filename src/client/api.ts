@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { API_PREFIX } from '../shared/constants.js'
+import { API_PREFIX, M3_DEFAULTS } from '../shared/constants.js'
 import type {
   ActivityItem,
   ApiErrorBody,
@@ -23,6 +23,201 @@ import type {
 import type { LeaseStatus } from '../host/lease.js'
 
 export type CompanionMode = 'companion' | 'legacy_m2'
+export type CompanionPanelTab = 'activity' | 'memory' | 'custom'
+export type ReplyStylePreset = 'warm_concise' | 'direct_calm' | 'lively_companion'
+export type ProactiveContactLevel = 'quiet' | 'balanced' | 'active'
+export type MemoryDistillTier = 'raw' | 'rule_v1' | 'turn_inline' | 'model_v1'
+export type MemorySpeakerAttribution = 'user_explicit' | 'observed_work' | 'assistant_inference'
+export type SilentReason =
+  | 'no_new_signals'
+  | 'quiet_hours'
+  | 'cooldown'
+  | 'daily_message_cap'
+  | 'below_contact_threshold'
+  | 'false_alarm_verified'
+  | 'budget_capped'
+  | 'passive_lease'
+
+export type TimelineEventKind =
+  | 'commitment_created'
+  | 'commitment_paused'
+  | 'commitment_resumed'
+  | 'commitment_ended'
+  | 'check_completed_quiet'
+  | 'proactive_finding'
+  | 'proactive_deferred'
+  | 'task_dispatched'
+  | 'task_finished'
+  | 'catchup_completed'
+
+export const PANEL_UI_STORAGE_KEY = 'dafeiyu.panel.ui.v1'
+
+export interface CompanionReplyStyle {
+  preset: ReplyStylePreset
+  customNote?: string
+}
+
+export interface CompanionMemoryDistillConfig {
+  enabled: boolean
+  dailyTokenCap: number
+}
+
+export interface CompanionUiPrefs {
+  panelOpen: boolean
+  panelWidthPx: number
+  showTechDetails: boolean
+}
+
+export interface CompanionCheckTelemetry {
+  lastGlobalCheckAt?: string
+  nextGlobalCheckAt?: string
+  lastGlobalCheckOutcome?: string
+  lastGlobalSilentReason?: SilentReason
+  notifiedToday: number
+  activeChecking: boolean
+}
+
+export interface CompanionBudgetStatus {
+  proactiveUsed: number
+  proactiveCap: number
+  distillUsed: number
+  distillCap: number
+}
+
+export interface CompanionLegacyRemediationSummary {
+  ran: boolean
+  cleanedCount: number
+  archivedCount: number
+  skippedLockedCount: number
+  skippedTombstoneCount: number
+}
+
+export interface CompanionPreferencesPatch {
+  userDisplayName?: string
+  replyStyle?: Partial<CompanionReplyStyle>
+  checkIntervalMinutes?: number
+  proactiveContactLevel?: ProactiveContactLevel
+  dailyProactiveMessageCap?: number
+  quietHoursEnabled?: boolean
+  quietHours?: { start: string; end: string }
+  memoryDistill?: Partial<CompanionMemoryDistillConfig>
+  uiPrefs?: Partial<CompanionUiPrefs>
+  sourceConsent?: Partial<SourceConsentState>
+  globalBgProactiveEnabled?: boolean
+}
+
+export interface CommitmentReminderPolicy {
+  checkIntervalMinutes?: number
+  contactLevelOverride?: 'inherit' | 'priority'
+  bypassQuietHours?: boolean
+}
+
+export interface FollowUpViewItem {
+  id: string
+  kind: 'commitment' | 'matter'
+  linkedMatterId?: string
+  title: string
+  status: 'active' | 'paused' | 'waiting_external' | 'blocked' | 'snoozed'
+  checkIntervalMinutes: number
+  scopeLabel: string
+  conditionSummary: string
+  lastCheckedAt?: string
+  nextCheckAt?: string
+  nextCheckInQuietHours: boolean
+  lastCheckOutcome?: string
+  lastSilentReason?: SilentReason
+  reminderPolicy?: CommitmentReminderPolicy
+  technicalDetails?: {
+    lastDurationMs?: number
+    thinkCalled?: boolean
+    tokensUsed?: number
+    gateCode?: string
+  }
+}
+
+export interface TimelineDisplayItem {
+  id: string
+  kind: TimelineEventKind | 'quiet_check_aggregate'
+  title: string
+  detail?: string
+  sourceLabel: string
+  createdAt: string
+  notifiedUser: boolean
+  silentReason?: SilentReason
+  aggregatedCount?: number
+  aggregatedTimes?: string[]
+}
+
+export interface ActivityViewPayload {
+  followUps: FollowUpViewItem[]
+  standaloneMatters: FollowUpViewItem[]
+  globalCheck: {
+    enabled: boolean
+    intervalMinutes: number
+    lastCheckedAt?: string
+    nextCheckAt?: string
+    nextCheckInQuietHours: boolean
+    lastOutcome?: string
+    lastSilentReason?: SilentReason
+    notifiedToday: number
+    dailyMessageCap: number
+  }
+  timelineGroups: Array<{
+    dayKey: 'today' | 'yesterday' | 'earlier'
+    items: TimelineDisplayItem[]
+  }>
+}
+
+export interface ManualCheckResult {
+  scope: 'global' | 'commitment'
+  checkedCommitmentIds: string[]
+  checkedGlobal: boolean
+  thinkCalled: boolean
+  tokensUsed: number
+  findings: Array<{ title: string; summary: string; commitmentId?: string; sourceLabel: string }>
+  silentReason?: SilentReason
+  debounced?: boolean
+  inFlightReused?: boolean
+}
+
+export interface DistillMemoriesRequest {
+  mode: 'preview' | 'apply'
+  scope: 'dirty_only' | 'all_active'
+  useModel: boolean
+}
+
+export interface DistillMemoriesResult {
+  mode: 'preview' | 'apply'
+  batchId?: string
+  ruleCleanableCount: number
+  modelCandidateCount: number
+  skippedHashCount: number
+  skippedLockedCount: number
+  skippedTombstoneCount: number
+  estimatedMaxTokens: number
+  actualTokensUsed: number
+  fallbackReason?: string
+  diffs: Array<{
+    memoryId: string
+    beforeTitle: string
+    beforeSummary: string
+    afterTitle: string
+    afterSummary: string
+    action: 'clean' | 'archive' | 'polish'
+  }>
+}
+
+export interface UndoDistillConflict {
+  memoryId: string
+  title: string
+  reason: 'user_edited' | 'user_locked' | 'forgotten_tombstone' | 'modified_after_batch'
+}
+
+export interface UndoDistillResult {
+  undone: boolean
+  restoredCount: number
+  skippedConflicts: UndoDistillConflict[]
+}
 
 export interface SourceConsentState {
   dsh: boolean
@@ -45,6 +240,7 @@ export interface CompanionPublicState {
   onboarded: boolean
   activeSegmentId: string | null
   segmentsCount: number
+  lastUserTurnNumber?: number
   unreadCount: number
   sourceConsent: SourceConsentState
   globalBgProactiveEnabled: boolean
@@ -64,6 +260,17 @@ export interface CompanionPublicState {
     failedCount: number
     updatedAt: string
   }
+  replyStyle?: CompanionReplyStyle
+  checkIntervalMinutes?: number
+  proactiveContactLevel?: ProactiveContactLevel
+  dailyProactiveMessageCap?: number
+  quietHoursEnabled?: boolean
+  quietHours?: { start: string; end: string }
+  memoryDistill?: CompanionMemoryDistillConfig
+  uiPrefs?: CompanionUiPrefs
+  checkTelemetry?: CompanionCheckTelemetry
+  budgetStatus?: CompanionBudgetStatus
+  legacyRemediationSummary?: CompanionLegacyRemediationSummary
 }
 
 export type MemoryLayer = 'user' | 'project' | 'matter' | 'commitment' | 'episodic'
@@ -98,6 +305,10 @@ export interface CompanionMemoryRecord {
   category?: string
   projectId?: string
   importance?: 'low' | 'normal' | 'high'
+  distillTier?: MemoryDistillTier
+  speakerAttribution?: MemorySpeakerAttribution
+  userLocked?: boolean
+  sourceExcerpt?: string
 }
 
 export type MatterState = 'active' | 'waiting_external' | 'blocked' | 'snoozed' | 'done' | 'dropped'
@@ -134,10 +345,13 @@ export interface CompanionCommitmentItem {
     sourceIds?: string[]
     checkIntervalMinutes?: number
     dueAt?: string
+    reminderPolicy?: CommitmentReminderPolicy
   }
   state: CommitmentState
   actionPolicy: 'notify_only' | 'verify_readonly_then_notify'
   lastCheckedAt?: string
+  lastCheckOutcome?: string
+  lastSilentReason?: SilentReason
   createdAt: string
   updatedAt: string
 }
@@ -234,6 +448,7 @@ export type CompanionDrawerId = 'matters' | 'memory' | 'settings'
 export type CompanionActionableCardKind =
   | 'consent'
   | 'followup'
+  | 'commitment_receipt'
   | 'l2_confirm'
   | 'l3_confirm'
   | 'workspace_confirm'
@@ -1079,7 +1294,10 @@ export class DafeiyuApiClient {
       limit?: number
     },
     signal?: AbortSignal,
-  ): Promise<{ memories: CompanionMemoryRecord[] }> {
+  ): Promise<{
+    memories: CompanionMemoryRecord[]
+    legacyRemediationSummary?: CompanionLegacyRemediationSummary
+  }> {
     const params = new URLSearchParams()
     if (filter?.layer) params.set('layer', filter.layer)
     if (filter?.status) params.set('status', filter.status)
@@ -1192,6 +1410,66 @@ export class DafeiyuApiClient {
     signal?: AbortSignal,
   ): Promise<{ ok?: boolean; revoked: boolean; reason?: string; detail?: string }> {
     return this.request('POST', '/companion/kb/revoke', { body: { syncRecordId }, signal })
+  }
+
+  patchCompanionPreferences(
+    patch: CompanionPreferencesPatch,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; state: CompanionPublicState }> {
+    return this.request('PATCH', '/companion/preferences', { body: patch, signal })
+  }
+
+  getCompanionActivityView(signal?: AbortSignal): Promise<ActivityViewPayload> {
+    return this.request<ActivityViewPayload>('GET', '/companion/activity-view', { signal })
+  }
+
+  triggerCompanionCheckNow(
+    opts?: { commitmentId?: string },
+    signal?: AbortSignal,
+  ): Promise<ManualCheckResult> {
+    const body = opts?.commitmentId !== undefined ? { commitmentId: opts.commitmentId } : {}
+    return this.request<ManualCheckResult>('POST', '/companion/check-now', { body, signal })
+  }
+
+  patchCompanionCommitment(
+    commitmentId: string,
+    patch: {
+      state?: CommitmentState
+      reminderPolicy?: CommitmentReminderPolicy
+      cascadeLinkedMatter?: boolean
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    ok: boolean
+    commitment: CompanionCommitmentItem
+    cascadedMatterId?: string
+    cascadedMatterIds?: string[]
+  }> {
+    return this.request('PATCH', `/companion/commitments/${encodeURIComponent(commitmentId)}`, {
+      body: patch,
+      signal,
+    })
+  }
+
+  distillCompanionMemories(
+    req: DistillMemoriesRequest,
+    signal?: AbortSignal,
+  ): Promise<DistillMemoriesResult> {
+    return this.request<DistillMemoriesResult>('POST', '/companion/memories/distill', {
+      body: req,
+      signal,
+    })
+  }
+
+  undoCompanionMemoryDistill(
+    batchId: string,
+    signal?: AbortSignal,
+  ): Promise<UndoDistillResult> {
+    return this.request<UndoDistillResult>(
+      'POST',
+      `/companion/memories/distill/${encodeURIComponent(batchId)}/undo`,
+      { signal },
+    )
   }
 }
 
@@ -1707,6 +1985,229 @@ export const FALLBACK_EN: Record<string, string> = {
   'companion.drawers.switchToLegacy': 'Switch to legacy task workspace',
   'companion.drawers.switchToCompanion': 'Switch back to companion view',
   'companion.drawers.modeHint': 'Switching keeps all existing conversations and records intact.',
+  'companion.panel.tabs.activity': 'Activity',
+  'companion.panel.tabs.memory': 'Memory',
+  'companion.panel.tabs.custom': 'Custom',
+  'companion.panel.toggleOpen': 'Open companion panel',
+  'companion.panel.toggleClose': 'Collapse companion panel',
+  'companion.panel.closeDrawer': 'Close panel',
+  'companion.panel.resizerLabel': 'Resize companion panel',
+  'companion.panel.moreMenu': 'More actions',
+  'companion.panel.placeholderActivity': 'Follow-ups and recent updates will appear here.',
+  'companion.panel.placeholderMemory':
+    'Notes Dafeiyu remembers about you and your projects will appear here.',
+  'companion.panel.placeholderCustom':
+    'Style, quiet hours, and check-in preferences will appear here.',
+  'companion.menu.checkNow': 'Check now',
+  'companion.menu.checkingNow': 'Checking...',
+  'companion.menu.pauseBgWatch': 'Pause background attention',
+  'companion.menu.resumeBgWatch': 'Resume background attention',
+  'companion.menu.showTechDetails': 'Show execution details & usage',
+  'companion.menu.hideTechDetails': 'Hide execution details & usage',
+  'companion.menu.organizeMemory': 'Organize memory',
+  'companion.menu.switchLegacyView': 'Switch compatibility view (M2)',
+  'companion.avatarStatus.working': 'Checking progress...',
+  'companion.avatarStatus.unread': 'Just noticed {count} updates',
+  'companion.avatarStatus.watching': 'Quietly keeping watch',
+  'companion.avatarStatus.quiet': 'Quiet hours · silent check only',
+  'companion.avatarStatus.idle': 'Ready to chat anytime',
+  'companion.avatarStatus.readonly': 'Read-only (active in another window)',
+  'companion.activity.followUpsTitle': 'Following up',
+  'companion.activity.followUpsEmpty':
+    'Nothing being watched yet. Ask me in chat anytime to keep an eye on something.',
+  'companion.activity.standaloneMattersTitle': 'Other open matters',
+  'companion.activity.globalCheckTitle': 'Background check',
+  'companion.activity.timelineTitle': 'Recent activity',
+  'companion.activity.timelineEmpty': 'No activity recorded yet.',
+  'companion.activity.dayToday': 'Today',
+  'companion.activity.dayYesterday': 'Yesterday',
+  'companion.activity.dayEarlier': 'Earlier',
+  'companion.activity.quietAggregateToday': 'Checked {count} times today, no issues found',
+  'companion.activity.quietAggregateYesterday': 'Checked {count} times yesterday, no issues found',
+  'companion.activity.quietAggregateEarlier': 'Checked {count} times, no issues found',
+  'companion.activity.statusActive': 'Watching',
+  'companion.activity.statusPaused': 'Paused',
+  'companion.activity.statusWaitingExternal': 'Waiting',
+  'companion.activity.statusBlocked': 'Needs attention',
+  'companion.activity.statusSnoozed': 'Snoozed',
+  'companion.activity.intervalMinutes': 'Every {minutes} min',
+  'companion.activity.intervalHours': 'Every {hours} hr',
+  'companion.activity.intervalHourly': 'Hourly',
+  'companion.activity.intervalDaily': 'Daily',
+  'companion.activity.fieldScope': 'Scope',
+  'companion.activity.fieldCondition': 'When to notify',
+  'companion.activity.fieldLastCheck': 'Last checked',
+  'companion.activity.fieldNextCheck': 'Next check',
+  'companion.activity.fieldSilentReason': 'Why no message was sent',
+  'companion.activity.fieldNotifiedToday': 'Notified today',
+  'companion.activity.neverChecked': 'Not checked yet',
+  'companion.activity.quietHoursNote': 'Inside quiet hours (silent log only)',
+  'companion.activity.techDetailsSummary': 'Technical details',
+  'companion.activity.techDuration': 'Duration',
+  'companion.activity.techThinkCalled': 'Model called',
+  'companion.activity.techTokensUsed': 'Tokens used',
+  'companion.activity.techGateCode': 'Gate code',
+  'companion.activity.yes': 'Yes',
+  'companion.activity.no': 'No',
+  'companion.activity.policyToggle': 'Reminder settings',
+  'companion.activity.policyIntervalLabel': 'Check interval',
+  'companion.activity.policyContactLabel': 'Priority',
+  'companion.activity.policyContactInherit': 'Follow global setting',
+  'companion.activity.policyContactPriority': 'Priority reminder',
+  'companion.activity.policyBypassQuiet': 'Allow alerts during quiet hours',
+  'companion.activity.policySave': 'Save settings',
+  'companion.activity.policySaving': 'Saving...',
+  'companion.activity.policySaved': 'Saved',
+  'companion.activity.actionPause': 'Pause',
+  'companion.activity.actionResume': 'Resume',
+  'companion.activity.actionCheckNow': 'Check now',
+  'companion.activity.actionChecking': 'Checking...',
+  'companion.activity.actionEnd': 'End follow-up',
+  'companion.activity.actionError': 'Could not update just now. Please try again.',
+  'companion.activity.undoEnded': 'Ended "{title}"',
+  'companion.activity.undoAction': 'Undo',
+  'companion.activity.expandDetails': 'Expand details',
+  'companion.activity.collapseDetails': 'Collapse details',
+  'companion.activity.silent.no_new_signals': 'No new issues found',
+  'companion.activity.silent.quiet_hours': 'Inside quiet hours, logged silently',
+  'companion.activity.silent.cooldown': 'Cooling down after a recent reminder',
+  'companion.activity.silent.daily_message_cap': 'Daily reminder limit reached',
+  'companion.activity.silent.below_contact_threshold': 'Minor change, skipping notification',
+  'companion.activity.silent.false_alarm_verified': 'Verified, no need to interrupt',
+  'companion.activity.silent.budget_capped': 'Daily allowance reached',
+  'companion.activity.silent.passive_lease': 'Read-only mode',
+  'companion.memory.searchPlaceholder': 'Search what I remember...',
+  'companion.memory.organizeButton': 'Organize memory',
+  'companion.memory.loading': 'Loading memories...',
+  'companion.memory.emptyAll': 'No memories saved yet.',
+  'companion.memory.emptySearch': 'No matching memories found.',
+  'companion.memory.sectionAboutYou': 'About you',
+  'companion.memory.sectionPreferences': 'Your preferences',
+  'companion.memory.sectionProjects': 'Your projects',
+  'companion.memory.sectionRecent': 'Recent experiences',
+  'companion.memory.lockedBadge': 'Locked',
+  'companion.memory.actionSource': 'View source',
+  'companion.memory.actionEdit': 'Edit',
+  'companion.memory.actionForget': 'Forget',
+  'companion.memory.actionSave': 'Save',
+  'companion.memory.actionCancel': 'Cancel',
+  'companion.memory.actionError': 'Could not update just now. Please try again.',
+  'companion.memory.sourceLabel': 'Source',
+  'companion.memory.sourceTime': 'Recorded',
+  'companion.memory.sourceMethod': 'How remembered',
+  'companion.memory.sourceFromChat': 'From this conversation',
+  'companion.memory.sourceFromAgy': 'From AGY session',
+  'companion.memory.sourceFromCodex': 'From Codex session',
+  'companion.memory.sourceFromDsh': 'From DSH session',
+  'companion.memory.sourceFromGithub': 'From GitHub activity',
+  'companion.memory.sourceFromKb': 'From external knowledge base',
+  'companion.memory.sourceFromUser': 'Confirmed by you',
+  'companion.memory.sourceFromLocal': 'From local records',
+  'companion.memory.methodInline': 'Remembered in chat',
+  'companion.memory.methodAuto': 'Organized automatically',
+  'companion.memory.methodDeep': 'Deeply organized',
+  'companion.memory.methodUserConfirmed': 'Confirmed by you',
+  'companion.memory.sourceDetailsSummary': 'Original reference & details',
+  'companion.memory.sourceRefLabel': 'Reference',
+  'companion.memory.sourceExcerptLabel': 'Excerpt',
+  'companion.memory.sourceMethodCodeLabel': 'Method code',
+  'companion.memory.remediationNotice': 'Automatically cleaned {cleaned} older notes and archived {archived}.',
+  'companion.memory.remediationDismiss': 'Dismiss',
+  'companion.memory.distillTitle': 'Organize past memories',
+  'companion.memory.distillClose': 'Close',
+  'companion.memory.distillScopeLabel': 'Range',
+  'companion.memory.distillScopeDirty': 'Pending cleanup only',
+  'companion.memory.distillScopeAll': 'All active memories',
+  'companion.memory.distillUseModelLabel': 'Use deep polish for wording',
+  'companion.memory.distillUseModelDisabledHint': 'Enable smart memory organization in the custom tab first.',
+  'companion.memory.distillLoading': 'Preparing preview...',
+  'companion.memory.distillRuleCleanCount': 'Free cleanup available for {count} items',
+  'companion.memory.distillModelCandidateCount': '{count} items eligible for deep polish',
+  'companion.memory.distillSkippedSummary': 'Skipped: {locked} locked · {tombstone} forgotten · {unchanged} unchanged',
+  'companion.memory.distillPreviewEmpty': 'Everything already looks tidy.',
+  'companion.memory.distillDiffClean': 'Clean',
+  'companion.memory.distillDiffArchive': 'Archive',
+  'companion.memory.distillDiffPolish': 'Polish',
+  'companion.memory.distillDetailsSummary': 'Estimated usage & technical note',
+  'companion.memory.distillEstimatedMax': 'Estimated cap: {tokens} tokens',
+  'companion.memory.distillFallbackLabel': 'Fallback note',
+  'companion.memory.distillConfirmApply': 'Apply organization',
+  'companion.memory.distillApplying': 'Organizing...',
+  'companion.memory.distillAppliedSummary': 'Finished organizing {count} memories.',
+  'companion.memory.distillUndoButton': 'Undo this organization',
+  'companion.memory.distillUndoing': 'Undoing...',
+  'companion.memory.distillUndoSuccess': 'Undid organization and restored {restored} memories.',
+  'companion.memory.distillUndoWithConflicts': 'Restored {restored} memories; skipped {skipped} changed items: {details}.',
+  'companion.memory.conflictUserEdited': 'manually edited',
+  'companion.memory.conflictUserLocked': 'locked',
+  'companion.memory.conflictForgotten': 'forgotten',
+  'companion.memory.conflictModifiedAfter': 'updated afterward',
+  'companion.custom.displayNameLabel': 'What should I call you',
+  'companion.custom.displayNamePlaceholder': 'Optional name',
+  'companion.custom.replyStyleLabel': 'Personality & reply style',
+  'companion.custom.styleWarmConcise': 'Warm & concise',
+  'companion.custom.styleDirectCalm': 'Calm & direct',
+  'companion.custom.styleLively': 'Lively companion',
+  'companion.custom.styleNotePlaceholder': 'Optional phrasing or tone preference...',
+  'companion.custom.intervalLabel': 'Background check frequency',
+  'companion.custom.interval15': '15 min',
+  'companion.custom.interval30': '30 min',
+  'companion.custom.interval60': '1 hour',
+  'companion.custom.intervalCustom': 'Custom',
+  'companion.custom.intervalMinutesUnit': 'min (5–1440)',
+  'companion.custom.contactLevelLabel': 'Proactive contact level',
+  'companion.custom.contactQuiet': 'Quiet',
+  'companion.custom.contactBalanced': 'Balanced',
+  'companion.custom.contactActive': 'Active',
+  'companion.custom.dailyCapLabel': 'Daily proactive message limit',
+  'companion.custom.capDecrease': 'Decrease daily limit',
+  'companion.custom.capIncrease': 'Increase daily limit',
+  'companion.custom.quietHoursLabel': 'Quiet hours',
+  'companion.custom.quietHoursToggle': 'Mute alerts during quiet hours',
+  'companion.custom.quietHoursStart': 'Start',
+  'companion.custom.quietHoursEnd': 'End',
+  'companion.custom.quietHoursHint': 'Checks continue quietly during these hours without sending notifications.',
+  'companion.custom.quietHoursInvalid': 'Please enter a valid 24-hour time (HH:MM).',
+  'companion.custom.sourcesLabel': 'Data source access',
+  'companion.custom.bgWatchToggle': 'Keep quietly watching enabled sources in the background',
+  'companion.custom.sourceDsh': 'DSH local conversations',
+  'companion.custom.sourceCodex': 'Codex local history',
+  'companion.custom.sourceAgy': 'AGY local history',
+  'companion.custom.sourceGithub': 'GitHub activity',
+  'companion.custom.catchupIncomplete': 'Last catch-up was incomplete ({pending} pending, {failed} failed). It will continue next time you open DSH.',
+  'companion.custom.kbLabel': 'External knowledge base',
+  'companion.custom.kbEnableToggle': 'Connect a local markdown knowledge base',
+  'companion.custom.kbVaultDirLabel': 'Folder path',
+  'companion.custom.kbVaultDirPlaceholder': 'Enter local markdown folder path',
+  'companion.custom.kbVaultDirHint': 'Changes save automatically when you leave the field.',
+  'companion.custom.kbModeLabel': 'Access mode',
+  'companion.custom.kbModeReadonly': 'Read-only lookup',
+  'companion.custom.kbModeCandidates': 'Save candidate notes after approval',
+  'companion.custom.kbWriteAuthToggle': 'Allow saving candidate notes to candidates/',
+  'companion.custom.kbSyncHistoryTitle': 'Candidate note history',
+  'companion.custom.kbSyncEmpty': 'No candidate notes written yet.',
+  'companion.custom.kbSyncWritten': 'Written',
+  'companion.custom.kbSyncRevoked': 'Undone',
+  'companion.custom.kbActionRevoke': 'Undo',
+  'companion.custom.distillLabel': 'Smart memory organization',
+  'companion.custom.distillEnableToggle': 'Allow deep wording polish when organizing memories',
+  'companion.custom.distillHint': 'Off by default. Basic rule cleanup stays free and automatic only when requested.',
+  'companion.custom.distillDailyCapLabel': 'Daily allowance limit',
+  'companion.custom.savedBadge': 'Saved',
+  'companion.custom.saveFailed': 'Could not save that change. Previous value restored.',
+  'companion.custom.advancedSummary': 'Advanced settings',
+  'companion.custom.showTechDetailsToggle': 'Show execution details & usage',
+  'companion.custom.budgetHeading': 'Daily usage breakdown',
+  'companion.custom.budgetProactive': 'Proactive checks',
+  'companion.custom.budgetDistill': 'Memory organization',
+  'companion.custom.budgetTokensUnit': 'tokens',
+  'companion.custom.legacyWorkspaceLabel': 'Legacy workspace visibility',
+  'companion.custom.legacyWorkspaceShow': 'Show legacy workspace in sidebar',
+  'companion.custom.legacyWorkspaceHide': 'Hide legacy workspace from sidebar',
+  'companion.custom.legacyWorkspaceArchive': 'Hide and mark legacy workspace archived (keeps local files)',
+  'companion.custom.legacyWorkspaceArchived': 'Hidden and marked archived (local files kept)',
+  'companion.custom.switchLegacyView': 'Switch compatibility view (M2)',
+  'companion.custom.modeHint': 'Switching keeps all existing conversations and records intact.',
   'common.save': 'Save',
   'common.cancel': 'Cancel',
   'common.close': 'Close',
@@ -2214,6 +2715,227 @@ export const FALLBACK_ZH: Record<string, string> = {
   'companion.drawers.switchToLegacy': '切换到旧版任务工作台',
   'companion.drawers.switchToCompanion': '切换回伴侣对话',
   'companion.drawers.modeHint': '切换模式不会删除任何已有对话和记录。',
+  'companion.panel.tabs.activity': '动态',
+  'companion.panel.tabs.memory': '记忆',
+  'companion.panel.tabs.custom': '自定义',
+  'companion.panel.toggleOpen': '展开伴侣面板',
+  'companion.panel.toggleClose': '收起伴侣面板',
+  'companion.panel.closeDrawer': '关闭面板',
+  'companion.panel.resizerLabel': '调整面板宽度',
+  'companion.panel.moreMenu': '更多操作',
+  'companion.panel.placeholderActivity': '跟进事项与近期动态会显示在这里。',
+  'companion.panel.placeholderMemory': '大肥鱼记住的偏好与项目背景会显示在这里。',
+  'companion.panel.placeholderCustom': '回复风格、免打扰时段与主动提醒偏好会显示在这里。',
+  'companion.menu.checkNow': '立即检查一次',
+  'companion.menu.checkingNow': '正在检查...',
+  'companion.menu.pauseBgWatch': '暂停后台留意',
+  'companion.menu.resumeBgWatch': '恢复后台留意',
+  'companion.menu.showTechDetails': '显示执行过程与用量',
+  'companion.menu.hideTechDetails': '隐藏执行过程与用量',
+  'companion.menu.organizeMemory': '整理记忆',
+  'companion.menu.switchLegacyView': '切换兼容视图 (M2)',
+  'companion.avatarStatus.working': '正在查看工作进展...',
+  'companion.avatarStatus.unread': '刚发现 {count} 条新动态',
+  'companion.avatarStatus.watching': '正在安静留意',
+  'companion.avatarStatus.quiet': '免打扰中 · 仅静默记录',
+  'companion.avatarStatus.idle': '随时可以聊',
+  'companion.avatarStatus.readonly': '只读模式（另一窗口接管中）',
+  'companion.activity.followUpsTitle': '正在跟进',
+  'companion.activity.followUpsEmpty':
+    '还没有在跟进的事。随时可以在对话里告诉我需要帮你留意什么。',
+  'companion.activity.standaloneMattersTitle': '其他待跟进事项',
+  'companion.activity.globalCheckTitle': '全局后台查看',
+  'companion.activity.timelineTitle': '近期动态',
+  'companion.activity.timelineEmpty': '暂时还没有动态记录。',
+  'companion.activity.dayToday': '今天',
+  'companion.activity.dayYesterday': '昨天',
+  'companion.activity.dayEarlier': '更早',
+  'companion.activity.quietAggregateToday': '今天已例行查看 {count} 次，均无异常',
+  'companion.activity.quietAggregateYesterday': '昨天已例行查看 {count} 次，均无异常',
+  'companion.activity.quietAggregateEarlier': '已例行查看 {count} 次，均无异常',
+  'companion.activity.statusActive': '跟进中',
+  'companion.activity.statusPaused': '已暂停',
+  'companion.activity.statusWaitingExternal': '等待外部',
+  'companion.activity.statusBlocked': '需处理',
+  'companion.activity.statusSnoozed': '稍后提醒',
+  'companion.activity.intervalMinutes': '每 {minutes} 分钟',
+  'companion.activity.intervalHours': '每 {hours} 小时',
+  'companion.activity.intervalHourly': '每小时',
+  'companion.activity.intervalDaily': '每天',
+  'companion.activity.fieldScope': '查看范围',
+  'companion.activity.fieldCondition': '提醒条件',
+  'companion.activity.fieldLastCheck': '上次实际检查',
+  'companion.activity.fieldNextCheck': '下次预计检查',
+  'companion.activity.fieldSilentReason': '未发送提醒原因',
+  'companion.activity.fieldNotifiedToday': '今日已提醒',
+  'companion.activity.neverChecked': '尚未检查',
+  'companion.activity.quietHoursNote': '处于免打扰时段，仅静默记录',
+  'companion.activity.techDetailsSummary': '查看技术详情',
+  'companion.activity.techDuration': '耗时',
+  'companion.activity.techThinkCalled': '是否调用模型',
+  'companion.activity.techTokensUsed': '消耗用量',
+  'companion.activity.techGateCode': '拦截代码',
+  'companion.activity.yes': '是',
+  'companion.activity.no': '否',
+  'companion.activity.policyToggle': '调整提醒设置',
+  'companion.activity.policyIntervalLabel': '检查频率',
+  'companion.activity.policyContactLabel': '提醒优先级',
+  'companion.activity.policyContactInherit': '跟随全局设置',
+  'companion.activity.policyContactPriority': '优先提醒',
+  'companion.activity.policyBypassQuiet': '免打扰时段也提醒',
+  'companion.activity.policySave': '保存设置',
+  'companion.activity.policySaving': '保存中...',
+  'companion.activity.policySaved': '已保存',
+  'companion.activity.actionPause': '暂停',
+  'companion.activity.actionResume': '恢复',
+  'companion.activity.actionCheckNow': '立即检查',
+  'companion.activity.actionChecking': '检查中...',
+  'companion.activity.actionEnd': '结束跟进',
+  'companion.activity.actionError': '刚才没能完成操作，请稍后再试。',
+  'companion.activity.undoEnded': '已结束跟进「{title}」',
+  'companion.activity.undoAction': '撤销',
+  'companion.activity.expandDetails': '展开详情',
+  'companion.activity.collapseDetails': '收起详情',
+  'companion.activity.silent.no_new_signals': '未发现新异常',
+  'companion.activity.silent.quiet_hours': '免打扰时段内，仅静默记录',
+  'companion.activity.silent.cooldown': '同类提醒冷却中',
+  'companion.activity.silent.daily_message_cap': '已达今日提醒上限',
+  'companion.activity.silent.below_contact_threshold': '本次变化较轻，暂不打扰',
+  'companion.activity.silent.false_alarm_verified': '核实后无需打扰',
+  'companion.activity.silent.budget_capped': '已达今日额度',
+  'companion.activity.silent.passive_lease': '只读模式',
+  'companion.memory.searchPlaceholder': '搜索记住的内容...',
+  'companion.memory.organizeButton': '整理历史记忆',
+  'companion.memory.loading': '正在加载记忆...',
+  'companion.memory.emptyAll': '还没有记下内容。',
+  'companion.memory.emptySearch': '没有找到匹配的记忆。',
+  'companion.memory.sectionAboutYou': '关于你',
+  'companion.memory.sectionPreferences': '你的偏好',
+  'companion.memory.sectionProjects': '你的项目',
+  'companion.memory.sectionRecent': '最近的经历',
+  'companion.memory.lockedBadge': '已锁定',
+  'companion.memory.actionSource': '查看来源',
+  'companion.memory.actionEdit': '纠正',
+  'companion.memory.actionForget': '忘记',
+  'companion.memory.actionSave': '保存',
+  'companion.memory.actionCancel': '取消',
+  'companion.memory.actionError': '刚才没能完成操作，请稍后再试。',
+  'companion.memory.sourceLabel': '来源',
+  'companion.memory.sourceTime': '记录时间',
+  'companion.memory.sourceMethod': '整理方式',
+  'companion.memory.sourceFromChat': '来自这段对话',
+  'companion.memory.sourceFromAgy': '来自 Antigravity 会话',
+  'companion.memory.sourceFromCodex': '来自 Codex 会话',
+  'companion.memory.sourceFromDsh': '来自 DSH 会话',
+  'companion.memory.sourceFromGithub': '来自 GitHub 动态',
+  'companion.memory.sourceFromKb': '来自外部知识库',
+  'companion.memory.sourceFromUser': '来自本人确认',
+  'companion.memory.sourceFromLocal': '来自本地记录',
+  'companion.memory.methodInline': '对话记住',
+  'companion.memory.methodAuto': '自动整理',
+  'companion.memory.methodDeep': '深度整理',
+  'companion.memory.methodUserConfirmed': '本人确认',
+  'companion.memory.sourceDetailsSummary': '查看原始引用与技术详情',
+  'companion.memory.sourceRefLabel': '原始引用',
+  'companion.memory.sourceExcerptLabel': '摘录',
+  'companion.memory.sourceMethodCodeLabel': '处理标记',
+  'companion.memory.remediationNotice': '已自动清理 {cleaned} 条旧记忆，归档 {archived} 条。',
+  'companion.memory.remediationDismiss': '知道了',
+  'companion.memory.distillTitle': '整理历史记忆',
+  'companion.memory.distillClose': '关闭',
+  'companion.memory.distillScopeLabel': '整理范围',
+  'companion.memory.distillScopeDirty': '仅待整理记录',
+  'companion.memory.distillScopeAll': '全部有效记录',
+  'companion.memory.distillUseModelLabel': '使用智能提炼优化表述',
+  'companion.memory.distillUseModelDisabledHint': '需先在「自定义」中开启智能记忆提炼。',
+  'companion.memory.distillLoading': '正在生成预览...',
+  'companion.memory.distillRuleCleanCount': '可免费清理 {count} 条',
+  'companion.memory.distillModelCandidateCount': '待深度优化 {count} 条',
+  'companion.memory.distillSkippedSummary': '已跳过：已锁定 {locked} 条 · 已忘记 {tombstone} 条 · 未变化 {unchanged} 条',
+  'companion.memory.distillPreviewEmpty': '目前记忆已经很整洁，没有需要整理的记录。',
+  'companion.memory.distillDiffClean': '清理',
+  'companion.memory.distillDiffArchive': '归档',
+  'companion.memory.distillDiffPolish': '优化',
+  'companion.memory.distillDetailsSummary': '查看预计用量与备注',
+  'companion.memory.distillEstimatedMax': '预计最多消耗 {tokens} 用量',
+  'companion.memory.distillFallbackLabel': '回退说明',
+  'companion.memory.distillConfirmApply': '确认整理',
+  'companion.memory.distillApplying': '正在整理...',
+  'companion.memory.distillAppliedSummary': '已完成整理，共处理 {count} 条记忆。',
+  'companion.memory.distillUndoButton': '撤销本次整理',
+  'companion.memory.distillUndoing': '正在撤销...',
+  'companion.memory.distillUndoSuccess': '已撤销本次整理，恢复 {restored} 条记录。',
+  'companion.memory.distillUndoWithConflicts': '已恢复 {restored} 条记录；跳过 {skipped} 条冲突项：{details}。',
+  'companion.memory.conflictUserEdited': '手动修改过',
+  'companion.memory.conflictUserLocked': '已锁定',
+  'companion.memory.conflictForgotten': '已忘记',
+  'companion.memory.conflictModifiedAfter': '整理后已更新',
+  'companion.custom.displayNameLabel': '如何称呼你',
+  'companion.custom.displayNamePlaceholder': '可选昵称',
+  'companion.custom.replyStyleLabel': '性格与回复风格',
+  'companion.custom.styleWarmConcise': '温暖简练',
+  'companion.custom.styleDirectCalm': '冷静直接',
+  'companion.custom.styleLively': '活泼陪伴',
+  'companion.custom.styleNotePlaceholder': '可选：补充语气或表达偏好...',
+  'companion.custom.intervalLabel': '后台检查频率',
+  'companion.custom.interval15': '15 分钟',
+  'companion.custom.interval30': '30 分钟',
+  'companion.custom.interval60': '1 小时',
+  'companion.custom.intervalCustom': '自定义',
+  'companion.custom.intervalMinutesUnit': '分钟（5–1440）',
+  'companion.custom.contactLevelLabel': '主动联系程度',
+  'companion.custom.contactQuiet': '安静',
+  'companion.custom.contactBalanced': '适中',
+  'companion.custom.contactActive': '积极',
+  'companion.custom.dailyCapLabel': '每日主动消息上限',
+  'companion.custom.capDecrease': '减少每日上限',
+  'companion.custom.capIncrease': '增加每日上限',
+  'companion.custom.quietHoursLabel': '免打扰时段',
+  'companion.custom.quietHoursToggle': '免打扰时段内暂停主动提醒',
+  'companion.custom.quietHoursStart': '开始',
+  'companion.custom.quietHoursEnd': '结束',
+  'companion.custom.quietHoursHint': '免打扰期间仍会安静记录，不会弹消息打扰你。',
+  'companion.custom.quietHoursInvalid': '请输入有效的 24 小时时间（HH:MM）。',
+  'companion.custom.sourcesLabel': '数据来源授权',
+  'companion.custom.bgWatchToggle': '后台持续留意已授权的数据来源',
+  'companion.custom.sourceDsh': 'DSH 本地对话',
+  'companion.custom.sourceCodex': 'Codex 本地记录',
+  'companion.custom.sourceAgy': 'AGY 本地记录',
+  'companion.custom.sourceGithub': 'GitHub 动态',
+  'companion.custom.catchupIncomplete': '上次补查还没全部完成（待查 {pending} 项，失败 {failed} 项），下次打开会继续。',
+  'companion.custom.kbLabel': '外部知识库',
+  'companion.custom.kbEnableToggle': '启用本地 Markdown 知识库',
+  'companion.custom.kbVaultDirLabel': '知识库目录路径',
+  'companion.custom.kbVaultDirPlaceholder': '输入本地 Markdown 知识库目录',
+  'companion.custom.kbVaultDirHint': '离开输入框后自动保存。',
+  'companion.custom.kbModeLabel': '访问模式',
+  'companion.custom.kbModeReadonly': '仅只读查阅',
+  'companion.custom.kbModeCandidates': '允许经确认后写入候选笔记',
+  'companion.custom.kbWriteAuthToggle': '授权将候选笔记写入 candidates/ 目录',
+  'companion.custom.kbSyncHistoryTitle': '候选笔记记录',
+  'companion.custom.kbSyncEmpty': '还没有写入过候选笔记。',
+  'companion.custom.kbSyncWritten': '已写入',
+  'companion.custom.kbSyncRevoked': '已撤回',
+  'companion.custom.kbActionRevoke': '撤回',
+  'companion.custom.distillLabel': '智能记忆提炼',
+  'companion.custom.distillEnableToggle': '允许在整理记忆时深度润色表述',
+  'companion.custom.distillHint': '默认关闭。基础规则清理始终免费，且仅在你发起时执行。',
+  'companion.custom.distillDailyCapLabel': '每日额度上限',
+  'companion.custom.savedBadge': '已保存',
+  'companion.custom.saveFailed': '没能保存这项修改，已恢复为原来的设置。',
+  'companion.custom.advancedSummary': '高级设置',
+  'companion.custom.showTechDetailsToggle': '显示执行过程与用量',
+  'companion.custom.budgetHeading': '今日用量明细',
+  'companion.custom.budgetProactive': '主动查看',
+  'companion.custom.budgetDistill': '记忆整理',
+  'companion.custom.budgetTokensUnit': '用量',
+  'companion.custom.legacyWorkspaceLabel': '遗留工作区可见性',
+  'companion.custom.legacyWorkspaceShow': '在侧边栏显示旧版工作区',
+  'companion.custom.legacyWorkspaceHide': '在侧边栏隐藏旧版工作区',
+  'companion.custom.legacyWorkspaceArchive': '隐藏并标记旧版工作区已归档（保留本地文件）',
+  'companion.custom.legacyWorkspaceArchived': '已隐藏并标记归档（本地文件已保留）',
+  'companion.custom.switchLegacyView': '切换兼容视图 (M2)',
+  'companion.custom.modeHint': '切换模式不会删除任何已有对话和记录。',
   'common.save': '保存',
   'common.cancel': '取消',
   'common.close': '关闭',
@@ -2310,6 +3032,14 @@ export interface DafeiyuStoreSnapshot {
   companionHistoryLoading: boolean
   companionCards: CompanionClientCard[]
   activeDrawer: CompanionDrawerId | null
+  activityView: ActivityViewPayload | null
+  checkingInFlight: boolean
+  panelOpen: boolean
+  panelOpenSignalSeq: number
+  memoriesRefreshSeq: number
+  panelWidthPx: number
+  activePanelTab: CompanionPanelTab
+  focusedCommitmentId: string | null
   revision: number
 }
 
@@ -2336,6 +3066,24 @@ export interface DafeiyuClientStore {
   setCompanionHistoryExpanded(expanded: boolean): void
   markCompanionRead(): Promise<void>
   updateCompanionConsent(payload: CompanionConsentPayload): Promise<CompanionPublicState | null>
+  patchCompanionPreferences(patch: CompanionPreferencesPatch): Promise<CompanionPublicState | null>
+  refreshCompanionActivityView(signal?: AbortSignal): Promise<ActivityViewPayload | null>
+  triggerCompanionCheckNow(commitmentId?: string): Promise<ManualCheckResult | null>
+  patchCompanionCommitment(
+    id: string,
+    patch: {
+      state?: CommitmentState
+      reminderPolicy?: CommitmentReminderPolicy
+      cascadeLinkedMatter?: boolean
+    },
+  ): Promise<{
+    ok: boolean
+    commitment: CompanionCommitmentItem
+    cascadedMatterId?: string
+    cascadedMatterIds?: string[]
+  } | null>
+  distillCompanionMemories(req: DistillMemoriesRequest): Promise<DistillMemoriesResult | null>
+  undoCompanionMemoryDistill(batchId: string): Promise<UndoDistillResult | null>
   setCompanionMode(mode: CompanionMode): Promise<CompanionPublicState | null>
   updateLegacyWorkspace(payload: CompanionLegacyWorkspacePayload): Promise<void>
   recoverCompanionSession(): Promise<boolean>
@@ -2346,6 +3094,10 @@ export interface DafeiyuClientStore {
   ): Promise<CompanionCardActResponse | null>
   setCompanionCards(cards: CompanionClientCard[]): void
   setActiveDrawer(drawer: CompanionDrawerId | null): void
+  setPanelOpen(open: boolean): void
+  notifyMemoriesDirty(): void
+  setPanelWidth(px: number): void
+  setActivePanelTab(tab: CompanionPanelTab, focusCommitmentId?: string | null): void
   setActiveSessionId(sessionId: string | null): void
   openStewardSession(sessionId: string): void
   dispose(): void
@@ -2394,12 +3146,70 @@ function awaitWithCallerSignal(
   })
 }
 
+interface PersistedPanelUiPrefs {
+  panelOpen: boolean
+  panelWidthPx: number
+  activeTab: CompanionPanelTab
+}
+
+function clampStoredPanelWidth(px: number): number {
+  if (!Number.isFinite(px)) return M3_DEFAULTS.panelWidthDefault
+  return Math.round(Math.min(M3_DEFAULTS.panelWidthMax, Math.max(M3_DEFAULTS.panelWidthMin, px)))
+}
+
+function isCompanionPanelTab(raw: unknown): raw is CompanionPanelTab {
+  return raw === 'activity' || raw === 'memory' || raw === 'custom'
+}
+
+function loadPersistedPanelUi(): { hasSaved: boolean; prefs: PersistedPanelUiPrefs } {
+  const defaults: PersistedPanelUiPrefs = {
+    panelOpen: true,
+    panelWidthPx: M3_DEFAULTS.panelWidthDefault,
+    activeTab: 'activity',
+  }
+  if (typeof localStorage === 'undefined') {
+    return { hasSaved: false, prefs: defaults }
+  }
+  try {
+    const raw = localStorage.getItem(PANEL_UI_STORAGE_KEY)
+    if (!raw) return { hasSaved: false, prefs: defaults }
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null
+    if (!parsed || typeof parsed !== 'object') {
+      return { hasSaved: false, prefs: defaults }
+    }
+    return {
+      hasSaved: true,
+      prefs: {
+        panelOpen: typeof parsed.panelOpen === 'boolean' ? parsed.panelOpen : defaults.panelOpen,
+        panelWidthPx:
+          typeof parsed.panelWidthPx === 'number'
+            ? clampStoredPanelWidth(parsed.panelWidthPx)
+            : defaults.panelWidthPx,
+        activeTab: isCompanionPanelTab(parsed.activeTab) ? parsed.activeTab : defaults.activeTab,
+      },
+    }
+  } catch {
+    return { hasSaved: false, prefs: defaults }
+  }
+}
+
+function savePersistedPanelUi(prefs: PersistedPanelUiPrefs): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(PANEL_UI_STORAGE_KEY, JSON.stringify(prefs))
+  } catch {
+    // Ignore storage quota or private-browsing failures
+  }
+}
+
 export function createDafeiyuClientStore(opts: {
   api: DafeiyuApiClient
   locale?: LocaleLike
   openSession?: (sessionId: string) => void
   initialSessionId?: string | null
 }): DafeiyuClientStore {
+  const loadedPanelUi = loadPersistedPanelUi()
+  let hasLocalPanelUiOverride = loadedPanelUi.hasSaved
   let snapshot: DafeiyuStoreSnapshot = {
     bootstrap: null,
     loading: true,
@@ -2414,6 +3224,14 @@ export function createDafeiyuClientStore(opts: {
     companionHistoryLoading: false,
     companionCards: [],
     activeDrawer: null,
+    activityView: null,
+    checkingInFlight: false,
+    panelOpen: loadedPanelUi.prefs.panelOpen,
+    panelOpenSignalSeq: 0,
+    memoriesRefreshSeq: 0,
+    panelWidthPx: loadedPanelUi.prefs.panelWidthPx,
+    activePanelTab: loadedPanelUi.prefs.activeTab,
+    focusedCommitmentId: null,
     revision: 0,
   }
 
@@ -2427,6 +3245,12 @@ export function createDafeiyuClientStore(opts: {
   let inFlightRefresh: { gen: number; promise: Promise<BootstrapState | null> } | null = null
   let inFlightCompanionRefresh: { gen: number; promise: Promise<CompanionPublicState | null> } | null = null
   let inFlightCardsRefresh: Promise<CompanionClientCard[]> | null = null
+  let inFlightActivityViewRefresh: Promise<ActivityViewPayload | null> | null = null
+  let inFlightCheckNow: Promise<ManualCheckResult | null> | null = null
+  let prefPatchSeq = 0
+  let pendingUiPrefsPatch: Partial<CompanionUiPrefs> = {}
+  let uiPrefsSyncTimer: ReturnType<typeof globalThis.setTimeout> | null = null
+  const UI_PREFS_DEBOUNCE_MS = 300
   const activeFetchControllers = new Set<AbortController>()
 
   const t = createTranslator(opts.locale, () => snapshot.bootstrap?.settings?.language)
@@ -2581,11 +3405,94 @@ export function createDafeiyuClientStore(opts: {
     return op
   }
 
+  function refreshCompanionActivityViewInternal(
+    signal?: AbortSignal,
+  ): Promise<ActivityViewPayload | null> {
+    if (disposed || typeof opts.api.getCompanionActivityView !== 'function') {
+      return Promise.resolve(snapshot.activityView)
+    }
+    if (inFlightActivityViewRefresh) {
+      return inFlightActivityViewRefresh
+    }
+    const op = (async (): Promise<ActivityViewPayload | null> => {
+      try {
+        const view = await opts.api.getCompanionActivityView(signal)
+        if (disposed) return snapshot.activityView
+        if (view && typeof view === 'object' && Array.isArray((view as ActivityViewPayload).followUps)) {
+          update({ activityView: view })
+          return view
+        }
+        return snapshot.activityView
+      } catch {
+        return snapshot.activityView
+      }
+    })()
+    inFlightActivityViewRefresh = op
+    void op.finally(() => {
+      if (inFlightActivityViewRefresh === op) {
+        inFlightActivityViewRefresh = null
+      }
+    })
+    return op
+  }
+
+  function isPassiveLease(): boolean {
+    return Boolean(snapshot.bootstrap?.lease && !snapshot.bootstrap.lease.isOwner)
+  }
+
+  function scheduleUiPrefsSync(patch: Partial<CompanionUiPrefs>): void {
+    if (disposed || isPassiveLease() || typeof opts.api.patchCompanionPreferences !== 'function') {
+      return
+    }
+    pendingUiPrefsPatch = { ...pendingUiPrefsPatch, ...patch }
+    if (uiPrefsSyncTimer !== null) {
+      globalThis.clearTimeout(uiPrefsSyncTimer)
+    }
+    uiPrefsSyncTimer = globalThis.setTimeout(() => {
+      uiPrefsSyncTimer = null
+      if (disposed) return
+      if (isPassiveLease()) {
+        pendingUiPrefsPatch = {}
+        return
+      }
+      const payload = pendingUiPrefsPatch
+      pendingUiPrefsPatch = {}
+      if (Object.keys(payload).length === 0) return
+      void opts.api
+        .patchCompanionPreferences({ uiPrefs: payload })
+        .then((res) => {
+          if (disposed) return
+          if (isValidCompanionPublicState(res?.state)) {
+            companionGeneration += 1
+            inFlightCompanionRefresh = null
+            update({ companionState: res.state, companionUnavailable: false })
+          }
+        })
+        .catch(() => {
+          // Best-effort server preference sync; localStorage remains authoritative locally
+        })
+    }, UI_PREFS_DEBOUNCE_MS)
+  }
+
+  function persistPanelUi(): void {
+    hasLocalPanelUiOverride = true
+    savePersistedPanelUi({
+      panelOpen: snapshot.panelOpen,
+      panelWidthPx: snapshot.panelWidthPx,
+      activeTab: snapshot.activePanelTab,
+    })
+  }
+
   function commitCompanionState(next: CompanionPublicState): void {
-    update({
+    const patch: Partial<DafeiyuStoreSnapshot> = {
       companionState: next,
       companionUnavailable: false,
-    })
+    }
+    if (!hasLocalPanelUiOverride && next.uiPrefs) {
+      patch.panelOpen = next.uiPrefs.panelOpen
+      patch.panelWidthPx = clampStoredPanelWidth(next.uiPrefs.panelWidthPx)
+    }
+    update(patch)
     maybeLoadInitialHistory(next)
     if (next.mode === 'companion' && next.activeSegmentId) {
       void refreshCompanionCardsInternal()
@@ -2766,6 +3673,80 @@ export function createDafeiyuClientStore(opts: {
       }
       return refreshCompanionStateInternal()
     },
+    async patchCompanionPreferences(patch) {
+      if (disposed || typeof opts.api.patchCompanionPreferences !== 'function') return null
+      const mySeq = ++prefPatchSeq
+      let res: Awaited<ReturnType<NonNullable<typeof opts.api.patchCompanionPreferences>>>
+      try {
+        res = await opts.api.patchCompanionPreferences(patch)
+      } catch (err) {
+        if (!disposed && mySeq === prefPatchSeq) {
+          void refreshCompanionStateInternal().catch(() => {})
+        }
+        throw err
+      }
+      if (disposed) return null
+      if (mySeq !== prefPatchSeq) {
+        void refreshCompanionStateInternal().catch(() => {})
+        return snapshot.companionState
+      }
+      if (isValidCompanionPublicState(res?.state)) {
+        companionGeneration += 1
+        inFlightCompanionRefresh = null
+        commitCompanionState(res.state)
+        return res.state
+      }
+      return refreshCompanionStateInternal()
+    },
+    refreshCompanionActivityView(signal) {
+      return refreshCompanionActivityViewInternal(signal)
+    },
+    triggerCompanionCheckNow(commitmentId) {
+      if (disposed || typeof opts.api.triggerCompanionCheckNow !== 'function') {
+        return Promise.resolve(null)
+      }
+      if (inFlightCheckNow) {
+        return inFlightCheckNow
+      }
+      update({ checkingInFlight: true })
+      const op = (async (): Promise<ManualCheckResult | null> => {
+        try {
+          const result = await opts.api.triggerCompanionCheckNow(
+            commitmentId !== undefined ? { commitmentId } : {},
+          )
+          if (!disposed) {
+            await Promise.allSettled([
+              refreshCompanionActivityViewInternal(),
+              refreshCompanionStateInternal(),
+            ])
+          }
+          return result
+        } finally {
+          inFlightCheckNow = null
+          if (!disposed) {
+            update({ checkingInFlight: false })
+          }
+        }
+      })()
+      inFlightCheckNow = op
+      return op
+    },
+    async patchCompanionCommitment(id, patch) {
+      if (disposed || typeof opts.api.patchCompanionCommitment !== 'function') return null
+      const res = await opts.api.patchCompanionCommitment(id, patch)
+      if (!disposed) {
+        void refreshCompanionActivityViewInternal()
+      }
+      return res
+    },
+    async distillCompanionMemories(req) {
+      if (disposed || typeof opts.api.distillCompanionMemories !== 'function') return null
+      return opts.api.distillCompanionMemories(req)
+    },
+    async undoCompanionMemoryDistill(batchId) {
+      if (disposed || typeof opts.api.undoCompanionMemoryDistill !== 'function') return null
+      return opts.api.undoCompanionMemoryDistill(batchId)
+    },
     async setCompanionMode(mode) {
       if (disposed || typeof opts.api.setCompanionMode !== 'function') return null
       companionGeneration += 1
@@ -2831,8 +3812,54 @@ export function createDafeiyuClientStore(opts: {
       update({ companionCards: cards })
     },
     setActiveDrawer(drawer) {
-      if (snapshot.activeDrawer === drawer) return
-      update({ activeDrawer: drawer })
+      if (drawer === null) {
+        if (snapshot.activeDrawer === null) return
+        update({ activeDrawer: null })
+        return
+      }
+      const tab: CompanionPanelTab =
+        drawer === 'matters' ? 'activity' : drawer === 'memory' ? 'memory' : 'custom'
+      update({
+        activeDrawer: null,
+        panelOpen: true,
+        activePanelTab: tab,
+        focusedCommitmentId: null,
+      })
+      persistPanelUi()
+    },
+    setPanelOpen(open) {
+      if (open) {
+        const nextSignalSeq = snapshot.panelOpenSignalSeq + 1
+        if (snapshot.panelOpen) {
+          update({ panelOpenSignalSeq: nextSignalSeq })
+          return
+        }
+        update({ panelOpen: true, panelOpenSignalSeq: nextSignalSeq })
+        persistPanelUi()
+        scheduleUiPrefsSync({ panelOpen: true })
+        return
+      }
+      if (!snapshot.panelOpen) return
+      update({ panelOpen: false })
+      persistPanelUi()
+      scheduleUiPrefsSync({ panelOpen: false })
+    },
+    notifyMemoriesDirty() {
+      if (disposed) return
+      update({ memoriesRefreshSeq: snapshot.memoriesRefreshSeq + 1 })
+    },
+    setPanelWidth(px) {
+      const clamped = clampStoredPanelWidth(px)
+      if (snapshot.panelWidthPx === clamped) return
+      update({ panelWidthPx: clamped })
+      persistPanelUi()
+      scheduleUiPrefsSync({ panelWidthPx: clamped })
+    },
+    setActivePanelTab(tab, focusCommitmentId) {
+      const nextFocus = focusCommitmentId !== undefined ? focusCommitmentId : null
+      if (snapshot.activePanelTab === tab && snapshot.focusedCommitmentId === nextFocus) return
+      update({ activePanelTab: tab, focusedCommitmentId: nextFocus })
+      persistPanelUi()
     },
     setActiveSessionId(sessionId) {
       if (snapshot.activeSessionId === sessionId) return
@@ -2855,11 +3882,18 @@ export function createDafeiyuClientStore(opts: {
         }
         localeUnsub = null
       }
+      if (uiPrefsSyncTimer !== null) {
+        globalThis.clearTimeout(uiPrefsSyncTimer)
+        uiPrefsSyncTimer = null
+      }
+      pendingUiPrefsPatch = {}
       refreshGeneration += 1
       companionGeneration += 1
       historyGeneration += 1
       inFlightRefresh = null
       inFlightCompanionRefresh = null
+      inFlightActivityViewRefresh = null
+      inFlightCheckNow = null
       for (const ac of Array.from(activeFetchControllers)) {
         ac.abort()
       }
