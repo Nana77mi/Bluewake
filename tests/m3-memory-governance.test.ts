@@ -104,6 +104,21 @@ describe('memory-governance helpers', () => {
     expect(cleaned).not.toContain('at runTask')
     expect(cleaned).toContain('Please keep the dot panel compact.')
   })
+
+  it('Polish R1 #6: strips bare log filenames and cleans dangling 中的/里的 connectors without harming normal prose', () => {
+    expect(stripRawArtifacts('需要核对 C:\\Users\\demo\\build.log 中的小程序构建缓存配置')).toBe(
+      '需要核对小程序构建缓存配置',
+    )
+    expect(stripRawArtifacts('需要核对 中的小程序构建缓存配置')).toBe('需要核对小程序构建缓存配置')
+    expect(stripRawArtifacts('先排查 transcript.jsonl 里的采集报错')).toBe('先排查采集报错')
+    expect(stripRawArtifacts('transcript.jsonl 里的采集报错')).toBe('采集报错')
+    expect(stripRawArtifacts('排查 rollout-2026-12-25-abc.jsonl 里的超时问题')).toBe('排查超时问题')
+    expect(stripRawArtifacts('检查 session.v4.jsonl 中的会话状态')).toBe('检查会话状态')
+    expect(stripRawArtifacts('check transcript.jsonl 中的 config')).toBe('check config')
+    expect(stripRawArtifacts('配置中的字段和文件里的内容保持原样')).toBe(
+      '配置中的字段和文件里的内容保持原样',
+    )
+  })
 })
 
 describe('classifyActivityForTier1', () => {

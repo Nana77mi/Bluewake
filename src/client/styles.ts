@@ -1401,7 +1401,8 @@ const DAFEIYU_CSS = `
   position: absolute;
   inset: 0;
   z-index: 35;
-  background: transparent;
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 48%, transparent);
+  backdrop-filter: blur(2px);
 }
 
 .dfy-companion-panel {
@@ -1569,6 +1570,7 @@ const DAFEIYU_CSS = `
 
 .dfy-companion-tab--active {
   background: var(--dsw-alias-bg-module-platform);
+  box-shadow: none;
   color: var(--dsw-alias-label-primary);
   font-weight: 600;
 }
@@ -3043,10 +3045,10 @@ const DAFEIYU_CSS = `
 
 [data-dfy-companion-main] [data-chat-flow-kind="user"] [data-message-bubble] {
   border-radius: 18px;
-  max-width: 80%;
+  max-width: 100%;
 }
 
-[data-dfy-companion-main] [data-chat-group-part="response"]:not(:has(pre, table, ul, ol, h1, h2, h3, blockquote)) {
+[data-dfy-companion-main] [data-chat-group-part="response"]:not(:has(pre, table, ul, ol, h1, h2, h3, blockquote, p + p + p)) {
   background: var(--dsw-alias-bg-module-platform);
   border-radius: 18px;
   padding: 11px 16px;

@@ -510,12 +510,19 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
     resizer.props.onDoubleClick()
     expect(store.getSnapshot().panelWidthPx).toBe(340)
 
-    // Shrink 1440 -> 760 (<= 820px) -> drawer mode + transparent backdrop
+    // Shrink 1440 -> 760 (<= 820px) -> drawer starts closed without mutating persisted panelOpen: true
     expect(MockResizeObserver.instances.length).toBeGreaterThan(0)
     MockResizeObserver.instances[0]!.emit(760)
     await flushAsync()
 
     const root = miniHost.findAll((n) => n.props?.['data-dfy-companion-main'] === 'true')[0]!
+    expect(root.props['data-panel-mode']).toBe('drawer')
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+    expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-panel-backdrop')).toHaveLength(0)
+    expect(store.getSnapshot().panelOpen).toBe(true)
+
+    // Open narrow drawer via toggle button -> drawer + backdrop appear
+    miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-panel-toggle')[0]!.props.onClick()
     panel = miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')[0]!
     expect(panel.props['data-panel-mode']).toBe('drawer')
     expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-panel-backdrop')).toHaveLength(1)
@@ -537,13 +544,15 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
 
     fireEsc()
     expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-stage-menu')).toHaveLength(0)
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
     expect(store.getSnapshot().panelOpen).toBe(true)
     expect(cancelSpy).toHaveBeenCalledTimes(0)
 
-    // 2nd Esc closes narrow drawer (does NOT cancel running session)
+    // 2nd Esc closes narrow drawer (does NOT mutate desktop panelOpen or cancel running session)
     now = 1100
     fireEsc()
-    expect(store.getSnapshot().panelOpen).toBe(false)
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+    expect(store.getSnapshot().panelOpen).toBe(true)
     expect(cancelSpy).toHaveBeenCalledTimes(0)
 
     // Now with menu & drawer closed, double-Esc within 400ms cancels running session
@@ -552,6 +561,14 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
     now = 1650
     fireEsc()
     expect(cancelSpy).toHaveBeenCalledTimes(1)
+
+    // Widening back 760 -> 1440 restores docked panelOpen: true seamlessly
+    MockResizeObserver.instances[0]!.emit(1440)
+    await flushAsync()
+    panel = miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')[0]!
+    expect(panel.props['data-panel-mode']).toBe('docked')
+    expect(store.getSnapshot().panelOpen).toBe(true)
+    expect(mockStorage.getItem('dafeiyu.panel.ui.v1')).not.toContain('"panelOpen":false')
 
     miniHost.unmount()
     store.dispose()
@@ -1115,19 +1132,28 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
         preventDefault: vi.fn(),
       })
 
+    // Narrow viewport starts closed without mutating persisted desktop panelOpen
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+    expect(store.getSnapshot().panelOpen).toBe(true)
+
+    // Open drawer explicitly via toggle button
+    miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-panel-toggle')[0]!.props.onClick()
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
+
     // 1. Esc inside [role="dialog"] over open narrow drawer must NOT close drawer or cancel session
     const dialogTarget = {
       closest: (sel: string) => (sel.includes('[role="dialog"]') ? {} : null),
     }
-    expect(store.getSnapshot().panelOpen).toBe(true)
     fireEsc(dialogTarget)
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
     expect(store.getSnapshot().panelOpen).toBe(true)
     expect(cancelSpy).toHaveBeenCalledTimes(0)
 
-    // Close drawer cleanly with normal Esc
+    // Close drawer cleanly with normal Esc (desktop panelOpen remains true)
     now = 100
     fireEsc()
-    expect(store.getSnapshot().panelOpen).toBe(false)
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+    expect(store.getSnapshot().panelOpen).toBe(true)
     expect(cancelSpy).toHaveBeenCalledTimes(0)
 
     // 2. Esc(t=0) -> open menu -> Esc(t=200) closes menu -> Esc(t=350) must NOT cancel on single post-menu Esc
@@ -1152,6 +1178,263 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
 
     miniHost.unmount()
     store.dispose()
+  })
+
+  it('Polish R1 #5: opens narrow drawer on ··· organize memory & receipt pill navigation, closes on backdrop click, and preserves desktop panelOpen', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    mockContainerWidth = 744 // 1024 - 280 sidebar
+    const Main = createCompanionMain(store, { getOptionalService: () => undefined })
+    miniHost.mount(Main, {})
+    await flushAsync()
+
+    // Starts closed on narrow 744px main area
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+    expect(store.getSnapshot().panelOpen).toBe(true)
+
+    // ··· -> 整理记忆 opens narrow drawer on memory tab
+    miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-stage-more-btn')[0]!.props.onClick()
+    miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-menu-open-memory')[0]!.props.onClick()
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
+    expect(store.getSnapshot().activePanelTab).toBe('memory')
+
+    // Backdrop click closes narrow drawer without mutating desktop panelOpen
+    miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-panel-backdrop')[0]!.props.onClick()
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+    expect(store.getSnapshot().panelOpen).toBe(true)
+
+    // External setActivePanelTab('activity', 'cmt_9') (from commitment_receipt pill click) opens narrow drawer
+    store.setActivePanelTab('activity', 'cmt_9')
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
+    expect(store.getSnapshot().activePanelTab).toBe('activity')
+    expect(store.getSnapshot().focusedCommitmentId).toBe('cmt_9')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('Polish R1 #2: refreshes cards, activityView, and state immediately (150ms debounce) on session busy -> idle transition', async () => {
+    vi.useFakeTimers()
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    let cardsCalls = 0
+    let activityCalls = 0
+    let stateCalls = 0
+    const listSubscribers = new Set<() => void>()
+    let listBusy = false
+    const sessionHandle = {
+      id: 'cmp_1',
+      isRunning: false,
+      cancel: vi.fn(),
+      release: vi.fn(),
+    }
+
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes('/__dafeiyu/companion/cards')) {
+        cardsCalls += 1
+        return new Response(JSON.stringify({ cards: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        activityCalls += 1
+        return new Response(
+          JSON.stringify({
+            followUps: [],
+            standaloneMatters: [],
+            globalCheck: {
+              enabled: false,
+              intervalMinutes: 60,
+              nextCheckInQuietHours: false,
+              notifiedToday: 0,
+              dailyMessageCap: 5,
+            },
+            timelineGroups: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        stateCalls += 1
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const Main = createCompanionMain(store, {
+      getOptionalService: (<T,>(name: string): T | undefined =>
+        (name === 'sessions'
+          ? {
+              list: {
+                getSnapshot: () => ({ byId: { cmp_1: { id: 'cmp_1', isRunning: listBusy } } }),
+                subscribe: (fn: () => void) => {
+                  listSubscribers.add(fn)
+                  return () => {
+                    listSubscribers.delete(fn)
+                  }
+                },
+              },
+              retain: () => sessionHandle,
+            }
+          : undefined) as T | undefined),
+    })
+
+    miniHost.mount(Main, {})
+    await vi.advanceTimersByTimeAsync(0)
+    const baseCards = cardsCalls
+    const baseActivity = activityCalls
+    const baseState = stateCalls
+
+    // Transition idle -> busy: no refresh yet
+    listBusy = true
+    sessionHandle.isRunning = true
+    for (const fn of Array.from(listSubscribers)) fn()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(cardsCalls).toBe(baseCards)
+    expect(activityCalls).toBe(baseActivity)
+    expect(stateCalls).toBe(baseState)
+
+    // Transition busy -> idle with burst of updates -> single debounced refresh after 150ms (well before 15s poll)
+    listBusy = false
+    sessionHandle.isRunning = false
+    for (const fn of Array.from(listSubscribers)) fn()
+    for (const fn of Array.from(listSubscribers)) fn()
+    expect(cardsCalls).toBe(baseCards)
+    await vi.advanceTimersByTimeAsync(150)
+    expect(cardsCalls).toBe(baseCards + 1)
+    expect(activityCalls).toBe(baseActivity + 1)
+    expect(stateCalls).toBe(baseState + 1)
+
+    miniHost.unmount()
+    expect(listSubscribers.size).toBe(0)
+    store.dispose()
+  })
+
+  it('Polish R1 #2 (DOM): triggers debounced refresh when [data-chat-running] disappears via MutationObserver', async () => {
+    vi.useFakeTimers()
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const moState: { cb: (() => void) | null; disconnected: boolean } = {
+      cb: null,
+      disconnected: false,
+    }
+    let markerPresent = true
+    const prevMO = (globalThis as any).MutationObserver
+    ;(globalThis as any).MutationObserver = class MockMO {
+      constructor(cb: () => void) {
+        moState.cb = cb
+      }
+      observe() {}
+      disconnect() {
+        moState.disconnected = true
+      }
+    }
+
+    let cardsCalls = 0
+    let activityCalls = 0
+    let stateCalls = 0
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes('/__dafeiyu/companion/cards')) {
+        cardsCalls += 1
+        return new Response(JSON.stringify({ cards: [] }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/companion/activity-view')) {
+        activityCalls += 1
+        return new Response(
+          JSON.stringify({
+            followUps: [],
+            standaloneMatters: [],
+            globalCheck: {
+              enabled: false,
+              intervalMinutes: 60,
+              nextCheckInQuietHours: false,
+              notifiedToday: 0,
+              dailyMessageCap: 5,
+            },
+            timelineGroups: [],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        stateCalls += 1
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    try {
+      const store = createDafeiyuClientStore({
+        api: new DafeiyuApiClient(fetchStub as any),
+        locale: { current: 'zh' },
+      })
+      await store.refresh()
+      await store.refreshCompanionState()
+
+      const Main = createCompanionMain(store, { getOptionalService: () => undefined })
+      miniHost.mount(Main, {})
+      await vi.advanceTimersByTimeAsync(0)
+
+      const root = miniHost.findAll((n) => n.props?.['data-dfy-companion-main'] === 'true')[0]!
+      root.props.ref.current.querySelector = (sel: string) =>
+        sel === '[data-chat-running]' && markerPresent ? {} : null
+
+      // Remount effect path by toggling session state? Simulate initial marker seen via first mutation
+      moState.cb?.()
+      await vi.advanceTimersByTimeAsync(0)
+      const baseCards = cardsCalls
+      const baseActivity = activityCalls
+      const baseState = stateCalls
+
+      markerPresent = false
+      moState.cb?.()
+      await vi.advanceTimersByTimeAsync(150)
+
+      expect(cardsCalls).toBe(baseCards + 1)
+      expect(activityCalls).toBe(baseActivity + 1)
+      expect(stateCalls).toBe(baseState + 1)
+
+      miniHost.unmount()
+      expect(moState.disconnected).toBe(true)
+      store.dispose()
+    } finally {
+      if (prevMO === undefined) delete (globalThis as any).MutationObserver
+      else (globalThis as any).MutationObserver = prevMO
+    }
   })
 })
 
@@ -1693,6 +1976,72 @@ describe('M3.5 Task 11: Activity tab, aggregated timeline & commitment_receipt p
     miniHost.mount(Panel, {})
     const focusedRow = miniHost.findAll((n) => n.props?.['data-followup-id'] === 'cmt_1')[0]!
     expect(focusedRow.props['data-expanded']).toBe('true')
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('Polish R1 #1 (TurnTail): renders commitment_receipt pill ONLY on latest mounted turn when Harness omits props.turn', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionTurnTail } = await import('../src/client/companion-cards.js')
+
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(
+          JSON.stringify(createCompanionStateResponse({ activeSegmentId: 'cmp_1' })),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+    store.setCompanionCards([
+      {
+        id: 'card_rcpt_old',
+        kind: 'commitment_receipt',
+        sessionId: 'cmp_1',
+        turn: 1,
+        commitmentId: 'cmt_old',
+        title: '旧回合跟进',
+        summary: '每小时',
+        status: 'open',
+      },
+      {
+        id: 'card_rcpt_latest',
+        kind: 'commitment_receipt',
+        sessionId: 'cmp_1',
+        turn: 5,
+        commitmentId: 'cmt_latest',
+        title: '最新回合跟进',
+        summary: '每 30 分钟',
+        status: 'open',
+      },
+    ])
+
+    const TurnTail = createCompanionTurnTail(store)
+    const MultiTurn = () =>
+      miniHost.react.createElement(
+        'div',
+        null,
+        miniHost.react.createElement(TurnTail, { key: 't1', sessionId: 'cmp_1' }),
+        miniHost.react.createElement(TurnTail, { key: 't2', sessionId: 'cmp_1' }),
+        miniHost.react.createElement(TurnTail, { key: 't3', sessionId: 'cmp_1' }),
+      )
+
+    miniHost.mount(MultiTurn, {})
+    const pills = miniHost.findAll((n) => n.props?.['data-card-kind'] === 'commitment_receipt')
+    expect(pills).toHaveLength(1)
+    expect(pills[0]!.props['data-card-id']).toBe('card_rcpt_latest')
 
     miniHost.unmount()
     store.dispose()

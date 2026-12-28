@@ -1045,6 +1045,135 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     store.dispose()
   })
 
+  it('Polish R1 #1: prevents duplicate commitment_receipt pills when Harness omits props.turn', async () => {
+    const { selectCompanionTurnTailCards } = await import('../src/client/companion-cards.js')
+
+    const cards = [
+      {
+        id: 'rcpt_old_turn',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        turn: 1,
+        commitmentId: 'cmt_old',
+        title: '旧回合跟进',
+        summary: '每小时',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:01:00Z',
+      },
+      {
+        id: 'rcpt_new_a',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        turn: 5,
+        commitmentId: 'cmt_same',
+        title: '较早版本跟进',
+        summary: '每小时',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:05:00Z',
+      },
+      {
+        id: 'rcpt_new_b',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        turn: 5,
+        commitmentId: 'cmt_same',
+        title: '最新跟进',
+        summary: '每 30 分钟',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:06:00Z',
+      },
+      {
+        id: 'rcpt_new_other',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        turn: 5,
+        commitmentId: 'cmt_other',
+        title: '另一条同回合跟进',
+        summary: '每天',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:05:30Z',
+      },
+    ]
+
+    // Non-latest turn with turn=undefined -> MUST be empty (no duplicates across earlier turns)
+    expect(
+      selectCompanionTurnTailCards({
+        mode: 'companion',
+        activeSegmentId: 'cmp_1',
+        sessionId: 'cmp_1',
+        turn: undefined,
+        isLatestTurn: false,
+        cards,
+      }),
+    ).toEqual([])
+
+    // Latest turn with turn=undefined -> highest card.turn wins, deduped by commitmentId keeping newest createdAt
+    const latest = selectCompanionTurnTailCards({
+      mode: 'companion',
+      activeSegmentId: 'cmp_1',
+      sessionId: 'cmp_1',
+      turn: undefined,
+      isLatestTurn: true,
+      cards,
+    })
+    expect(latest.map((c) => c.id)).toEqual(['rcpt_new_b', 'rcpt_new_other'])
+
+    // Explicit opts.turn still matches exact card.turn identically
+    const turn1 = selectCompanionTurnTailCards({
+      mode: 'companion',
+      activeSegmentId: 'cmp_1',
+      sessionId: 'cmp_1',
+      turn: 1,
+      isLatestTurn: false,
+      cards,
+    })
+    expect(turn1.map((c) => c.id)).toEqual(['rcpt_old_turn'])
+
+    // Unturned receipts also deduplicate by commitmentId keeping newest createdAt on latest only
+    const unturned = [
+      {
+        id: 'u1',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        commitmentId: 'cmt_u',
+        title: '旧版',
+        summary: '每小时',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:01:00Z',
+      },
+      {
+        id: 'u2',
+        kind: 'commitment_receipt' as const,
+        sessionId: 'cmp_1',
+        commitmentId: 'cmt_u',
+        title: '新版',
+        summary: '每 30 分钟',
+        status: 'open' as const,
+        createdAt: '2026-12-28T00:02:00Z',
+      },
+    ]
+    expect(
+      selectCompanionTurnTailCards({
+        mode: 'companion',
+        activeSegmentId: 'cmp_1',
+        sessionId: 'cmp_1',
+        turn: undefined,
+        isLatestTurn: false,
+        cards: unturned,
+      }),
+    ).toEqual([])
+    expect(
+      selectCompanionTurnTailCards({
+        mode: 'companion',
+        activeSegmentId: 'cmp_1',
+        sessionId: 'cmp_1',
+        turn: undefined,
+        isLatestTurn: true,
+        cards: unturned,
+      }).map((c) => c.id),
+    ).toEqual(['u2'])
+  })
+
   it('suppresses technical jargon across header, history ledger, recovery banner, matters drawer, and memory drawer', async () => {
     const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
     const { createCompanionMain } = await import('../src/client/companion-main.js')
@@ -1531,7 +1660,9 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
       /\.dfy-companion-panel\s*\{[^}]*width:\s*var\(--dfy-panel-width,\s*340px\)/,
     )
     expect(stylesSource).toMatch(/\[data-panel-mode="drawer"\]\s+\.dfy-companion-panel\s*\{/)
-    expect(stylesSource).toMatch(/\.dfy-companion-drawer-backdrop\s*\{[^}]*background:\s*transparent/)
+    expect(stylesSource).toMatch(
+      /\.dfy-companion-drawer-backdrop\s*\{[^}]*background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-bg-layer-1\)\s*48%,\s*transparent\);[^}]*backdrop-filter:\s*blur\(2px\)/,
+    )
 
     // Preserved .dfy-companion-views scroll contract
     expect(stylesSource).toMatch(
@@ -1542,12 +1673,21 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     )
 
     // Scoped native chat progressive enhancement selectors
-    expect(stylesSource).toMatch(
-      /\[data-dfy-companion-main\]\s+\[data-chat-flow-kind="user"\]\s+\[data-message-bubble\]\s*\{[^}]*border-radius:\s*18px/,
-    )
+    const userBubbleBlock =
+      stylesSource.match(
+        /\[data-dfy-companion-main\]\s+\[data-chat-flow-kind="user"\]\s+\[data-message-bubble\]\s*\{[^}]*\}/,
+      )?.[0] ?? ''
+    expect(userBubbleBlock).toContain('border-radius: 18px')
+    expect(userBubbleBlock).toContain('max-width: 100%')
+    expect(userBubbleBlock).not.toContain('max-width: 80%')
     expect(stylesSource).toContain(
-      '[data-dfy-companion-main] [data-chat-group-part="response"]:not(:has(pre, table, ul, ol, h1, h2, h3, blockquote))',
+      '[data-dfy-companion-main] [data-chat-group-part="response"]:not(:has(pre, table, ul, ol, h1, h2, h3, blockquote, p + p + p))',
     )
+    const activeTabBlock =
+      stylesSource.match(/\.dfy-companion-tab--active\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(activeTabBlock).toContain('background: var(--dsw-alias-bg-module-platform)')
+    expect(activeTabBlock).toContain('box-shadow: none')
+    expect(activeTabBlock).toContain('font-weight: 600')
 
     // Quiet chrome folding keeps running, expanded, errors, max-tokens, overlays, and alerts visible
     expect(stylesSource).toMatch(

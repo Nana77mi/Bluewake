@@ -135,6 +135,42 @@ function findActiveStopButton(root: unknown): { click: () => void } | null {
   return null
 }
 
+function hasRunningDomMarker(root: unknown): boolean {
+  if (!root || typeof root !== 'object') return false
+  const el = root as { querySelector?: (sel: string) => unknown }
+  if (typeof el.querySelector === 'function') {
+    try {
+      if (el.querySelector('[data-chat-running]')) return true
+    } catch {
+      // Ignore selector errors on synthetic test nodes
+    }
+  }
+  return Boolean(findActiveStopButton(root))
+}
+
+function isSessionListEntryBusy(
+  list: CompanionSessionsServiceLike['list'],
+  sessionId: string | null,
+): boolean {
+  if (!sessionId || typeof list?.getSnapshot !== 'function') return false
+  const snap = list.getSnapshot()
+  if (!snap) return false
+  let entry: unknown
+  if (Array.isArray(snap)) {
+    entry = snap.find(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        ((item as { id?: unknown }).id === sessionId ||
+          (item as { sessionId?: unknown }).sessionId === sessionId),
+    )
+  } else if (snap.byId && typeof snap.byId === 'object') {
+    entry = snap.byId[sessionId]
+  }
+  if (!entry || typeof entry !== 'object') return false
+  return isCompanionSessionBusy(entry as RetainedSessionHandleLike)
+}
+
 function cancelRetainedSession(
   handle: RetainedSessionHandleLike | null,
   sessions: CompanionSessionsServiceLike | undefined,
@@ -294,6 +330,7 @@ export function createCompanionMain(
     const [recoveryFailed, setRecoveryFailed] = React.useState(false)
     const [menuOpen, setMenuOpen] = React.useState(false)
     const [containerWidth, setContainerWidth] = React.useState<number>(getInitialContainerWidth)
+    const [narrowDrawerOpen, setNarrowDrawerOpen] = React.useState(false)
     const [dragging, setDragging] = React.useState(false)
 
     const rootRef = React.useRef<HTMLDivElement | null>(null)
@@ -303,9 +340,14 @@ export function createCompanionMain(
     const unreadCountRef = React.useRef<number>(unreadCount)
     const containerWidthRef = React.useRef<number>(containerWidth)
     const menuOpenRef = React.useRef<boolean>(menuOpen)
-    const panelOpenRef = React.useRef<boolean>(snap.panelOpen)
     const isNarrow = containerWidth <= M3_DEFAULTS.narrowBreakpointPx
+    const effectivePanelOpen = isNarrow ? narrowDrawerOpen : snap.panelOpen
+    const panelOpenRef = React.useRef<boolean>(effectivePanelOpen)
     const isNarrowRef = React.useRef<boolean>(isNarrow)
+    const prevIsNarrowRef = React.useRef<boolean>(isNarrow)
+    const prevTabRef = React.useRef(snap.activePanelTab)
+    const prevFocusRef = React.useRef(snap.focusedCommitmentId)
+    const wasBusyRef = React.useRef<boolean>(false)
     const dragStateRef = React.useRef<{
       pointerId: number
       startX: number
@@ -316,7 +358,7 @@ export function createCompanionMain(
     unreadCountRef.current = unreadCount
     containerWidthRef.current = containerWidth
     menuOpenRef.current = menuOpen
-    panelOpenRef.current = snap.panelOpen
+    panelOpenRef.current = effectivePanelOpen
     isNarrowRef.current = isNarrow
 
     const effectivePanelWidth = clampPanelWidth(snap.panelWidthPx, containerWidth)
@@ -325,6 +367,17 @@ export function createCompanionMain(
     const sessionsRef = React.useRef(sessions)
     sessionsRef.current = sessions
 
+    const closePanel = React.useMemo(
+      () => () => {
+        if (isNarrowRef.current) {
+          setNarrowDrawerOpen(false)
+        } else {
+          store.setPanelOpen(false)
+        }
+      },
+      [store],
+    )
+
     const CompanionPanel = React.useMemo(
       () =>
         createCompanionPanel(store, {
@@ -332,11 +385,28 @@ export function createCompanionMain(
             isCompanionSessionBusy(retainedRef.current) ||
             Boolean(findActiveStopButton(rootRef.current)),
           isNarrow: false,
-          onClose: () => store.setPanelOpen(false),
+          onClose: closePanel,
           ...(opts?.panelTabs ? { tabs: opts.panelTabs } : {}),
         }),
-      [store, opts?.panelTabs],
+      [store, closePanel, opts?.panelTabs],
     )
+
+    React.useEffect(() => {
+      if (isNarrow && !prevIsNarrowRef.current) {
+        setNarrowDrawerOpen(false)
+      }
+      prevIsNarrowRef.current = isNarrow
+    }, [isNarrow])
+
+    React.useEffect(() => {
+      const tabChanged = snap.activePanelTab !== prevTabRef.current
+      const focusChanged = snap.focusedCommitmentId !== prevFocusRef.current
+      prevTabRef.current = snap.activePanelTab
+      prevFocusRef.current = snap.focusedCommitmentId
+      if (isNarrow && (tabChanged || focusChanged)) {
+        setNarrowDrawerOpen(true)
+      }
+    }, [isNarrow, snap.activePanelTab, snap.focusedCommitmentId])
 
     React.useEffect(() => {
       if (!recoveryError) {
@@ -529,6 +599,84 @@ export function createCompanionMain(
       }
     }, [activeSegmentId, sessions])
 
+    React.useEffect(() => {
+      let disposed = false
+      let refreshTimer: ReturnType<typeof globalThis.setTimeout> | null = null
+      let listUnsub: (() => void) | null = null
+      let observer: MutationObserver | null = null
+
+      const clearRefreshTimer = () => {
+        if (refreshTimer !== null) {
+          globalThis.clearTimeout(refreshTimer)
+          refreshTimer = null
+        }
+      }
+
+      const computeBusy = () =>
+        isCompanionSessionBusy(retainedRef.current) ||
+        isSessionListEntryBusy(sessions?.list, activeSegIdRef.current) ||
+        hasRunningDomMarker(rootRef.current)
+
+      wasBusyRef.current = computeBusy()
+
+      const evaluateBusyTransition = () => {
+        if (disposed) return
+        const nowBusy = computeBusy()
+        if (nowBusy) {
+          wasBusyRef.current = true
+          clearRefreshTimer()
+          return
+        }
+        if (wasBusyRef.current) {
+          wasBusyRef.current = false
+          clearRefreshTimer()
+          refreshTimer = globalThis.setTimeout(() => {
+            refreshTimer = null
+            if (disposed) return
+            void store.refreshCompanionCards()
+            void store.refreshCompanionActivityView()
+            void store.refreshCompanionState()
+          }, 150)
+        }
+      }
+
+      if (typeof sessions?.list?.subscribe === 'function') {
+        const unsub = sessions.list.subscribe(evaluateBusyTransition)
+        if (typeof unsub === 'function') {
+          listUnsub = unsub
+        }
+      }
+
+      const el = rootRef.current
+      if (typeof MutationObserver === 'function' && el) {
+        try {
+          observer = new MutationObserver(evaluateBusyTransition)
+          observer.observe(el, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['data-chat-running'],
+          })
+        } catch {
+          observer = null
+        }
+      }
+
+      return () => {
+        disposed = true
+        clearRefreshTimer()
+        if (listUnsub) {
+          try {
+            listUnsub()
+          } catch {
+            // Best-effort unsubscribe
+          }
+          listUnsub = null
+        }
+        observer?.disconnect()
+      }
+    }, [activeSegmentId, sessions, store])
+
     const doubleEscHandler = React.useMemo(
       () =>
         createDoubleEscHandler({
@@ -574,7 +722,7 @@ export function createCompanionMain(
             if (isNarrowRef.current && panelOpenRef.current) {
               evt.preventDefault?.()
               doubleEscHandler.reset()
-              store.setPanelOpen(false)
+              setNarrowDrawerOpen(false)
               return
             }
           }
@@ -748,7 +896,9 @@ export function createCompanionMain(
                   'data-testid': 'dfy-menu-open-memory',
                   onClick: () => {
                     setMenuOpen(false)
-                    if (!snap.panelOpen) {
+                    if (isNarrow) {
+                      setNarrowDrawerOpen(true)
+                    } else if (!snap.panelOpen) {
                       store.setPanelOpen(true)
                     }
                     store.setActivePanelTab('memory')
@@ -780,14 +930,20 @@ export function createCompanionMain(
             type: 'button',
             className: 'dfy-companion-panel-toggle',
             'data-testid': 'dfy-panel-toggle',
-            'aria-label': snap.panelOpen
+            'aria-label': effectivePanelOpen
               ? t('companion.panel.toggleClose')
               : t('companion.panel.toggleOpen'),
-            'aria-expanded': snap.panelOpen,
-            onClick: () => store.setPanelOpen(!snap.panelOpen),
+            'aria-expanded': effectivePanelOpen,
+            onClick: () => {
+              if (isNarrow) {
+                setNarrowDrawerOpen((prev) => !prev)
+              } else {
+                store.setPanelOpen(!snap.panelOpen)
+              }
+            },
           },
-          snap.panelOpen ? '⟩' : '⟨',
-          !snap.panelOpen && unreadCount > 0
+          effectivePanelOpen ? '⟩' : '⟨',
+          !effectivePanelOpen && unreadCount > 0
             ? h('span', { className: 'dfy-companion-toggle-dot', 'aria-hidden': true })
             : null,
         ),
@@ -840,7 +996,7 @@ export function createCompanionMain(
           : null,
         h('main', { className: 'dfy-companion-body' }, bodyContent),
       ),
-      snap.panelOpen && !isNarrow
+      effectivePanelOpen && !isNarrow
         ? h('div', {
             className: dragging
               ? 'dfy-companion-resizer dfy-companion-resizer--dragging'
@@ -859,18 +1015,18 @@ export function createCompanionMain(
             onDoubleClick: () => store.setPanelWidth(M3_DEFAULTS.panelWidthDefault),
           })
         : null,
-      snap.panelOpen && isNarrow
+      effectivePanelOpen && isNarrow
         ? h('div', {
             className: 'dfy-companion-drawer-backdrop',
             'data-testid': 'dfy-panel-backdrop',
             'aria-hidden': true,
-            onClick: () => store.setPanelOpen(false),
+            onClick: () => setNarrowDrawerOpen(false),
           })
         : null,
-      snap.panelOpen
+      effectivePanelOpen
         ? h(CompanionPanel, {
             isNarrow,
-            onClose: () => store.setPanelOpen(false),
+            onClose: closePanel,
           })
         : null,
     )
