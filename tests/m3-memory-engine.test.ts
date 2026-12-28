@@ -1845,4 +1845,101 @@ describe('M3.5 Task 5 Fix Round 1 regressions', () => {
     expect(overridden.current.status).toBe('active')
     expect(overridden.current.summary).toBe('界面默认使用深色模式')
   })
+
+  it('immediately excludes unlocked unconfirmed external-session memories from recall and prompt snapshot when sourceConsent is revoked, keeps locked/user/confirmed memories, and restores on re-consent', async () => {
+    const m3Store = createTestM3Store()
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { dsh: false, codex: true, agy: false, github: false, folder: false },
+    }))
+    const engine = new MemoryEngine({
+      m3Store,
+      getLanguage: () => 'zh',
+      getTimezone: () => 'Asia/Shanghai',
+    })
+
+    const codexUnconfirmed = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:codex-secret-proj',
+      title: 'Codex 未确认项目',
+      summary: 'CODEX_UNCONFIRMED_TOKEN 来自 Codex 会话的项目记忆',
+      sourceKind: 'codex_session',
+      sourceRef: 'codex:sess_1',
+      userConfirmed: false,
+      userLocked: false,
+    })
+    expect(codexUnconfirmed.action).toBe('created')
+
+    const codexLocked = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:codex-locked-proj',
+      title: 'Codex 已锁定项目',
+      summary: 'CODEX_LOCKED_TOKEN 用户手动锁定的记录',
+      sourceKind: 'codex_session',
+      sourceRef: 'codex:sess_2',
+      userConfirmed: false,
+      userLocked: true,
+    })
+    expect(codexLocked.action).toBe('created')
+
+    const chatMemory = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:chat-pref',
+      title: '对话偏好',
+      summary: 'CHAT_MEMORY_TOKEN 用户直接聊过的偏好',
+      sourceKind: 'companion_chat',
+      sourceRef: 'cmp:t1',
+    })
+    expect(chatMemory.action).toBe('created')
+
+    const userEditMemory = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:edit-pref',
+      title: '手动编辑偏好',
+      summary: 'USER_EDIT_TOKEN 用户手动写入的偏好',
+      sourceKind: 'user_edit',
+      sourceRef: 'ui:edit1',
+    })
+    expect(userEditMemory.action).toBe('created')
+
+    // Initially all 4 appear in recall & prompt snapshot
+    const initialRecall = await engine.recall({ text: 'CODEX CHAT USER_EDIT' })
+    const initialIds = initialRecall.memories.map((m) => m.id)
+    expect(initialIds).toContain(codexUnconfirmed.record!.id)
+    expect(initialIds).toContain(codexLocked.record!.id)
+    expect(initialIds).toContain(chatMemory.record!.id)
+    expect(initialIds).toContain(userEditMemory.record!.id)
+    expect(engine.getCachedPromptSnapshot()).toContain('CODEX_UNCONFIRMED_TOKEN')
+
+    // Revoke sourceConsent.codex -> unconfirmed codex_session immediately excluded from recall & prompt snapshot
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { ...cur.sourceConsent, codex: false },
+    }))
+    const revokedRecall = await engine.recall({ text: 'CODEX CHAT USER_EDIT' })
+    const revokedIds = revokedRecall.memories.map((m) => m.id)
+    expect(revokedIds).not.toContain(codexUnconfirmed.record!.id)
+    expect(revokedIds).toContain(codexLocked.record!.id)
+    expect(revokedIds).toContain(chatMemory.record!.id)
+    expect(revokedIds).toContain(userEditMemory.record!.id)
+
+    const revokedPrompt = engine.getCachedPromptSnapshot()
+    expect(revokedPrompt).not.toContain('CODEX_UNCONFIRMED_TOKEN')
+    expect(revokedPrompt).toContain('CODEX_LOCKED_TOKEN')
+    expect(revokedPrompt).toContain('CHAT_MEMORY_TOKEN')
+    expect(revokedPrompt).toContain('USER_EDIT_TOKEN')
+
+    // Still visible in listMemories for manual audit & forget/edit control
+    const listed = await engine.listMemories({ layer: 'project' })
+    expect(listed.map((m) => m.id)).toContain(codexUnconfirmed.record!.id)
+
+    // Re-enabling sourceConsent.codex immediately restores recall & prompt injection
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { ...cur.sourceConsent, codex: true },
+    }))
+    const restoredRecall = await engine.recall({ text: 'CODEX CHAT USER_EDIT' })
+    expect(restoredRecall.memories.map((m) => m.id)).toContain(codexUnconfirmed.record!.id)
+    expect(await engine.buildCachedPromptSnapshot()).toContain('CODEX_UNCONFIRMED_TOKEN')
+  })
 })

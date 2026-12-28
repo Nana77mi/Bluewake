@@ -1264,4 +1264,127 @@ describe('M3.5 companion HTTP routes & host orchestration', () => {
     collectSpy.mockRestore()
     promptRefreshSpy.mockRestore()
   })
+
+  it('serializes concurrent updateCompanionPreferences patches so patch #2 rollback does not clobber patch #1', async () => {
+    const temp = await createTempDshHome()
+    cleanups.push(temp.cleanup)
+    const storage = createSharedMockStorageDomain()
+    const boot = await bootService({ dshHome: temp.dshHome, storageDomain: storage.service })
+    cleanups.push(() => boot.service.stop())
+
+    const origQuietHours = boot.service.store.getSettings().quietHours
+    const origInterval = boot.service.m3Store.getCompanionMeta().checkIntervalMinutes
+
+    let releasePatch1Settings!: () => void
+    const patch1Started = new Promise<void>((resolve) => {
+      const origUpdate = boot.service.store.updateSettings.bind(boot.service.store)
+      vi.spyOn(boot.service.store, 'updateSettings').mockImplementationOnce(async (patch) => {
+        resolve()
+        await new Promise<void>((r) => {
+          releasePatch1Settings = r
+        })
+        return origUpdate(patch)
+      })
+    })
+
+    const p1 = boot.service.updateCompanionPreferences({
+      userDisplayName: '小鲸一号',
+      quietHours: { start: '23:30', end: '07:30' },
+    })
+    await patch1Started
+
+    // Patch #2 runs after patch #1 commits and fails on quiet-hours mirror
+    vi.spyOn(boot.service.store, 'updateSettings').mockRejectedValueOnce(
+      new Error('patch2 mirror failure'),
+    )
+    const p2 = boot.service.updateCompanionPreferences({
+      userDisplayName: '失败的二号',
+      checkIntervalMinutes: 15,
+      quietHours: { start: '20:00', end: '06:00' },
+    })
+
+    releasePatch1Settings()
+    await expect(p1).resolves.toMatchObject({ ok: true })
+    await expect(p2).rejects.toThrow('patch2 mirror failure')
+
+    // Patch #1 stays committed; ONLY patch #2 fields rolled back
+    const finalMeta = boot.service.m3Store.getCompanionMeta()
+    expect(finalMeta.userDisplayName).toBe('小鲸一号')
+    expect(finalMeta.quietHours).toEqual({ start: '23:30', end: '07:30' })
+    expect(boot.service.store.getSettings().quietHours).toEqual({ start: '23:30', end: '07:30' })
+    expect(finalMeta.checkIntervalMinutes).toBe(origInterval)
+    expect(origQuietHours).toBeDefined()
+  })
+
+  it('drains deferred quiet-hours notices immediately when quietHoursEnabled is false during an active quiet-hours window', async () => {
+    const temp = await createTempDshHome()
+    cleanups.push(temp.cleanup)
+    const storage = createSharedMockStorageDomain()
+    const boot = await bootService({ dshHome: temp.dshHome, storageDomain: storage.service })
+    cleanups.push(() => boot.service.stop())
+
+    await boot.service.store.updateSettings({
+      timezone: 'UTC',
+      quietHours: { start: '22:00', end: '08:00' },
+    })
+    await boot.service.m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      mode: 'companion',
+      quietHoursEnabled: false,
+      quietHours: { start: '22:00', end: '08:00' },
+    }))
+    await boot.service.store.table('deferred_notifications').put('def_qh_off', {
+      id: 'def_qh_off',
+      kind: 'proactive',
+      title: '延后通知',
+      summary: '关闭免打扰后应立即补发',
+      wakeSteward: false,
+      createdAt: '2026-12-25T23:00:00.000Z',
+    })
+
+    const segSpy = vi
+      .spyOn(boot.service.companion, 'getActiveSegment')
+      .mockReturnValue({ sessionId: 'cmp_qh_off', id: 'seg_qh_off' } as any)
+    const drainSpy = vi
+      .spyOn(boot.service as any, 'drainCompanionDeferredNotices')
+      .mockResolvedValueOnce(undefined)
+
+    // 23:30 UTC is inside 22:00-08:00 quiet hours window, but quietHoursEnabled === false
+    await boot.service.tickCompanionProactivity(Date.parse('2026-12-25T23:30:00.000Z'))
+    expect(drainSpy).toHaveBeenCalledTimes(1)
+    drainSpy.mockRestore()
+    segSpy.mockRestore()
+  })
+
+  it('aligns lastCompanionHeartbeatAt with nextGlobalCheckAt when shortening checkIntervalMinutes from 60m to 15m', async () => {
+    const temp = await createTempDshHome()
+    cleanups.push(temp.cleanup)
+    const storage = createSharedMockStorageDomain()
+    const boot = await bootService({ dshHome: temp.dshHome, storageDomain: storage.service })
+    cleanups.push(() => boot.service.stop())
+
+    const fixedNow = Date.parse('2026-12-26T12:00:00.000Z')
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow)
+    try {
+      await boot.service.m3Store.updateCompanionMeta((cur) => ({
+        ...cur,
+        checkIntervalMinutes: 60,
+        globalBgProactiveEnabled: true,
+      }))
+      await boot.service.m3Store.updateProactivityState((cur) => ({
+        ...cur,
+        lastGlobalCheckAt: new Date(fixedNow - 45 * 60_000).toISOString(),
+      }))
+
+      await boot.service.updateCompanionPreferences({
+        checkIntervalMinutes: 15,
+      })
+
+      const state = boot.service.m3Store.getProactivityState()
+      expect(Date.parse(state.nextGlobalCheckAt!)).toBe(fixedNow + 15 * 60_000)
+      expect((boot.service as any).lastCompanionHeartbeatAt).toBe(fixedNow)
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
 })

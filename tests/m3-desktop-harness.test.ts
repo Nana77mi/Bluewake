@@ -33,6 +33,7 @@ interface HarnessModule {
     composerStatHidden: boolean
     completedProcessHidden: boolean
     runningVisible: boolean
+    selfRunningVisible?: boolean
     errorVisible: boolean
     alertVisible: boolean
     approvalOverlayVisible: boolean
@@ -1485,6 +1486,7 @@ describe('M3.5 Dot panel harness contracts (Task 14)', () => {
         composerStatHidden: true,
         completedProcessHidden: true,
         runningVisible: true,
+        selfRunningVisible: true,
         errorVisible: true,
         alertVisible: true,
         approvalOverlayVisible: true,
@@ -1494,11 +1496,28 @@ describe('M3.5 Dot panel harness contracts (Task 14)', () => {
       }).pass,
     ).toBe(true)
 
+    const badSelfRunning = mod.evaluateQuietChromeVisibility({
+      defaultAttr: 'true',
+      composerStatHidden: true,
+      completedProcessHidden: true,
+      runningVisible: true,
+      selfRunningVisible: false,
+      errorVisible: true,
+      alertVisible: true,
+      approvalOverlayVisible: true,
+      expandedProcessVisible: true,
+      techShownWhenOptIn: true,
+      plainNodeSafe: true,
+    })
+    expect(badSelfRunning.pass).toBe(false)
+    expect(badSelfRunning.failures).toContain('selfRunningVisible')
+
     const badPlain = mod.evaluateQuietChromeVisibility({
       defaultAttr: 'true',
       composerStatHidden: true,
       completedProcessHidden: true,
       runningVisible: true,
+      selfRunningVisible: true,
       errorVisible: true,
       alertVisible: true,
       approvalOverlayVisible: true,
@@ -1514,6 +1533,7 @@ describe('M3.5 Dot panel harness contracts (Task 14)', () => {
       composerStatHidden: true,
       completedProcessHidden: true,
       runningVisible: false,
+      selfRunningVisible: true,
       errorVisible: false,
       alertVisible: true,
       approvalOverlayVisible: false,
@@ -1531,6 +1551,7 @@ describe('M3.5 Dot panel harness contracts (Task 14)', () => {
       composerStatHidden: true,
       completedProcessHidden: true,
       runningVisible: true,
+      selfRunningVisible: true,
       errorVisible: true,
       alertVisible: true,
       approvalOverlayVisible: true,

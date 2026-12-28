@@ -3987,4 +3987,140 @@ describe('M3.5 Task 12: Memory tab, Custom tab & retirement of legacy companion-
       }
     }
   })
+
+  it('reconciles companion state on out-of-order preference patch resolution and newer patch rejection', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+
+    let resolveOld!: (res: Response) => void
+    let resolveNew!: (res: Response) => void
+    let rejectLatest!: (err: Error) => void
+    let patchIdx = 0
+    let stateRefreshCount = 0
+    let serverInterval = 30
+
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        stateRefreshCount += 1
+        return new Response(
+          JSON.stringify(createCompanionStateResponse({ checkIntervalMinutes: serverInterval })),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/preferences') && init?.method === 'PATCH') {
+        const idx = patchIdx++
+        return await new Promise<Response>((resolve, reject) => {
+          if (idx === 0) resolveOld = resolve
+          else if (idx === 1) resolveNew = resolve
+          else rejectLatest = reject
+        })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+
+    const pOld = store.patchCompanionPreferences({ checkIntervalMinutes: 15 })
+    const pNew = store.patchCompanionPreferences({ checkIntervalMinutes: 60 })
+    serverInterval = 45
+    resolveNew(
+      new Response(
+        JSON.stringify({ ok: true, state: createCompanionStateResponse({ checkIntervalMinutes: 60 }) }),
+        { status: 200 },
+      ),
+    )
+    await pNew
+    resolveOld(
+      new Response(
+        JSON.stringify({ ok: true, state: createCompanionStateResponse({ checkIntervalMinutes: 15 }) }),
+        { status: 200 },
+      ),
+    )
+    await pOld
+    await flushAsync(20)
+    expect(stateRefreshCount).toBeGreaterThanOrEqual(1)
+    expect(store.getSnapshot().companionState?.checkIntervalMinutes).toBe(45)
+
+    // Newer patch rejection triggers reconcile refresh to restore server truth
+    const countBeforeReject = stateRefreshCount
+    serverInterval = 90
+    const pFail = store.patchCompanionPreferences({ checkIntervalMinutes: 120 })
+    rejectLatest(new Error('network reset'))
+    await expect(pFail).rejects.toThrow('network reset')
+    await flushAsync(20)
+    expect(stateRefreshCount).toBeGreaterThan(countBeforeReject)
+    expect(store.getSnapshot().companionState?.checkIntervalMinutes).toBe(90)
+
+    store.dispose()
+  })
+
+  it('Memory tab renders a single empty/loading message instead of 4 duplicate section placeholders, and shows all 4 sections when non-empty', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMemoryTab } = await import('../src/client/companion-memory-tab.js')
+
+    let resolveMemories!: (res: Response) => void
+    let mode: 'pending' | 'empty' | 'populated' = 'pending'
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/__dafeiyu/companion/memories')) {
+        if (mode === 'pending') {
+          return await new Promise<Response>((resolve) => {
+            resolveMemories = resolve
+          })
+        }
+        return new Response(
+          JSON.stringify({ memories: mode === 'empty' ? [] : createSampleMemories() }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'en' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const MemoryTab = createCompanionMemoryTab(store)
+    miniHost.mount(MemoryTab, {})
+    await flushAsync()
+
+    // While loading: 0 sections, 0 "No memories saved yet.", 1 loading message
+    expect(miniHost.findAll((n) => n.props?.['data-memory-section'] !== undefined)).toHaveLength(0)
+    const loadingText = miniHost.textOf(miniHost.getTree())
+    expect(loadingText.match(/No memories saved yet\./g) ?? []).toHaveLength(0)
+    expect(loadingText.match(/Loading memories\.\.\./g) ?? []).toHaveLength(1)
+
+    // Empty loaded state: 0 sections, exactly 1 "No memories saved yet."
+    mode = 'empty'
+    resolveMemories(new Response(JSON.stringify({ memories: [] }), { status: 200 }))
+    await flushAsync(20)
+    expect(miniHost.findAll((n) => n.props?.['data-memory-section'] !== undefined)).toHaveLength(0)
+    const emptyText = miniHost.textOf(miniHost.getTree())
+    expect(emptyText.match(/No memories saved yet\./g) ?? []).toHaveLength(1)
+
+    // Non-empty state: all 4 [data-memory-section] sections render cleanly
+    mode = 'populated'
+    miniHost.unmount()
+    miniHost.mount(MemoryTab, {})
+    await flushAsync(20)
+    const sections = miniHost
+      .findAll((n) => n.props?.['data-memory-section'] !== undefined)
+      .map((n) => n.props['data-memory-section'])
+    expect(sections).toEqual(['about_you', 'preferences', 'projects', 'recent'])
+
+    miniHost.unmount()
+    store.dispose()
+  })
 })

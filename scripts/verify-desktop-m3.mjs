@@ -53,6 +53,7 @@ export function evaluateQuietChromeVisibility(probe) {
   if (probe.composerStatHidden !== true) failures.push('composerStatHidden')
   if (probe.completedProcessHidden !== true) failures.push('completedProcessHidden')
   if (probe.runningVisible !== true) failures.push('runningVisible')
+  if (probe.selfRunningVisible !== true) failures.push('selfRunningVisible')
   if (probe.errorVisible !== true) failures.push('errorVisible')
   if (probe.alertVisible !== true) failures.push('alertVisible')
   if (probe.approvalOverlayVisible !== true) failures.push('approvalOverlayVisible')
@@ -1956,6 +1957,9 @@ async function runQuietChromeAndCopySweep(cdp) {
     const procRunning = mk('div', { 'data-chat-flow-kind': 'turn-process' });
     mk('span', { 'data-chat-running': 'true' }, procRunning).textContent = 'running';
 
+    const procSelfRunning = mk('div', { 'data-chat-flow-kind': 'turn-process', 'data-chat-running': 'true' });
+    procSelfRunning.textContent = 'self running';
+
     const procError = mk('div', { 'data-chat-flow-kind': 'turn-process' });
     mk('div', { 'data-chat-flow-kind': 'turn-error' }, procError).textContent = 'tool error';
 
@@ -1995,10 +1999,11 @@ async function runQuietChromeAndCopySweep(cdp) {
       composerStatHidden: isHidden(stat),
       completedProcessHidden: isHidden(procs[0]),
       runningVisible: isDisplayed(procs[1]) && isDisplayed(procs[1]?.querySelector('[data-chat-running]')),
-      errorVisible: isDisplayed(procs[2]) && isDisplayed(procs[2]?.querySelector('[data-chat-flow-kind="turn-error"]')),
-      alertVisible: isDisplayed(procs[3]) && isDisplayed(procs[3]?.querySelector('[role="alert"]')),
-      approvalOverlayVisible: isDisplayed(procs[4]) && isDisplayed(procs[4]?.querySelector('[data-conversation-composer-overlay]')),
-      expandedProcessVisible: isDisplayed(procs[5]) && isDisplayed(procs[5]?.querySelector('[aria-expanded="true"]')),
+      selfRunningVisible: isDisplayed(procs[2]),
+      errorVisible: isDisplayed(procs[3]) && isDisplayed(procs[3]?.querySelector('[data-chat-flow-kind="turn-error"]')),
+      alertVisible: isDisplayed(procs[4]) && isDisplayed(procs[4]?.querySelector('[role="alert"]')),
+      approvalOverlayVisible: isDisplayed(procs[5]) && isDisplayed(procs[5]?.querySelector('[data-conversation-composer-overlay]')),
+      expandedProcessVisible: isDisplayed(procs[6]) && isDisplayed(procs[6]?.querySelector('[aria-expanded="true"]')),
       plainNodeSafe: isDisplayed(plain),
     };
   })()`)

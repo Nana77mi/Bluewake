@@ -1239,6 +1239,35 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
       if (url.endsWith('/__dafeiyu/companion/recover')) {
         return new Response(JSON.stringify({ ok: true, segment: { id: 'cmp_2' } }), { status: 200 })
       }
+      if (url.includes('/__dafeiyu/companion/memories')) {
+        return new Response(
+          JSON.stringify({
+            memories: [
+              {
+                id: 'mem_jargon_1',
+                layer: 'user',
+                canonicalKey: 'user:display-name',
+                status: 'active',
+                title: '称呼',
+                summary: '希望叫小鲸',
+                content: '希望叫小鲸',
+                provenance: [
+                  {
+                    sourceKind: 'user_edit',
+                    sourceRef: 'ui:1',
+                    observedAt: '2026-12-23T10:00:00Z',
+                    confidence: 1,
+                    userConfirmed: true,
+                  },
+                ],
+                createdAt: '2026-12-23T10:00:00Z',
+                updatedAt: '2026-12-23T10:00:00Z',
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
       if (url.endsWith('/__dafeiyu/state')) {
         return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
       }
@@ -1273,6 +1302,7 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     // Memory alias routes cleanly to Memory tab in the Dot right panel
     store.setActiveDrawer('memory')
     expect(store.getSnapshot().activePanelTab).toBe('memory')
+    await flushAsync()
     const memoryText = miniHost.textOf(
       miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')[0],
     )
@@ -1707,6 +1737,19 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
       '[role="alert"]',
     ]) {
       expect(tpHeader, `quiet-chrome turn-process must exclude ${excluded}`).toContain(excluded)
+    }
+    const selfNotIdx = tpHeader.indexOf(')):not(')
+    expect(selfNotIdx, 'quiet-chrome turn-process must also chain self-attribute :not(...) exclusions').toBeGreaterThan(-1)
+    const selfNotClause = tpHeader.slice(selfNotIdx + 2)
+    for (const excluded of [
+      '[data-chat-running]',
+      '[aria-expanded="true"]',
+      '[role="alert"]',
+      '[data-chat-flow-kind="turn-error"]',
+      '[data-chat-flow-kind="turn-max-tokens"]',
+      '[data-conversation-composer-overlay]',
+    ]) {
+      expect(selfNotClause, `quiet-chrome turn-process self :not() must exclude ${excluded}`).toContain(excluded)
     }
 
     // Core Dot UI selectors from Tasks 10–12 must be styled

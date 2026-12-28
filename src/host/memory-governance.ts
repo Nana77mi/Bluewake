@@ -43,8 +43,8 @@ const ABS_PATH_RE = /^[a-zA-Z]:[\\/]|^\\\\|^\//
 const HAN_RUN_RE = /\p{Script=Han}+/gu
 const ASCII_TOKEN_RE = /[a-z0-9]+/g
 const FENCED_CODE_BLOCK_RE = /```[\s\S]*?```/g
-const SPEAKER_PREFIX_LINE_RE = /^[ \t]*(?:user|assistant|tool|system|用户|助手|工具)[ \t]*[:：][ \t]*/gim
-const SPEAKER_LINE_PARSE_RE = /^[ \t]*(user|assistant|tool|用户|助手|工具)[ \t]*[:：][ \t]*(.*)$/i
+const SPEAKER_PREFIX_LINE_RE = /^[ \t]*(?:user|assistant|tool|system|用户|助手|工具|系统)[ \t]*[:：][ \t]*/gim
+const SPEAKER_LINE_PARSE_RE = /^[ \t]*(user|assistant|tool|system|用户|助手|工具|系统)[ \t]*[:：][ \t]*(.*)$/i
 const WIN_PATH_INLINE_RE = /[a-zA-Z]:[\\/](?:[^\s"'`<>|;,()[\]{}，。；：！？、“”‘’（）【】]+[\\/]?)+/g
 const UNC_PATH_INLINE_RE = /\\\\[^\s"'`<>|;,()[\]{}，。；：！？、“”‘’（）【】]+/g
 const POSIX_PATH_INLINE_RE = /(?<![A-Za-z0-9:/._-])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*/g
@@ -1126,17 +1126,82 @@ function resolveReportedTokens(usage: DistillLlmResult['usage']): number | undef
   return input + output > 0 ? Math.round(input + output) : undefined
 }
 
-function buildDistillPrompt(items: readonly MemoryRecord[], maxInputTokens: number): string {
-  const payload = items.map((rec) => ({
-    id: rec.id,
-    layer: rec.layer,
-    title: rec.title,
-    summary: rec.summary,
-  }))
+/** Conservatively estimate prompt tokens counting CJK/non-ASCII chars heavier than ASCII. */
+function estimatePromptTokens(text: string): number {
+  let total = 0
+  for (const ch of text) {
+    total += (ch.codePointAt(0) ?? 0) > 0x7f ? 1.5 : 0.3
+  }
+  return Math.ceil(total)
+}
+
+function truncateCodePoints(text: string, maxCodePoints: number): string {
+  const chars = Array.from(text)
+  if (chars.length <= maxCodePoints) return text
+  return chars.slice(0, Math.max(0, maxCodePoints)).join('')
+}
+
+/** Build a valid JSON distillation prompt strictly bounded by `maxInputTokens` without mid-JSON slicing. */
+export function buildDistillPrompt(items: readonly MemoryRecord[], maxInputTokens: number): string {
   const header =
     'Clean and concisely summarize each memory item as JSON {"items":[{"id","title","summary","action":"polish"|"archive"}]}. Do not invent preferences or output markdown.\n'
-  const maxBodyChars = Math.max(200, maxInputTokens * 3 - header.length)
-  return `${header}${JSON.stringify(payload).slice(0, maxBodyChars)}`
+  const budget = Math.max(1, maxInputTokens)
+  const accepted: Array<{ id: string; layer: MemoryLayer; title: string; summary: string }> = []
+
+  for (const rec of items) {
+    const candidate = {
+      id: rec.id,
+      layer: rec.layer,
+      title: truncateCodePoints(rec.title, MAX_TITLE_CHARS),
+      summary: truncateCodePoints(rec.summary, MAX_SUMMARY_CHARS),
+    }
+    if (estimatePromptTokens(`${header}${JSON.stringify([...accepted, candidate])}`) <= budget) {
+      accepted.push(candidate)
+      continue
+    }
+    if (accepted.length === 0) {
+      // Binary-search the largest valid summary/title slice that keeps the serialized JSON within budget.
+      let boundedSummary = candidate.summary
+      let lo = 0
+      let hi = Array.from(boundedSummary).length
+      let bestSummary = ''
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        const attempt = { ...candidate, summary: truncateCodePoints(boundedSummary, mid) }
+        if (estimatePromptTokens(`${header}${JSON.stringify([attempt])}`) <= budget) {
+          bestSummary = attempt.summary
+          lo = mid + 1
+        } else {
+          hi = mid - 1
+        }
+      }
+      candidate.summary = bestSummary
+      if (estimatePromptTokens(`${header}${JSON.stringify([candidate])}`) <= budget) {
+        accepted.push(candidate)
+      } else {
+        let loTitle = 0
+        let hiTitle = Array.from(candidate.title).length
+        let bestTitle = ''
+        while (loTitle <= hiTitle) {
+          const mid = (loTitle + hiTitle) >> 1
+          const attempt = { ...candidate, title: truncateCodePoints(candidate.title, mid), summary: '' }
+          if (estimatePromptTokens(`${header}${JSON.stringify([attempt])}`) <= budget) {
+            bestTitle = attempt.title
+            loTitle = mid + 1
+          } else {
+            hiTitle = mid - 1
+          }
+        }
+        const minimal = { ...candidate, title: bestTitle, summary: '' }
+        if (estimatePromptTokens(`${header}${JSON.stringify([minimal])}`) <= budget) {
+          accepted.push(minimal)
+        }
+      }
+    }
+    break
+  }
+
+  return `${header}${JSON.stringify(accepted)}`
 }
 
 function estimateFallbackTokens(prompt: string, responseText: string): number {
@@ -1304,50 +1369,58 @@ export class MemoryDistillCoordinator {
         const prompt = buildDistillPrompt(batchForModel, M3_DEFAULTS.memoryDistillMaxInputTokens)
         let llmResult: DistillLlmResult | undefined
         try {
-          llmResult = await this.callDistillLlm({
-            prompt,
-            maxInputTokens: M3_DEFAULTS.memoryDistillMaxInputTokens,
-            maxOutputTokens: M3_DEFAULTS.memoryDistillMaxOutputTokens,
-          })
-        } catch {
-          await reserved.reservation.release()
-          fallbackReason = 'llm_error'
-        }
+          try {
+            llmResult = await this.callDistillLlm({
+              prompt,
+              maxInputTokens: M3_DEFAULTS.memoryDistillMaxInputTokens,
+              maxOutputTokens: M3_DEFAULTS.memoryDistillMaxOutputTokens,
+            })
+          } catch {
+            fallbackReason = 'llm_error'
+          }
 
-        if (llmResult) {
-          const settled = await reserved.reservation.settle({
-            actualTokens: resolveReportedTokens(llmResult.usage),
-            fallbackEstimateTokens: estimateFallbackTokens(prompt, llmResult.text),
-          })
-          actualTokensUsed = settled.chargedTokens
-
-          const parsed = parseDistillLlmJson(llmResult.text)
-          if (!parsed) {
-            fallbackReason = 'invalid_model_output'
+          if (!llmResult) {
+            if (!fallbackReason) {
+              fallbackReason = 'llm_error'
+            }
           } else {
-            const allowedIds = new Set(batchForModel.map((r) => r.id))
-            for (const entry of parsed.items) {
-              if (!allowedIds.has(entry.id)) continue
-              const cleanTitle = truncateText(
-                stripRawArtifacts(this.redactor.redactText(entry.title))
-                  .replace(/\s+/g, ' ')
-                  .trim(),
-                MAX_TITLE_CHARS,
-              )
-              const cleanSummary = truncateText(
-                stripRawArtifacts(this.redactor.redactText(entry.summary))
-                  .replace(/\s+/g, ' ')
-                  .trim(),
-                MAX_SUMMARY_CHARS,
-              )
-              if (!cleanTitle || !cleanSummary) continue
-              modelOverrides.set(entry.id, {
-                title: cleanTitle,
-                summary: cleanSummary,
-                action: entry.action === 'archive' ? 'archive' : 'polish',
-              })
+            const responseText = typeof llmResult.text === 'string' ? llmResult.text : ''
+            const settled = await reserved.reservation.settle({
+              actualTokens: resolveReportedTokens(llmResult.usage),
+              fallbackEstimateTokens: estimateFallbackTokens(prompt, responseText),
+            })
+            actualTokensUsed = settled.chargedTokens
+
+            const parsed = parseDistillLlmJson(responseText)
+            if (!parsed) {
+              fallbackReason = 'invalid_model_output'
+            } else {
+              const allowedIds = new Set(batchForModel.map((r) => r.id))
+              for (const entry of parsed.items) {
+                if (!allowedIds.has(entry.id)) continue
+                const cleanTitle = truncateText(
+                  stripRawArtifacts(this.redactor.redactText(entry.title))
+                    .replace(/\s+/g, ' ')
+                    .trim(),
+                  MAX_TITLE_CHARS,
+                )
+                const cleanSummary = truncateText(
+                  stripRawArtifacts(this.redactor.redactText(entry.summary))
+                    .replace(/\s+/g, ' ')
+                    .trim(),
+                  MAX_SUMMARY_CHARS,
+                )
+                if (!cleanTitle || !cleanSummary) continue
+                modelOverrides.set(entry.id, {
+                  title: cleanTitle,
+                  summary: cleanSummary,
+                  action: entry.action === 'archive' ? 'archive' : 'polish',
+                })
+              }
             }
           }
+        } finally {
+          await reserved.reservation.release().catch(() => {})
         }
       }
     }
@@ -1637,25 +1710,35 @@ export class MemoryDistillCoordinator {
     }
 
     const prompt = buildDistillPrompt(batch, M3_DEFAULTS.memoryDistillMaxInputTokens)
-    let llmResult: DistillLlmResult
+    let llmResult: DistillLlmResult | undefined
+    let responseText = ''
+    let settled: { chargedTokens: number }
     try {
-      llmResult = await this.callDistillLlm({
-        prompt,
-        maxInputTokens: M3_DEFAULTS.memoryDistillMaxInputTokens,
-        maxOutputTokens: M3_DEFAULTS.memoryDistillMaxOutputTokens,
-        signal: opts.signal,
+      try {
+        llmResult = await this.callDistillLlm({
+          prompt,
+          maxInputTokens: M3_DEFAULTS.memoryDistillMaxInputTokens,
+          maxOutputTokens: M3_DEFAULTS.memoryDistillMaxOutputTokens,
+          signal: opts.signal,
+        })
+      } catch {
+        return { processedCount: 0, skippedHashCount, tokensUsed: 0 }
+      }
+
+      if (!llmResult) {
+        return { processedCount: 0, skippedHashCount, tokensUsed: 0 }
+      }
+
+      responseText = typeof llmResult.text === 'string' ? llmResult.text : ''
+      settled = await reserved.reservation.settle({
+        actualTokens: resolveReportedTokens(llmResult.usage),
+        fallbackEstimateTokens: estimateFallbackTokens(prompt, responseText),
       })
-    } catch {
-      await reserved.reservation.release()
-      return { processedCount: 0, skippedHashCount, tokensUsed: 0 }
+    } finally {
+      await reserved.reservation.release().catch(() => {})
     }
 
-    const settled = await reserved.reservation.settle({
-      actualTokens: resolveReportedTokens(llmResult.usage),
-      fallbackEstimateTokens: estimateFallbackTokens(prompt, llmResult.text),
-    })
-
-    const parsed = parseDistillLlmJson(llmResult.text)
+    const parsed = parseDistillLlmJson(responseText)
     if (!parsed) {
       return { processedCount: 0, skippedHashCount, tokensUsed: settled.chargedTokens }
     }

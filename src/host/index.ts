@@ -508,6 +508,7 @@ export default class DafeiyuService extends Service {
   private activeManualCheckCount = 0
   private legacyRemediationSummary: CompanionLegacyRemediationSummary | undefined
   private activityIngestChain: Promise<void> = Promise.resolve()
+  private preferencesWriteChain: Promise<void> = Promise.resolve()
   private readonly seenIngestedActivityKeys = new Set<string>()
   private readonly inFlightWatcherRuns = new Set<Promise<unknown>>()
   private readonly interactiveUsageDedup = {
@@ -1371,9 +1372,19 @@ export default class DafeiyuService extends Service {
       globalThis.clearInterval(this.companionHeartbeatTimer)
       this.companionHeartbeatTimer = null
     }
-    const lastIso = this.m3Store?.getProactivityState().lastGlobalCheckAt
-    const lastMs = lastIso ? Date.parse(lastIso) : Number.NaN
-    this.lastCompanionHeartbeatAt = Number.isFinite(lastMs) ? lastMs : Date.now()
+    const nowMs = Date.now()
+    const meta = this.m3Store?.getCompanionMeta()
+    const state = this.m3Store?.getProactivityState()
+    const nextIso = state?.nextGlobalCheckAt
+    const nextMs = nextIso ? Date.parse(nextIso) : Number.NaN
+    const intervalMs = Math.max(1, meta?.checkIntervalMinutes ?? 30) * 60_000
+    if (Number.isFinite(nextMs) && nextMs > nowMs) {
+      this.lastCompanionHeartbeatAt = Math.max(0, nextMs - intervalMs)
+    } else {
+      const lastIso = state?.lastGlobalCheckAt
+      const lastMs = lastIso ? Date.parse(lastIso) : Number.NaN
+      this.lastCompanionHeartbeatAt = Number.isFinite(lastMs) ? lastMs : nowMs
+    }
     this.startCompanionHeartbeatTimer()
   }
 
@@ -1399,7 +1410,7 @@ export default class DafeiyuService extends Service {
       const meta = this.m3Store.getCompanionMeta()
       if (
         this.isCompanionRuntimeActive() &&
-        !isInQuietHours(settings.quietHours, settings.timezone, nowMs)
+        (!meta.quietHoursEnabled || !isInQuietHours(settings.quietHours, settings.timezone, nowMs))
       ) {
         await this.drainCompanionDeferredNotices(settings).catch(() => {})
       }
@@ -3789,100 +3800,180 @@ export default class DafeiyuService extends Service {
       }
     }
 
-    const priorMeta = structuredClone(this.m3Store.getCompanionMeta())
-    const priorQuietHours = structuredClone(this.store.getSettings().quietHours)
+    const runWrite = async (): Promise<{ ok: true; state: CompanionPublicState }> => {
+      const priorMeta = structuredClone(this.m3Store.getCompanionMeta())
+      const priorQuietHours = structuredClone(this.store.getSettings().quietHours)
 
-    const nextMeta = await this.m3Store.updateCompanionMeta((cur) => {
-      let nextReplyStyle: CompanionMeta['replyStyle'] = cur.replyStyle
-      if (patch.replyStyle !== undefined) {
-        const merged: CompanionMeta['replyStyle'] = {
-          preset: patch.replyStyle.preset ?? cur.replyStyle.preset,
-          ...(cur.replyStyle.customNote !== undefined
-            ? { customNote: cur.replyStyle.customNote }
+      const nextMeta = await this.m3Store.updateCompanionMeta((cur) => {
+        let nextReplyStyle: CompanionMeta['replyStyle'] = cur.replyStyle
+        if (patch.replyStyle !== undefined) {
+          const merged: CompanionMeta['replyStyle'] = {
+            preset: patch.replyStyle.preset ?? cur.replyStyle.preset,
+            ...(cur.replyStyle.customNote !== undefined
+              ? { customNote: cur.replyStyle.customNote }
+              : {}),
+          }
+          if (patch.replyStyle.customNote !== undefined) {
+            const trimmed = patch.replyStyle.customNote.trim()
+            if (trimmed) {
+              merged.customNote = trimmed
+            } else {
+              delete merged.customNote
+            }
+          }
+          nextReplyStyle = merged
+        }
+
+        return {
+          ...cur,
+          ...(patch.userDisplayName !== undefined ? { userDisplayName: patch.userDisplayName } : {}),
+          ...(patch.replyStyle !== undefined ? { replyStyle: nextReplyStyle } : {}),
+          ...(patch.checkIntervalMinutes !== undefined
+            ? { checkIntervalMinutes: patch.checkIntervalMinutes }
+            : {}),
+          ...(patch.proactiveContactLevel !== undefined
+            ? { proactiveContactLevel: patch.proactiveContactLevel }
+            : {}),
+          ...(patch.dailyProactiveMessageCap !== undefined
+            ? { dailyProactiveMessageCap: patch.dailyProactiveMessageCap }
+            : {}),
+          ...(patch.quietHoursEnabled !== undefined
+            ? { quietHoursEnabled: patch.quietHoursEnabled }
+            : {}),
+          ...(patch.quietHours !== undefined
+            ? { quietHours: { start: patch.quietHours.start, end: patch.quietHours.end } }
+            : {}),
+          ...(patch.memoryDistill !== undefined
+            ? { memoryDistill: { ...cur.memoryDistill, ...patch.memoryDistill } }
+            : {}),
+          ...(patch.uiPrefs !== undefined ? { uiPrefs: { ...cur.uiPrefs, ...patch.uiPrefs } } : {}),
+          ...(patch.sourceConsent !== undefined
+            ? { sourceConsent: { ...cur.sourceConsent, ...patch.sourceConsent } }
+            : {}),
+          ...(patch.globalBgProactiveEnabled !== undefined
+            ? { globalBgProactiveEnabled: patch.globalBgProactiveEnabled }
             : {}),
         }
-        if (patch.replyStyle.customNote !== undefined) {
-          const trimmed = patch.replyStyle.customNote.trim()
-          if (trimmed) {
-            merged.customNote = trimmed
-          } else {
-            delete merged.customNote
-          }
+      })
+
+      let quietHoursMirrored = false
+      try {
+        if (patch.quietHours !== undefined) {
+          await this.store.updateSettings({ quietHours: nextMeta.quietHours })
+          quietHoursMirrored = true
         }
-        nextReplyStyle = merged
+
+        if (
+          patch.checkIntervalMinutes !== undefined ||
+          patch.globalBgProactiveEnabled !== undefined
+        ) {
+          await this.m3Store.updateProactivityState((cur) => {
+            if (!nextMeta.globalBgProactiveEnabled) {
+              if (cur.nextGlobalCheckAt === undefined) return cur
+              const next = { ...cur }
+              delete next.nextGlobalCheckAt
+              return next
+            }
+            return {
+              ...cur,
+              nextGlobalCheckAt: computeNextCheckAt({
+                lastCheckedAt: cur.lastGlobalCheckAt,
+                intervalMinutes: nextMeta.checkIntervalMinutes,
+                nowMs: Date.now(),
+              }),
+            }
+          })
+          this.rescheduleCompanionHeartbeat()
+        }
+      } catch (err) {
+        if (quietHoursMirrored) {
+          await this.store.updateSettings({ quietHours: priorQuietHours }).catch(() => {})
+        }
+        await this.m3Store
+          .updateCompanionMeta((cur) => {
+            const restored: CompanionMeta = { ...cur }
+            if (patch.userDisplayName !== undefined) {
+              if (priorMeta.userDisplayName === undefined) {
+                delete restored.userDisplayName
+              } else {
+                restored.userDisplayName = priorMeta.userDisplayName
+              }
+            }
+            if (patch.replyStyle !== undefined) {
+              const restoredStyle: CompanionMeta['replyStyle'] = { ...restored.replyStyle }
+              if (patch.replyStyle.preset !== undefined) {
+                restoredStyle.preset = priorMeta.replyStyle.preset
+              }
+              if (patch.replyStyle.customNote !== undefined) {
+                if (priorMeta.replyStyle.customNote === undefined) {
+                  delete restoredStyle.customNote
+                } else {
+                  restoredStyle.customNote = priorMeta.replyStyle.customNote
+                }
+              }
+              restored.replyStyle = restoredStyle
+            }
+            if (patch.checkIntervalMinutes !== undefined) {
+              restored.checkIntervalMinutes = priorMeta.checkIntervalMinutes
+            }
+            if (patch.proactiveContactLevel !== undefined) {
+              restored.proactiveContactLevel = priorMeta.proactiveContactLevel
+            }
+            if (patch.dailyProactiveMessageCap !== undefined) {
+              restored.dailyProactiveMessageCap = priorMeta.dailyProactiveMessageCap
+            }
+            if (patch.quietHoursEnabled !== undefined) {
+              restored.quietHoursEnabled = priorMeta.quietHoursEnabled
+            }
+            if (patch.quietHours !== undefined) {
+              restored.quietHours = { ...priorMeta.quietHours }
+            }
+            if (patch.memoryDistill !== undefined) {
+              const nextDistill = { ...restored.memoryDistill }
+              for (const k of Object.keys(patch.memoryDistill) as Array<keyof typeof patch.memoryDistill>) {
+                if (patch.memoryDistill[k] !== undefined) {
+                  ;(nextDistill as Record<string, unknown>)[k] = priorMeta.memoryDistill[k]
+                }
+              }
+              restored.memoryDistill = nextDistill
+            }
+            if (patch.uiPrefs !== undefined) {
+              const nextUiPrefs = { ...restored.uiPrefs }
+              for (const k of Object.keys(patch.uiPrefs) as Array<keyof typeof patch.uiPrefs>) {
+                if (patch.uiPrefs[k] !== undefined) {
+                  ;(nextUiPrefs as Record<string, unknown>)[k] = priorMeta.uiPrefs[k]
+                }
+              }
+              restored.uiPrefs = nextUiPrefs
+            }
+            if (patch.sourceConsent !== undefined) {
+              const nextConsent = { ...restored.sourceConsent }
+              for (const k of Object.keys(patch.sourceConsent) as Array<keyof typeof patch.sourceConsent>) {
+                if (patch.sourceConsent[k] !== undefined) {
+                  ;(nextConsent as Record<string, unknown>)[k] = priorMeta.sourceConsent[k]
+                }
+              }
+              restored.sourceConsent = nextConsent
+            }
+            if (patch.globalBgProactiveEnabled !== undefined) {
+              restored.globalBgProactiveEnabled = priorMeta.globalBgProactiveEnabled
+            }
+            return restored
+          })
+          .catch(() => {})
+        throw err
       }
 
-      return {
-        ...cur,
-        ...(patch.userDisplayName !== undefined ? { userDisplayName: patch.userDisplayName } : {}),
-        ...(patch.replyStyle !== undefined ? { replyStyle: nextReplyStyle } : {}),
-        ...(patch.checkIntervalMinutes !== undefined
-          ? { checkIntervalMinutes: patch.checkIntervalMinutes }
-          : {}),
-        ...(patch.proactiveContactLevel !== undefined
-          ? { proactiveContactLevel: patch.proactiveContactLevel }
-          : {}),
-        ...(patch.dailyProactiveMessageCap !== undefined
-          ? { dailyProactiveMessageCap: patch.dailyProactiveMessageCap }
-          : {}),
-        ...(patch.quietHoursEnabled !== undefined
-          ? { quietHoursEnabled: patch.quietHoursEnabled }
-          : {}),
-        ...(patch.quietHours !== undefined
-          ? { quietHours: { start: patch.quietHours.start, end: patch.quietHours.end } }
-          : {}),
-        ...(patch.memoryDistill !== undefined
-          ? { memoryDistill: { ...cur.memoryDistill, ...patch.memoryDistill } }
-          : {}),
-        ...(patch.uiPrefs !== undefined ? { uiPrefs: { ...cur.uiPrefs, ...patch.uiPrefs } } : {}),
-        ...(patch.sourceConsent !== undefined
-          ? { sourceConsent: { ...cur.sourceConsent, ...patch.sourceConsent } }
-          : {}),
-        ...(patch.globalBgProactiveEnabled !== undefined
-          ? { globalBgProactiveEnabled: patch.globalBgProactiveEnabled }
-          : {}),
-      }
-    })
-
-    let quietHoursMirrored = false
-    try {
-      if (patch.quietHours !== undefined) {
-        await this.store.updateSettings({ quietHours: nextMeta.quietHours })
-        quietHoursMirrored = true
-      }
-
-      if (
-        patch.checkIntervalMinutes !== undefined ||
-        patch.globalBgProactiveEnabled !== undefined
-      ) {
-        await this.m3Store.updateProactivityState((cur) => {
-          if (!nextMeta.globalBgProactiveEnabled) {
-            if (cur.nextGlobalCheckAt === undefined) return cur
-            const next = { ...cur }
-            delete next.nextGlobalCheckAt
-            return next
-          }
-          return {
-            ...cur,
-            nextGlobalCheckAt: computeNextCheckAt({
-              lastCheckedAt: cur.lastGlobalCheckAt,
-              intervalMinutes: nextMeta.checkIntervalMinutes,
-              nowMs: Date.now(),
-            }),
-          }
-        })
-        this.rescheduleCompanionHeartbeat()
-      }
-    } catch (err) {
-      if (quietHoursMirrored) {
-        await this.store.updateSettings({ quietHours: priorQuietHours }).catch(() => {})
-      }
-      await this.m3Store.updateCompanionMeta(() => priorMeta).catch(() => {})
-      throw err
+      await this.memory.buildCachedPromptSnapshot().catch(() => {})
+      return { ok: true, state: await this.companion.getPublicState() }
     }
 
-    await this.memory.buildCachedPromptSnapshot().catch(() => {})
-    return { ok: true, state: await this.companion.getPublicState() }
+    const op = this.preferencesWriteChain.then(runWrite, runWrite)
+    this.preferencesWriteChain = op.then(
+      () => undefined,
+      () => undefined,
+    )
+    return op
   }
 
   async updateCompanionCommitment(

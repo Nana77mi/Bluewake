@@ -1819,8 +1819,8 @@ export class ProactivityEngine {
    * without pushing a duplicate unsolicited proactive notice, and records dedup hashes so the next heartbeat won't repeat-notify.
    */
   async runManualCheck(opts?: { commitmentId?: string }): Promise<ManualCheckResult> {
-    const scope: 'global' | 'commitment' = opts?.commitmentId ? 'commitment' : 'global'
     const commitmentId = opts?.commitmentId?.trim() || undefined
+    const scope: 'global' | 'commitment' = commitmentId ? 'commitment' : 'global'
     const scopeKey = scope === 'commitment' && commitmentId ? `commitment:${commitmentId}` : 'global'
 
     await this.waitForActiveScheduledCycles()
@@ -2125,6 +2125,7 @@ export class ProactivityEngine {
     }
 
     // 2. Non-fast-path signals grouped per commitment (or 'global') so filtered slices are exact
+    let anyThinkFailed = false
     const nonFastSignals = freshSignals.filter((s) => !s.fastPath)
     if (nonFastSignals.length > 0 && this.deps.think) {
       const grouped = new Map<string, ObservedSignal[]>()
@@ -2204,6 +2205,7 @@ export class ProactivityEngine {
         }
 
         if (thinkFailed) {
+          anyThinkFailed = true
           continue
         }
 
@@ -2295,7 +2297,9 @@ export class ProactivityEngine {
     const outcomeText =
       findings.length > 0
         ? `手动检查发现 ${findings.length} 项动态`
-        : naturalOutcomeForReason(finalSilentReason ?? 'no_new_signals')
+        : anyThinkFailed && silentReason === undefined
+          ? '检查已完成'
+          : naturalOutcomeForReason(finalSilentReason ?? 'no_new_signals')
 
     await this.updateCheckTelemetry({
       nowMs,

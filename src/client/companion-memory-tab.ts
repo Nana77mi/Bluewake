@@ -1105,33 +1105,33 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
           t('companion.memory.organizeButton'),
         ),
       ),
-      loading
-        ? h('p', { className: 'dfy-companion-panel-empty' }, t('companion.memory.loading'))
-        : null,
-      !loading && visibleMemories.length === 0
-        ? h(
-            'p',
-            { className: 'dfy-companion-panel-empty' },
-            trimmedQuery
-              ? t('companion.memory.emptySearch')
-              : t('companion.memory.emptyAll'),
-          )
-        : null,
-      ...MEMORY_SECTIONS.map((section) => {
-        const items = visibleMemories.filter(section.match)
-        return h(
-          'section',
-          {
-            key: section.id,
-            className: 'dfy-memory-section',
-            'data-memory-section': section.id,
-          },
-          h('h3', { className: 'dfy-memory-section-title' }, t(section.titleKey)),
-          items.length === 0
-            ? h('p', { className: 'dfy-memory-section-empty' }, t('companion.memory.emptyAll'))
-            : h('div', { className: 'dfy-memory-list' }, ...items.map(renderMemoryRow)),
-        )
-      }),
+      ...(loading
+        ? [h('p', { key: 'memory-loading', className: 'dfy-companion-panel-empty' }, t('companion.memory.loading'))]
+        : visibleMemories.length === 0
+          ? [
+              h(
+                'p',
+                { key: 'memory-empty', className: 'dfy-companion-panel-empty' },
+                trimmedQuery
+                  ? t('companion.memory.emptySearch')
+                  : t('companion.memory.emptyAll'),
+              ),
+            ]
+          : MEMORY_SECTIONS.map((section) => {
+              const items = visibleMemories.filter(section.match)
+              return h(
+                'section',
+                {
+                  key: section.id,
+                  className: 'dfy-memory-section',
+                  'data-memory-section': section.id,
+                },
+                h('h3', { className: 'dfy-memory-section-title' }, t(section.titleKey)),
+                items.length === 0
+                  ? h('p', { className: 'dfy-memory-section-empty' }, t('companion.memory.emptyAll'))
+                  : h('div', { className: 'dfy-memory-list' }, ...items.map(renderMemoryRow)),
+              )
+            })),
       renderDistillModal(),
     )
   }

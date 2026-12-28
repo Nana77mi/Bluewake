@@ -250,6 +250,29 @@ const MATTER_STATE_PRIORITY: Record<MatterState, number> = {
   dropped: 5,
 }
 
+const EXTERNAL_SESSION_SOURCE_KINDS = new Set<MemorySourceKind>([
+  'codex_session',
+  'agy_session',
+  'dsh_session',
+])
+
+/**
+ * Return true when an unlocked, unconfirmed memory derives solely from external session sources
+ * whose explicit consent flag is currently revoked (`false`).
+ */
+export function isRevokedExternalOnlyMemory(
+  record: MemoryRecord,
+  sourceConsent: SourceConsentState,
+): boolean {
+  if (record.userLocked === true) return false
+  if (!record.provenance || record.provenance.length === 0) return false
+  if (record.provenance.some((p) => p.userConfirmed === true)) return false
+  if (record.provenance.some((p) => !EXTERNAL_SESSION_SOURCE_KINDS.has(p.sourceKind))) {
+    return false
+  }
+  return !record.provenance.some((p) => isSourceKindConsented(p.sourceKind, sourceConsent))
+}
+
 /** Check whether a `MemorySourceKind` is permitted under the user's explicit source consent. */
 export function isSourceKindConsented(
   sourceKind: MemorySourceKind,
@@ -548,7 +571,9 @@ export class MemoryEngine {
     const rootsSig = (this.getAllowlistRoots?.() ?? []).join('|')
     const stylePreset = meta.replyStyle?.preset ?? 'warm_concise'
     const styleNote = meta.replyStyle?.customNote ?? ''
-    return `${meta.userDisplayName ?? ''}\0${this.getLanguage()}\0${this.getTimezone()}\0${rootsSig}\0${stylePreset}\0${styleNote}`
+    const c = meta.sourceConsent
+    const consentSig = `${c.dsh ? 1 : 0}${c.codex ? 1 : 0}${c.agy ? 1 : 0}${c.github ? 1 : 0}${c.folder ? 1 : 0}`
+    return `${meta.userDisplayName ?? ''}\0${this.getLanguage()}\0${this.getTimezone()}\0${rootsSig}\0${stylePreset}\0${styleNote}\0${consentSig}`
   }
 
   private buildSnapshotSync(opts?: {
@@ -584,7 +609,7 @@ export class MemoryEngine {
     })
 
     this.cachedPromptSnapshot = prompt
-    this.cachedMetaSignature = `${meta.userDisplayName ?? ''}\0${language}\0${timezone}\0${allowlistRoots.join('|')}\0${replyStyle?.preset ?? 'warm_concise'}\0${replyStyle?.customNote ?? ''}`
+    this.cachedMetaSignature = this.computeMetaSignature()
     return prompt
   }
 
@@ -1182,10 +1207,17 @@ export class MemoryEngine {
     const queryTokens = queryText ? tokenizeForSimilarity(queryText) : new Set<string>()
     const layerFilter = query?.layers && query.layers.length > 0 ? new Set(query.layers) : null
 
+    const sourceConsent = this.m3Store.getCompanionMeta().sourceConsent
+
     const scored = this.m3Store
       .table('memories')
       .list()
-      .filter((rec) => rec.status === 'active' && (!layerFilter || layerFilter.has(rec.layer)))
+      .filter(
+        (rec) =>
+          rec.status === 'active' &&
+          (!layerFilter || layerFilter.has(rec.layer)) &&
+          !isRevokedExternalOnlyMemory(rec, sourceConsent),
+      )
       .map((rec) => {
         let score = 0
         if (query?.projectId && rec.projectId === query.projectId) {

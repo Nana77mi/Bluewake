@@ -3061,7 +3061,7 @@ const DAFEIYU_CSS = `
   display: none;
 }
 
-[data-dfy-quiet-chrome="true"] [data-chat-flow-kind="turn-process"]:not(:has([data-chat-running], [aria-expanded="true"], [data-chat-flow-kind="turn-error"], [data-chat-flow-kind="turn-max-tokens"], [data-conversation-composer-overlay], [role="alert"])) {
+[data-dfy-quiet-chrome="true"] [data-chat-flow-kind="turn-process"]:not(:has([data-chat-running], [aria-expanded="true"], [data-chat-flow-kind="turn-error"], [data-chat-flow-kind="turn-max-tokens"], [data-conversation-composer-overlay], [role="alert"])):not([data-chat-running], [aria-expanded="true"], [role="alert"], [data-chat-flow-kind="turn-error"], [data-chat-flow-kind="turn-max-tokens"], [data-conversation-composer-overlay]) {
   display: none;
 }
 

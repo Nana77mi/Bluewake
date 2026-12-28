@@ -615,6 +615,7 @@ async function emitCommitmentReceipt(
   action: 'create' | 'update',
 ): Promise<CompanionCard> {
   const checkIntervalMinutes =
+    commitment.triggerSpec.reminderPolicy?.checkIntervalMinutes ??
     commitment.triggerSpec.checkIntervalMinutes ??
     host.m3Store.getCompanionMeta().checkIntervalMinutes
   const scopeLabel = extractScopeLabel(commitment)

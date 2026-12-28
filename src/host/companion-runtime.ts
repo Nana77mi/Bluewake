@@ -626,10 +626,12 @@ export class CompanionRuntime {
 
     const source = extractUserMessageSource(eventObj)
     const kind = typeof source?.kind === 'string' && source.kind.trim() ? source.kind.trim() : undefined
-    if (source?.form === 'reminder') {
-      return
-    }
-    if (isSystemNoticeSourceKind(kind) || state.activeTurnOrigin === 'system') {
+    if (
+      source?.form === 'reminder' ||
+      kind === 'system' ||
+      isSystemNoticeSourceKind(kind) ||
+      state.activeTurnOrigin === 'system'
+    ) {
       this.clearUserUtterance(state)
       return
     }
@@ -729,11 +731,13 @@ export class CompanionRuntime {
       void Promise.resolve(this.deps.onUserTurnStart?.(sessionId)).catch(() => {})
       return
     }
-    if (isSystemNoticeSourceKind(sourceKind)) {
+    if (isSystemNoticeSourceKind(sourceKind) || Boolean(sourceKind && sourceKind !== 'user')) {
       this.clearUserUtterance(state)
       state.currentTurnNumber = undefined
-      const nextToken = state.pendingNotices.shift()
-      if (nextToken) nextToken.consumed = true
+      if (isSystemNoticeSourceKind(sourceKind)) {
+        const nextToken = state.pendingNotices.shift()
+        if (nextToken) nextToken.consumed = true
+      }
       state.activeTurnOrigin = 'system'
       state.preFlippedSystem = false
       this.deps.adapter.setTurnOrigin(sessionId, 'system')

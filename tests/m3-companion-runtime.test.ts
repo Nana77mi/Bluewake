@@ -1712,7 +1712,7 @@ describe('M3 Companion Runtime (Task 2)', () => {
     })
     expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('以后改叫我小鲸，别叫少爷了')
 
-    // Reminders and non-user messages must NOT overwrite latestUserUtterance
+    // Reminders and non-user messages must NOT overwrite latestUserUtterance, and must clear any pending utterance
     rec.agent.ctx.emit('session/event', rec.agent.session, {
       type: 'user/message',
       seq: 3,
@@ -1722,7 +1722,7 @@ describe('M3 Companion Runtime (Task 2)', () => {
         content: [{ type: 'text', text: 'system reminder text' }],
       },
     })
-    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('以后改叫我小鲸，别叫少爷了')
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
 
     // Ending Turn 1 clears latestUserUtterance immediately
     rec.agent.ctx.emit('session/event', rec.agent.session, {
@@ -2014,5 +2014,95 @@ describe('M3 Companion Runtime (Task 2)', () => {
     }))
     const state = await h.runtime.getPublicState()
     expect(state.checkTelemetry.nextGlobalCheckAt).toBeUndefined()
+  })
+
+  it('clears pending utterance and enforces system turn origin for generic source.kind === "system" and reminder messages', async () => {
+    const h = createHarness()
+    const ensured = await h.runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+
+    // 1. Pre-start user/message followed by source.kind === 'system' user/message clears utterance & pendingPreStartMessage
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 101,
+      data: { turn: 20, source: { kind: 'user' }, content: '请记住我喜欢深色模式' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('请记住我喜欢深色模式')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 102,
+      data: { turn: 20, source: { kind: 'system' }, content: 'system injected prompt' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+
+    // Subsequent turn/start with no explicit sourceKind must NOT resurrect stale pre-start utterance
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 103,
+      data: { turn: 20 },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 104,
+      data: { turn: 20 },
+    })
+
+    // 2. Pre-start user/message followed by source.form === 'reminder' clears utterance & pendingPreStartMessage
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 105,
+      data: { turn: 21, source: { kind: 'user' }, content: '记住我叫小鲸' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('记住我叫小鲸')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 106,
+      data: { turn: 21, source: { kind: 'user', form: 'reminder' }, content: 'scheduled reminder' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 107,
+      data: { turn: 21 },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 108,
+      data: { turn: 21 },
+    })
+
+    // 3. turn/start with source.kind === 'system' (or other non-'user' source) enforces system origin and clears pending utterance
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 109,
+      data: { turn: 22, source: { kind: 'user' }, content: '不要被系统回合继承' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('不要被系统回合继承')
+    h.adapter.setTurnOrigin(sessionId, 'user')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 110,
+      data: { turn: 22, source: { kind: 'system' } },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 111,
+      data: { turn: 22 },
+    })
+    h.adapter.setTurnOrigin(sessionId, 'user')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 112,
+      data: { turn: 23, source: { kind: 'cron-job' } },
+    })
+    expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
+    expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
   })
 })

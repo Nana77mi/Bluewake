@@ -3673,9 +3673,20 @@ export function createDafeiyuClientStore(opts: {
     async patchCompanionPreferences(patch) {
       if (disposed || typeof opts.api.patchCompanionPreferences !== 'function') return null
       const mySeq = ++prefPatchSeq
-      const res = await opts.api.patchCompanionPreferences(patch)
+      let res: Awaited<ReturnType<NonNullable<typeof opts.api.patchCompanionPreferences>>>
+      try {
+        res = await opts.api.patchCompanionPreferences(patch)
+      } catch (err) {
+        if (!disposed && mySeq === prefPatchSeq) {
+          void refreshCompanionStateInternal().catch(() => {})
+        }
+        throw err
+      }
       if (disposed) return null
-      if (mySeq !== prefPatchSeq) return snapshot.companionState
+      if (mySeq !== prefPatchSeq) {
+        void refreshCompanionStateInternal().catch(() => {})
+        return snapshot.companionState
+      }
       if (isValidCompanionPublicState(res?.state)) {
         companionGeneration += 1
         inFlightCompanionRefresh = null
