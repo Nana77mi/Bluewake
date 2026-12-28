@@ -4297,7 +4297,8 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       report.screenshots.real_09a_r9_persona_boot1 = await cdp.shot('real_09a_r9_persona_boot1.png')
 
       const boot1ReplyText = String(r9Boot1Reply.replyText || '').trim()
-      const boot1FirstLine = boot1ReplyText.split(/\r?\n/).find((l) => l.trim()) || ''
+      const boot1VisibleText = boot1ReplyText.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      const boot1FirstLine = boot1VisibleText.split(/\r?\n/).find((l) => l.trim()) || ''
       r9Boot1 = {
         noSaveButton: !r9UiProbe.hasSaveBtn,
         stateMatches:
@@ -4312,8 +4313,8 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
           stateAfterR9Boot1?.quietHours?.end === r9SafeQuietEnd,
         replyMatchesStyle:
           boot1FirstLine.includes('结论') &&
-          boot1ReplyText.includes('星海船长') &&
-          boot1ReplyText.length <= 260,
+          boot1VisibleText.includes('星海船长') &&
+          boot1VisibleText.length <= 260,
         replyPreview: boot1ReplyText.slice(0, 400),
         panelDraggedWidth: r9DragRes.width,
         error: null,
@@ -5161,6 +5162,10 @@ async function waitForComposerIdle(cdp, timeoutMs = 20_000, stableMs = 1500) {
 async function cancelStuckTurnIfRunning(cdp) {
   await cdp
     .eval(`(() => {
+      const skipBtn = Array.from(document.body.querySelectorAll('button')).find(
+        b => b.getBoundingClientRect().width > 0 && /^(?:跳过|Skip)$/i.test((b.innerText || '').trim())
+      );
+      if (skipBtn) skipBtn.click();
       const seat = document.querySelector('[data-dfy-companion-main] [data-composer-seat]');
       const stopBtn = Array.from(seat?.querySelectorAll('button') || []).find(b => {
         const r = b.getBoundingClientRect();
@@ -5171,7 +5176,7 @@ async function cancelStuckTurnIfRunning(cdp) {
       if (stopBtn) stopBtn.click();
     })()`)
     .catch(() => {})
-  await waitForComposerIdle(cdp, 10_000, 1000).catch(() => {})
+  await waitForComposerIdle(cdp, 15_000, 1000).catch(() => {})
 }
 
 async function resolveSessionFinalAssistantText(dshHome, sessionId, beforeEventCount, waitMs = 4000) {
@@ -6024,7 +6029,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       report.screenshots.real_09a_r9_persona_boot1 = await cdp.shot('real_09a_r9_persona_boot1.png')
 
       const boot1ReplyText = String(r9Boot1Reply.replyText || '').trim()
-      const boot1FirstLine = boot1ReplyText.split(/\r?\n/).find((l) => l.trim()) || ''
+      const boot1VisibleText = boot1ReplyText.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      const boot1FirstLine = boot1VisibleText.split(/\r?\n/).find((l) => l.trim()) || ''
       r9Boot1 = {
         noSaveButton: !r9UiProbe.hasSaveBtn,
         stateMatches:
@@ -6039,8 +6045,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
           stateAfterR9Boot1?.quietHours?.end === r9SafeQuietEnd,
         replyMatchesStyle:
           boot1FirstLine.includes('结论') &&
-          boot1ReplyText.includes('星海船长') &&
-          boot1ReplyText.length <= 260,
+          boot1VisibleText.includes('星海船长') &&
+          boot1VisibleText.length <= 260,
         replyPreview: boot1ReplyText.slice(0, 400),
         panelDraggedWidth: r9DragRes.width,
         error: null,
@@ -6248,7 +6254,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       )
 
       const boot2ReplyText = String(r9Boot2Reply.replyText || '').trim()
-      const boot2FirstLine = boot2ReplyText.split(/\r?\n/).find((l) => l.trim()) || ''
+      const boot2VisibleText = boot2ReplyText.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      const boot2FirstLine = boot2VisibleText.split(/\r?\n/).find((l) => l.trim()) || ''
       const boot2StateMatches =
         state2R9?.userDisplayName === '星海船长' &&
         state2R9?.replyStyle?.preset === 'direct_calm' &&
@@ -6273,8 +6280,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         Number(state2R9?.uiPrefs?.panelWidthPx ?? 0) >= 428 && r9Boot2Ui.panelWidthRect >= 428
       const boot2ReplyMatchesStyle =
         boot2FirstLine.includes('结论') &&
-        boot2ReplyText.includes('星海船长') &&
-        boot2ReplyText.length <= 260
+        boot2VisibleText.includes('星海船长') &&
+        boot2VisibleText.length <= 260
 
       const r9Eval = evaluateR9PersonaEvidence({
         noSaveButton: r9Boot1.noSaveButton,
@@ -6578,8 +6585,25 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       const r6AmbigReply = await sendAndWaitRealReply(
         cdp2,
         '把刚才那条代码审查偏好改一下，改成只关注性能问题。',
-        { timeoutMs: 90_000, dshHome },
+        { timeoutMs: 90_000, dshHome, allowAskUserQuestion: true },
       )
+      if (r6AmbigReply.askUserQuestionTriggered) {
+        // Capture clarification card screenshot while open, then click Skip so neither preference is modified and the turn finishes cleanly.
+        await openPanelTab(cdp2, 'memory')
+        report.screenshots.real_06a_r6_ambiguity_card = await cdp2.shot(
+          'real_06a_r6_ambiguity_card.png',
+        )
+        await cdp2
+          .eval(`(() => {
+            const skipBtn = Array.from(document.body.querySelectorAll('button')).find(
+              b => b.getBoundingClientRect().width > 0 && /^(?:跳过|Skip)$/i.test((b.innerText || '').trim())
+            );
+            if (skipBtn) skipBtn.click();
+          })()`)
+          .catch(() => {})
+        await sleep(1200)
+        await waitForComposerIdle(cdp2, 35_000, 1500)
+      }
       await sleep(400)
       const afterAmbigMems = readIsolatedM3Storage(dshHome).memories
       const backendUntouched = Boolean(
@@ -6601,7 +6625,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         /(?:后端|前端)/.test(r6AmbigReply.replyText) &&
         /(?:哪一条|哪一个|哪个|确认|请问|指|具体|还是|两条)/.test(r6AmbigReply.replyText)
       const ambiguityBothUntouched = backendUntouched && frontendUntouched
-      const ambiguityAskedOrClarified = ambigToolClarified || ambigTextClarified
+      const ambiguityAskedOrClarified =
+        ambigToolClarified || ambigTextClarified || r6AmbigReply.askUserQuestionTriggered === true
 
       // 6.4 Explicit override of locked salutation -> superseded chain + still locked + UI check
       const r6OverrideReply = await sendAndWaitRealReply(
