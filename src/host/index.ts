@@ -78,6 +78,7 @@ import {
 } from './memory-governance.js'
 import {
   ProactivityEngine,
+  buildProactiveThinkSystemPrompt,
   hashSignal,
   type ManualCheckResult,
   type ThinkDecision,
@@ -3688,18 +3689,10 @@ export default class DafeiyuService extends Service {
   private async callProactiveThink(contextText: string, signal: AbortSignal): Promise<ThinkOutput> {
     const settings = this.store.getSettings()
     const contactLevel: ProactiveContactLevel = this.m3Store.getCompanionMeta().proactiveContactLevel
-    const contactGuidance: Record<ProactiveContactLevel, string> = {
-      quiet: 'Contact level: quiet. 除非确有重要异常、阻塞或到期承诺，否则保持静默。',
-      balanced: 'Contact level: balanced. 有明确进展、反复问题或值得推进的下一步时简短提醒。',
-      active: 'Contact level: active. 遇到有价值的进展线索、待收尾事项或可优化点可主动轻声同步。',
-    }
     const model =
       (settings.models as { proactive?: ModelRef }).proactive ?? this.getCompanionDefaultModel()
     const res = await this.adapter.callLlm({
-      system: [
-        'You are the silent proactive triage engine for Dafeiyu. Reply with strict JSON only: {"decision":"silent"|"verify_readonly"|"notify"|"memory_update_only","summary"?:string,"text"?:string,"urgency"?:"low"|"normal"|"high","targetWorkspace"?:string,"fileGlobs"?:string[],"memoryNote"?:{"title":string,"summary":string}}.',
-        contactGuidance[contactLevel],
-      ].join(' '),
+      system: buildProactiveThinkSystemPrompt(contactLevel),
       prompt: contextText,
       model,
       fallbacks: settings.models.fallbacks ?? [],

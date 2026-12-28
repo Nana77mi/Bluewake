@@ -21,6 +21,7 @@ import { M3Store, createInMemoryM3Domain } from '../src/host/m3-storage.js'
 import { MemoryEngine } from '../src/host/memory-engine.js'
 import {
   ProactivityEngine,
+  buildProactiveThinkSystemPrompt,
   isAllowedReadonlyGitArgv,
   validateProbeFileGlobs,
   type ObservedSignal,
@@ -2124,5 +2125,95 @@ describe('Fix Round 1 regressions', () => {
     } finally {
       await svc.stop()
     }
+  })
+
+  it('scopes manual check think context to the target commitment and defines clear verify_readonly vs notify prompt policy', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { ...cur.sourceConsent, codex: true },
+    }))
+    const companion = makeFakeCompanion(m3Store)
+
+    await m3Store.table('commitments').put(
+      'cmt_log',
+      makeCommitment({
+        id: 'cmt_log',
+        statement: '持续关注 cmcc-crawler 的 logs/crawler.log',
+        targetWorkspace: tmp.projectDir,
+        triggerSpec: {
+          conditionSummary: 'logs/crawler.log 超长报错',
+          probe: {
+            kind: 'workspace_file_tail',
+            targetWorkspace: tmp.projectDir,
+            fileGlobs: ['logs/crawler.log'],
+          },
+        },
+      }),
+    )
+    await m3Store.table('commitments').put(
+      'cmt_sources',
+      makeCommitment({
+        id: 'cmt_sources',
+        statement: '长期关注 Codex 工作进展',
+        triggerSpec: {
+          conditionSummary: '出现反复报错或任务停滞时提醒',
+          sourceIds: ['codex'],
+          keywords: [],
+          probe: { kind: 'activity_sources' },
+        },
+      }),
+    )
+
+    const seenContexts: string[] = []
+    const seenCommitments: string[][] = []
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => undefined,
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      collectConsentedSources: async () => ({
+        items: [
+          {
+            id: 'act_err',
+            sourceId: 'codex',
+            sourceRef: 'codex:err-1',
+            timestamp: '2026-12-24T04:00:00.000Z',
+            title: 'repeated_error',
+            summary: '支付回调连续 4 次 ECONNRESET 落库失败',
+          },
+        ],
+        bySource: {},
+      }),
+      think: async ({ contextText, commitments }) => {
+        seenContexts.push(contextText)
+        seenCommitments.push(commitments.map((c) => c.id))
+        return {
+          decision: 'notify',
+          summary: '支付回调连续报错',
+          text: '支付回调入库服务连续 4 次 ECONNRESET 报错，需尽快处理。',
+          urgency: 'high',
+          tokensUsed: 250,
+        }
+      },
+      now: () => Date.parse('2026-12-24T04:05:00.000Z'),
+    })
+
+    const res = await engine.runManualCheck({ commitmentId: 'cmt_sources' })
+    expect(res.findings).toHaveLength(1)
+    expect(seenCommitments).toEqual([['cmt_sources']])
+    expect(seenContexts[0]).toContain('长期关注 Codex 工作进展')
+    expect(seenContexts[0]).not.toContain('logs/crawler.log')
+
+    const sysPrompt = buildProactiveThinkSystemPrompt('balanced')
+    expect(sysPrompt).toContain('verify_readonly')
+    expect(sysPrompt).toContain('targetWorkspace')
+    expect(sysPrompt).toContain('notify')
+    expect(sysPrompt).toContain('silent')
   })
 })

@@ -253,6 +253,20 @@ const CONTACT_LEVEL_PROMPT_GUIDANCE: Record<ProactiveContactLevel, string> = {
   active: '遇到有价值的进展线索、待收尾事项或可优化点可主动轻声同步。',
 }
 
+/** Build the strict JSON triage system prompt for Stage 3 bounded proactive thinking. */
+export function buildProactiveThinkSystemPrompt(contactLevel: ProactiveContactLevel): string {
+  return [
+    'You are the silent proactive triage engine for Dafeiyu. Reply with strict JSON only:',
+    '{"decision":"silent"|"verify_readonly"|"notify"|"memory_update_only","summary"?:string,"text"?:string,"urgency"?:"low"|"normal"|"high","targetWorkspace"?:string,"fileGlobs"?:string[],"memoryNote"?:{"title":string,"summary":string}}.',
+    'Decision rules:',
+    '- "silent": routine normal progress, passing tests, minor UI tweaks, chitchat, or issues already resolved/fixed.',
+    '- "memory_update_only": useful background fact worth remembering quietly without interrupting the user (include memoryNote).',
+    '- "notify": clear repeated errors, stalled/blocked tasks, outages, or urgent actionable issues already evidenced in Candidate Signals (include concise summary, actionable text, and urgency). Prefer "notify" over "verify_readonly" for session-activity signals (commitment_source/global_source) that do not point to a concrete local log file.',
+    '- "verify_readonly": ONLY when a local workspace file or git check is genuinely needed AND a concrete allowlisted targetWorkspace (plus fileGlobs if checking files) is available; never return "verify_readonly" without a valid local targetWorkspace.',
+    `Contact level: ${contactLevel}. ${CONTACT_LEVEL_PROMPT_GUIDANCE[contactLevel]}`,
+  ].join(' ')
+}
+
 function hasErrorOrStalledClue(...parts: Array<string | undefined>): boolean {
   return parts.some((p) => (p ? ERROR_OR_STALLED_RE.test(p) : false))
 }
@@ -709,7 +723,8 @@ function buildBoundedThinkContext(
     '## Candidate Signals',
   ]
   for (const sig of signals.slice(0, 10)) {
-    lines.push(`- [${sig.urgency}] (${sig.kind}) ${sig.title}: ${sig.summary}`)
+    const wsTag = sig.targetWorkspace ? ` [workspace: ${sig.targetWorkspace}]` : ''
+    lines.push(`- [${sig.urgency}] (${sig.kind})${wsTag} ${sig.title}: ${sig.summary}`)
   }
   if (matters.length > 0) {
     lines.push('', '## Active Matters')
@@ -2151,7 +2166,14 @@ export class ProactivityEngine {
         .list()
         .filter((c) => c.state === 'active')
 
-      for (const groupSignals of grouped.values()) {
+      for (const [groupKey, groupSignals] of grouped.entries()) {
+        const scopedCommitments =
+          groupKey !== '__global__'
+            ? allActiveCommitments.filter((c) => c.id === groupKey)
+            : allActiveCommitments
+        const effectiveCommitments =
+          scopedCommitments.length > 0 ? scopedCommitments : allActiveCommitments
+
         const reserved = await this.budgetCoordinator.reserve({
           bucket: 'proactive',
           date,
@@ -2168,7 +2190,7 @@ export class ProactivityEngine {
         const contextText = buildBoundedThinkContext(
           groupSignals,
           activeMatters,
-          allActiveCommitments,
+          effectiveCommitments,
           meta.proactiveContactLevel,
         )
 
@@ -2179,7 +2201,7 @@ export class ProactivityEngine {
             contextText,
             groupSignals,
             activeMatters,
-            allActiveCommitments,
+            effectiveCommitments,
           )
           thinkOutput = invoked.output
           thinkFailed = invoked.failed

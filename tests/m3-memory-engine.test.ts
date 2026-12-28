@@ -2029,4 +2029,85 @@ describe('M3.5 Task 5 Fix Round 1 regressions', () => {
     expect(prompt).toContain('AGY_CONFIRMED_TOKEN')
     expect(prompt).toContain('MIXED_PROV_TOKEN')
   })
+
+  it('does not fuzzy-Jaccard-merge distinct user_edit memories and blocks ambiguous NL edits across similar locked records', async () => {
+    const m3Store = createTestM3Store()
+    const engine = new MemoryEngine({ m3Store })
+
+    const backend = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:r6_review_backend',
+      title: '后端代码审查偏好',
+      summary: '审查后端代码时优先检查 SQL 注入与事务边界。',
+      sourceKind: 'user_edit',
+      sourceRef: 'companion-ui',
+    })
+    const frontend = await engine.writeMemory({
+      layer: 'user',
+      canonicalKey: 'user:r6_review_frontend',
+      title: '前端代码审查偏好',
+      summary: '审查前端代码时优先检查无障碍属性与键盘导航。',
+      sourceKind: 'user_edit',
+      sourceRef: 'companion-ui',
+    })
+
+    // Both must be created as distinct active locked records (NOT Jaccard-merged onto backend!)
+    expect(backend.action).toBe('created')
+    expect(frontend.action).toBe('created')
+    expect(backend.record?.id).not.toBe(frontend.record?.id)
+    expect(m3Store.table('memories').get(backend.record!.id)?.summary).toContain('SQL 注入')
+    expect(m3Store.table('memories').get(frontend.record!.id)?.summary).toContain('无障碍属性')
+
+    // Ambiguous NL edit via correctMemory must reject with needs_clarification & both locked candidates
+    const vagueUtterance = '把刚才那条代码审查偏好改一下，改成只关注性能问题。'
+    await expect(
+      engine.correctMemory(frontend.record!.id, {
+        summary: '审查前端代码时只关注性能问题。',
+        sourceKind: 'companion_chat',
+        sourceRef: 'companion:cmp_1',
+        turnOrigin: 'user',
+        latestUserUtterance: vagueUtterance,
+      }),
+    ).rejects.toMatchObject({
+      action: 'needs_clarification',
+      lockedCandidates: expect.arrayContaining([
+        expect.objectContaining({ id: backend.record!.id }),
+        expect.objectContaining({ id: frontend.record!.id }),
+      ]),
+    })
+
+    // Ambiguous NL edit via shadow writeMemory (shortened title '代码审查偏好') must ALSO ask clarification
+    const shadowWrite = await engine.writeMemory({
+      layer: 'user',
+      title: '代码审查偏好',
+      summary: '审查代码时只关注性能问题。',
+      sourceKind: 'companion_chat',
+      sourceRef: 'companion:cmp_1',
+      turnOrigin: 'user',
+      latestUserUtterance: vagueUtterance,
+    })
+    expect(shadowWrite.action).toBe('needs_clarification')
+    expect(shadowWrite.record).toBeNull()
+    expect(shadowWrite.lockedCandidates?.map((c) => c.id)).toEqual(
+      expect.arrayContaining([backend.record!.id, frontend.record!.id]),
+    )
+
+    // Both locked records remain completely untouched
+    expect(m3Store.table('memories').get(backend.record!.id)?.status).toBe('active')
+    expect(m3Store.table('memories').get(backend.record!.id)?.summary).toContain('SQL 注入')
+    expect(m3Store.table('memories').get(frontend.record!.id)?.status).toBe('active')
+    expect(m3Store.table('memories').get(frontend.record!.id)?.summary).toContain('无障碍属性')
+
+    // Unrelated new user preference during an explicit edit turn must STILL be allowed to create
+    const unrelated = await engine.writeMemory({
+      layer: 'user',
+      title: '发版窗口偏好',
+      summary: '每周五上午发版。',
+      sourceKind: 'companion_chat',
+      sourceRef: 'companion:cmp_1',
+      turnOrigin: 'user',
+      latestUserUtterance: '以后发版时间改成每周五上午。',
+    })
+    expect(unrelated.action).toBe('created')
+  })
 })

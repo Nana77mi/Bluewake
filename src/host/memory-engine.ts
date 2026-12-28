@@ -25,6 +25,7 @@ import type { M3Store } from './m3-storage.js'
 import {
   classifyActivityForTier1,
   computeNormalizedContentHash,
+  detectAmbiguousLockedShadowWrite,
   isNonProjectPathOrLabel,
   verifyNaturalLanguageLockedEdit,
   verifyNaturalLanguageTombstoneOverride,
@@ -796,7 +797,7 @@ export class MemoryEngine {
     let duplicate = contradictsTarget
       ? undefined
       : activeSameLayer.find((rec) => rec.canonicalKey === canonicalKey)
-    if (!contradictsTarget && !duplicate) {
+    if (!contradictsTarget && !duplicate && !isUserEdit) {
       const incomingTokens = tokenizeForSimilarity(title)
       const incomingProject = input.projectId ?? ''
       let bestScore = 0
@@ -811,6 +812,27 @@ export class MemoryEngine {
     }
 
     const hit = contradictsTarget ?? duplicate
+    if (!hit && input.sourceKind === 'companion_chat' && (input.turnOrigin ?? 'system') === 'user') {
+      const lockedCandidates = allRecords.filter(
+        (rec) => rec.status === 'active' && rec.userLocked === true && rec.layer === input.layer,
+      )
+      const shadowCheck = detectAmbiguousLockedShadowWrite({
+        latestUserUtterance: input.latestUserUtterance,
+        turnOrigin: input.turnOrigin ?? 'system',
+        lockedCandidates,
+        incomingTitle: title,
+        incomingSummary: summary,
+        targetLayer: input.layer,
+        targetCategory: input.category,
+      })
+      if (shadowCheck.ambiguous) {
+        return {
+          action: 'needs_clarification',
+          record: null,
+          lockedCandidates: shadowCheck.lockedCandidates,
+        }
+      }
+    }
     if (hit && hit.userLocked === true) {
       if (isUserEdit) {
         if (contradictsTarget) {

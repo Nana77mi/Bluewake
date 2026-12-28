@@ -828,6 +828,60 @@ export function verifyNaturalLanguageLockedEdit(opts: {
   }
 }
 
+/**
+ * Detect when a `companion_chat` write creates a new shadow record during an ambiguous
+ * natural-language edit turn targeting multiple similarly-scoped locked memories.
+ */
+export function detectAmbiguousLockedShadowWrite(opts: {
+  latestUserUtterance?: string
+  turnOrigin: 'user' | 'system'
+  lockedCandidates: readonly MemoryRecord[]
+  incomingTitle: string
+  incomingSummary: string
+  targetLayer?: MemoryLayer
+  targetCategory?: string
+}):
+  | { ambiguous: false }
+  | { ambiguous: true; lockedCandidates: Array<{ id: string; title: string; summary: string }> } {
+  if (opts.turnOrigin !== 'user') return { ambiguous: false }
+  const utterance = normalizeUtteranceForGuard(opts.latestUserUtterance ?? '')
+  if (!utterance || isDisallowedUtterance(utterance) || !EXPLICIT_EDIT_INTENT_RE.test(utterance)) {
+    return { ambiguous: false }
+  }
+
+  let pool = opts.lockedCandidates
+  if (opts.targetLayer) {
+    pool = pool.filter((c) => c.layer === opts.targetLayer)
+  }
+  if (opts.targetCategory) {
+    const cat = opts.targetCategory.toLowerCase()
+    pool = pool.filter((c) => (c.category ?? '').toLowerCase() === cat)
+  }
+  if (pool.length < 2) return { ambiguous: false }
+
+  const incomingText = `${opts.incomingTitle} ${opts.incomingSummary}`
+  const scored = pool
+    .map((candidate) => ({
+      candidate,
+      utteranceScore: scoreLockedCandidateMatch(candidate, utterance),
+      incomingScore: scoreLockedCandidateMatch(candidate, incomingText),
+    }))
+    .filter((entry) => entry.utteranceScore >= 2 && entry.incomingScore >= 2)
+    .sort((a, b) => b.utteranceScore - a.utteranceScore)
+
+  if (scored.length < 2) return { ambiguous: false }
+  const best = scored[0]!
+  const second = scored[1]!
+  if (best.utteranceScore >= second.utteranceScore + 2) {
+    return { ambiguous: false }
+  }
+
+  return {
+    ambiguous: true,
+    lockedCandidates: projectLockedCandidates(scored.map((s) => s.candidate)),
+  }
+}
+
 function isMeaningfulTombstoneToken(tok: string): boolean {
   if (/^[a-z0-9]+$/i.test(tok)) {
     return tok.length >= 3 && !TOMBSTONE_ASCII_STOPWORDS.has(tok.toLowerCase())
