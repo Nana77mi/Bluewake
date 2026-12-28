@@ -487,6 +487,19 @@ async function main() {
       maxWaitMs: (args.intervalMinutes + 4) * 60_000,
     })
 
+    // Immediately verify unreadCount & sidebar badge while STILL away on the other workspace (poll up to 25s for client poll cycle)
+    const m3RightAfterC1 = readIsolatedM3Storage(dshHome)
+    const c1UnreadBeforeOpen = Number(m3RightAfterC1.proactivityState?.unreadCount ?? 0)
+    let badgeDuringCycle1Away = await inspectSidebarBadge(cdp)
+    const badgeDeadline = Date.now() + 25_000
+    while (!badgeDuringCycle1Away.visible && Date.now() < badgeDeadline) {
+      await sleep(1000)
+      badgeDuringCycle1Away = await inspectSidebarBadge(cdp)
+    }
+    report.screenshots.r11_02_cycle1_sidebar_unread = await cdp.shot(
+      'r11_02_cycle1_sidebar_unread.png',
+    )
+
     // Allow real DeepSeek proactive assistant turn to finish writing into continuous conversation
     const c1Assistant = await waitForProactiveAssistantMessage({
       dshHome,
@@ -494,7 +507,7 @@ async function main() {
       afterEventIndex: baselineEventCount,
       timeoutMs: 90_000,
     })
-    await sleep(2500)
+    await sleep(1500)
 
     const m3AfterC1 = readIsolatedM3Storage(dshHome)
     const c1CheckMs = Date.parse(c1Wait.lastGlobalCheckAt)
@@ -507,20 +520,8 @@ async function main() {
       m3AfterC1.proactivityState?.proactiveTokensByDate?.[todayKey] ?? 0,
     )
     const c1TokensDelta = c1ProactiveTokens - initialProactiveTokens
-    const c1UnreadBeforeOpen = Number(m3AfterC1.proactivityState?.unreadCount ?? 0)
     const c1SignalHashes = { ...(m3AfterC1.proactivityState?.recentSignalHashes ?? {}) }
     const c1FindingEvents = m3AfterC1.timelineEvents.filter((e) => e.kind === 'proactive_finding')
-
-    // While STILL away on the other workspace, verify sidebar unread badge lit up (poll up to 12s for client refresh)!
-    let badgeDuringCycle1Away = await inspectSidebarBadge(cdp)
-    const badgeDeadline = Date.now() + 12_000
-    while (!badgeDuringCycle1Away.visible && Date.now() < badgeDeadline) {
-      await sleep(1000)
-      badgeDuringCycle1Away = await inspectSidebarBadge(cdp)
-    }
-    report.screenshots.r11_02_cycle1_sidebar_unread = await cdp.shot(
-      'r11_02_cycle1_sidebar_unread.png',
-    )
 
     // Switch back to 大肥鱼 to inspect continuous conversation + dynamic timeline + badge clear
     await clickSidebarDafeiyu(cdp)
