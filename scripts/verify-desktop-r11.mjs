@@ -54,6 +54,7 @@ function parseR11Args(argv) {
     desktopExe: '',
     cdpPort: 9385,
     intervalMinutes: 15,
+    reuseLogin: false,
     keepOpen: false,
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -64,6 +65,7 @@ function parseR11Args(argv) {
     else if (a === '--desktop-exe' && argv[i + 1]) out.desktopExe = argv[++i]
     else if (a === '--cdp-port' && argv[i + 1]) out.cdpPort = Number(argv[++i])
     else if (a === '--interval-minutes' && argv[i + 1]) out.intervalMinutes = Number(argv[++i])
+    else if (a === '--reuse-login') out.reuseLogin = true
     else if (a === '--keep-open') out.keepOpen = true
   }
   return out
@@ -221,13 +223,19 @@ async function main() {
   const desktopExe = detectDesktopExecutable(args.desktopExe)
   const auth = resolveRealModeAuth({ interactiveLogin: true })
 
-  // Start completely fresh in isolated R11 dir, then copy ONLY isolated login files (never ~/.dsh!)
-  fs.rmSync(workDir, { recursive: true, force: true })
-  fs.mkdirSync(workDir, { recursive: true })
-  seedIsolatedLoginOnly({
-    seedLoginDshHome: path.resolve(args.seedLoginDshHome),
-    targetDshHome: dshHome,
-  })
+  if (args.reuseLogin) {
+    fs.mkdirSync(workDir, { recursive: true })
+    fs.rmSync(path.join(dshHome, 'sessions'), { recursive: true, force: true })
+    fs.rmSync(path.join(workDir, 'fixtures'), { recursive: true, force: true })
+  } else {
+    // Start completely fresh in isolated R11 dir, then copy ONLY isolated login files (never ~/.dsh!)
+    fs.rmSync(workDir, { recursive: true, force: true })
+    fs.mkdirSync(workDir, { recursive: true })
+    seedIsolatedLoginOnly({
+      seedLoginDshHome: path.resolve(args.seedLoginDshHome),
+      targetDshHome: dshHome,
+    })
+  }
 
   prepareIsolatedProfile({
     dshHome,
