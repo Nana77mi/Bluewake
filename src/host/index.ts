@@ -745,6 +745,7 @@ export default class DafeiyuService extends Service {
       companion: this.companion,
       runner: this.adapter.getSubprocessRunner(),
       budgetCoordinator: this.autonomousBudget,
+      getGlobalCap: () => this.store.getSettings().autonomousDailyTokenCap,
       getLegacyAutonomousTokens: (date) =>
         this.store.table('daily_budgets').get(date)?.autonomousTokens ?? 0,
       isLeaseOwner: () => Boolean(this.lease?.status().isOwner),

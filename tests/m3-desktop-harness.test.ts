@@ -27,6 +27,7 @@ interface MockServerModule {
 
 interface HarnessModule {
   M35_SCENARIO_KEYS: readonly string[]
+  REAL_MODE_SCENARIO_KEYS: readonly string[]
   M35_FORBIDDEN_DEFAULT_MEMORY_TERMS: readonly string[]
   evaluateQuietChromeVisibility: (probe: {
     defaultAttr: string | null
@@ -69,10 +70,36 @@ interface HarnessModule {
     proactivityState: Record<string, unknown>
     commitments: Array<Record<string, unknown>>
     memories: Array<Record<string, unknown>>
+    tombstones: Array<Record<string, unknown>>
+    distillBatches: Array<Record<string, unknown>>
+    timelineEvents: Array<Record<string, unknown>>
     matters: Array<Record<string, unknown>>
     cards: Array<Record<string, unknown>>
     meta: Record<string, unknown>
   }
+  readIsolatedM2Storage: (dshHome: string) => {
+    deferredNotifications: Array<Record<string, unknown>>
+    dailyBudgets: Record<string, unknown>
+    settings: Record<string, unknown>
+  }
+  extractToolCallsAndResultsFromEvents: (
+    events: Array<Record<string, unknown>>,
+    opts?: { afterIndex?: number },
+  ) => {
+    calls: Array<{ callId: string | null; name: string; arguments: unknown }>
+    results: Array<{ callId: string | null; isError: boolean; text: string }>
+  }
+  evaluateR5MemoryDistillEvidence: (input: Record<string, unknown>) => {
+    pass: boolean
+    noOtherAiUserPollution: boolean
+    noRawPathOrLogPollution: boolean
+    [key: string]: unknown
+  }
+  evaluateR6LockedMemoryEvidence: (input: Record<string, unknown>) => { pass: boolean }
+  evaluateR7ProactivityEvidence: (input: Record<string, unknown>) => { pass: boolean }
+  evaluateR8ManualCheckEvidence: (input: Record<string, unknown>) => { pass: boolean }
+  evaluateR9PersonaEvidence: (input: Record<string, unknown>) => { pass: boolean }
+  evaluateR10TokenBudgetEvidence: (input: Record<string, unknown>) => { pass: boolean }
   createRealRunChallenge: (seed?: string) => {
     runId: string
     conclusionTag: string
@@ -97,7 +124,21 @@ interface HarnessModule {
     xiaobanDir: string
     wikiVaultDir: string
     confirmedLessonPath: string
+    syntheticCodexDir: string
+    syntheticAgyDir: string
     appendCrawlerErrorBurst: (opts?: { date?: string; label?: string }) => string
+    appendCodexSession: (opts: {
+      sessionId?: string
+      cwd?: string
+      threadName?: string
+      messages?: Array<{ role: string; text: string; timestamp?: string }>
+      timestamp?: string
+    }) => string
+    appendAgyConversation: (opts: {
+      convId?: string
+      messages?: Array<{ role: string; text: string; timestamp?: string }>
+      timestamp?: string
+    }) => string
   }
   appendCrawlerErrorBurst: (
     logPath: string,
@@ -1611,5 +1652,175 @@ describe('M3.5 Dot panel harness contracts (Task 14)', () => {
 
     // Double-check ~/.dsh guard remains intact
     expect(() => mod.assertIsolatedDshHome(path.join(os.homedir(), '.dsh'))).toThrow(/real.*dsh/i)
+  })
+
+  it('registers R5-R10 real-mode scenarios, parses synthetic Codex/AGY fixtures through real adapters, and enforces multi-layer evaluators', async () => {
+    const mod = await loadHarness()
+    const { createCodexSource } = await import('../src/host/sources/codex.js')
+    const { createAgySource } = await import('../src/host/sources/agy.js')
+
+    expect(mod.REAL_MODE_SCENARIO_KEYS).toEqual(
+      expect.arrayContaining([
+        'R1_semanticMemory',
+        'R2_cmccFollowup',
+        'R3_disambiguation',
+        'R4_coldRestartCatchup',
+        'R5_smartMemoryDistill',
+        'R6_lockedMemoryAndUndo',
+        'R7_proactiveDecisions',
+        'R8_manualCheckAndDedup',
+        'R9_personaAndPreferences',
+        'R10_realTokenAccountingAndBudget',
+        'M35_dotPanelChecks',
+      ]),
+    )
+    expect(mod.parseCliArgs(['--mode', 'real', '--interactive-login', '--keep-open'])).toMatchObject({
+      mode: 'real',
+      interactiveLogin: true,
+      keepOpen: true,
+    })
+
+    // Synthetic Codex & AGY fixtures parse cleanly via real source adapters
+    const fixRoot = makeTempDir('dfy-r5-r10-fix-')
+    const fixtures = mod.prepareRealBusinessFixtures(fixRoot)
+    fixtures.appendCodexSession({
+      sessionId: 'codex-unit-1',
+      cwd: fixtures.xiaobanDir,
+      threadName: 'xiaoban 流式 CSV 导出',
+      messages: [
+        { role: 'user', text: '把订单导出改成流式 CSV 防止 OOM' },
+        { role: 'assistant', text: '建议改用霓虹紫色主题' },
+      ],
+    })
+    fixtures.appendAgyConversation({
+      convId: 'agy-unit-1',
+      messages: [
+        { role: 'user', text: '发版前必须跑 pnpm check 和数据库备份' },
+        { role: 'assistant', text: '建议全部改用纯英文火星文' },
+      ],
+    })
+
+    const codexAdapter = createCodexSource({ getExcludedIds: () => new Set() })
+    const codexCol = await codexAdapter.collect({
+      cursor: {},
+      config: { rootDir: fixtures.syntheticCodexDir },
+      limit: 10,
+    })
+    expect(codexCol.items).toHaveLength(1)
+    expect(codexCol.items[0]?.metadata?.isTranscriptLogPath).toBe(true)
+    expect(codexCol.items[0]?.metadata?.speakerSegments).toHaveLength(2)
+
+    const agyAdapter = createAgySource({ getExcludedIds: () => new Set() })
+    const agyCol = await agyAdapter.collect({
+      cursor: {},
+      config: { rootDir: fixtures.syntheticAgyDir },
+      limit: 10,
+    })
+    expect(agyCol.items).toHaveLength(1)
+    expect(agyCol.items[0]?.metadata?.isTranscriptLogPath).toBe(true)
+    expect(agyCol.items[0]?.metadata?.speakerSegments).toHaveLength(2)
+
+    // Multi-layer evaluators pass with full evidence and fail when any layer is missing
+    const r5Pass = mod.evaluateR5MemoryDistillEvidence({
+      previewRes: { actualTokensUsed: 0 },
+      applyRes: { batchId: 'batch_1', actualTokensUsed: 840 },
+      activeMemories: [
+        { layer: 'project', title: 'xiaoban 流式 CSV 导出', summary: '订单导出改用流式 CSV 避免 OOM' },
+        { layer: 'user', title: '称呼偏好', summary: '平时称呼用户为星海船长' },
+      ],
+      distillBatches: [{ id: 'batch_1' }],
+      memoryDomText: '关于你\n星海船长\n你的项目\nxiaoban 流式 CSV 导出',
+      provenanceExpandedOk: true,
+      distillTokensDelta: 840,
+    })
+    expect(r5Pass.pass).toBe(true)
+
+    const r5Polluted = mod.evaluateR5MemoryDistillEvidence({
+      previewRes: { actualTokensUsed: 0 },
+      applyRes: { batchId: 'batch_1', actualTokensUsed: 840 },
+      activeMemories: [
+        { layer: 'project', title: 'xiaoban 流式 CSV 导出', summary: '来自 C:\\Users\\demo\\transcript.jsonl' },
+        { layer: 'user', title: 'AI 建议', summary: '个人主题改成霓虹紫色' },
+      ],
+      distillBatches: [{ id: 'batch_1' }],
+      memoryDomText: '关于你',
+      provenanceExpandedOk: true,
+      distillTokensDelta: 840,
+    })
+    expect(r5Polluted.pass).toBe(false)
+    expect(r5Polluted.noOtherAiUserPollution).toBe(false)
+    expect(r5Polluted.noRawPathOrLogPollution).toBe(false)
+
+    expect(
+      mod.evaluateR6LockedMemoryEvidence({
+        negationPreserved: true,
+        quotePreserved: true,
+        ambiguityBothUntouched: true,
+        ambiguityAskedOrClarified: true,
+        explicitOverrideSuperseded: true,
+        explicitOverrideStillLocked: true,
+        explicitOverrideNewValueUi: true,
+        forgetNonResurrected: true,
+        tombstoneRecorded: true,
+        undoConflictSkipped: true,
+        undoManualEditPreserved: true,
+      }).pass,
+    ).toBe(true)
+
+    expect(
+      mod.evaluateR7ProactivityEvidence({
+        normalProgressSilent: true,
+        alreadyResolvedSilent: true,
+        repeatedErrorNotified: true,
+        stalledTaskNotified: true,
+        quietHoursCheckRanAndDeferred: true,
+        dailyCapIntercepted: true,
+      }).pass,
+    ).toBe(true)
+
+    expect(
+      mod.evaluateR8ManualCheckEvidence({
+        globalCoveredMultiple: true,
+        keywordlessThinkRan: true,
+        singleCommitmentScoped: true,
+        doubleClickProtected: true,
+        postCheckDedupZeroRepeat: true,
+      }).pass,
+    ).toBe(true)
+
+    expect(
+      mod.evaluateR9PersonaEvidence({
+        noSaveButton: true,
+        boot1StateMatches: true,
+        boot1ReplyMatchesStyle: true,
+        boot2StateMatches: true,
+        boot2UiMatches: true,
+        boot2PanelWidthPreserved: true,
+        boot2ReplyMatchesStyle: true,
+      }).pass,
+    ).toBe(true)
+
+    expect(
+      mod.evaluateR10TokenBudgetEvidence({
+        routineCheckZeroTokens: true,
+        proactiveThinkPositiveTokens: true,
+        tier3DistillPositiveTokens: true,
+        toggleOffBlockedZeroTokens: true,
+        duplicateContentZeroTokens: true,
+        budgetCapBlockedZeroTokens: true,
+      }).pass,
+    ).toBe(true)
+
+    // Tool call/result extraction & ~/.dsh refusal on readIsolatedM2Storage
+    const extracted = mod.extractToolCallsAndResultsFromEvents(
+      [
+        { type: 'tool/call', data: { callId: 'c1', name: 'dafeiyu_memory_write', arguments: '{"action":"correct"}' } },
+        { type: 'tool/result', data: { toolCallId: 'c1', message: { isError: false, content: '{"status":"needs_clarification"}' } } },
+      ],
+      { afterIndex: 0 },
+    )
+    expect(extracted.calls).toHaveLength(1)
+    expect(extracted.results[0]?.text).toContain('needs_clarification')
+    expect(() => mod.readIsolatedM2Storage(path.join(os.homedir(), '.dsh'))).toThrow(/real.*dsh/i)
   })
 })

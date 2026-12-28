@@ -136,6 +136,7 @@ export interface ProactivityEngineDeps {
   companion: CompanionNoticeSink
   runner?: SubprocessRunner
   budgetCoordinator?: AutonomousTokenBudgetCoordinator
+  getGlobalCap?: () => number
   getLegacyAutonomousTokens?: (date: string) => number | Promise<number>
   isLeaseOwner: () => boolean
   isUserActive: () => boolean
@@ -1456,7 +1457,7 @@ export class ProactivityEngine {
       date,
       estimatedMaxTokens: this.getThinkEstimatedMaxTokens(),
       bucketCap,
-      globalCap: DEFAULTS.autonomousDailyTokenCap,
+      globalCap: this.deps.getGlobalCap?.() ?? DEFAULTS.autonomousDailyTokenCap,
       requireBelowSoftCap: true,
       urgency: primaryUrgency,
     })
@@ -2156,7 +2157,7 @@ export class ProactivityEngine {
           date,
           estimatedMaxTokens: this.getThinkEstimatedMaxTokens(),
           bucketCap,
-          globalCap: DEFAULTS.autonomousDailyTokenCap,
+          globalCap: this.deps.getGlobalCap?.() ?? DEFAULTS.autonomousDailyTokenCap,
           requireBelowSoftCap: false,
         })
         if (!reserved.ok) {

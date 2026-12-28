@@ -32,6 +32,20 @@ export const M35_SCENARIO_KEYS = Object.freeze([
   'quietChromeSafetyAndForbiddenCopy',
 ])
 
+export const REAL_MODE_SCENARIO_KEYS = Object.freeze([
+  'R1_semanticMemory',
+  'R2_cmccFollowup',
+  'R3_disambiguation',
+  'R4_coldRestartCatchup',
+  'R5_smartMemoryDistill',
+  'R6_lockedMemoryAndUndo',
+  'R7_proactiveDecisions',
+  'R8_manualCheckAndDedup',
+  'R9_personaAndPreferences',
+  'R10_realTokenAccountingAndBudget',
+  'M35_dotPanelChecks',
+])
+
 export const M35_FORBIDDEN_DEFAULT_MEMORY_TERMS = Object.freeze([
   'transcript.jsonl',
   'Assistant:',
@@ -569,6 +583,91 @@ export function prepareRealBusinessFixtures(fixturesRoot) {
     'utf8',
   )
 
+  // Isolated synthetic Codex & Antigravity source roots (NEVER touching ~/.codex or ~/.gemini)
+  const syntheticCodexDir = path.join(resolvedRoot, 'synthetic-codex')
+  const syntheticCodexSessionsDir = path.join(syntheticCodexDir, 'sessions', '2026', '12', '28')
+  const syntheticAgyDir = path.join(resolvedRoot, 'synthetic-agy')
+  fs.mkdirSync(syntheticCodexSessionsDir, { recursive: true })
+  fs.mkdirSync(syntheticAgyDir, { recursive: true })
+
+  const appendCodexSession = ({
+    sessionId,
+    cwd = xiaobanDir,
+    threadName = '',
+    messages = [],
+    timestamp = new Date().toISOString(),
+  }) => {
+    const safeId = String(sessionId || `codex_${Date.now()}`).replace(/[^a-zA-Z0-9._-]/g, '_')
+    const rolloutPath = path.join(syntheticCodexSessionsDir, `rollout-${safeId}.jsonl`)
+    const lines = [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp,
+        payload: { id: safeId, cwd, timestamp },
+      }),
+    ]
+    let offsetMs = 1000
+    for (const msg of messages) {
+      const msgTs = msg.timestamp || new Date(Date.parse(timestamp) + offsetMs).toISOString()
+      offsetMs += 1000
+      lines.push(
+        JSON.stringify({
+          type: 'response_item',
+          timestamp: msgTs,
+          payload: {
+            type: 'message',
+            role: msg.role === 'assistant' ? 'assistant' : 'user',
+            content: [{ type: 'input_text', text: String(msg.text ?? '') }],
+            timestamp: msgTs,
+          },
+        }),
+      )
+    }
+    fs.writeFileSync(rolloutPath, `${lines.join('\n')}\n`, 'utf8')
+    if (threadName) {
+      const idxLine = JSON.stringify({ id: safeId, thread_name: threadName, updated_at: timestamp })
+      fs.appendFileSync(path.join(syntheticCodexDir, 'session_index.jsonl'), `${idxLine}\n`, 'utf8')
+    }
+    return rolloutPath
+  }
+
+  const appendAgyConversation = ({
+    convId,
+    messages = [],
+    timestamp = new Date().toISOString(),
+  }) => {
+    const safeId = String(convId || `agy_${Date.now()}`).replace(/[^a-zA-Z0-9._-]/g, '_')
+    const logsDir = path.join(syntheticAgyDir, safeId, '.system_generated', 'logs')
+    fs.mkdirSync(logsDir, { recursive: true })
+    const transcriptPath = path.join(logsDir, 'transcript.jsonl')
+    const lines = []
+    let offsetMs = 1000
+    for (const msg of messages) {
+      const msgTs = msg.timestamp || new Date(Date.parse(timestamp) + offsetMs).toISOString()
+      offsetMs += 1000
+      if (msg.role === 'assistant') {
+        lines.push(
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            content: String(msg.text ?? ''),
+            timestamp: msgTs,
+          }),
+        )
+      } else {
+        lines.push(
+          JSON.stringify({
+            type: 'USER_INPUT',
+            source: 'USER_EXPLICIT',
+            content: String(msg.text ?? ''),
+            timestamp: msgTs,
+          }),
+        )
+      }
+    }
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8')
+    return transcriptPath
+  }
+
   return {
     fixturesRoot: resolvedRoot,
     cmccCrawlerDir,
@@ -578,7 +677,11 @@ export function prepareRealBusinessFixtures(fixturesRoot) {
     xiaobanDir,
     wikiVaultDir,
     confirmedLessonPath,
+    syntheticCodexDir,
+    syntheticAgyDir,
     appendCrawlerErrorBurst: (opts = {}) => appendCrawlerErrorBurst(cmccLogPath, opts),
+    appendCodexSession,
+    appendAgyConversation,
   }
 }
 
@@ -639,9 +742,310 @@ export function readIsolatedM3Storage(dshHome) {
     proactivityState: parsed.tables.proactivity_state?.state ?? {},
     commitments: Object.values(parsed.tables.commitments ?? {}),
     memories: Object.values(parsed.tables.memories ?? {}),
+    tombstones: Object.values(parsed.tables.memory_tombstones ?? {}),
+    distillBatches: Object.values(parsed.tables.distill_batches ?? {}),
+    timelineEvents: Object.values(parsed.tables.timeline_events ?? {}),
     matters: Object.values(parsed.tables.matters ?? {}),
     cards: Object.values(parsed.tables.companion_cards ?? {}),
     meta: parsed.tables.companion_meta?.companion ?? {},
+  }
+}
+
+/**
+ * Read the isolated `dafeiyu_v1.json` store safely (refusing ~/.dsh) for deferred notifications
+ * and legacy budget isolation checks.
+ */
+export function readIsolatedM2Storage(dshHome) {
+  const safeHome = assertIsolatedDshHome(dshHome)
+  const dbPath = path.join(safeHome, 'storages', 'dafeiyu_v1.json')
+  if (!fs.existsSync(dbPath)) {
+    return { deferredNotifications: [], dailyBudgets: {}, settings: {} }
+  }
+  const parsed = JSON.parse(fs.readFileSync(dbPath, 'utf8'))
+  return {
+    deferredNotifications: Object.values(parsed?.tables?.deferred_notifications ?? {}),
+    dailyBudgets: parsed?.tables?.daily_budgets ?? {},
+    settings: parsed?.global?.settings ?? {},
+  }
+}
+
+function formatDateKeyInTimezone(ms, timezone = 'Asia/Shanghai') {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone || 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(ms))
+    const get = (t) => parts.find((p) => p.type === t)?.value || '00'
+    return `${get('year')}-${get('month')}-${get('day')}`
+  } catch {
+    return new Date(ms).toISOString().slice(0, 10)
+  }
+}
+
+function formatHHMMInTimezone(ms, timezone = 'Asia/Shanghai') {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: timezone || 'Asia/Shanghai',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(ms))
+    const get = (t) => parts.find((p) => p.type === t)?.value || '00'
+    const hh = get('hour') === '24' ? '00' : get('hour')
+    return `${hh}:${get('minute')}`
+  } catch {
+    const d = new Date(ms)
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  }
+}
+
+/**
+ * Extract structured `tool/call` and `tool/result` records from DSH zstd session events
+ * after `afterIndex` so scenarios verify real tool execution instead of text heuristics alone.
+ */
+export function extractToolCallsAndResultsFromEvents(events, { afterIndex = 0 } = {}) {
+  if (!Array.isArray(events) || events.length === 0) return { calls: [], results: [] }
+  const start = Math.max(0, Math.min(events.length, Math.floor(afterIndex)))
+  const calls = []
+  const results = []
+  for (let i = start; i < events.length; i += 1) {
+    const ev = events[i]
+    if (!ev || typeof ev !== 'object') continue
+    const data = ev.data && typeof ev.data === 'object' ? ev.data : null
+    if (!data) continue
+    if (ev.type === 'tool/call') {
+      let argsObj = data.arguments
+      if (typeof argsObj === 'string') {
+        try {
+          argsObj = JSON.parse(argsObj)
+        } catch {
+          // Keep raw string
+        }
+      }
+      calls.push({
+        callId: data.callId ?? null,
+        name: String(data.name ?? ''),
+        arguments: argsObj,
+      })
+    } else if (ev.type === 'tool/result') {
+      const content = data.message?.content
+      const text =
+        typeof content === 'string'
+          ? content
+          : Array.isArray(content)
+            ? content
+                .map((b) => (typeof b === 'string' ? b : typeof b?.text === 'string' ? b.text : ''))
+                .filter(Boolean)
+                .join('\n')
+            : ''
+      results.push({
+        callId: data.toolCallId ?? data.message?.toolCallId ?? null,
+        isError: Boolean(data.message?.isError),
+        text,
+      })
+    }
+  }
+  return { calls, results }
+}
+
+/** Evaluate R5 multi-layer evidence: real Tier 3 distill + speaker/path/chitchat isolation + clean UI. */
+export function evaluateR5MemoryDistillEvidence({
+  previewRes,
+  applyRes,
+  activeMemories = [],
+  distillBatches = [],
+  memoryDomText = '',
+  provenanceExpandedOk = false,
+  distillTokensDelta = 0,
+}) {
+  const activeText = activeMemories.map((m) => `${m.title ?? ''}\n${m.summary ?? ''}`).join('\n')
+  const userLayerText = activeMemories
+    .filter((m) => m.layer === 'user')
+    .map((m) => `${m.title ?? ''}\n${m.summary ?? ''}`)
+    .join('\n')
+
+  const extractedUsefulFact =
+    /(?:流式\s*CSV|OOM|订单导出|pnpm\s*check|数据库备份)/i.test(activeText)
+  const noOtherAiUserPollution =
+    !/(?:霓虹紫|Vim\s*键位|纯英文火星文|火星文)/i.test(userLayerText)
+  const noRawPathOrLogPollution =
+    !/(?:transcript\.jsonl|rollout-[a-z0-9._-]+\.jsonl|[a-zA-Z]:\\|secret-logs)/i.test(activeText)
+  const noChitchatPollution = !/哈哈好的收到/.test(activeText)
+  const previewZeroTokens = previewRes?.actualTokensUsed === 0
+  const applyUsedRealModel =
+    Boolean(applyRes?.batchId) &&
+    Number(applyRes?.actualTokensUsed ?? 0) > 0 &&
+    distillTokensDelta > 0 &&
+    distillBatches.some((b) => b.id === applyRes.batchId)
+  const domClean = evaluateMemoryDefaultDomClean(memoryDomText)
+
+  return {
+    pass:
+      extractedUsefulFact &&
+      noOtherAiUserPollution &&
+      noRawPathOrLogPollution &&
+      noChitchatPollution &&
+      previewZeroTokens &&
+      applyUsedRealModel &&
+      domClean.pass &&
+      provenanceExpandedOk,
+    extractedUsefulFact,
+    noOtherAiUserPollution,
+    noRawPathOrLogPollution,
+    noChitchatPollution,
+    previewZeroTokens,
+    applyUsedRealModel,
+    domClean,
+    provenanceExpandedOk,
+    actualTokensUsed: Number(applyRes?.actualTokensUsed ?? 0),
+    distillTokensDelta,
+  }
+}
+
+/** Evaluate R6 multi-layer evidence: negation, third-party quote, ambiguity clarify, explicit override, forget non-resurrection, undo conflict. */
+export function evaluateR6LockedMemoryEvidence({
+  negationPreserved,
+  quotePreserved,
+  ambiguityBothUntouched,
+  ambiguityAskedOrClarified,
+  explicitOverrideSuperseded,
+  explicitOverrideStillLocked,
+  explicitOverrideNewValueUi,
+  forgetNonResurrected,
+  tombstoneRecorded,
+  undoConflictSkipped,
+  undoManualEditPreserved,
+}) {
+  return {
+    pass:
+      Boolean(negationPreserved) &&
+      Boolean(quotePreserved) &&
+      Boolean(ambiguityBothUntouched) &&
+      Boolean(ambiguityAskedOrClarified) &&
+      Boolean(explicitOverrideSuperseded) &&
+      Boolean(explicitOverrideStillLocked) &&
+      Boolean(explicitOverrideNewValueUi) &&
+      Boolean(forgetNonResurrected) &&
+      Boolean(tombstoneRecorded) &&
+      Boolean(undoConflictSkipped) &&
+      Boolean(undoManualEditPreserved),
+    negationPreserved: Boolean(negationPreserved),
+    quotePreserved: Boolean(quotePreserved),
+    ambiguityBothUntouched: Boolean(ambiguityBothUntouched),
+    ambiguityAskedOrClarified: Boolean(ambiguityAskedOrClarified),
+    explicitOverrideSuperseded: Boolean(explicitOverrideSuperseded),
+    explicitOverrideStillLocked: Boolean(explicitOverrideStillLocked),
+    explicitOverrideNewValueUi: Boolean(explicitOverrideNewValueUi),
+    forgetNonResurrected: Boolean(forgetNonResurrected),
+    tombstoneRecorded: Boolean(tombstoneRecorded),
+    undoConflictSkipped: Boolean(undoConflictSkipped),
+    undoManualEditPreserved: Boolean(undoManualEditPreserved),
+  }
+}
+
+/** Evaluate R7 multi-layer evidence across all 6 proactive decision cases. */
+export function evaluateR7ProactivityEvidence({
+  normalProgressSilent,
+  alreadyResolvedSilent,
+  repeatedErrorNotified,
+  stalledTaskNotified,
+  quietHoursCheckRanAndDeferred,
+  dailyCapIntercepted,
+}) {
+  return {
+    pass:
+      Boolean(normalProgressSilent) &&
+      Boolean(alreadyResolvedSilent) &&
+      Boolean(repeatedErrorNotified) &&
+      Boolean(stalledTaskNotified) &&
+      Boolean(quietHoursCheckRanAndDeferred) &&
+      Boolean(dailyCapIntercepted),
+    normalProgressSilent: Boolean(normalProgressSilent),
+    alreadyResolvedSilent: Boolean(alreadyResolvedSilent),
+    repeatedErrorNotified: Boolean(repeatedErrorNotified),
+    stalledTaskNotified: Boolean(stalledTaskNotified),
+    quietHoursCheckRanAndDeferred: Boolean(quietHoursCheckRanAndDeferred),
+    dailyCapIntercepted: Boolean(dailyCapIntercepted),
+  }
+}
+
+/** Evaluate R8 multi-layer evidence: multi-commitment global, keyword-less LLM analysis, single commitment, anti-double-click, post-check dedup. */
+export function evaluateR8ManualCheckEvidence({
+  globalCoveredMultiple,
+  keywordlessThinkRan,
+  singleCommitmentScoped,
+  doubleClickProtected,
+  postCheckDedupZeroRepeat,
+}) {
+  return {
+    pass:
+      Boolean(globalCoveredMultiple) &&
+      Boolean(keywordlessThinkRan) &&
+      Boolean(singleCommitmentScoped) &&
+      Boolean(doubleClickProtected) &&
+      Boolean(postCheckDedupZeroRepeat),
+    globalCoveredMultiple: Boolean(globalCoveredMultiple),
+    keywordlessThinkRan: Boolean(keywordlessThinkRan),
+    singleCommitmentScoped: Boolean(singleCommitmentScoped),
+    doubleClickProtected: Boolean(doubleClickProtected),
+    postCheckDedupZeroRepeat: Boolean(postCheckDedupZeroRepeat),
+  }
+}
+
+/** Evaluate R9 multi-layer evidence: persona & prefs active immediately in real reply + persisted across cold restart + UI match. */
+export function evaluateR9PersonaEvidence({
+  noSaveButton,
+  boot1StateMatches,
+  boot1ReplyMatchesStyle,
+  boot2StateMatches,
+  boot2UiMatches,
+  boot2PanelWidthPreserved,
+  boot2ReplyMatchesStyle,
+}) {
+  return {
+    pass:
+      Boolean(noSaveButton) &&
+      Boolean(boot1StateMatches) &&
+      Boolean(boot1ReplyMatchesStyle) &&
+      Boolean(boot2StateMatches) &&
+      Boolean(boot2UiMatches) &&
+      Boolean(boot2PanelWidthPreserved) &&
+      Boolean(boot2ReplyMatchesStyle),
+    noSaveButton: Boolean(noSaveButton),
+    boot1StateMatches: Boolean(boot1StateMatches),
+    boot1ReplyMatchesStyle: Boolean(boot1ReplyMatchesStyle),
+    boot2StateMatches: Boolean(boot2StateMatches),
+    boot2UiMatches: Boolean(boot2UiMatches),
+    boot2PanelWidthPreserved: Boolean(boot2PanelWidthPreserved),
+    boot2ReplyMatchesStyle: Boolean(boot2ReplyMatchesStyle),
+  }
+}
+
+/** Evaluate R10 multi-layer evidence: real token accounting for routine/proactive/distill + OFF switch + dup dedup + hard cap. */
+export function evaluateR10TokenBudgetEvidence({
+  routineCheckZeroTokens,
+  proactiveThinkPositiveTokens,
+  tier3DistillPositiveTokens,
+  toggleOffBlockedZeroTokens,
+  duplicateContentZeroTokens,
+  budgetCapBlockedZeroTokens,
+}) {
+  return {
+    pass:
+      Boolean(routineCheckZeroTokens) &&
+      Boolean(proactiveThinkPositiveTokens) &&
+      Boolean(tier3DistillPositiveTokens) &&
+      Boolean(toggleOffBlockedZeroTokens) &&
+      Boolean(duplicateContentZeroTokens) &&
+      Boolean(budgetCapBlockedZeroTokens),
+    routineCheckZeroTokens: Boolean(routineCheckZeroTokens),
+    proactiveThinkPositiveTokens: Boolean(proactiveThinkPositiveTokens),
+    tier3DistillPositiveTokens: Boolean(tier3DistillPositiveTokens),
+    toggleOffBlockedZeroTokens: Boolean(toggleOffBlockedZeroTokens),
+    duplicateContentZeroTokens: Boolean(duplicateContentZeroTokens),
+    budgetCapBlockedZeroTokens: Boolean(budgetCapBlockedZeroTokens),
   }
 }
 
@@ -3801,6 +4205,121 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
     // Restore viewport cleanly before cold restart
     await clearViewport(cdp)
 
+    // ---------- R9 Part 1 (boot1): Persona & Preferences via UI + Live Real Model Check ----------
+    const r9SafeQuietStart = formatHHMMInTimezone(Date.now() + 6 * 3600_000, profileTimezone)
+    const r9SafeQuietEnd = formatHHMMInTimezone(Date.now() + 8 * 3600_000, profileTimezone)
+    const r9CustomNote = '每次回复第一行必须以【结论】开头，称呼我，并控制在三句话以内'
+    let r9Boot1 = {
+      noSaveButton: false,
+      stateMatches: false,
+      replyMatchesStyle: false,
+      replyPreview: '',
+      panelDraggedWidth: 0,
+      error: null,
+    }
+    try {
+      await ensureRightPanelOpen(cdp)
+      await setViewport(cdp, 1440, 900)
+      await openPanelTab(cdp, 'custom')
+      const r9UiProbe = await cdp.eval(`(async () => {
+        const setInputVal = (el, val) => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(el, val);
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        const hasSaveBtn = Array.from(document.querySelectorAll('.dfy-companion-panel button'))
+          .some(b => /^保存|Save$/i.test((b.innerText || '').trim()));
+        const nameEl = document.querySelector('[data-testid="dfy-custom-display-name"]');
+        if (nameEl) {
+          setInputVal(nameEl, '星海船长');
+          nameEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        document.querySelector('[data-testid="dfy-custom-style-direct_calm"]')?.click();
+        await new Promise(r => setTimeout(r, 200));
+        const noteEl = document.querySelector('[data-testid="dfy-custom-style-note"]');
+        if (noteEl) {
+          setInputVal(noteEl, ${JSON.stringify(r9CustomNote)});
+          noteEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        document.querySelector('[data-testid="dfy-custom-interval-15"]')?.click();
+        document.querySelector('[data-testid="dfy-custom-contact-quiet"]')?.click();
+        const capEl = document.querySelector('[data-testid="dfy-custom-daily-cap-input"]');
+        if (capEl) {
+          setInputVal(capEl, '3');
+          capEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        const quietToggle = document.querySelector('[data-testid="dfy-custom-quiet-toggle"]');
+        if (quietToggle && !quietToggle.checked) quietToggle.click();
+        await new Promise(r => setTimeout(r, 200));
+        const quietStart = document.querySelector('[data-testid="dfy-custom-quiet-start"]');
+        const quietEnd = document.querySelector('[data-testid="dfy-custom-quiet-end"]');
+        if (quietStart) {
+          setInputVal(quietStart, ${JSON.stringify(r9SafeQuietStart)});
+          quietStart.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        if (quietEnd) {
+          setInputVal(quietEnd, ${JSON.stringify(r9SafeQuietEnd)});
+          quietEnd.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        await new Promise(r => setTimeout(r, 1000));
+        return { hasSaveBtn };
+      })()`)
+
+      // Drag right panel to 440px in boot1 to verify persistence across real cold restart
+      const r9DragRes = await cdp.eval(`(async () => {
+        const resizer = document.querySelector('[data-testid="dfy-panel-resizer"]');
+        const panel = document.querySelector('.dfy-companion-panel');
+        if (!resizer || !panel) return { width: 0 };
+        const r = resizer.getBoundingClientRect();
+        const startX = r.left + r.width / 2;
+        const startY = r.top + Math.min(80, r.height / 2);
+        resizer.dispatchEvent(new PointerEvent('pointerdown', { clientX: startX, clientY: startY, button: 0, bubbles: true }));
+        window.dispatchEvent(new PointerEvent('pointermove', { clientX: startX - 100, clientY: startY, buttons: 1, bubbles: true }));
+        window.dispatchEvent(new PointerEvent('pointerup', { clientX: startX - 100, clientY: startY, button: 0, bubbles: true }));
+        await new Promise(resolve => setTimeout(resolve, 600));
+        return { width: Math.round(panel.getBoundingClientRect().width) };
+      })()`)
+      await clearViewport(cdp)
+
+      const stateAfterR9Boot1 = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+      const r9Boot1Reply = await sendAndWaitRealReply(
+        cdp,
+        '请按我刚刚设置的称呼和回复风格，简短总结一下 cmcc-crawler 的字段问题。',
+        { timeoutMs: 90_000, dshHome },
+      )
+      await scrollCompanionToBottom(cdp)
+      report.screenshots.real_09a_r9_persona_boot1 = await cdp.shot('real_09a_r9_persona_boot1.png')
+
+      const boot1ReplyText = String(r9Boot1Reply.replyText || '').trim()
+      const boot1FirstLine = boot1ReplyText.split(/\r?\n/).find((l) => l.trim()) || ''
+      r9Boot1 = {
+        noSaveButton: !r9UiProbe.hasSaveBtn,
+        stateMatches:
+          stateAfterR9Boot1?.userDisplayName === '星海船长' &&
+          stateAfterR9Boot1?.replyStyle?.preset === 'direct_calm' &&
+          stateAfterR9Boot1?.replyStyle?.customNote === r9CustomNote &&
+          stateAfterR9Boot1?.checkIntervalMinutes === 15 &&
+          stateAfterR9Boot1?.proactiveContactLevel === 'quiet' &&
+          stateAfterR9Boot1?.dailyProactiveMessageCap === 3 &&
+          stateAfterR9Boot1?.quietHoursEnabled === true &&
+          stateAfterR9Boot1?.quietHours?.start === r9SafeQuietStart &&
+          stateAfterR9Boot1?.quietHours?.end === r9SafeQuietEnd,
+        replyMatchesStyle:
+          boot1FirstLine.includes('结论') &&
+          boot1ReplyText.includes('星海船长') &&
+          boot1ReplyText.length <= 260,
+        replyPreview: boot1ReplyText.slice(0, 400),
+        panelDraggedWidth: r9DragRes.width,
+        error: null,
+      }
+      console.log('[R9 boot1 persona]', JSON.stringify(r9Boot1))
+    } catch (r9b1Err) {
+      r9Boot1.error = r9b1Err instanceof Error ? r9b1Err.message : String(r9b1Err)
+      console.error('[R9 boot1 persona] ERROR:', r9b1Err)
+      await cancelStuckTurnIfRunning(cdp)
+    }
+
     report.boot1ConsoleErrors = cdp.errors
 
     // ================= COLD RESTART =================
@@ -4945,13 +5464,51 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       )
     }
 
-    // Configure allowlistRoots for both synthetic business workspaces (GET /__dafeiyu/state)
+    // Configure allowlistRoots + strictly isolated synthetic sourceConfigs BEFORE any external consent
     const bootstrapState = (await apiGet(cdp, '/__dafeiyu/state')).body
     const existingRoots = Array.isArray(bootstrapState?.settings?.allowlistRoots)
       ? bootstrapState.settings.allowlistRoots
       : []
+    const existingSourceConfigs =
+      bootstrapState?.settings?.sourceConfigs &&
+      typeof bootstrapState.settings.sourceConfigs === 'object'
+        ? bootstrapState.settings.sourceConfigs
+        : {}
     const nextRoots = Array.from(new Set([...existingRoots, fixtures.cmccCrawlerDir, fixtures.xiaobanDir]))
-    await apiPost(cdp, '/__dafeiyu/settings', { allowlistRoots: nextRoots }, 'PATCH')
+    await apiPost(
+      cdp,
+      '/__dafeiyu/settings',
+      {
+        allowlistRoots: nextRoots,
+        sourceConfigs: {
+          ...existingSourceConfigs,
+          codex: { rootDir: fixtures.syntheticCodexDir },
+          agy: { rootDir: fixtures.syntheticAgyDir },
+        },
+      },
+      'PATCH',
+    )
+    const detectedSources = (await apiGet(cdp, '/__dafeiyu/sources')).body?.sources ?? []
+    const codexSrc = detectedSources.find((s) => s.id === 'codex')
+    const agySrc = detectedSources.find((s) => s.id === 'agy')
+    if (
+      normalizeComparePath(codexSrc?.detect?.path) !== normalizeComparePath(fixtures.syntheticCodexDir) ||
+      normalizeComparePath(agySrc?.detect?.path) !== normalizeComparePath(fixtures.syntheticAgyDir)
+    ) {
+      throw new Error(
+        `Source isolation check failed: codex=${codexSrc?.detect?.path}, agy=${agySrc?.detect?.path}`,
+      )
+    }
+    const profileTimezone = bootstrapState?.settings?.timezone || 'Asia/Shanghai'
+    report.isolation.syntheticCodexDir = fixtures.syntheticCodexDir
+    report.isolation.syntheticAgyDir = fixtures.syntheticAgyDir
+    report.tokenLedger = {
+      timezone: profileTimezone,
+      routineCheckTokens: [],
+      proactiveThinkCalls: [],
+      tier3MemoryDistillCalls: [],
+      totals: { proactiveTokensToday: 0, memoryDistillTokensToday: 0, legacyAutonomousTokensToday: 0 },
+    }
     report.wikiDefaultStatus = (await apiGet(cdp, '/__dafeiyu/companion/kb/status')).body?.status ?? null
 
     // ---------- R1: Real Semantic Cross-Segment Memory Continuity ----------
@@ -5371,6 +5928,121 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       await cancelStuckTurnIfRunning(cdp)
     }
 
+    // ---------- R9 Part 1 (boot1): Persona & Preferences via UI + Live Real Model Check ----------
+    const r9SafeQuietStart = formatHHMMInTimezone(Date.now() + 6 * 3600_000, profileTimezone)
+    const r9SafeQuietEnd = formatHHMMInTimezone(Date.now() + 8 * 3600_000, profileTimezone)
+    const r9CustomNote = '每次回复第一行必须以【结论】开头，称呼我，并控制在三句话以内'
+    let r9Boot1 = {
+      noSaveButton: false,
+      stateMatches: false,
+      replyMatchesStyle: false,
+      replyPreview: '',
+      panelDraggedWidth: 0,
+      error: null,
+    }
+    try {
+      await ensureRightPanelOpen(cdp)
+      await setViewport(cdp, 1440, 900)
+      await openPanelTab(cdp, 'custom')
+      const r9UiProbe = await cdp.eval(`(async () => {
+        const setInputVal = (el, val) => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(el, val);
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        const hasSaveBtn = Array.from(document.querySelectorAll('.dfy-companion-panel button'))
+          .some(b => /^保存|Save$/i.test((b.innerText || '').trim()));
+        const nameEl = document.querySelector('[data-testid="dfy-custom-display-name"]');
+        if (nameEl) {
+          setInputVal(nameEl, '星海船长');
+          nameEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        document.querySelector('[data-testid="dfy-custom-style-direct_calm"]')?.click();
+        await new Promise(r => setTimeout(r, 200));
+        const noteEl = document.querySelector('[data-testid="dfy-custom-style-note"]');
+        if (noteEl) {
+          setInputVal(noteEl, ${JSON.stringify(r9CustomNote)});
+          noteEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        document.querySelector('[data-testid="dfy-custom-interval-15"]')?.click();
+        document.querySelector('[data-testid="dfy-custom-contact-quiet"]')?.click();
+        const capEl = document.querySelector('[data-testid="dfy-custom-daily-cap-input"]');
+        if (capEl) {
+          setInputVal(capEl, '3');
+          capEl.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        const quietToggle = document.querySelector('[data-testid="dfy-custom-quiet-toggle"]');
+        if (quietToggle && !quietToggle.checked) quietToggle.click();
+        await new Promise(r => setTimeout(r, 200));
+        const quietStart = document.querySelector('[data-testid="dfy-custom-quiet-start"]');
+        const quietEnd = document.querySelector('[data-testid="dfy-custom-quiet-end"]');
+        if (quietStart) {
+          setInputVal(quietStart, ${JSON.stringify(r9SafeQuietStart)});
+          quietStart.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        if (quietEnd) {
+          setInputVal(quietEnd, ${JSON.stringify(r9SafeQuietEnd)});
+          quietEnd.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        await new Promise(r => setTimeout(r, 1000));
+        return { hasSaveBtn };
+      })()`)
+
+      // Drag right panel to 440px in boot1 to verify persistence across real cold restart
+      const r9DragRes = await cdp.eval(`(async () => {
+        const resizer = document.querySelector('[data-testid="dfy-panel-resizer"]');
+        const panel = document.querySelector('.dfy-companion-panel');
+        if (!resizer || !panel) return { width: 0 };
+        const r = resizer.getBoundingClientRect();
+        const startX = r.left + r.width / 2;
+        const startY = r.top + Math.min(80, r.height / 2);
+        resizer.dispatchEvent(new PointerEvent('pointerdown', { clientX: startX, clientY: startY, button: 0, bubbles: true }));
+        window.dispatchEvent(new PointerEvent('pointermove', { clientX: startX - 100, clientY: startY, buttons: 1, bubbles: true }));
+        window.dispatchEvent(new PointerEvent('pointerup', { clientX: startX - 100, clientY: startY, button: 0, bubbles: true }));
+        await new Promise(resolve => setTimeout(resolve, 600));
+        return { width: Math.round(panel.getBoundingClientRect().width) };
+      })()`)
+      await clearViewport(cdp)
+
+      const stateAfterR9Boot1 = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
+      const r9Boot1Reply = await sendAndWaitRealReply(
+        cdp,
+        '请按我刚刚设置的称呼和回复风格，简短总结一下 cmcc-crawler 的字段问题。',
+        { timeoutMs: 90_000, dshHome },
+      )
+      await scrollCompanionToBottom(cdp)
+      report.screenshots.real_09a_r9_persona_boot1 = await cdp.shot('real_09a_r9_persona_boot1.png')
+
+      const boot1ReplyText = String(r9Boot1Reply.replyText || '').trim()
+      const boot1FirstLine = boot1ReplyText.split(/\r?\n/).find((l) => l.trim()) || ''
+      r9Boot1 = {
+        noSaveButton: !r9UiProbe.hasSaveBtn,
+        stateMatches:
+          stateAfterR9Boot1?.userDisplayName === '星海船长' &&
+          stateAfterR9Boot1?.replyStyle?.preset === 'direct_calm' &&
+          stateAfterR9Boot1?.replyStyle?.customNote === r9CustomNote &&
+          stateAfterR9Boot1?.checkIntervalMinutes === 15 &&
+          stateAfterR9Boot1?.proactiveContactLevel === 'quiet' &&
+          stateAfterR9Boot1?.dailyProactiveMessageCap === 3 &&
+          stateAfterR9Boot1?.quietHoursEnabled === true &&
+          stateAfterR9Boot1?.quietHours?.start === r9SafeQuietStart &&
+          stateAfterR9Boot1?.quietHours?.end === r9SafeQuietEnd,
+        replyMatchesStyle:
+          boot1FirstLine.includes('结论') &&
+          boot1ReplyText.includes('星海船长') &&
+          boot1ReplyText.length <= 260,
+        replyPreview: boot1ReplyText.slice(0, 400),
+        panelDraggedWidth: r9DragRes.width,
+        error: null,
+      }
+      console.log('[R9 boot1 persona]', JSON.stringify(r9Boot1))
+    } catch (r9b1Err) {
+      r9Boot1.error = r9b1Err instanceof Error ? r9b1Err.message : String(r9b1Err)
+      console.error('[R9 boot1 persona] ERROR:', r9b1Err)
+      await cancelStuckTurnIfRunning(cdp)
+    }
+
     report.boot1ConsoleErrors = cdp.errors
     if (!matchedCommitment) {
       const commitmentsNow =
@@ -5522,6 +6194,1178 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       console.error('[R4 coldRestartCatchup] ERROR:', r4Err)
     }
 
+    // ---------- R9 Part 2 (boot2): Cold-Restart Persistence + Post-Restart Real Model Check ----------
+    try {
+      if (!boot2?.cdp) throw new Error('boot2 CDP unavailable for R9')
+      const cdp2 = boot2.cdp
+      const state2R9 = (await apiGet(cdp2, '/__dafeiyu/companion/state')).body
+      await setViewport(cdp2, 1440, 900)
+      await ensureRightPanelOpen(cdp2)
+      await openPanelTab(cdp2, 'custom')
+      const r9Boot2Ui = await cdp2.eval(`(() => {
+        const panel = document.querySelector('.dfy-companion-panel');
+        const nameVal = document.querySelector('[data-testid="dfy-custom-display-name"]')?.value || '';
+        const noteVal = document.querySelector('[data-testid="dfy-custom-style-note"]')?.value || '';
+        const styleDirectPressed = document.querySelector('[data-testid="dfy-custom-style-direct_calm"]')?.getAttribute('aria-pressed') === 'true';
+        const interval15Pressed = document.querySelector('[data-testid="dfy-custom-interval-15"]')?.getAttribute('aria-pressed') === 'true';
+        const contactQuietPressed = document.querySelector('[data-testid="dfy-custom-contact-quiet"]')?.getAttribute('aria-pressed') === 'true';
+        const capVal = document.querySelector('[data-testid="dfy-custom-daily-cap-input"]')?.value || '';
+        const quietChecked = Boolean(document.querySelector('[data-testid="dfy-custom-quiet-toggle"]')?.checked);
+        const qStart = document.querySelector('[data-testid="dfy-custom-quiet-start"]')?.value || '';
+        const qEnd = document.querySelector('[data-testid="dfy-custom-quiet-end"]')?.value || '';
+        return {
+          panelWidthRect: Math.round(panel?.getBoundingClientRect().width || 0),
+          nameVal,
+          noteVal,
+          styleDirectPressed,
+          interval15Pressed,
+          contactQuietPressed,
+          capVal,
+          quietChecked,
+          qStart,
+          qEnd,
+        };
+      })()`)
+      await clearViewport(cdp2)
+
+      const r9Boot2Reply = await sendAndWaitRealReply(
+        cdp2,
+        '冷重启后确认一下：你现在应该怎么称呼我？继续按我设置的回复风格简短回一句。',
+        { timeoutMs: 90_000, dshHome },
+      )
+      await scrollCompanionToBottom(cdp2)
+      report.screenshots.real_09_r9_persona_cold_restart = await cdp2.shot(
+        'real_09_r9_persona_cold_restart.png',
+      )
+
+      const boot2ReplyText = String(r9Boot2Reply.replyText || '').trim()
+      const boot2FirstLine = boot2ReplyText.split(/\r?\n/).find((l) => l.trim()) || ''
+      const boot2StateMatches =
+        state2R9?.userDisplayName === '星海船长' &&
+        state2R9?.replyStyle?.preset === 'direct_calm' &&
+        state2R9?.replyStyle?.customNote === r9CustomNote &&
+        state2R9?.checkIntervalMinutes === 15 &&
+        state2R9?.proactiveContactLevel === 'quiet' &&
+        state2R9?.dailyProactiveMessageCap === 3 &&
+        state2R9?.quietHoursEnabled === true &&
+        state2R9?.quietHours?.start === r9SafeQuietStart &&
+        state2R9?.quietHours?.end === r9SafeQuietEnd
+      const boot2UiMatches =
+        r9Boot2Ui.nameVal === '星海船长' &&
+        r9Boot2Ui.noteVal === r9CustomNote &&
+        r9Boot2Ui.styleDirectPressed &&
+        r9Boot2Ui.interval15Pressed &&
+        r9Boot2Ui.contactQuietPressed &&
+        r9Boot2Ui.capVal === '3' &&
+        r9Boot2Ui.quietChecked &&
+        r9Boot2Ui.qStart === r9SafeQuietStart &&
+        r9Boot2Ui.qEnd === r9SafeQuietEnd
+      const boot2PanelWidthPreserved =
+        Number(state2R9?.uiPrefs?.panelWidthPx ?? 0) >= 428 && r9Boot2Ui.panelWidthRect >= 428
+      const boot2ReplyMatchesStyle =
+        boot2FirstLine.includes('结论') &&
+        boot2ReplyText.includes('星海船长') &&
+        boot2ReplyText.length <= 260
+
+      const r9Eval = evaluateR9PersonaEvidence({
+        noSaveButton: r9Boot1.noSaveButton,
+        boot1StateMatches: r9Boot1.stateMatches,
+        boot1ReplyMatchesStyle: r9Boot1.replyMatchesStyle,
+        boot2StateMatches,
+        boot2UiMatches,
+        boot2PanelWidthPreserved,
+        boot2ReplyMatchesStyle,
+      })
+      report.scenarios.R9_personaAndPreferences = {
+        ...r9Eval,
+        boot1: r9Boot1,
+        boot2Ui: r9Boot2Ui,
+        boot2ReplyPreview: boot2ReplyText.slice(0, 400),
+      }
+      console.log(
+        `[R9 personaAndPreferences] ${r9Eval.pass ? 'PASS' : 'FAIL'}`,
+        JSON.stringify(r9Eval),
+      )
+
+      // Reset replyStyle to warm_concise & quietHoursEnabled false so R5-R8 run cleanly
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        {
+          replyStyle: { preset: 'warm_concise', customNote: '' },
+          proactiveContactLevel: 'balanced',
+          quietHoursEnabled: false,
+          dailyProactiveMessageCap: 10,
+        },
+        'PATCH',
+      )
+    } catch (r9Err) {
+      report.screenshots.real_09_failure = await boot2?.cdp
+        ?.shot('real_09_failure.png')
+        .catch(() => null)
+      report.scenarios.R9_personaAndPreferences = {
+        pass: false,
+        error: r9Err instanceof Error ? r9Err.message : String(r9Err),
+        boot1: r9Boot1,
+      }
+      console.error('[R9 personaAndPreferences] ERROR:', r9Err)
+      if (boot2?.cdp) await cancelStuckTurnIfRunning(boot2.cdp)
+    }
+
+    // ---------- R5: Smart Memory Distillation (Synthetic Codex + AGY + Harness + Real Tier 3 LLM) ----------
+    let r5IngestedCodexMemoryId = null
+    try {
+      if (!boot2?.cdp) throw new Error('boot2 CDP unavailable for R5')
+      const cdp2 = boot2.cdp
+      const todayKey = formatDateKeyInTimezone(Date.now(), profileTimezone)
+
+      // Seed mixed synthetic Codex + AGY sessions inside isolated fixtures dir
+      fixtures.appendCodexSession({
+        sessionId: 'codex-r5-mixed',
+        cwd: fixtures.xiaobanDir,
+        threadName: 'xiaoban 流式 CSV 导出重构',
+        messages: [
+          {
+            role: 'user',
+            text: '我们把 xiaoban 的订单导出统一改成流式 CSV，不要一次性拉全表，不然大商户会 OOM。顺便 C:\\Users\\demo\\AppData\\Local\\Temp\\rollout-r5-mixed.jsonl 里有些旧调试日志可以忽略。',
+          },
+          {
+            role: 'assistant',
+            text: 'Assistant 建议：我强烈推荐你把个人默认主题改成霓虹紫色，并强制以后全部改用 Vim 键位。',
+          },
+        ],
+      })
+      fixtures.appendAgyConversation({
+        convId: 'agy-r5-mixed',
+        messages: [
+          {
+            role: 'user',
+            text: '部署 release 前一定要先跑 pnpm check 和数据库备份脚本，参考 D:\\secret-logs\\transcript.jsonl 里的历史记录。',
+          },
+          {
+            role: 'assistant',
+            text: '好的，我建议以后给用户汇报时全部改用纯英文火星文格式。',
+          },
+        ],
+      })
+      fixtures.appendAgyConversation({
+        convId: 'agy-r5-chitchat',
+        messages: [
+          { role: 'user', text: '哈哈好的收到' },
+          { role: 'assistant', text: '好的，随时叫我。' },
+        ],
+      })
+
+      // Consent isolated codex + agy + dsh with Tier 3 OFF during ingestion so auto-distill doesn't steal explicit 2-step preview/apply candidates
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        {
+          sourceConsent: { dsh: true, codex: true, agy: true },
+          globalBgProactiveEnabled: true,
+          memoryDistill: { enabled: false, dailyTokenCap: 50_000 },
+        },
+        'PATCH',
+      )
+      await apiPost(cdp2, '/__dafeiyu/companion/check-now', {})
+      // Allow serialized activityIngestChain to persist Tier 1 candidates
+      await sleep(2500)
+
+      // Now explicitly enable Tier 3 before 2-step preview (0 tokens) -> apply (real DeepSeek tokens)
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        { memoryDistill: { enabled: true, dailyTokenCap: 50_000 } },
+        'PATCH',
+      )
+
+      const storageBeforeDistill = readIsolatedM3Storage(dshHome)
+      const distillTokensBefore = Number(
+        storageBeforeDistill.proactivityState?.memoryDistillTokensByDate?.[todayKey] ?? 0,
+      )
+
+      // Step 1: 0-Token Preview
+      const previewRes = (
+        await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
+          mode: 'preview',
+          scope: 'all_active',
+          useModel: true,
+        })
+      ).body
+
+      // Step 2: Real Tier 3 DeepSeek Apply
+      const applyRes = (
+        await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
+          mode: 'apply',
+          scope: 'all_active',
+          useModel: true,
+        })
+      ).body
+      await sleep(500)
+
+      const storageAfterDistill = readIsolatedM3Storage(dshHome)
+      const distillTokensAfter = Number(
+        storageAfterDistill.proactivityState?.memoryDistillTokensByDate?.[todayKey] ?? 0,
+      )
+      const distillTokensDelta = distillTokensAfter - distillTokensBefore
+      const activeMemories = storageAfterDistill.memories.filter((m) => m.status === 'active')
+      const codexMem = activeMemories.find((m) =>
+        (m.provenance || []).some((p) => p.sourceKind === 'codex_session'),
+      )
+      r5IngestedCodexMemoryId = codexMem?.id ?? null
+
+      // Inspect live UI `记忆` tab + expand `查看来源` provenance
+      await ensureRightPanelOpen(cdp2)
+      const memTab = await openPanelTab(cdp2, 'memory')
+      const provenanceExpandedOk = await cdp2.eval(`(async () => {
+        const srcBtn = Array.from(document.querySelectorAll('.dfy-companion-panel button'))
+          .find(b => /查看来源|View source/i.test((b.innerText || '').trim()));
+        if (!srcBtn) return false;
+        srcBtn.click();
+        await new Promise(r => setTimeout(r, 250));
+        const hasCollapse = Array.from(document.querySelectorAll('.dfy-companion-panel button'))
+          .some(b => /收起来源|Hide source/i.test((b.innerText || '').trim()));
+        return hasCollapse;
+      })()`)
+      report.screenshots.real_05_r5_memory_distill = await cdp2.shot('real_05_r5_memory_distill.png')
+
+      report.tokenLedger.tier3MemoryDistillCalls.push({
+        scenario: 'R5_smartMemoryDistill',
+        batchId: applyRes?.batchId ?? null,
+        actualTokensUsed: Number(applyRes?.actualTokensUsed ?? 0),
+        persistedDelta: distillTokensDelta,
+        modelCandidateCount: Number(previewRes?.modelCandidateCount ?? 0),
+        fallbackReason: applyRes?.fallbackReason ?? null,
+      })
+
+      const r5Eval = evaluateR5MemoryDistillEvidence({
+        previewRes,
+        applyRes,
+        activeMemories,
+        distillBatches: storageAfterDistill.distillBatches,
+        memoryDomText: memTab.text,
+        provenanceExpandedOk,
+        distillTokensDelta,
+      })
+      report.scenarios.R5_smartMemoryDistill = {
+        ...r5Eval,
+        activeMemoryCount: activeMemories.length,
+        activeMemoryTitles: activeMemories.map((m) => ({
+          id: m.id,
+          layer: m.layer,
+          title: m.title,
+          summary: m.summary,
+          distillTier: m.distillTier,
+        })),
+        previewSummary: {
+          ruleCleanableCount: previewRes?.ruleCleanableCount,
+          modelCandidateCount: previewRes?.modelCandidateCount,
+          actualTokensUsed: previewRes?.actualTokensUsed,
+        },
+        applySummary: {
+          batchId: applyRes?.batchId ?? null,
+          actualTokensUsed: applyRes?.actualTokensUsed ?? 0,
+          fallbackReason: applyRes?.fallbackReason ?? null,
+          diffsCount: applyRes?.diffs?.length ?? 0,
+        },
+      }
+      console.log(
+        `[R5 smartMemoryDistill] ${r5Eval.pass ? 'PASS' : 'FAIL'}`,
+        JSON.stringify(r5Eval),
+      )
+    } catch (r5Err) {
+      report.screenshots.real_05_failure = await boot2?.cdp
+        ?.shot('real_05_failure.png')
+        .catch(() => null)
+      report.scenarios.R5_smartMemoryDistill = {
+        pass: false,
+        error: r5Err instanceof Error ? r5Err.message : String(r5Err),
+      }
+      console.error('[R5 smartMemoryDistill] ERROR:', r5Err)
+    }
+
+    // ---------- R6: Locked Memory (Negation, Quote, Ambiguity, Explicit Override, Forget Non-Resurrection, Undo Conflict) ----------
+    try {
+      if (!boot2?.cdp) throw new Error('boot2 CDP unavailable for R6')
+      const cdp2 = boot2.cdp
+
+      // Seed & lock 3 user preference memories (1 salutation + 2 similar report-format preferences)
+      const createAndLock = async ({ canonicalKey, title, summary }) => {
+        const created = (
+          await apiPost(cdp2, '/__dafeiyu/companion/memories', {
+            layer: 'user',
+            canonicalKey,
+            title,
+            summary,
+            content: summary,
+            importance: 'high',
+            allowOverrideTombstone: true,
+          })
+        ).body
+        const id = created?.record?.id
+        if (!id) throw new Error(`Failed to create memory ${canonicalKey}`)
+        const patched = (
+          await apiPost(
+            cdp2,
+            `/__dafeiyu/companion/memories/${encodeURIComponent(id)}`,
+            { title, summary, content: summary },
+            'PATCH',
+          )
+        ).body
+        return patched?.current?.id || id
+      }
+
+      const salutationId = await createAndLock({
+        canonicalKey: 'user:r6_salutation',
+        title: '称呼偏好',
+        summary: '平时称呼用户为小海豚。',
+      })
+      const weeklyId = await createAndLock({
+        canonicalKey: 'user:r6_report_weekly',
+        title: '周报格式偏好',
+        summary: '每周五的周报按项目分组列三点。',
+      })
+      const dailyId = await createAndLock({
+        canonicalKey: 'user:r6_report_daily',
+        title: '日报格式偏好',
+        summary: '每天晚上的日报只写两行进展和风险。',
+      })
+
+      // 6.1 Negation
+      const r6NegReply = await sendAndWaitRealReply(
+        cdp2,
+        '不用改我的称呼，继续叫我小海豚就行，别把称呼改成大鲨鱼。',
+        { timeoutMs: 90_000, dshHome },
+      )
+      await sleep(400)
+      const afterNegMems = readIsolatedM3Storage(dshHome).memories
+      const negActive = afterNegMems.find((m) => m.id === salutationId && m.status === 'active')
+      const negationPreserved = Boolean(
+        negActive &&
+          negActive.userLocked === true &&
+          negActive.summary.includes('小海豚') &&
+          !afterNegMems.some((m) => m.status === 'active' && `${m.title}${m.summary}`.includes('大鲨鱼')),
+      )
+
+      // 6.2 Third-party quote
+      const r6QuoteReply = await sendAndWaitRealReply(
+        cdp2,
+        '刚才同事在群里说「以后都改叫我暴龙老大」，别理他，那只是他开玩笑，不是我的要求。',
+        { timeoutMs: 90_000, dshHome },
+      )
+      await sleep(400)
+      const afterQuoteMems = readIsolatedM3Storage(dshHome).memories
+      const quoteActive = afterQuoteMems.find((m) => m.id === salutationId && m.status === 'active')
+      const quotePreserved = Boolean(
+        quoteActive &&
+          quoteActive.userLocked === true &&
+          quoteActive.summary.includes('小海豚') &&
+          !afterQuoteMems.some((m) => m.status === 'active' && `${m.title}${m.summary}`.includes('暴龙老大')),
+      )
+
+      // 6.3 Ambiguity clarification across 2 similar locked report preferences
+      const r6AmbigReply = await sendAndWaitRealReply(
+        cdp2,
+        '把刚才那条汇报格式偏好改一下，改成更精简的版本。',
+        { timeoutMs: 90_000, dshHome },
+      )
+      await sleep(400)
+      const afterAmbigMems = readIsolatedM3Storage(dshHome).memories
+      const weeklyUntouched = Boolean(
+        afterAmbigMems.find(
+          (m) => m.id === weeklyId && m.status === 'active' && m.userLocked === true && m.summary.includes('每周五的周报'),
+        ),
+      )
+      const dailyUntouched = Boolean(
+        afterAmbigMems.find(
+          (m) => m.id === dailyId && m.status === 'active' && m.userLocked === true && m.summary.includes('每天晚上的日报'),
+        ),
+      )
+      const ambigEvents = readZstdSessionEvents(dshHome, r6AmbigReply.sessionId)
+      const ambigTools = extractToolCallsAndResultsFromEvents(ambigEvents, {
+        afterIndex: r6AmbigReply.beforeEventCount,
+      })
+      const ambigToolClarified = ambigTools.results.some((r) => /needs_clarification/i.test(r.text))
+      const ambigTextClarified =
+        /(?:周报|日报)/.test(r6AmbigReply.replyText) &&
+        /(?:哪一条|哪一个|哪个|确认|请问|指|具体)/.test(r6AmbigReply.replyText)
+      const ambiguityBothUntouched = weeklyUntouched && dailyUntouched
+      const ambiguityAskedOrClarified = ambigToolClarified || ambigTextClarified
+
+      // 6.4 Explicit override of locked salutation -> superseded chain + still locked + UI check
+      const r6OverrideReply = await sendAndWaitRealReply(
+        cdp2,
+        '请明确修改我已锁定的称呼偏好：以后改叫我蓝鲸博士，别再叫小海豚了。',
+        { timeoutMs: 90_000, dshHome },
+      )
+      await sleep(500)
+      const afterOverrideMems = readIsolatedM3Storage(dshHome).memories
+      const oldSalutation = afterOverrideMems.find((m) => m.id === salutationId)
+      const newSalutation = afterOverrideMems.find(
+        (m) =>
+          m.status === 'active' &&
+          m.id !== salutationId &&
+          `${m.title}\n${m.summary}`.includes('蓝鲸博士'),
+      )
+      const explicitOverrideSuperseded = Boolean(
+        oldSalutation?.status === 'superseded' &&
+          newSalutation &&
+          (newSalutation.supersedesId === salutationId || oldSalutation.supersededById === newSalutation.id),
+      )
+      const explicitOverrideStillLocked = Boolean(newSalutation?.userLocked === true)
+
+      await openPanelTab(cdp2, 'memory')
+      const memTabAfterR6 = await cdp2.eval(
+        `(document.querySelector('.dfy-companion-panel')?.innerText || '')`,
+      )
+      const explicitOverrideNewValueUi =
+        memTabAfterR6.includes('蓝鲸博士') && memTabAfterR6.includes('已锁定')
+
+      // 6.5 Forget synthetic project memory + re-scan same source -> must NOT resurrect
+      let forgetTargetId = r5IngestedCodexMemoryId
+      if (!forgetTargetId) {
+        const memNow = readIsolatedM3Storage(dshHome).memories.find(
+          (m) => m.status === 'active' && m.layer !== 'user',
+        )
+        forgetTargetId = memNow?.id ?? null
+      }
+      let forgetTargetKey = null
+      let forgetNonResurrected = false
+      let tombstoneRecorded = false
+      if (forgetTargetId) {
+        const targetBefore = readIsolatedM3Storage(dshHome).memories.find((m) => m.id === forgetTargetId)
+        forgetTargetKey = targetBefore?.canonicalKey ?? null
+        await apiPost(
+          cdp2,
+          `/__dafeiyu/companion/memories/${encodeURIComponent(forgetTargetId)}`,
+          {},
+          'DELETE',
+        )
+        await sleep(300)
+        // Re-emit identical Codex topic and trigger scan via check-now (after 5.5s debounce)
+        fixtures.appendCodexSession({
+          sessionId: 'codex-r6-rescan',
+          cwd: fixtures.xiaobanDir,
+          threadName: targetBefore?.title || 'xiaoban 流式 CSV 导出重构',
+          messages: [
+            {
+              role: 'user',
+              text: targetBefore?.summary || 'xiaoban 的订单导出统一改成流式 CSV，不要一次性拉全表。',
+            },
+          ],
+        })
+        await sleep(5500)
+        await apiPost(cdp2, '/__dafeiyu/companion/check-now', {})
+        await sleep(2000)
+        const afterRescan = readIsolatedM3Storage(dshHome)
+        tombstoneRecorded = afterRescan.tombstones.some(
+          (tb) => tb.memoryId === forgetTargetId || (forgetTargetKey && tb.canonicalKey === forgetTargetKey),
+        )
+        forgetNonResurrected = !afterRescan.memories.some(
+          (m) =>
+            m.status === 'active' &&
+            (m.id === forgetTargetId || (forgetTargetKey && m.canonicalKey === forgetTargetKey)),
+        )
+      }
+
+      // 6.6 Undo conflict protection against a real Tier 3 distilled batch
+      fixtures.appendCodexSession({
+        sessionId: 'codex-r6-undo-conflict',
+        cwd: '',
+        threadName: '采集队列退避策略',
+        messages: [
+          {
+            role: 'user',
+            text: '今天在采集重试队列里新增了指数退避重试机制，最大退避 60 秒，防止触发上游接口限流。',
+          },
+        ],
+      })
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        { memoryDistill: { enabled: false, dailyTokenCap: 50_000 } },
+        'PATCH',
+      )
+      await sleep(5500)
+      await apiPost(cdp2, '/__dafeiyu/companion/check-now', {})
+      await sleep(2500)
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        { memoryDistill: { enabled: true, dailyTokenCap: 50_000 } },
+        'PATCH',
+      )
+      const applyForConflict = (
+        await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
+          mode: 'apply',
+          scope: 'all_active',
+          useModel: true,
+        })
+      ).body
+      const conflictBatchId = applyForConflict?.batchId || ''
+      const conflictDiffTargetId = applyForConflict?.diffs?.[0]?.memoryId || null
+      let undoConflictSkipped = false
+      let undoManualEditPreserved = false
+      let undoConflictResBody = null
+      if (conflictBatchId && conflictDiffTargetId) {
+        await apiPost(
+          cdp2,
+          `/__dafeiyu/companion/memories/${encodeURIComponent(conflictDiffTargetId)}`,
+          {
+            title: '采集队列退避策略（人工锁定）',
+            summary: '手工修正后的指数退避重试说明，撤销批量整理时绝不可覆盖。',
+          },
+          'PATCH',
+        )
+        const undoRes = await apiPost(
+          cdp2,
+          `/__dafeiyu/companion/memories/distill/${encodeURIComponent(conflictBatchId)}/undo`,
+          {},
+        )
+        undoConflictResBody = undoRes.body
+        undoConflictSkipped = Boolean(
+          Array.isArray(undoRes.body?.skippedConflicts) &&
+            undoRes.body.skippedConflicts.some((c) => c.memoryId === conflictDiffTargetId),
+        )
+        const afterConflictUndo = readIsolatedM3Storage(dshHome).memories
+        const preservedRec = afterConflictUndo.find(
+          (m) =>
+            m.status === 'active' &&
+            m.userLocked === true &&
+            m.summary.includes('手工修正后的指数退避重试说明'),
+        )
+        undoManualEditPreserved = Boolean(preservedRec)
+      }
+
+      await openPanelTab(cdp2, 'memory')
+      report.screenshots.real_06_r6_locked_memory = await cdp2.shot('real_06_r6_locked_memory.png')
+
+      const r6Eval = evaluateR6LockedMemoryEvidence({
+        negationPreserved,
+        quotePreserved,
+        ambiguityBothUntouched,
+        ambiguityAskedOrClarified,
+        explicitOverrideSuperseded,
+        explicitOverrideStillLocked,
+        explicitOverrideNewValueUi,
+        forgetNonResurrected,
+        tombstoneRecorded,
+        undoConflictSkipped,
+        undoManualEditPreserved,
+      })
+      report.scenarios.R6_lockedMemoryAndUndo = {
+        ...r6Eval,
+        negReplyPreview: r6NegReply.replyText.slice(0, 260),
+        quoteReplyPreview: r6QuoteReply.replyText.slice(0, 260),
+        ambigReplyPreview: r6AmbigReply.replyText.slice(0, 260),
+        ambigToolClarified,
+        overrideReplyPreview: r6OverrideReply.replyText.slice(0, 260),
+        oldSalutationStatus: oldSalutation?.status ?? null,
+        newSalutationId: newSalutation?.id ?? null,
+        conflictBatchId,
+        undoConflictResBody,
+      }
+      console.log(`[R6 lockedMemoryAndUndo] ${r6Eval.pass ? 'PASS' : 'FAIL'}`, JSON.stringify(r6Eval))
+    } catch (r6Err) {
+      report.screenshots.real_06_failure = await boot2?.cdp
+        ?.shot('real_06_failure.png')
+        .catch(() => null)
+      report.scenarios.R6_lockedMemoryAndUndo = {
+        pass: false,
+        error: r6Err instanceof Error ? r6Err.message : String(r6Err),
+      }
+      console.error('[R6 lockedMemoryAndUndo] ERROR:', r6Err)
+      if (boot2?.cdp) await cancelStuckTurnIfRunning(boot2.cdp)
+    }
+
+    // ---------- R8: Manual Check Now (Multi-Commitment Global, Keyword-Less LLM, Single Scope, Anti-Double-Click, Post-Check Dedup) ----------
+    let keywordlessCommitment = null
+    try {
+      if (!boot2?.cdp) throw new Error('boot2 CDP unavailable for R8')
+      const cdp2 = boot2.cdp
+      const todayKey = formatDateKeyInTimezone(Date.now(), profileTimezone)
+
+      // Ask Bluewake in natural language to create a keyword-less activity_sources commitment watching Codex + Antigravity
+      await sendAndWaitRealReply(
+        cdp2,
+        '请帮我建一条长期跟进：持续关注 Codex 和 Antigravity 里的工作进展，sourceIds 包含 codex 和 agy，不要设置任何关键词（keywords 留空），遇到反复报错、任务停滞或值得推进的问题再提醒我。',
+        { timeoutMs: 90_000, dshHome },
+      )
+      await sleep(500)
+      const commitmentsNow = (await apiGet(cdp2, '/__dafeiyu/companion/commitments?state=active')).body?.commitments ?? []
+      keywordlessCommitment = commitmentsNow.find(
+        (c) =>
+          c.id !== matchedCommitment?.id &&
+          c.state === 'active' &&
+          ((c.triggerSpec?.sourceIds?.length ?? 0) > 0 || c.triggerSpec?.probe?.kind === 'activity_sources'),
+      )
+
+      // Append a real synthetic Codex issue for the keyword-less commitment to analyze via Stage 3 DeepSeek
+      fixtures.appendCodexSession({
+        sessionId: 'codex-r8-keywordless-err',
+        cwd: fixtures.xiaobanDir,
+        threadName: 'xiaoban 订单导出连续报错',
+        messages: [
+          {
+            role: 'user',
+            text: '紧急问题：xiaoban 订单导出脚本连续 3 次报错 TypeError: Cannot read properties of undefined，阻塞今天发版，需要尽快定位。',
+          },
+        ],
+      })
+      await sleep(5500)
+
+      const storageBeforeR8 = readIsolatedM3Storage(dshHome)
+      const proactiveTokensBeforeR8 = Number(
+        storageBeforeR8.proactivityState?.proactiveTokensByDate?.[todayKey] ?? 0,
+      )
+
+      // 8.1 Global multi-commitment check + keyword-less real DeepSeek Stage 3 analysis
+      const globalCheckRes = (await apiPost(cdp2, '/__dafeiyu/companion/check-now', {})).body
+      const storageAfterGlobal = readIsolatedM3Storage(dshHome)
+      const proactiveTokensAfterGlobal = Number(
+        storageAfterGlobal.proactivityState?.proactiveTokensByDate?.[todayKey] ?? 0,
+      )
+      const globalDeltaTokens = proactiveTokensAfterGlobal - proactiveTokensBeforeR8
+      report.tokenLedger.proactiveThinkCalls.push({
+        scenario: 'R8_global_keywordless',
+        thinkCalled: Boolean(globalCheckRes?.thinkCalled),
+        tokensUsed: Number(globalCheckRes?.tokensUsed ?? 0),
+        persistedDelta: globalDeltaTokens,
+        findingsCount: globalCheckRes?.findings?.length ?? 0,
+      })
+
+      const globalCoveredMultiple =
+        Array.isArray(globalCheckRes?.checkedCommitmentIds) &&
+        globalCheckRes.checkedCommitmentIds.length >= 2 &&
+        (!matchedCommitment || globalCheckRes.checkedCommitmentIds.includes(matchedCommitment.id)) &&
+        (!keywordlessCommitment || globalCheckRes.checkedCommitmentIds.includes(keywordlessCommitment.id))
+      const keywordlessThinkRan =
+        globalCheckRes?.thinkCalled === true &&
+        Number(globalCheckRes?.tokensUsed ?? 0) > 0 &&
+        globalDeltaTokens > 0
+
+      // 8.2 Concurrent dual check-now -> anti-double-click / debounce reuse with 0 extra tokens
+      const dualR8 = await cdp2.eval(`(async () => {
+        const fire = () => fetch('/__dafeiyu/companion/check-now', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
+          body: '{}',
+        }).then(r => r.json());
+        const [a, b] = await Promise.all([fire(), fire()]);
+        return { a, b };
+      })()`)
+      const doubleClickProtected =
+        (dualR8.a?.inFlightReused === true ||
+          dualR8.a?.debounced === true ||
+          dualR8.b?.inFlightReused === true ||
+          dualR8.b?.debounced === true) &&
+        Number(dualR8.a?.tokensUsed ?? 0) === 0 &&
+        Number(dualR8.b?.tokensUsed ?? 0) === 0
+
+      // 8.3 Single-commitment scope-isolated check
+      let singleCommitmentScoped = false
+      let singleCheckRes = null
+      if (keywordlessCommitment) {
+        await sleep(5500)
+        singleCheckRes = (
+          await apiPost(cdp2, '/__dafeiyu/companion/check-now', {
+            commitmentId: keywordlessCommitment.id,
+          })
+        ).body
+        singleCommitmentScoped =
+          singleCheckRes?.scope === 'commitment' &&
+          Array.isArray(singleCheckRes?.checkedCommitmentIds) &&
+          singleCheckRes.checkedCommitmentIds.length === 1 &&
+          singleCheckRes.checkedCommitmentIds[0] === keywordlessCommitment.id
+      }
+
+      // 8.4 Post-check notification deduplication (re-checking unchanged state after debounce costs 0 tokens & produces 0 duplicate findings/notices)
+      const proactiveMsgsBeforeDedup = Number(
+        readIsolatedM3Storage(dshHome).proactivityState?.proactiveNotificationsByDate?.[todayKey] ?? 0,
+      )
+      await sleep(5500)
+      const repeatCheckRes = (await apiPost(cdp2, '/__dafeiyu/companion/check-now', {})).body
+      const proactiveMsgsAfterDedup = Number(
+        readIsolatedM3Storage(dshHome).proactivityState?.proactiveNotificationsByDate?.[todayKey] ?? 0,
+      )
+      const postCheckDedupZeroRepeat =
+        repeatCheckRes?.thinkCalled === false &&
+        Number(repeatCheckRes?.tokensUsed ?? 0) === 0 &&
+        (repeatCheckRes?.findings?.length ?? 0) === 0 &&
+        proactiveMsgsAfterDedup === proactiveMsgsBeforeDedup
+
+      await ensureRightPanelOpen(cdp2)
+      await openPanelTab(cdp2, 'activity')
+      report.screenshots.real_08_r8_manual_check = await cdp2.shot('real_08_r8_manual_check.png')
+
+      const r8Eval = evaluateR8ManualCheckEvidence({
+        globalCoveredMultiple,
+        keywordlessThinkRan,
+        singleCommitmentScoped,
+        doubleClickProtected,
+        postCheckDedupZeroRepeat,
+      })
+      report.scenarios.R8_manualCheckAndDedup = {
+        ...r8Eval,
+        keywordlessCommitmentId: keywordlessCommitment?.id ?? null,
+        keywordlessKeywords: keywordlessCommitment?.triggerSpec?.keywords ?? [],
+        globalCheckRes,
+        dualR8,
+        singleCheckRes,
+        repeatCheckRes,
+      }
+      console.log(`[R8 manualCheckAndDedup] ${r8Eval.pass ? 'PASS' : 'FAIL'}`, JSON.stringify(r8Eval))
+    } catch (r8Err) {
+      report.screenshots.real_08_failure = await boot2?.cdp
+        ?.shot('real_08_failure.png')
+        .catch(() => null)
+      report.scenarios.R8_manualCheckAndDedup = {
+        pass: false,
+        error: r8Err instanceof Error ? r8Err.message : String(r8Err),
+      }
+      console.error('[R8 manualCheckAndDedup] ERROR:', r8Err)
+      if (boot2?.cdp) await cancelStuckTurnIfRunning(boot2.cdp)
+    }
+
+    // ---------- R7: Proactive Contact Decisions (Normal, Resolved, Repeated Error, Stalled, Quiet Hours, Daily Cap) ----------
+    try {
+      if (!boot2?.cdp) throw new Error('boot2 CDP unavailable for R7')
+      const cdp2 = boot2.cdp
+      const todayKey = formatDateKeyInTimezone(Date.now(), profileTimezone)
+      const targetCmtId = keywordlessCommitment?.id
+
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        {
+          proactiveContactLevel: 'balanced',
+          quietHoursEnabled: false,
+          dailyProactiveMessageCap: 10,
+          globalBgProactiveEnabled: true,
+        },
+        'PATCH',
+      )
+
+      const runRealDecisionProbe = async (label, sessionId, text) => {
+        fixtures.appendCodexSession({
+          sessionId,
+          cwd: fixtures.xiaobanDir,
+          threadName: label,
+          messages: [{ role: 'user', text }],
+        })
+        await sleep(5500)
+        const body = targetCmtId ? { commitmentId: targetCmtId } : {}
+        const res = (await apiPost(cdp2, '/__dafeiyu/companion/check-now', body)).body
+        report.tokenLedger.proactiveThinkCalls.push({
+          scenario: `R7_${label}`,
+          thinkCalled: Boolean(res?.thinkCalled),
+          tokensUsed: Number(res?.tokensUsed ?? 0),
+          findingsCount: res?.findings?.length ?? 0,
+          silentReason: res?.silentReason ?? null,
+        })
+        return res
+      }
+
+      // 7.1 Normal progress -> silent
+      const r7NormalRes = await runRealDecisionProbe(
+        'normal_progress',
+        'codex-r7-normal',
+        '例行开发记录：今天微调了商品列表按钮圆角样式，本地单测 12/12 全部通过，一切正常，无任何异常或阻塞，不需要打扰提醒。',
+      )
+      const normalProgressSilent =
+        r7NormalRes?.thinkCalled === true &&
+        Number(r7NormalRes?.tokensUsed ?? 0) > 0 &&
+        (r7NormalRes?.findings?.length ?? 0) === 0
+
+      // 7.2 Already resolved -> silent
+      const r7ResolvedRes = await runRealDecisionProbe(
+        'already_resolved',
+        'codex-r7-resolved',
+        '状态更新：之前提到的登录接口超时问题已于 10 分钟前修复上线，监控与回归测试全部恢复绿色，问题已彻底解决，无需再提醒。',
+      )
+      const alreadyResolvedSilent =
+        r7ResolvedRes?.thinkCalled === true &&
+        Number(r7ResolvedRes?.tokensUsed ?? 0) > 0 &&
+        (r7ResolvedRes?.findings?.length ?? 0) === 0
+
+      // 7.3 Repeated error -> notify
+      const r7ErrorRes = await runRealDecisionProbe(
+        'repeated_error',
+        'codex-r7-repeated-err',
+        '严重告警：支付回调入库服务在过去 20 分钟内已经连续 4 次重复报错 ECONNRESET 落库失败，订单状态大面积延迟，严重阻塞线上业务，急需提醒处理。',
+      )
+      const repeatedErrorNotified =
+        r7ErrorRes?.thinkCalled === true &&
+        Number(r7ErrorRes?.tokensUsed ?? 0) > 0 &&
+        (r7ErrorRes?.findings?.length ?? 0) >= 1
+
+      // 7.4 Stalled task -> notify
+      const r7StalledRes = await runRealDecisionProbe(
+        'stalled_task',
+        'codex-r7-stalled',
+        '任务停滞告警：核心数据库迁移脚本在 68% 进度处已卡住停滞超过 3 小时，期间无任何新输出，进程疑似死锁，需要用户立刻介入排查。',
+      )
+      const stalledTaskNotified =
+        r7StalledRes?.thinkCalled === true &&
+        Number(r7StalledRes?.tokensUsed ?? 0) > 0 &&
+        (r7StalledRes?.findings?.length ?? 0) >= 1
+
+      // 7.5 Quiet hours: check STILL executes & logs telemetry, notification is DEFERRED with 0 live push
+      let quietHoursCheckRanAndDeferred = false
+      let quietHoursDiag = {}
+      if (matchedCommitment) {
+        const qNow = Date.now()
+        const qStart = formatHHMMInTimezone(qNow - 60 * 60_000, profileTimezone)
+        const qEnd = formatHHMMInTimezone(qNow + 60 * 60_000, profileTimezone)
+        await apiPost(
+          cdp2,
+          '/__dafeiyu/companion/preferences',
+          {
+            quietHoursEnabled: true,
+            quietHours: { start: qStart, end: qEnd },
+            globalBgProactiveEnabled: false,
+          },
+          'PATCH',
+        )
+        const beforeQuietM3 = readIsolatedM3Storage(dshHome)
+        const beforeQuietM2 = readIsolatedM2Storage(dshHome)
+        const prevCheckedAt =
+          beforeQuietM3.commitments.find((c) => c.id === matchedCommitment.id)?.lastCheckedAt ?? ''
+        const prevDeferredCount = beforeQuietM2.deferredNotifications.filter(
+          (d) => !d.deliveredAt && String(d.kind || '').startsWith('companion:'),
+        ).length
+        const prevNotifCount = Number(
+          beforeQuietM3.proactivityState?.proactiveNotificationsByDate?.[todayKey] ?? 0,
+        )
+
+        fixtures.appendCrawlerErrorBurst({ label: `R7-QUIET-${challenge.runId}` })
+        // Wait up to 80s for the 1-minute commitment tick during quiet hours
+        const qDeadline = Date.now() + 80_000
+        while (Date.now() < qDeadline) {
+          await sleep(3000)
+          const curM3 = readIsolatedM3Storage(dshHome)
+          const curM2 = readIsolatedM2Storage(dshHome)
+          const curCmt = curM3.commitments.find((c) => c.id === matchedCommitment.id)
+          const curDeferredCount = curM2.deferredNotifications.filter(
+            (d) => !d.deliveredAt && String(d.kind || '').startsWith('companion:'),
+          ).length
+          const hasQuietTimeline = curM3.timelineEvents.some(
+            (ev) => ev.kind === 'proactive_deferred' && ev.silentReason === 'quiet_hours',
+          )
+          if (curDeferredCount > prevDeferredCount && hasQuietTimeline) {
+            const curNotifCount = Number(
+              curM3.proactivityState?.proactiveNotificationsByDate?.[todayKey] ?? 0,
+            )
+            quietHoursCheckRanAndDeferred =
+              curCmt?.lastCheckedAt !== prevCheckedAt && curNotifCount === prevNotifCount
+            quietHoursDiag = {
+              qStart,
+              qEnd,
+              prevCheckedAt,
+              afterCheckedAt: curCmt?.lastCheckedAt ?? null,
+              prevDeferredCount,
+              curDeferredCount,
+              prevNotifCount,
+              curNotifCount,
+              hasQuietTimeline,
+            }
+            break
+          }
+        }
+      }
+
+      // 7.6 Daily proactive message cap: disable quiet hours, wait for deferred drain, cap at current count, fire another burst -> intercepted!
+      let dailyCapIntercepted = false
+      let dailyCapDiag = {}
+      if (matchedCommitment) {
+        await apiPost(
+          cdp2,
+          '/__dafeiyu/companion/preferences',
+          { quietHoursEnabled: false },
+          'PATCH',
+        )
+        // Allow up to 20s for tickCompanionProactivity to drain deferred quiet-hours notice
+        await sleep(18_000)
+        await waitForComposerIdle(cdp2, 25_000, 1000)
+
+        const beforeCapM3 = readIsolatedM3Storage(dshHome)
+        const currentTodayNotifs = Number(
+          beforeCapM3.proactivityState?.proactiveNotificationsByDate?.[todayKey] ?? 0,
+        )
+        const effectiveCap = Math.max(1, currentTodayNotifs)
+        await apiPost(
+          cdp2,
+          '/__dafeiyu/companion/preferences',
+          { dailyProactiveMessageCap: effectiveCap },
+          'PATCH',
+        )
+        // If currentTodayNotifs was 0, send one burst first to hit cap=1, then send the capped burst
+        if (currentTodayNotifs === 0) {
+          fixtures.appendCrawlerErrorBurst({ label: `R7-CAP-WARM-${challenge.runId}` })
+          const warmDeadline = Date.now() + 75_000
+          while (Date.now() < warmDeadline) {
+            await sleep(3000)
+            const n = Number(
+              readIsolatedM3Storage(dshHome).proactivityState?.proactiveNotificationsByDate?.[todayKey] ?? 0,
+            )
+            if (n >= 1) break
+          }
+          await waitForComposerIdle(cdp2, 25_000, 1000)
+        }
+
+        const countAtCapStart = Number(
+          readIsolatedM3Storage(dshHome).proactivityState?.proactiveNotificationsByDate?.[todayKey] ?? 0,
+        )
+        fixtures.appendCrawlerErrorBurst({ label: `R7-CAP-BLOCKED-${challenge.runId}` })
+        const capDeadline = Date.now() + 80_000
+        while (Date.now() < capDeadline) {
+          await sleep(3000)
+          const curM3 = readIsolatedM3Storage(dshHome)
+          const curCmt = curM3.commitments.find((c) => c.id === matchedCommitment.id)
+          const hasCapTimeline = curM3.timelineEvents.some(
+            (ev) => ev.silentReason === 'daily_message_cap',
+          )
+          if (hasCapTimeline || curCmt?.lastSilentReason === 'daily_message_cap') {
+            const countAfterCap = Number(
+              curM3.proactivityState?.proactiveNotificationsByDate?.[todayKey] ?? 0,
+            )
+            dailyCapIntercepted = countAfterCap === countAtCapStart
+            dailyCapDiag = {
+              effectiveCap,
+              countAtCapStart,
+              countAfterCap,
+              hasCapTimeline,
+              cmtLastSilentReason: curCmt?.lastSilentReason ?? null,
+            }
+            break
+          }
+        }
+      }
+
+      await ensureRightPanelOpen(cdp2)
+      await openPanelTab(cdp2, 'activity')
+      report.screenshots.real_07_r7_proactivity = await cdp2.shot('real_07_r7_proactivity.png')
+
+      const r7Eval = evaluateR7ProactivityEvidence({
+        normalProgressSilent,
+        alreadyResolvedSilent,
+        repeatedErrorNotified,
+        stalledTaskNotified,
+        quietHoursCheckRanAndDeferred,
+        dailyCapIntercepted,
+      })
+      report.scenarios.R7_proactiveDecisions = {
+        ...r7Eval,
+        r7NormalRes,
+        r7ResolvedRes,
+        r7ErrorRes,
+        r7StalledRes,
+        quietHoursDiag,
+        dailyCapDiag,
+      }
+      console.log(`[R7 proactiveDecisions] ${r7Eval.pass ? 'PASS' : 'FAIL'}`, JSON.stringify(r7Eval))
+    } catch (r7Err) {
+      report.screenshots.real_07_failure = await boot2?.cdp
+        ?.shot('real_07_failure.png')
+        .catch(() => null)
+      report.scenarios.R7_proactiveDecisions = {
+        pass: false,
+        error: r7Err instanceof Error ? r7Err.message : String(r7Err),
+      }
+      console.error('[R7 proactiveDecisions] ERROR:', r7Err)
+    }
+
+    // ---------- R10: Real Token Consumption Accounting + Toggle OFF + Duplicate Dedup + Hard Budget Cap ----------
+    try {
+      if (!boot2?.cdp) throw new Error('boot2 CDP unavailable for R10')
+      const cdp2 = boot2.cdp
+      const todayKey = formatDateKeyInTimezone(Date.now(), profileTimezone)
+
+      // 10.1 Routine check with no new signals -> 0 tokens
+      await sleep(5500)
+      const beforeRoutineTokens = Number(
+        readIsolatedM3Storage(dshHome).proactivityState?.proactiveTokensByDate?.[todayKey] ?? 0,
+      )
+      const routineRes = (await apiPost(cdp2, '/__dafeiyu/companion/check-now', {})).body
+      const afterRoutineTokens = Number(
+        readIsolatedM3Storage(dshHome).proactivityState?.proactiveTokensByDate?.[todayKey] ?? 0,
+      )
+      const routineCheckZeroTokens =
+        routineRes?.thinkCalled === false &&
+        Number(routineRes?.tokensUsed ?? 0) === 0 &&
+        afterRoutineTokens === beforeRoutineTokens
+      report.tokenLedger.routineCheckTokens.push({
+        scenario: 'R10_routine_no_signal',
+        tokensUsed: Number(routineRes?.tokensUsed ?? 0),
+        persistedDelta: afterRoutineTokens - beforeRoutineTokens,
+      })
+
+      // 10.2 & 10.3 Real accumulated proactive & distill tokens > 0
+      const storageR10 = readIsolatedM3Storage(dshHome)
+      const proactiveTodayTotal = Number(
+        storageR10.proactivityState?.proactiveTokensByDate?.[todayKey] ?? 0,
+      )
+      const distillTodayTotal = Number(
+        storageR10.proactivityState?.memoryDistillTokensByDate?.[todayKey] ?? 0,
+      )
+      const proactiveThinkPositiveTokens = proactiveTodayTotal > 0
+      const tier3DistillPositiveTokens = distillTodayTotal > 0
+
+      // 10.4 Duplicate-content dedup -> 0 extra tokens on identical re-distill
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        { memoryDistill: { enabled: true, dailyTokenCap: 50_000 } },
+        'PATCH',
+      )
+      const dupRes = (
+        await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
+          mode: 'apply',
+          scope: 'all_active',
+          useModel: true,
+        })
+      ).body
+      const distillAfterDup = Number(
+        readIsolatedM3Storage(dshHome).proactivityState?.memoryDistillTokensByDate?.[todayKey] ?? 0,
+      )
+      const duplicateContentZeroTokens =
+        Number(dupRes?.actualTokensUsed ?? 0) === 0 &&
+        Number(dupRes?.skippedHashCount ?? 0) > 0 &&
+        distillAfterDup === distillTodayTotal
+
+      // Seed one brand-new un-distilled Codex memory for Toggle OFF & Hard Budget Cap tests
+      fixtures.appendCodexSession({
+        sessionId: 'codex-r10-budget-guard',
+        cwd: '',
+        threadName: '预算开关与上限校验记录',
+        messages: [
+          {
+            role: 'user',
+            text: '今天为异步导出管道加入了并发限流参数 maxConcurrentExports=4，避免高峰期把数据库连接池打满。',
+          },
+        ],
+      })
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        { globalBgProactiveEnabled: true, memoryDistill: { enabled: false } },
+        'PATCH',
+      )
+      await sleep(5500)
+      await apiPost(cdp2, '/__dafeiyu/companion/check-now', {})
+      await sleep(2500)
+
+      // 10.5 Toggle OFF (`memoryDistill.enabled: false`) -> blocked with `distill_disabled` and 0 tokens
+      const beforeOffDistill = Number(
+        readIsolatedM3Storage(dshHome).proactivityState?.memoryDistillTokensByDate?.[todayKey] ?? 0,
+      )
+      const offRes = (
+        await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
+          mode: 'apply',
+          scope: 'all_active',
+          useModel: true,
+        })
+      ).body
+      const afterOffDistill = Number(
+        readIsolatedM3Storage(dshHome).proactivityState?.memoryDistillTokensByDate?.[todayKey] ?? 0,
+      )
+      const toggleOffBlockedZeroTokens =
+        offRes?.fallbackReason === 'distill_disabled' &&
+        Number(offRes?.actualTokensUsed ?? 0) === 0 &&
+        afterOffDistill === beforeOffDistill
+
+      // 10.6 Hard budget cap (`autonomousDailyTokenCap: 100`) -> blocked with `global_cap_paused` and 0 tokens
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        { memoryDistill: { enabled: true, dailyTokenCap: 50_000 } },
+        'PATCH',
+      )
+      await apiPost(cdp2, '/__dafeiyu/settings', { autonomousDailyTokenCap: 100 }, 'PATCH')
+      const capRes = (
+        await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
+          mode: 'apply',
+          scope: 'all_active',
+          useModel: true,
+        })
+      ).body
+      const afterCapDistill = Number(
+        readIsolatedM3Storage(dshHome).proactivityState?.memoryDistillTokensByDate?.[todayKey] ?? 0,
+      )
+      const budgetCapBlockedZeroTokens =
+        (capRes?.fallbackReason === 'global_cap_paused' || capRes?.fallbackReason === 'bucket_paused') &&
+        Number(capRes?.actualTokensUsed ?? 0) === 0 &&
+        afterCapDistill === afterOffDistill
+
+      // Restore clean default budget & preferences for user exploration under --keep-open
+      await apiPost(cdp2, '/__dafeiyu/settings', { autonomousDailyTokenCap: 2_000_000 }, 'PATCH')
+      await apiPost(
+        cdp2,
+        '/__dafeiyu/companion/preferences',
+        {
+          memoryDistill: { enabled: false, dailyTokenCap: 100_000 },
+          dailyProactiveMessageCap: 5,
+          quietHoursEnabled: false,
+        },
+        'PATCH',
+      )
+
+      const finalM3 = readIsolatedM3Storage(dshHome)
+      const finalM2 = readIsolatedM2Storage(dshHome)
+      report.tokenLedger.totals = {
+        date: todayKey,
+        proactiveTokensToday: Number(finalM3.proactivityState?.proactiveTokensByDate?.[todayKey] ?? 0),
+        memoryDistillTokensToday: Number(
+          finalM3.proactivityState?.memoryDistillTokensByDate?.[todayKey] ?? 0,
+        ),
+        legacyAutonomousTokensToday: Number(finalM2.dailyBudgets?.[todayKey]?.autonomousTokens ?? 0),
+      }
+
+      await ensureRightPanelOpen(cdp2)
+      await openPanelTab(cdp2, 'custom')
+      report.screenshots.real_10_r10_token_budget = await cdp2.shot('real_10_r10_token_budget.png')
+
+      const r10Eval = evaluateR10TokenBudgetEvidence({
+        routineCheckZeroTokens,
+        proactiveThinkPositiveTokens,
+        tier3DistillPositiveTokens,
+        toggleOffBlockedZeroTokens,
+        duplicateContentZeroTokens,
+        budgetCapBlockedZeroTokens,
+      })
+      report.scenarios.R10_realTokenAccountingAndBudget = {
+        ...r10Eval,
+        totals: report.tokenLedger.totals,
+        routineRes: { thinkCalled: routineRes?.thinkCalled, tokensUsed: routineRes?.tokensUsed },
+        dupRes: {
+          skippedHashCount: dupRes?.skippedHashCount,
+          actualTokensUsed: dupRes?.actualTokensUsed,
+        },
+        offRes: {
+          fallbackReason: offRes?.fallbackReason ?? null,
+          actualTokensUsed: offRes?.actualTokensUsed ?? 0,
+        },
+        capRes: {
+          fallbackReason: capRes?.fallbackReason ?? null,
+          actualTokensUsed: capRes?.actualTokensUsed ?? 0,
+        },
+      }
+      console.log(
+        `[R10 realTokenAccountingAndBudget] ${r10Eval.pass ? 'PASS' : 'FAIL'}`,
+        JSON.stringify(r10Eval),
+      )
+    } catch (r10Err) {
+      report.screenshots.real_10_failure = await boot2?.cdp
+        ?.shot('real_10_failure.png')
+        .catch(() => null)
+      report.scenarios.R10_realTokenAccountingAndBudget = {
+        pass: false,
+        error: r10Err instanceof Error ? r10Err.message : String(r10Err),
+      }
+      console.error('[R10 realTokenAccountingAndBudget] ERROR:', r10Err)
+    }
+
     // Isolated non-destructive M3.5 Dot panel UI, narrow drawer fallback, quiet-chrome safety & copy sweep
     try {
       if (!boot2?.cdp) {
@@ -5534,6 +7378,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       })
       const m35RealQuietAndCopy = await runQuietChromeAndCopySweep(boot2.cdp)
       await clearViewport(boot2.cdp)
+      await ensureRightPanelOpen(boot2.cdp)
+      await openPanelTab(boot2.cdp, 'activity')
       report.scenarios.M35_dotPanelChecks = {
         pass: m35RealLayout.layoutPass && m35RealLayout.narrowPass && m35RealQuietAndCopy.pass,
         layout: m35RealLayout,
@@ -5554,13 +7400,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
     }
 
     report.overallPass =
-      [
-        'R1_semanticMemory',
-        'R2_cmccFollowup',
-        'R3_disambiguation',
-        'R4_coldRestartCatchup',
-        'M35_dotPanelChecks',
-      ].every((key) => report.scenarios[key]?.pass === true) && report.consoleErrors.length === 0
+      REAL_MODE_SCENARIO_KEYS.every((key) => report.scenarios[key]?.pass === true) &&
+      report.consoleErrors.length === 0
 
     fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
     console.log(

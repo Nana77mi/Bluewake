@@ -1358,7 +1358,9 @@ export class MemoryDistillCoordinator {
       })
     }
 
-    if (req.useModel && this.callDistillLlm && batchForModel.length > 0) {
+    if (req.useModel && !meta.memoryDistill.enabled && batchForModel.length > 0) {
+      fallbackReason = 'distill_disabled'
+    } else if (req.useModel && this.callDistillLlm && batchForModel.length > 0) {
       const reserved = await this.budgetCoordinator.reserve({
         bucket: 'memory_distill',
         date,

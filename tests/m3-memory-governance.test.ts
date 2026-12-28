@@ -663,6 +663,10 @@ describe('MemoryDistillCoordinator', () => {
       new DafeiyuPaths(path.join(os.tmpdir(), 'dsh-m3-gov-test')),
     )
     const m3Store = makeM3Store()
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      memoryDistill: { enabled: true, dailyTokenCap: M3_DEFAULTS.memoryDistillDailyTokenCap },
+    }))
     await m3Store.table('memories').put(
       'mem-p1',
       makeMemory({
@@ -1037,6 +1041,10 @@ describe('MemoryDistillCoordinator', () => {
 
     // #8 (archive lock): LLM omitting action or returning polish must NOT un-archive an unrecoverable dirty project
     const archStore = makeM3Store()
+    await archStore.updateCompanionMeta((cur) => ({
+      ...cur,
+      memoryDistill: { enabled: true, dailyTokenCap: M3_DEFAULTS.memoryDistillDailyTokenCap },
+    }))
     await archStore.table('memories').put(
       'mem-unrec',
       makeMemory({
@@ -1213,6 +1221,10 @@ describe('MemoryDistillCoordinator', () => {
   it('Fix Round 2 regressions: TOCTOU protection for runDistill items beyond batchForModel (index >= 8) and flushAutoDistillQueue mutations during await reserve()', async () => {
     // 1) runDistill with 10 dirty items: item #9 (index 9, outside first-8 batchForModel) is edited mid-LLM-call
     const overBatchStore = makeM3Store()
+    await overBatchStore.updateCompanionMeta((cur) => ({
+      ...cur,
+      memoryDistill: { enabled: true, dailyTokenCap: M3_DEFAULTS.memoryDistillDailyTokenCap },
+    }))
     for (let i = 0; i < 10; i += 1) {
       await overBatchStore.table('memories').put(
         `ob-${i}`,
@@ -1618,5 +1630,46 @@ describe('MemoryDistillCoordinator', () => {
     const tinyPrompt = buildDistillPrompt([zhSysRec], 10)
     const parsed = JSON.parse(tinyPrompt.slice(tinyPrompt.indexOf('\n') + 1)) as unknown[]
     expect(parsed).toEqual([])
+  })
+
+  it('enforces memoryDistill.enabled === false on host runDistill(useModel: true) with fallbackReason distill_disabled and 0 tokens', async () => {
+    const m3Store = makeM3Store()
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      memoryDistill: { enabled: false, dailyTokenCap: M3_DEFAULTS.memoryDistillDailyTokenCap },
+    }))
+    await m3Store.table('memories').put(
+      'mem-off-1',
+      makeMemory({
+        id: 'mem-off-1',
+        layer: 'project',
+        canonicalKey: 'project:off-1',
+        projectId: 'off-1',
+        title: 'Off switch test',
+        summary: 'Assistant: Cleaned C:\\Users\\demo\\off\\a.ts',
+      }),
+    )
+    const callDistillLlm = vi.fn(async () => ({
+      text: JSON.stringify({ items: [] }),
+      usage: { totalTokens: 500 },
+    }))
+    const coordinator = new MemoryDistillCoordinator({
+      m3Store,
+      callDistillLlm,
+      now: () => FIXED_NOW_MS,
+      formatDate: () => FIXED_DATE,
+    })
+
+    const res = await coordinator.runDistill({
+      mode: 'apply',
+      scope: 'all_active',
+      useModel: true,
+    })
+    expect(res.fallbackReason).toBe('distill_disabled')
+    expect(res.actualTokensUsed).toBe(0)
+    expect(callDistillLlm).not.toHaveBeenCalled()
+    expect(m3Store.getProactivityState().memoryDistillTokensByDate[FIXED_DATE]).toBeUndefined()
+    // Tier 1 cleanup still succeeded safely without invoking LLM
+    expect(m3Store.table('memories').get('mem-off-1')?.summary).not.toContain('Assistant:')
   })
 })
