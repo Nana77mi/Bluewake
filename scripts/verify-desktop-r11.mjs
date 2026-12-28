@@ -132,6 +132,21 @@ function seedIsolatedLoginOnly({ seedLoginDshHome, targetDshHome }) {
   }
 }
 
+async function safeShot(cdp, filename) {
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      await cdp.send('Page.bringToFront').catch(() => {})
+      await sleep(350)
+      return await cdp.shot(filename)
+    } catch (err) {
+      if (attempt === 2) throw err
+      console.warn(`[R11 SHOT RETRY] ${filename} attempt ${attempt} failed: ${err instanceof Error ? err.message : String(err)}`)
+      await sleep(1000)
+    }
+  }
+  return null
+}
+
 async function inspectSidebarBadge(cdp) {
   return cdp.eval(`(() => {
     const badge = document.querySelector('.dfy-badge');
@@ -417,7 +432,8 @@ async function main() {
     const awayNav = await navigateAwayFromCompanion(cdp)
     await sleep(1000)
     const badgeBeforeCycle1 = await inspectSidebarBadge(cdp)
-    report.screenshots.r11_01_setup_away_other_workspace = await cdp.shot(
+    report.screenshots.r11_01_setup_away_other_workspace = await safeShot(
+      cdp,
       'r11_01_setup_away_other_workspace.png',
     )
 
@@ -496,7 +512,8 @@ async function main() {
       await sleep(1000)
       badgeDuringCycle1Away = await inspectSidebarBadge(cdp)
     }
-    report.screenshots.r11_02_cycle1_sidebar_unread = await cdp.shot(
+    report.screenshots.r11_02_cycle1_sidebar_unread = await safeShot(
+      cdp,
       'r11_02_cycle1_sidebar_unread.png',
     )
 
@@ -547,7 +564,8 @@ async function main() {
         panelText: panelTxt.slice(0, 1200),
       };
     })()`)
-    report.screenshots.r11_03_cycle1_companion_and_timeline = await cdp.shot(
+    report.screenshots.r11_03_cycle1_companion_and_timeline = await safeShot(
+      cdp,
       'r11_03_cycle1_companion_and_timeline.png',
     )
 
@@ -612,7 +630,8 @@ async function main() {
         },
       ],
     })
-    report.screenshots.r11_04_cycle2_away_waiting = await cdp.shot(
+    report.screenshots.r11_04_cycle2_away_waiting = await safeShot(
+      cdp,
       'r11_04_cycle2_away_waiting.png',
     )
 
@@ -639,7 +658,8 @@ async function main() {
     const c2TokensDelta = c2ProactiveTokens - c1ProactiveTokens
     const c2UnreadWhileAway = Number(m3AfterC2.proactivityState?.unreadCount ?? 0)
     const badgeAfterCycle2Away = await inspectSidebarBadge(cdp)
-    report.screenshots.r11_05_cycle2_away_no_duplicate_badge = await cdp.shot(
+    report.screenshots.r11_05_cycle2_away_no_duplicate_badge = await safeShot(
+      cdp,
       'r11_05_cycle2_away_no_duplicate_badge.png',
     )
 
@@ -659,7 +679,8 @@ async function main() {
     const c2PanelText = await cdp.eval(
       `(document.querySelector('.dfy-companion-panel')?.innerText || '').trim()`,
     )
-    report.screenshots.r11_06_cycle2_timeline_and_chat = await cdp.shot(
+    report.screenshots.r11_06_cycle2_timeline_and_chat = await safeShot(
+      cdp,
       'r11_06_cycle2_timeline_and_chat.png',
     )
 
