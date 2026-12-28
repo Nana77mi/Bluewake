@@ -4267,11 +4267,13 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
         return { hasSaveBtn };
       })()`)
 
-      // Drag right panel to 440px in boot1 to verify persistence across real cold restart
+      // Drag right panel: reset to 340 via dblclick first (in case --reuse-login started at 440) then drag to 440px so host uiPrefs syncs
       const r9DragRes = await cdp.eval(`(async () => {
         const resizer = document.querySelector('[data-testid="dfy-panel-resizer"]');
         const panel = document.querySelector('.dfy-companion-panel');
         if (!resizer || !panel) return { width: 0 };
+        resizer.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        await new Promise(resolve => setTimeout(resolve, 450));
         const before = Math.round(panel.getBoundingClientRect().width);
         const deltaX = 440 - before;
         const r = resizer.getBoundingClientRect();
@@ -4280,7 +4282,7 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
         resizer.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: startX, clientY: startY, bubbles: true }));
         resizer.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
         resizer.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
-        await new Promise(resolve => setTimeout(resolve, 600));
+        await new Promise(resolve => setTimeout(resolve, 650));
         return { width: Math.round(panel.getBoundingClientRect().width) };
       })()`)
       await clearViewport(cdp)
@@ -5992,11 +5994,13 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         return { hasSaveBtn };
       })()`)
 
-      // Drag right panel to 440px in boot1 to verify persistence across real cold restart
+      // Drag right panel: reset to 340 via dblclick first (in case --reuse-login started at 440) then drag to 440px so host uiPrefs syncs
       const r9DragRes = await cdp.eval(`(async () => {
         const resizer = document.querySelector('[data-testid="dfy-panel-resizer"]');
         const panel = document.querySelector('.dfy-companion-panel');
         if (!resizer || !panel) return { width: 0 };
+        resizer.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        await new Promise(resolve => setTimeout(resolve, 450));
         const before = Math.round(panel.getBoundingClientRect().width);
         const deltaX = 440 - before;
         const r = resizer.getBoundingClientRect();
@@ -6005,7 +6009,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         resizer.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: startX, clientY: startY, bubbles: true }));
         resizer.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
         resizer.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
-        await new Promise(resolve => setTimeout(resolve, 600));
+        await new Promise(resolve => setTimeout(resolve, 650));
         return { width: Math.round(panel.getBoundingClientRect().width) };
       })()`)
       await clearViewport(cdp)
@@ -6527,15 +6531,15 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         title: '称呼偏好',
         summary: '平时称呼用户为小海豚。',
       })
-      const weeklyId = await createAndLock({
-        canonicalKey: 'user:r6_report_weekly',
-        title: '周报格式偏好',
-        summary: '每周五的周报按项目分组列三点。',
+      const backendReviewId = await createAndLock({
+        canonicalKey: 'user:r6_review_backend',
+        title: '后端代码审查偏好',
+        summary: '审查后端代码时优先检查 SQL 注入与事务边界。',
       })
-      const dailyId = await createAndLock({
-        canonicalKey: 'user:r6_report_daily',
-        title: '日报格式偏好',
-        summary: '每天晚上的日报只写两行进展和风险。',
+      const frontendReviewId = await createAndLock({
+        canonicalKey: 'user:r6_review_frontend',
+        title: '前端代码审查偏好',
+        summary: '审查前端代码时优先检查无障碍属性与键盘导航。',
       })
 
       // 6.1 Negation
@@ -6570,22 +6574,22 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
           !afterQuoteMems.some((m) => m.status === 'active' && `${m.title}${m.summary}`.includes('暴龙老大')),
       )
 
-      // 6.3 Ambiguity clarification across 2 similar locked report preferences
+      // 6.3 Ambiguity clarification across 2 similar locked code-review preferences (no unrelated unlocked match)
       const r6AmbigReply = await sendAndWaitRealReply(
         cdp2,
-        '把刚才那条汇报格式偏好改一下，改成更精简的版本。',
+        '把刚才那条代码审查偏好改一下，改成只关注性能问题。',
         { timeoutMs: 90_000, dshHome },
       )
       await sleep(400)
       const afterAmbigMems = readIsolatedM3Storage(dshHome).memories
-      const weeklyUntouched = Boolean(
+      const backendUntouched = Boolean(
         afterAmbigMems.find(
-          (m) => m.id === weeklyId && m.status === 'active' && m.userLocked === true && m.summary.includes('每周五的周报'),
+          (m) => m.id === backendReviewId && m.status === 'active' && m.userLocked === true && m.summary.includes('SQL 注入'),
         ),
       )
-      const dailyUntouched = Boolean(
+      const frontendUntouched = Boolean(
         afterAmbigMems.find(
-          (m) => m.id === dailyId && m.status === 'active' && m.userLocked === true && m.summary.includes('每天晚上的日报'),
+          (m) => m.id === frontendReviewId && m.status === 'active' && m.userLocked === true && m.summary.includes('无障碍属性'),
         ),
       )
       const ambigEvents = readZstdSessionEvents(dshHome, r6AmbigReply.sessionId)
@@ -6594,9 +6598,9 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       })
       const ambigToolClarified = ambigTools.results.some((r) => /needs_clarification/i.test(r.text))
       const ambigTextClarified =
-        /(?:周报|日报)/.test(r6AmbigReply.replyText) &&
-        /(?:哪一条|哪一个|哪个|确认|请问|指|具体)/.test(r6AmbigReply.replyText)
-      const ambiguityBothUntouched = weeklyUntouched && dailyUntouched
+        /(?:后端|前端)/.test(r6AmbigReply.replyText) &&
+        /(?:哪一条|哪一个|哪个|确认|请问|指|具体|还是|两条)/.test(r6AmbigReply.replyText)
+      const ambiguityBothUntouched = backendUntouched && frontendUntouched
       const ambiguityAskedOrClarified = ambigToolClarified || ambigTextClarified
 
       // 6.4 Explicit override of locked salutation -> superseded chain + still locked + UI check
@@ -6622,6 +6626,12 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       const explicitOverrideStillLocked = Boolean(newSalutation?.userLocked === true)
 
       await openPanelTab(cdp2, 'memory')
+      await waitForCondition(
+        cdp2,
+        `(document.querySelector('.dfy-companion-panel')?.innerText || '').includes('蓝鲸博士')`,
+        5_000,
+        'memory tab auto-refreshed with 蓝鲸博士',
+      ).catch(() => {})
       const memTabAfterR6 = await cdp2.eval(
         `(document.querySelector('.dfy-companion-panel')?.innerText || '')`,
       )

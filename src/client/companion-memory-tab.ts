@@ -276,8 +276,10 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
       })
     }, [snap.companionState?.legacyRemediationSummary])
 
-    async function loadMemories(): Promise<void> {
-      setLoading(true)
+    async function loadMemories(opts?: { silent?: boolean }): Promise<void> {
+      if (!opts?.silent) {
+        setLoading(true)
+      }
       setError(null)
       try {
         const res =
@@ -294,15 +296,18 @@ export function createCompanionMemoryTab(store: DafeiyuClientStore): React.FC {
         if (!mountedRef.current) return
         setError(formatApiError(err))
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && !opts?.silent) {
           setLoading(false)
         }
       }
     }
 
+    const lastRefreshSeqRef = React.useRef<number>(snap.memoriesRefreshSeq)
     React.useEffect(() => {
-      void loadMemories()
-    }, [store])
+      const isBackgroundRefresh = snap.memoriesRefreshSeq !== lastRefreshSeqRef.current
+      lastRefreshSeqRef.current = snap.memoriesRefreshSeq
+      void loadMemories({ silent: isBackgroundRefresh })
+    }, [store, snap.memoriesRefreshSeq])
 
     function handleDismissRemediation(): void {
       if (remediationSummary) {

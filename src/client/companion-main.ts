@@ -634,6 +634,7 @@ export function createCompanionMain(
             void store.refreshCompanionCards()
             void store.refreshCompanionActivityView()
             void store.refreshCompanionState()
+            store.notifyMemoriesDirty()
           }, 150)
         }
       }

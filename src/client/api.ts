@@ -3036,6 +3036,7 @@ export interface DafeiyuStoreSnapshot {
   checkingInFlight: boolean
   panelOpen: boolean
   panelOpenSignalSeq: number
+  memoriesRefreshSeq: number
   panelWidthPx: number
   activePanelTab: CompanionPanelTab
   focusedCommitmentId: string | null
@@ -3094,6 +3095,7 @@ export interface DafeiyuClientStore {
   setCompanionCards(cards: CompanionClientCard[]): void
   setActiveDrawer(drawer: CompanionDrawerId | null): void
   setPanelOpen(open: boolean): void
+  notifyMemoriesDirty(): void
   setPanelWidth(px: number): void
   setActivePanelTab(tab: CompanionPanelTab, focusCommitmentId?: string | null): void
   setActiveSessionId(sessionId: string | null): void
@@ -3226,6 +3228,7 @@ export function createDafeiyuClientStore(opts: {
     checkingInFlight: false,
     panelOpen: loadedPanelUi.prefs.panelOpen,
     panelOpenSignalSeq: 0,
+    memoriesRefreshSeq: 0,
     panelWidthPx: loadedPanelUi.prefs.panelWidthPx,
     activePanelTab: loadedPanelUi.prefs.activeTab,
     focusedCommitmentId: null,
@@ -3840,6 +3843,10 @@ export function createDafeiyuClientStore(opts: {
       update({ panelOpen: false })
       persistPanelUi()
       scheduleUiPrefsSync({ panelOpen: false })
+    },
+    notifyMemoriesDirty() {
+      if (disposed) return
+      update({ memoriesRefreshSeq: snapshot.memoriesRefreshSeq + 1 })
     },
     setPanelWidth(px) {
       const clamped = clampStoredPanelWidth(px)

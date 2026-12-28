@@ -4123,4 +4123,72 @@ describe('M3.5 Task 12: Memory tab, Custom tab & retirement of legacy companion-
     miniHost.unmount()
     store.dispose()
   })
+
+  it('Memory tab silently refreshes live memories when store.notifyMemoriesDirty() fires after a chat turn', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMemoryTab } = await import('../src/client/companion-memory-tab.js')
+
+    let salutation = '平时称呼用户为小海豚。'
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/__dafeiyu/companion/memories')) {
+        return new Response(
+          JSON.stringify({
+            memories: [
+              {
+                id: 'mem_sal',
+                layer: 'user',
+                canonicalKey: 'user:salutation',
+                title: '称呼偏好',
+                summary: salutation,
+                status: 'active',
+                userLocked: true,
+                importance: 'high',
+                provenance: [
+                  {
+                    sourceKind: 'companion_chat',
+                    sourceRef: 'cmp:1',
+                    observedAt: '2026-12-28T05:00:00.000Z',
+                    confidence: 1,
+                    userConfirmed: true,
+                  },
+                ],
+                createdAt: '2026-12-28T05:00:00.000Z',
+                updatedAt: '2026-12-28T05:00:00.000Z',
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    const MemoryTab = createCompanionMemoryTab(store)
+    miniHost.mount(MemoryTab, {})
+    await flushAsync(20)
+    expect(miniHost.textOf(miniHost.getTree())).toContain('小海豚')
+
+    // Simulate chat turn overriding the locked memory and companion-main calling notifyMemoriesDirty()
+    salutation = '以后改称呼用户为蓝鲸博士。'
+    store.notifyMemoriesDirty()
+    await flushAsync(20)
+    expect(miniHost.textOf(miniHost.getTree())).toContain('蓝鲸博士')
+
+    miniHost.unmount()
+    store.dispose()
+  })
 })
