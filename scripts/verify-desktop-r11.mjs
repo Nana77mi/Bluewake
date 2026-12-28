@@ -308,7 +308,52 @@ async function main() {
     const activeModel = await waitForInteractiveModelReady(cdp, 600_000)
     await sleep(600)
 
-    // Complete onboarding cleanly if fresh state
+    // Configure strictly isolated allowlistRoots + synthetic Codex/AGY sourceConfigs BEFORE any consent!
+    const bootstrapState = (await apiGet(cdp, '/__dafeiyu/state')).body
+    const existingRoots = Array.isArray(bootstrapState?.settings?.allowlistRoots)
+      ? bootstrapState.settings.allowlistRoots
+      : []
+    const existingSourceConfigs =
+      bootstrapState?.settings?.sourceConfigs &&
+      typeof bootstrapState.settings.sourceConfigs === 'object'
+        ? bootstrapState.settings.sourceConfigs
+        : {}
+    const settingsRes = await safeR11ApiPost(
+      cdp,
+      '/__dafeiyu/settings',
+      {
+        allowlistRoots: Array.from(
+          new Set([...existingRoots, fixtures.cmccCrawlerDir, fixtures.xiaobanDir]),
+        ),
+        sourceConfigs: {
+          ...existingSourceConfigs,
+          codex: { rootDir: fixtures.syntheticCodexDir },
+          agy: { rootDir: fixtures.syntheticAgyDir },
+        },
+        autonomousDailyTokenCap: 2_000_000,
+      },
+      'PATCH',
+    )
+    const timezone =
+      settingsRes.body?.settings?.timezone || bootstrapState?.settings?.timezone || 'Asia/Shanghai'
+
+    // Verify source paths point strictly to isolated synthetic directories
+    const sourcesProbe = (await apiGet(cdp, '/__dafeiyu/sources')).body?.sources ?? []
+    const codexSrc = sourcesProbe.find((s) => s.id === 'codex')
+    const agySrc = sourcesProbe.find((s) => s.id === 'agy')
+    const norm = (p) => path.resolve(String(p || '')).toLowerCase()
+    if (
+      !codexSrc ||
+      !agySrc ||
+      norm(codexSrc?.detect?.path) !== norm(fixtures.syntheticCodexDir) ||
+      norm(agySrc?.detect?.path) !== norm(fixtures.syntheticAgyDir)
+    ) {
+      throw new Error(
+        `Isolated source path mismatch: codex=${codexSrc?.detect?.path} agy=${agySrc?.detect?.path}`,
+      )
+    }
+
+    // Complete onboarding cleanly if fresh state (strictly AFTER source isolation is verified!)
     const initialBootState = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
     if (!initialBootState?.onboarded) {
       await safeR11ApiPost(
@@ -322,38 +367,6 @@ async function main() {
         'PATCH',
       )
       await sleep(500)
-    }
-
-    // Configure strictly isolated allowlistRoots + synthetic Codex/AGY source directories
-    const settingsRes = await safeR11ApiPost(
-      cdp,
-      '/__dafeiyu/settings',
-      {
-        allowlistRoots: [fixtures.cmccCrawlerDir, fixtures.xiaobanDir],
-        sourceConfigs: {
-          codex: { sessionsDir: fixtures.syntheticCodexDir },
-          agy: { brainDir: fixtures.syntheticAgyDir },
-        },
-        autonomousDailyTokenCap: 2_000_000,
-      },
-      'PATCH',
-    )
-    const timezone = settingsRes.body?.settings?.timezone || 'Asia/Shanghai'
-
-    // Verify source paths point strictly to isolated synthetic directories
-    const sourcesProbe = (await apiGet(cdp, '/__dafeiyu/sources')).body?.sources ?? []
-    const codexSrc = sourcesProbe.find((s) => s.id === 'codex')
-    const agySrc = sourcesProbe.find((s) => s.id === 'agy')
-    const norm = (p) => path.resolve(String(p || '')).toLowerCase()
-    if (
-      !codexSrc ||
-      !agySrc ||
-      norm(codexSrc.path) !== norm(fixtures.syntheticCodexDir) ||
-      norm(agySrc.path) !== norm(fixtures.syntheticAgyDir)
-    ) {
-      throw new Error(
-        `Isolated source path mismatch: codex=${codexSrc?.path} agy=${agySrc?.path}`,
-      )
     }
 
     // Send one brief opening greeting so continuous companion segment (cmp_...) is live (do NOT create commitments)
