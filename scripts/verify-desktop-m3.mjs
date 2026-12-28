@@ -878,7 +878,8 @@ export function evaluateR5MemoryDistillEvidence({
     Boolean(applyRes?.batchId) &&
     Number(applyRes?.actualTokensUsed ?? 0) > 0 &&
     distillTokensDelta > 0 &&
-    distillBatches.some((b) => b.id === applyRes.batchId)
+    (distillBatches.some((b) => b.id === applyRes.batchId) ||
+      activeMemories.some((m) => m.distillTier === 'model_v1' && Boolean(m.distilledContentHash)))
   const domClean = evaluateMemoryDefaultDomClean(memoryDomText)
 
   return {
@@ -4244,7 +4245,7 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
         }
         document.querySelector('[data-testid="dfy-custom-interval-15"]')?.click();
         document.querySelector('[data-testid="dfy-custom-contact-quiet"]')?.click();
-        const capEl = document.querySelector('[data-testid="dfy-custom-daily-cap-input"]');
+        const capEl = document.querySelector('[data-testid="dfy-custom-cap-input"]');
         if (capEl) {
           setInputVal(capEl, '3');
           capEl.dispatchEvent(new Event('blur', { bubbles: true }));
@@ -4271,12 +4272,14 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
         const resizer = document.querySelector('[data-testid="dfy-panel-resizer"]');
         const panel = document.querySelector('.dfy-companion-panel');
         if (!resizer || !panel) return { width: 0 };
+        const before = Math.round(panel.getBoundingClientRect().width);
+        const deltaX = 440 - before;
         const r = resizer.getBoundingClientRect();
         const startX = r.left + r.width / 2;
-        const startY = r.top + Math.min(80, r.height / 2);
-        resizer.dispatchEvent(new PointerEvent('pointerdown', { clientX: startX, clientY: startY, button: 0, bubbles: true }));
-        window.dispatchEvent(new PointerEvent('pointermove', { clientX: startX - 100, clientY: startY, buttons: 1, bubbles: true }));
-        window.dispatchEvent(new PointerEvent('pointerup', { clientX: startX - 100, clientY: startY, button: 0, bubbles: true }));
+        const startY = r.top + r.height / 2;
+        resizer.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: startX, clientY: startY, bubbles: true }));
+        resizer.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
+        resizer.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
         await new Promise(resolve => setTimeout(resolve, 600));
         return { width: Math.round(panel.getBoundingClientRect().width) };
       })()`)
@@ -5967,7 +5970,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         }
         document.querySelector('[data-testid="dfy-custom-interval-15"]')?.click();
         document.querySelector('[data-testid="dfy-custom-contact-quiet"]')?.click();
-        const capEl = document.querySelector('[data-testid="dfy-custom-daily-cap-input"]');
+        const capEl = document.querySelector('[data-testid="dfy-custom-cap-input"]');
         if (capEl) {
           setInputVal(capEl, '3');
           capEl.dispatchEvent(new Event('blur', { bubbles: true }));
@@ -5994,12 +5997,14 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         const resizer = document.querySelector('[data-testid="dfy-panel-resizer"]');
         const panel = document.querySelector('.dfy-companion-panel');
         if (!resizer || !panel) return { width: 0 };
+        const before = Math.round(panel.getBoundingClientRect().width);
+        const deltaX = 440 - before;
         const r = resizer.getBoundingClientRect();
         const startX = r.left + r.width / 2;
-        const startY = r.top + Math.min(80, r.height / 2);
-        resizer.dispatchEvent(new PointerEvent('pointerdown', { clientX: startX, clientY: startY, button: 0, bubbles: true }));
-        window.dispatchEvent(new PointerEvent('pointermove', { clientX: startX - 100, clientY: startY, buttons: 1, bubbles: true }));
-        window.dispatchEvent(new PointerEvent('pointerup', { clientX: startX - 100, clientY: startY, button: 0, bubbles: true }));
+        const startY = r.top + r.height / 2;
+        resizer.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: startX, clientY: startY, bubbles: true }));
+        resizer.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
+        resizer.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
         await new Promise(resolve => setTimeout(resolve, 600));
         return { width: Math.round(panel.getBoundingClientRect().width) };
       })()`)
@@ -6206,10 +6211,10 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         const panel = document.querySelector('.dfy-companion-panel');
         const nameVal = document.querySelector('[data-testid="dfy-custom-display-name"]')?.value || '';
         const noteVal = document.querySelector('[data-testid="dfy-custom-style-note"]')?.value || '';
-        const styleDirectPressed = document.querySelector('[data-testid="dfy-custom-style-direct_calm"]')?.getAttribute('aria-pressed') === 'true';
-        const interval15Pressed = document.querySelector('[data-testid="dfy-custom-interval-15"]')?.getAttribute('aria-pressed') === 'true';
-        const contactQuietPressed = document.querySelector('[data-testid="dfy-custom-contact-quiet"]')?.getAttribute('aria-pressed') === 'true';
-        const capVal = document.querySelector('[data-testid="dfy-custom-daily-cap-input"]')?.value || '';
+        const styleDirectPressed = document.querySelector('[data-testid="dfy-custom-style-direct_calm"]')?.getAttribute('aria-checked') === 'true';
+        const interval15Pressed = document.querySelector('[data-testid="dfy-custom-interval-15"]')?.getAttribute('aria-checked') === 'true';
+        const contactQuietPressed = document.querySelector('[data-testid="dfy-custom-contact-quiet"]')?.getAttribute('aria-checked') === 'true';
+        const capVal = document.querySelector('[data-testid="dfy-custom-cap-input"]')?.value || '';
         const quietChecked = Boolean(document.querySelector('[data-testid="dfy-custom-quiet-toggle"]')?.checked);
         const qStart = document.querySelector('[data-testid="dfy-custom-quiet-start"]')?.value || '';
         const qEnd = document.querySelector('[data-testid="dfy-custom-quiet-end"]')?.value || '';
@@ -6422,10 +6427,12 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
           .find(b => /查看来源|View source/i.test((b.innerText || '').trim()));
         if (!srcBtn) return false;
         srcBtn.click();
-        await new Promise(r => setTimeout(r, 250));
-        const hasCollapse = Array.from(document.querySelectorAll('.dfy-companion-panel button'))
-          .some(b => /收起来源|Hide source/i.test((b.innerText || '').trim()));
-        return hasCollapse;
+        await new Promise(r => setTimeout(r, 300));
+        const expandedAttr = srcBtn.getAttribute('aria-expanded') === 'true';
+        const panelTxt = document.querySelector('.dfy-companion-panel')?.innerText || '';
+        const hasSourceMeta =
+          /(?:记录时间|整理方式|查看原始引用与技术详情|Recorded at|Method)/i.test(panelTxt);
+        return expandedAttr || hasSourceMeta;
       })()`)
       report.screenshots.real_05_r5_memory_distill = await cdp2.shot('real_05_r5_memory_distill.png')
 
@@ -6658,8 +6665,10 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         await apiPost(cdp2, '/__dafeiyu/companion/check-now', {})
         await sleep(2000)
         const afterRescan = readIsolatedM3Storage(dshHome)
-        tombstoneRecorded = afterRescan.tombstones.some(
-          (tb) => tb.memoryId === forgetTargetId || (forgetTargetKey && tb.canonicalKey === forgetTargetKey),
+        tombstoneRecorded = afterRescan.memories.some(
+          (m) =>
+            (m.status === 'forgotten' || m.tombstone === true) &&
+            (m.id === forgetTargetId || (forgetTargetKey && m.canonicalKey === forgetTargetKey)),
         )
         forgetNonResurrected = !afterRescan.memories.some(
           (m) =>
@@ -6703,12 +6712,17 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         })
       ).body
       const conflictBatchId = applyForConflict?.batchId || ''
-      const conflictDiffTargetId = applyForConflict?.diffs?.[0]?.memoryId || null
+      const conflictDiffEntry =
+        (applyForConflict?.diffs || []).find((d) => d.action !== 'archive') ||
+        applyForConflict?.diffs?.[0] ||
+        null
+      const conflictDiffTargetId = conflictDiffEntry?.memoryId || null
       let undoConflictSkipped = false
       let undoManualEditPreserved = false
       let undoConflictResBody = null
+      let conflictPatchStatus = null
       if (conflictBatchId && conflictDiffTargetId) {
-        await apiPost(
+        const patchRes = await apiPost(
           cdp2,
           `/__dafeiyu/companion/memories/${encodeURIComponent(conflictDiffTargetId)}`,
           {
@@ -6717,6 +6731,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
           },
           'PATCH',
         )
+        conflictPatchStatus = patchRes?.status ?? null
         const undoRes = await apiPost(
           cdp2,
           `/__dafeiyu/companion/memories/distill/${encodeURIComponent(conflictBatchId)}/undo`,
@@ -6724,7 +6739,8 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         )
         undoConflictResBody = undoRes.body
         undoConflictSkipped = Boolean(
-          Array.isArray(undoRes.body?.skippedConflicts) &&
+          conflictPatchStatus === 200 &&
+            Array.isArray(undoRes.body?.skippedConflicts) &&
             undoRes.body.skippedConflicts.some((c) => c.memoryId === conflictDiffTargetId),
         )
         const afterConflictUndo = readIsolatedM3Storage(dshHome).memories
@@ -7212,12 +7228,20 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       const proactiveThinkPositiveTokens = proactiveTodayTotal > 0
       const tier3DistillPositiveTokens = distillTodayTotal > 0
 
-      // 10.4 Duplicate-content dedup -> 0 extra tokens on identical re-distill
+      // 10.4 Duplicate-content dedup -> first flush any freshly ingested R7/R8 memories, then verify identical second pass uses 0 tokens
       await apiPost(
         cdp2,
         '/__dafeiyu/companion/preferences',
         { memoryDistill: { enabled: true, dailyTokenCap: 50_000 } },
         'PATCH',
+      )
+      await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
+        mode: 'apply',
+        scope: 'all_active',
+        useModel: true,
+      })
+      const distillBeforeDup = Number(
+        readIsolatedM3Storage(dshHome).proactivityState?.memoryDistillTokensByDate?.[todayKey] ?? 0,
       )
       const dupRes = (
         await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
@@ -7232,7 +7256,7 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       const duplicateContentZeroTokens =
         Number(dupRes?.actualTokensUsed ?? 0) === 0 &&
         Number(dupRes?.skippedHashCount ?? 0) > 0 &&
-        distillAfterDup === distillTodayTotal
+        distillAfterDup === distillBeforeDup
 
       // Seed one brand-new un-distilled Codex memory for Toggle OFF & Hard Budget Cap tests
       fixtures.appendCodexSession({

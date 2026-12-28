@@ -118,6 +118,10 @@ export interface DshAgent {
     maxSteps?: number
     [key: string]: unknown
   }
+  model?: {
+    current?(): ModelRef | undefined
+    select?(selection: ModelRef): void
+  }
   status?: string
   inject(msg: DshUserMessage | unknown): void | Promise<void>
   followup(msg: DshUserMessage | unknown): void | Promise<void>

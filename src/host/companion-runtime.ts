@@ -530,6 +530,7 @@ export class CompanionRuntime {
   private resumedFromDisk = false
   private readonly turnStates = new Map<string, CompanionTurnState>()
   private readonly userTurnEpochs = new Map<string, { seq: number; startedAtMs: number }>()
+  private readonly sessionInitialModelRefs = new Map<string, ModelRef>()
   private readonly turnStartDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
   private readonly turnEndDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
   private readonly userMessageDedup: TurnDedupState = { objects: new WeakSet<object>(), keys: new Set<string>() }
@@ -562,6 +563,62 @@ export class CompanionRuntime {
   private clearTurnTracking(sessionId: string): void {
     this.turnStates.delete(sessionId)
     this.userTurnEpochs.delete(sessionId)
+    this.sessionInitialModelRefs.delete(sessionId)
+  }
+
+  /**
+   * Synchronize a live companion session's model selection when the host default provider changes
+   * (for example, pre-login `deepseek-official` transitioning to authenticated `deepseek-account`
+   * after interactive sign-in), without overriding a user's manual model choice on the same provider.
+   */
+  syncSessionModelWithDefault(
+    sessionId: string,
+    opts?: { forceProviderHeal?: boolean },
+  ): boolean {
+    const liveDefault = this.deps.getModelRef?.()
+    if (!liveDefault?.provider || !liveDefault?.model) return false
+    const agent = this.deps.adapter.getAgent(sessionId)
+    if (!agent?.model?.select) return false
+    const current = agent.model.current?.()
+    if (
+      current &&
+      current.provider === liveDefault.provider &&
+      current.model === liveDefault.model &&
+      (current.reasoningEffort ?? undefined) === (liveDefault.reasoningEffort ?? undefined)
+    ) {
+      return false
+    }
+    const providerChanged = !current || current.provider !== liveDefault.provider
+    if (!providerChanged) return false
+    const initial = this.sessionInitialModelRefs.get(sessionId)
+    const currentMatchesInitial = Boolean(
+      current &&
+        initial &&
+        current.provider === initial.provider &&
+        current.model === initial.model &&
+        (current.reasoningEffort ?? undefined) === (initial.reasoningEffort ?? undefined),
+    )
+    const isPreLoginOfficialFallback =
+      current?.provider === 'deepseek-official' && liveDefault.provider !== 'deepseek-official'
+    if (
+      !current ||
+      currentMatchesInitial ||
+      isPreLoginOfficialFallback ||
+      opts?.forceProviderHeal === true
+    ) {
+      try {
+        agent.model.select({
+          provider: liveDefault.provider,
+          model: liveDefault.model,
+          ...(liveDefault.reasoningEffort ? { reasoningEffort: liveDefault.reasoningEffort } : {}),
+        })
+        this.sessionInitialModelRefs.set(sessionId, { ...liveDefault })
+        return true
+      } catch {
+        return false
+      }
+    }
+    return false
   }
 
   private bumpUserTurnEpoch(sessionId: string, explicitTurn?: number): number {
@@ -788,6 +845,14 @@ export class CompanionRuntime {
     this.clearUserUtterance(state)
     state.currentTurnNumber = undefined
 
+    // Self-heal pre-login provider mismatch if the turn ended with a missing credential error.
+    if (eventObj && typeof eventObj === 'object') {
+      const serialized = JSON.stringify(eventObj)
+      if (/MISSING_CREDENTIAL|no API key for provider route/i.test(serialized)) {
+        this.syncSessionModelWithDefault(sessionId, { forceProviderHeal: true })
+      }
+    }
+
     if (state.activeTurnOrigin === 'user') {
       state.activeTurnOrigin = 'idle'
       state.preFlippedSystem = false
@@ -1009,14 +1074,18 @@ export class CompanionRuntime {
     await fs.mkdir(this.deps.companionCwd, { recursive: true }).catch(() => {})
     const sessionId = createId('cmp')
 
+    const initialModelRef = this.deps.getModelRef?.()
     try {
       await this.deps.adapter.createCompanionSideSession({
         sessionId,
         cwd: this.deps.companionCwd,
         title: '大肥鱼',
-        modelRef: this.deps.getModelRef?.(),
+        modelRef: initialModelRef,
         setup: this.buildZeroPresetSetup(sessionId),
       })
+      if (initialModelRef?.provider && initialModelRef?.model) {
+        this.sessionInitialModelRefs.set(sessionId, { ...initialModelRef })
+      }
     } catch (err) {
       this.deps.adapter.unregisterOwnership(sessionId)
       throw err
@@ -1078,15 +1147,21 @@ export class CompanionRuntime {
       }
 
       if (this.deps.adapter.getAgent(existingSeg.sessionId)) {
+        this.syncSessionModelWithDefault(existingSeg.sessionId)
         return { segment: existingSeg, resumed: this.resumedFromDisk }
       }
 
+      const resumeModelRef = this.deps.getModelRef?.()
       try {
         await this.deps.adapter.resumeCompanionSideSession({
           sessionId: existingSeg.sessionId,
-          modelRef: this.deps.getModelRef?.(),
+          modelRef: resumeModelRef,
           setup: this.buildZeroPresetSetup(existingSeg.sessionId),
         })
+        if (resumeModelRef?.provider && resumeModelRef?.model) {
+          this.sessionInitialModelRefs.set(existingSeg.sessionId, { ...resumeModelRef })
+        }
+        this.syncSessionModelWithDefault(existingSeg.sessionId)
         this.resumedFromDisk = true
         if (meta.lastRecoveryError !== undefined) {
           await this.deps.m3Store.updateCompanionMeta((cur) => {
@@ -1443,6 +1518,9 @@ export class CompanionRuntime {
     const legacyRemediationSummary = this.deps.getLegacyRemediationSummary?.()
 
     const activeSegId = latestMeta.activeCompanionSegmentId ?? null
+    if (activeSegId) {
+      this.syncSessionModelWithDefault(activeSegId)
+    }
     const activeSeg = activeSegId ? this.deps.m3Store.table('companion_segments').get(activeSegId) : undefined
     const memEpoch = activeSegId ? this.userTurnEpochs.get(activeSegId)?.seq : undefined
     const segTurnCount =

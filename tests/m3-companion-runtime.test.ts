@@ -278,6 +278,7 @@ function makeMockCtx(opts?: {
 function createHarness(opts?: Parameters<typeof makeMockCtx>[0] & {
   systemPromptText?: string
   isLeaseOwner?: () => boolean
+  getModelRef?: () => { provider: string; model: string; reasoningEffort?: string } | undefined
   registerCompanionTools?: (agentCtx: any, sessionId: string) => () => void
   onSegmentRotated?: (info: any) => void
   onUnreadChanged?: (count: number) => void
@@ -308,6 +309,7 @@ function createHarness(opts?: Parameters<typeof makeMockCtx>[0] & {
     getLeaseOwnerPid: () => 4242,
     getAllowlistRoots: () => [companionCwd],
     getSystemPromptText: () => opts?.systemPromptText ?? '你是大肥鱼，用户的独立常驻伙伴。',
+    getModelRef: opts?.getModelRef,
     registerCompanionTools: opts?.registerCompanionTools,
     mountZeroPresetSupport: async () => {},
     onSegmentRotated: opts?.onSegmentRotated,
@@ -2130,5 +2132,72 @@ describe('M3 Companion Runtime (Task 2)', () => {
       data: { turn: 24 },
     })
     expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+  })
+
+  it('syncs pre-login deepseek-official companion session to authenticated deepseek-account without clobbering manual same-provider switches', async () => {
+    let defaultModel: { provider: string; model: string; reasoningEffort?: string } = {
+      provider: 'deepseek-official',
+      model: 'deepseek-flash',
+    }
+    const h = createHarness({
+      getModelRef: () => defaultModel,
+    })
+    const ensured = await h.runtime.ensureActiveSession()
+    const sessionId = ensured.segment!.sessionId
+    const rec = h.agentsMap.get(sessionId)!
+
+    let selectedModel: { provider: string; model: string; reasoningEffort?: string } = {
+      provider: 'deepseek-official',
+      model: 'deepseek-flash',
+    }
+    const selectSpy = vi.fn((next: { provider: string; model: string; reasoningEffort?: string }) => {
+      selectedModel = { ...next }
+    })
+    rec.agent.model = {
+      current: () => ({ ...selectedModel }),
+      select: selectSpy,
+    }
+
+    // 1. User logs in interactively -> default model provider flips from deepseek-official to deepseek-account
+    defaultModel = {
+      provider: 'deepseek-account',
+      model: 'deepseek-flash',
+      reasoningEffort: 'high',
+    }
+    await h.runtime.getPublicState()
+    expect(selectSpy).toHaveBeenCalledTimes(1)
+    expect(selectSpy).toHaveBeenCalledWith({
+      provider: 'deepseek-account',
+      model: 'deepseek-flash',
+      reasoningEffort: 'high',
+    })
+    expect(selectedModel).toEqual(defaultModel)
+
+    // 2. User manually switches model within deepseek-account (Flash -> Pro): must NOT be clobbered
+    selectedModel = {
+      provider: 'deepseek-account',
+      model: 'deepseek-pro',
+      reasoningEffort: 'high',
+    }
+    selectSpy.mockClear()
+    await h.runtime.getPublicState()
+    expect(selectSpy).not.toHaveBeenCalled()
+    expect(selectedModel.model).toBe('deepseek-pro')
+
+    // 3. MISSING_CREDENTIAL turn/end error self-heals a stale provider back to live default provider
+    selectedModel = { provider: 'stale-provider', model: 'stale-model' }
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 201,
+      data: {
+        turn: 1,
+        reason: {
+          kind: 'error',
+          error: { message: 'MISSING_CREDENTIAL: no API key for provider route "stale-provider"' },
+        },
+      },
+    })
+    expect(selectSpy).toHaveBeenCalledTimes(1)
+    expect(selectedModel).toEqual(defaultModel)
   })
 })
