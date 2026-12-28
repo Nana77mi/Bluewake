@@ -44,29 +44,29 @@
 
 ## See It in Action
 
-Bluewake lives natively inside DeepSeek Harness as **one continuous conversation**. You keep the familiar native composer, Markdown streaming, attachments, model switcher, and approval flow — while she quietly tracks commitments, remembers project context, and runs background workers behind the scenes.
+Bluewake lives natively inside DeepSeek Harness as **one continuous conversation** paired with a **collapsible, resizable right-hand companion panel** (`Activity`, `Memory`, `Customize`). You keep the familiar native composer, Markdown streaming, attachments, model switcher, and approval flow — while she quietly tracks commitments, distills long-term memory, and runs background workers side by side without blocking the chat.
 
 <p align="center">
-  <img src="./docs/assets/demos/bluewake-walkthrough.gif" alt="Real DeepSeek Harness Desktop walkthrough showing Bluewake opt-in consent, natural-language delegation, unread badge while away, proactive follow-up card, matters drawer, and local memory drawer" width="100%" />
+  <img src="./docs/assets/demos/bluewake-walkthrough.gif" alt="Real DeepSeek Harness Desktop walkthrough showing Bluewake opt-in consent, natural-language delegation with the live three-column companion panel, unread badge while away, proactive follow-up beside the Activity timeline, distilled Memory tab, and Customize tab in Dark Mode" width="100%" />
 </p>
 
 <p align="center">
-  <sub>Captured directly from an isolated DeepSeek Harness Desktop instance running <code>dsh-dafeiyu</code> with synthetic test workspace data (<code>ingestion-pipeline</code>) and zero personal records.</sub>
+  <sub>Captured directly from an isolated DeepSeek Harness Desktop instance running <code>dsh-dafeiyu</code> (M3.5) with synthetic test workspace data (<code>ingestion-pipeline</code>) and zero personal records.</sub>
 </p>
 
 <details>
 <summary><strong>Inspect individual high-resolution screens</strong> (4 real Desktop captures)</summary>
 <br />
 
-| Transparent Opt-In Consent | Proactive Follow-Up & Inline Action Card |
+| Transparent Opt-In Consent | Proactive Follow-Up & Live Activity Panel |
 | :---: | :---: |
-| <img src="./docs/assets/screenshots/welcome-consent.png" alt="Bluewake welcome screen with transparent opt-in source selection where all sources start unchecked" width="100%" /> | <img src="./docs/assets/screenshots/proactive-followup.png" alt="Bluewake proactive follow-up message and inline action card inside the continuous conversation" width="100%" /> |
-| *Every tool source starts unchecked; background watching is a separate opt-in.* | *Read-only verification finishes in the background and lands right back in the same thread.* |
+| <img src="./docs/assets/screenshots/welcome-consent.png" alt="Bluewake welcome screen with transparent opt-in source selection where all sources start unchecked" width="100%" /> | <img src="./docs/assets/screenshots/proactive-followup.png" alt="Bluewake proactive follow-up message and inline action card beside the docked Activity companion panel" width="100%" /> |
+| *Every tool source starts unchecked; background watching is a separate opt-in.* | *Read-only verification finishes in the background and syncs side by side with the Activity timeline.* |
 
-| Matters & Promises Drawer | Persistent Local Memory Drawer |
+| Distilled Local Memory Panel | Customize Panel & Dark Mode |
 | :---: | :---: |
-| <img src="./docs/assets/screenshots/matters-drawer.png" alt="Bluewake Matters and Promises slide-over drawer showing tracked commitment and active matter" width="100%" /> | <img src="./docs/assets/screenshots/memory-drawer.png" alt="Bluewake Memory drawer showing editable user preferences, project context, and standalone local storage status" width="100%" /> |
-| *Delegated watches and active threads stay synchronized without manual dashboards.* | *Inspect, edit, or forget any saved memory; works completely standalone without external wikis.* |
+| <img src="./docs/assets/screenshots/memory-panel.png" alt="Bluewake Memory tab inside the right companion panel showing distilled About You, Preferences, Projects, and Recent Context sections without blocking the chat" width="100%" /> | <img src="./docs/assets/screenshots/customize-dark.png" alt="Bluewake Customize tab in Dark Mode showing persona, reply style, decoupled background check cadence, proactive contact level, daily message cap, and quiet hours" width="100%" /> |
+| *Cleanly distilled memories organized by topic with source drill-down, lock/edit, and forget — zero modal overlay.* | *Tune persona, check cadence vs. contact level, daily limits, and quiet hours in light or dark mode.* |
 
 </details>
 
@@ -156,12 +156,13 @@ Every line below matches the actual codebase on disk — distinguishing what wor
 
 | Capability | Status | Details |
 | :--- | :---: | :--- |
-| Continuous native companion & upward history | **Implemented** | Embedded `conversation.content` shell, hidden `origin: 'side'` continuity, zero-preset cold-restart resume, bilingual UI (`en` / `zh`) |
-| 5-layer local memory (`user` / `project` / `matter` / `commitment` / `episodic`) | **Implemented** | Local-first in isolated `dafeiyu_m3_v1` storage with search, edit, supersede history, and forget tombstones |
-| Natural-language delegation & 10 companion tools | **Implemented** | Matters, scoped commitments, workspace-tail log probes, background dispatch, and deterministic inline cards |
-| 5-stage proactivity & checkpointed catch-up | **Implemented** | Zero-token local triage, quiet hours, daily token caps, sleep/restart checkpoint resume, and honest incomplete-check reporting |
+| Dot-style three-column companion panel & continuous chat | **Implemented** | Resizable docked panel (`Activity` / `Memory` / `Customize`) with whale-girl live status, short-reply bubbles + full-width technical Markdown, zero-preset cold-restart resume, light/dark themes, and bilingual UI (`en` / `zh`) |
+| 5-layer local memory & 3-tier governance | **Implemented** | Isolated `dafeiyu_m3_v1` storage with zero-token rule cleanup, turn-inline updates, opt-in budget-capped model distillation (preview / apply / conflict-safe undo), user-locked supersede chains, and forget tombstones |
+| Natural-language delegation & 10 companion tools | **Implemented** | Deduplicated follow-ups, scoped commitments, workspace-tail log probes, background dispatch, and deterministic inline cards |
+| Decoupled check cadence, contact level & checkpointed catch-up | **Implemented** | Independent background check frequency (`15m` / `30m` / `1h` / custom) vs. contact level (`Quiet` / `Balanced` / `Active`), daily proactive message cap, quiet hours, atomic token budget reservation, and sleep/restart catch-up |
+| Custom persona & reply style | **Implemented** | Nickname, persona presets, and custom reply instructions injected into live runtime prompts and persisted across cold restarts |
 | Sentinel L0–L4 security & single-owner lease | **Implemented** | Workspace allowlist, secret redaction, root-tool & `system`-turn write guards, multi-process `owner.lease` coordination |
-| Legacy M2 workspace mode & daily recaps | **Implemented** | Non-destructive migration from `dafeiyu_v1`; reversible toggle in Settings → Advanced; built-in `panel`, `markdown-export`, and `webhook` sinks |
+| Legacy M2 workspace mode & daily recaps | **Implemented** | Non-destructive migration from `dafeiyu_v1`; reversible toggle in Customize → Advanced; built-in `panel`, `markdown-export`, and `webhook` sinks |
 | Cross-tool activity sources (`DSH`, `Codex`, `AGY`, `GitHub`, `Folder`) | **Opt-in** | All 5 sources start **off**; read-only local indexing (`GitHub` uses local `gh` CLI with allow/deny repo filters) |
 | External executors (`Codex`, `Antigravity`) | **Requires setup** | `Codex` uses `codex` CLI or subagent provider; `Antigravity` requires `@deepseek-ai/dsh-subagent-acp` (user-initiated turns only) |
 | Markdown Wiki / `AgentKB` bridge | **Optional** | Off by default; reads confirmed dirs only (`projects/`, `decisions/`, `lessons/`, `people/`, `knowledge/`); writes only to `candidates/` after first-time approval, with hash-verified undo |
@@ -238,15 +239,15 @@ dsh plugin add /path/to/Bluewake
 
 1. On your first visit, Bluewake says hello and asks whether you'd like her to inspect recent local tool history or start chatting right away.
 2. **Every source starts unchecked.** Pick only what you're comfortable sharing — background watching is controlled by a separate opt-in toggle that defaults to **off**.
-3. Add the project directories you want her to help with under **Settings → Allowed workspace roots**, then delegate naturally:
+3. Add the project directories you want her to help with under **Customize → Advanced → Allowed workspace roots**, then delegate naturally:
    > *"Keep an eye on `my-service` logs for insert failures and let me know if they come back."*
 
 ### Optional Integrations
 
-- **Codex execution:** Install the `codex` CLI on `PATH` (or configure a custom binary path in Settings) to dispatch sandboxed Codex tasks.
+- **Codex execution:** Install the `codex` CLI on `PATH` (or configure a custom binary path in **Customize → Advanced**) to dispatch sandboxed Codex tasks.
 - **Antigravity execution:** Enable `@deepseek-ai/dsh-subagent-acp` in DeepSeek Harness to delegate user-initiated tasks to Antigravity. Read-only Antigravity transcript indexing works independently when explicitly enabled.
-- **GitHub activity source:** Authenticate the local `gh` CLI (`gh auth login`) and configure optional allow/deny repository filters in Settings.
-- **Local Markdown Wiki / AgentKB:** Point **Settings → Optional external knowledge base** at any local Markdown vault structured with confirmed folders (`projects/`, `decisions/`, `lessons/`, `people/`, `knowledge/`). Starts read-only; writing to `candidates/` requires explicit first-time authorization.
+- **GitHub activity source:** Authenticate the local `gh` CLI (`gh auth login`) and configure optional allow/deny repository filters in **Customize → Data source authorization**.
+- **Local Markdown Wiki / AgentKB:** Point **Customize → External knowledge base** at any local Markdown vault structured with confirmed folders (`projects/`, `decisions/`, `lessons/`, `people/`, `knowledge/`). Starts read-only; writing to `candidates/` requires explicit first-time authorization.
 
 <br />
 
@@ -276,7 +277,7 @@ Trust comes from narrow defaults and clear boundaries — never silent access.
 - **Workspace boundaries:** The companion conversation itself holds no direct cross-project write tools. All file operations run inside target-bound workers validated against your allowlist, with path-traversal protection and sensitive-file blocks (`.env*`, `.ssh`, `.aws`, `.credentials.yaml`). If a request is ambiguous across multiple projects, Bluewake asks instead of guessing.
 - **Human-in-the-loop approvals:** Interactive turns preserve Harness's native approval flow. Even if you enable `danger-full-access` in Harness, Sentinel still blocks non-allowlist writes, Host root CUA tools unless authorized, L3 Git mutations without per-action approval, L4 destructive operations, and all background `system`-turn writes. Plugin HTTP routes (`/__dafeiyu/*`) require authentication, same-origin checks, and CSRF headers.
 - **Local storage & model transmission:** Memory, matters, commitments, logs, and recaps are stored locally under `$DSH_HOME/dafeiyu/` and isolated Harness storage domains (`dafeiyu_m3_v1` / `dafeiyu_v1`), with secret redaction applied before activity indexing or wiki candidate writes. **Note:** Conversation turns, recalled memory context, and proactive reasoning prompts are sent to whatever LLM provider you configure in DeepSeek Harness — Bluewake does not claim data never leaves your machine when calling remote model APIs.
-- **Quiet hours:** Default quiet hours (`23:00–08:00`, configurable with your timezone) hold non-urgent nudges and defer urgent items into a calm catch-up summary instead of waking you overnight.
+- **Quiet hours:** Default quiet hours (`23:00–08:00`, configurable with your timezone) pause proactive notifications while low-cost observation continues quietly in the background, holding deferred updates for a calm morning summary instead of waking you overnight.
 - **Model & token controls:** Local observation and 6-gate triage consume **0 tokens**. Bounded proactive thinking calls cap input at `8,000` tokens and output at `800` tokens, governed by a dedicated `proactiveDailyTokenCap` (`300,000` default) inside `autonomousDailyTokenCap` (`2,000,000` default). Five consecutive `silent` evaluations automatically double the heartbeat backoff (up to 6 hours).
 - **Runtime limitations:** Bluewake runs inside the DeepSeek Harness host process. **When Harness fully exits or your computer sleeps, background monitoring pauses.** When you reopen Harness, Bluewake runs a bounded, checkpointed catch-up (`<= 50` items/source, `<= 128 KiB` log tail) and honestly reports any pending, skipped, or failed checks rather than claiming everything is clear.
 - **External integrations disclosure:** External `codex` CLI subprocesses run under Codex's own sandbox (`--sandbox read-only` for L0, `workspace-write` for approved L2), and Sentinel cannot intercept reads inside an external subprocess. Antigravity ACP dispatches are restricted to user-initiated turns only. Optional Markdown wiki bridges never touch confirmed folders, never auto-promote candidates, and never run `git`.
@@ -293,6 +294,8 @@ Trust comes from narrow defaults and clear boundaries — never silent access.
 
 Explore the design specifications, implementation plans, and ecosystem research maintained in this repository:
 
+- **[M3.5 Dot Companion Panel & Governance Spec](./docs/superpowers/specs/2026-12-25-bluewake-dot-panel-design.md)** — Three-column companion panel, three-tier memory distillation & locking, decoupled check/contact proactivity, and persona persistence
+- **[M3.5 Implementation Plan & Test Matrix](./docs/superpowers/plans/2026-12-25-bluewake-dot-panel-plan.md)** — Phased implementation tasks, concurrency & undo conflict invariants, and real-model acceptance matrix
 - **[M3 Companion Design Spec](./docs/superpowers/specs/2026-12-21-dafeiyu-m3-companion-design.md)** — Native embedded companion architecture, 5-layer memory, 5-stage proactivity, L0–L4 guards, and Desktop verification notes
 - **[M3 Implementation Plan](./docs/superpowers/plans/2026-12-24-dafeiyu-m3-companion-plan.md)** — Task-by-task module interfaces, review focus, and mock/real Desktop E2E acceptance suite
 - **[M2 Multi-Source & Multi-Engine Spec](./docs/superpowers/specs/2026-12-16-dafeiyu-m2-design.md)** — Activity pool, secret redaction, external executors, sinks, and daily token budgets
