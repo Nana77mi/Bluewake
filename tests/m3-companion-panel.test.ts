@@ -1222,7 +1222,8 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
     expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
     expect(store.getSnapshot().panelOpen).toBe(true)
 
-    // External setActivePanelTab('activity', 'cmt_9') (from commitment_receipt pill click) opens narrow drawer
+    // Commitment receipt pill click (calls setPanelOpen(true) + setActivePanelTab) opens narrow drawer
+    store.setPanelOpen(true)
     store.setActivePanelTab('activity', 'cmt_9')
     expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
     expect(store.getSnapshot().activePanelTab).toBe('activity')
@@ -1230,6 +1231,119 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
 
     miniHost.unmount()
     store.dispose()
+  })
+
+  it('Fix R2 #2: reopens narrow drawer on repeat SAME commitment_receipt pill click after Esc close and ignores focus clear', async () => {
+    const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { createCompanionMain } = await import('../src/client/companion-main.js')
+
+    const fetchStub = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/companion/state')) {
+        return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrap()), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const store = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(fetchStub as any),
+      locale: { current: 'zh' },
+    })
+    await store.refresh()
+    await store.refreshCompanionState()
+
+    mockContainerWidth = 744
+    const Main = createCompanionMain(store, { getOptionalService: () => undefined })
+    miniHost.mount(Main, {})
+    await flushAsync()
+
+    // Initial narrow state is closed
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+
+    // 1. First click on receipt pill (same sequence as companion-cards.ts)
+    const seq0 = store.getSnapshot().panelOpenSignalSeq
+    store.setPanelOpen(true)
+    store.setActivePanelTab('activity', 'cmt_repeat')
+    expect(store.getSnapshot().panelOpenSignalSeq).toBe(seq0 + 1)
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
+
+    // Close narrow drawer via Esc
+    const mainDiv = miniHost.findAll((n) => n.props?.['data-dfy-companion-main'] === 'true')[0]!
+    mainDiv.props.onKeyDown({
+      key: 'Escape',
+      defaultPrevented: false,
+      repeat: false,
+      target: undefined,
+      preventDefault: vi.fn(),
+    })
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+
+    // 2. Click the SAME receipt pill again (same tab & same commitmentId, panelOpen still true!)
+    store.setPanelOpen(true)
+    store.setActivePanelTab('activity', 'cmt_repeat')
+    expect(store.getSnapshot().panelOpenSignalSeq).toBe(seq0 + 2)
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(1)
+
+    // Close narrow drawer via Esc again
+    miniHost.findAll((n) => n.props?.['data-dfy-companion-main'] === 'true')[0]!.props.onKeyDown({
+      key: 'Escape',
+      defaultPrevented: false,
+      repeat: false,
+      target: undefined,
+      preventDefault: vi.fn(),
+    })
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+
+    // 3. Clearing focusedCommitmentId to null MUST NOT increment panelOpenSignalSeq or reopen drawer
+    store.setActivePanelTab('activity', null)
+    expect(store.getSnapshot().panelOpenSignalSeq).toBe(seq0 + 2)
+    expect(store.getSnapshot().focusedCommitmentId).toBeNull()
+    expect(miniHost.findAll((n) => n.props?.className === 'dfy-companion-panel')).toHaveLength(0)
+
+    miniHost.unmount()
+    store.dispose()
+  })
+
+  it('Fix R2 #3A: keeps commitment_receipt pills pinned to latestTurn and prevents migration onto later turns when opts.turn is omitted', async () => {
+    const { selectCompanionTurnTailCards } = await import('../src/client/companion-cards.js')
+    const baseCard = {
+      id: 'card_cmt_t3',
+      sessionId: 'cmp_1',
+      kind: 'commitment_receipt' as const,
+      title: '已开始跟进：小程序构建',
+      summary: '每小时',
+      status: 'open' as const,
+      commitmentId: 'cmt_miniapp',
+      turn: 3,
+      createdAt: '2026-12-28T01:00:00.000Z',
+    }
+
+    // Matches when latestTurn === card.turn
+    const onTurn3 = selectCompanionTurnTailCards({
+      mode: 'companion',
+      activeSegmentId: 'cmp_1',
+      sessionId: 'cmp_1',
+      turn: undefined,
+      isLatestTurn: true,
+      latestTurn: 3,
+      cards: [baseCard],
+    })
+    expect(onTurn3.map((c) => c.id)).toEqual(['card_cmt_t3'])
+
+    // Does NOT migrate onto later unrelated turn 4
+    const onTurn4 = selectCompanionTurnTailCards({
+      mode: 'companion',
+      activeSegmentId: 'cmp_1',
+      sessionId: 'cmp_1',
+      turn: undefined,
+      isLatestTurn: true,
+      latestTurn: 4,
+      cards: [baseCard],
+    })
+    expect(onTurn4).toEqual([])
   })
 
   it('Polish R1 #2: refreshes cards, activityView, and state immediately (150ms debounce) on session busy -> idle transition', async () => {

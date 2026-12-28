@@ -1519,11 +1519,26 @@ describe('M3.5 Dot panel harness contracts (Task 14)', () => {
       approvalOverlayVisible: false,
       expandedProcessVisible: true,
       techShownWhenOptIn: true,
+      plainNodeSafe: true,
     })
     expect(badQuiet.pass).toBe(false)
     expect(badQuiet.failures).toEqual(
       expect.arrayContaining(['runningVisible', 'errorVisible', 'approvalOverlayVisible']),
     )
+
+    const missingPlain = mod.evaluateQuietChromeVisibility({
+      defaultAttr: 'true',
+      composerStatHidden: true,
+      completedProcessHidden: true,
+      runningVisible: true,
+      errorVisible: true,
+      alertVisible: true,
+      approvalOverlayVisible: true,
+      expandedProcessVisible: true,
+      techShownWhenOptIn: true,
+    })
+    expect(missingPlain.pass).toBe(false)
+    expect(missingPlain.failures).toContain('plainNodeSafe')
 
     expect(mod.evaluateMemoryDefaultDomClean('关于你\n称呼：小鲸\n你的项目\ncmcc-crawler').pass).toBe(true)
     const dirtyDom = mod.evaluateMemoryDefaultDomClean('来源 transcript.jsonl Assistant: 0 Token')

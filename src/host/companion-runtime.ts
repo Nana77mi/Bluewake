@@ -62,6 +62,7 @@ export interface CompanionPublicState {
   onboarded: boolean
   activeSegmentId: string | null
   segmentsCount: number
+  lastUserTurnNumber?: number
   unreadCount: number
   sourceConsent: SourceConsentState
   globalBgProactiveEnabled: boolean
@@ -563,13 +564,26 @@ export class CompanionRuntime {
     this.userTurnEpochs.delete(sessionId)
   }
 
-  private bumpUserTurnEpoch(sessionId: string): number {
+  private bumpUserTurnEpoch(sessionId: string, explicitTurn?: number): number {
     const prev = this.userTurnEpochs.get(sessionId)
-    const nextSeq = (prev?.seq ?? 0) + 1
+    const seg = this.deps.m3Store.table('companion_segments').get(sessionId)
+    const persistedFloor = typeof seg?.turnCount === 'number' && Number.isFinite(seg.turnCount) ? seg.turnCount : 0
+    const nextSeq =
+      explicitTurn !== undefined
+        ? Math.max(prev?.seq ?? 0, persistedFloor, explicitTurn)
+        : Math.max(prev?.seq ?? 0, persistedFloor) + 1
     this.userTurnEpochs.set(sessionId, {
       seq: nextSeq,
       startedAtMs: Date.now(),
     })
+    if (seg && nextSeq > persistedFloor) {
+      void Promise.resolve(
+        this.deps.m3Store.table('companion_segments').put(sessionId, {
+          ...seg,
+          turnCount: nextSeq,
+        }),
+      ).catch(() => {})
+    }
     return nextSeq
   }
 
@@ -708,7 +722,7 @@ export class CompanionRuntime {
       state.pendingPreStartTurnNumber = undefined
       state.activeTurnOrigin = 'user'
       state.preFlippedSystem = false
-      const epochSeq = this.bumpUserTurnEpoch(sessionId)
+      const epochSeq = this.bumpUserTurnEpoch(sessionId, eventTurn)
       state.currentTurnNumber = eventTurn ?? epochSeq
       // Preserve queued proactive notices so finishing this user turn never drops them.
       this.deps.adapter.setTurnOrigin(sessionId, 'user')
@@ -743,7 +757,7 @@ export class CompanionRuntime {
       state.pendingPreStartTurnNumber = undefined
       state.activeTurnOrigin = 'user'
       state.preFlippedSystem = false
-      const epochSeq = this.bumpUserTurnEpoch(sessionId)
+      const epochSeq = this.bumpUserTurnEpoch(sessionId, eventTurn)
       state.currentTurnNumber = eventTurn ?? epochSeq
       this.deps.adapter.setTurnOrigin(sessionId, 'user')
       void Promise.resolve(this.deps.onUserTurnStart?.(sessionId)).catch(() => {})
@@ -1424,11 +1438,24 @@ export class CompanionRuntime {
 
     const legacyRemediationSummary = this.deps.getLegacyRemediationSummary?.()
 
+    const activeSegId = latestMeta.activeCompanionSegmentId ?? null
+    const activeSeg = activeSegId ? this.deps.m3Store.table('companion_segments').get(activeSegId) : undefined
+    const memEpoch = activeSegId ? this.userTurnEpochs.get(activeSegId)?.seq : undefined
+    const segTurnCount =
+      typeof activeSeg?.turnCount === 'number' && Number.isFinite(activeSeg.turnCount) && activeSeg.turnCount > 0
+        ? activeSeg.turnCount
+        : undefined
+    const lastUserTurnNumber =
+      memEpoch !== undefined && memEpoch > 0
+        ? Math.max(memEpoch, segTurnCount ?? 0)
+        : segTurnCount
+
     return {
       mode: latestMeta.mode,
       onboarded: latestMeta.onboarded,
-      activeSegmentId: latestMeta.activeCompanionSegmentId ?? null,
+      activeSegmentId: activeSegId,
       segmentsCount,
+      ...(lastUserTurnNumber !== undefined ? { lastUserTurnNumber } : {}),
       unreadCount: proactivity.unreadCount,
       sourceConsent: latestMeta.sourceConsent,
       globalBgProactiveEnabled: latestMeta.globalBgProactiveEnabled,

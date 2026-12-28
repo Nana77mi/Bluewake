@@ -345,8 +345,7 @@ export function createCompanionMain(
     const panelOpenRef = React.useRef<boolean>(effectivePanelOpen)
     const isNarrowRef = React.useRef<boolean>(isNarrow)
     const prevIsNarrowRef = React.useRef<boolean>(isNarrow)
-    const prevTabRef = React.useRef(snap.activePanelTab)
-    const prevFocusRef = React.useRef(snap.focusedCommitmentId)
+    const prevOpenSignalSeqRef = React.useRef<number>(snap.panelOpenSignalSeq)
     const wasBusyRef = React.useRef<boolean>(false)
     const dragStateRef = React.useRef<{
       pointerId: number
@@ -392,21 +391,20 @@ export function createCompanionMain(
     )
 
     React.useEffect(() => {
-      if (isNarrow && !prevIsNarrowRef.current) {
+      if (isNarrow !== prevIsNarrowRef.current) {
         setNarrowDrawerOpen(false)
       }
       prevIsNarrowRef.current = isNarrow
     }, [isNarrow])
 
     React.useEffect(() => {
-      const tabChanged = snap.activePanelTab !== prevTabRef.current
-      const focusChanged = snap.focusedCommitmentId !== prevFocusRef.current
-      prevTabRef.current = snap.activePanelTab
-      prevFocusRef.current = snap.focusedCommitmentId
-      if (isNarrow && (tabChanged || focusChanged)) {
-        setNarrowDrawerOpen(true)
+      if (snap.panelOpenSignalSeq !== prevOpenSignalSeqRef.current) {
+        prevOpenSignalSeqRef.current = snap.panelOpenSignalSeq
+        if (isNarrow) {
+          setNarrowDrawerOpen(true)
+        }
       }
-    }, [isNarrow, snap.activePanelTab, snap.focusedCommitmentId])
+    }, [isNarrow, snap.panelOpenSignalSeq])
 
     React.useEffect(() => {
       if (!recoveryError) {

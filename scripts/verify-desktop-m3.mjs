@@ -58,7 +58,7 @@ export function evaluateQuietChromeVisibility(probe) {
   if (probe.approvalOverlayVisible !== true) failures.push('approvalOverlayVisible')
   if (probe.expandedProcessVisible !== true) failures.push('expandedProcessVisible')
   if (probe.techShownWhenOptIn !== true) failures.push('techShownWhenOptIn')
-  if (probe.plainNodeSafe === false) failures.push('plainNodeSafe')
+  if (probe.plainNodeSafe !== true) failures.push('plainNodeSafe')
   return { pass: failures.length === 0, failures }
 }
 
@@ -2235,7 +2235,10 @@ async function runDotLayoutAndNarrowChecks(cdp, { dragTargetPx = 440, takeShots 
   const mediumLayoutClean =
     mediumProbe.stageWidth >= 420 &&
     !mediumProbe.horizontalOverflow &&
-    ((mediumProbe.mainMode === 'docked' && mediumProbe.panelVisible && !mediumProbe.overlapsStage) ||
+    ((mediumProbe.mainMode === 'docked' &&
+      mediumProbe.panelMode === 'docked' &&
+      mediumProbe.panelVisible &&
+      !mediumProbe.overlapsStage) ||
       (mediumProbe.mainMode === 'drawer' && !mediumProbe.panelVisible && !mediumProbe.overlapsStage))
 
   const layoutPass =
@@ -2256,6 +2259,7 @@ async function runDotLayoutAndNarrowChecks(cdp, { dragTargetPx = 440, takeShots 
     scrollProbe.stayedScrolled
 
   const narrowPass =
+    narrowOpenProbe.initialCollapsedOnTransition === true &&
     narrowOpenProbe.mainMode === 'drawer' &&
     narrowOpenProbe.panelMode === 'drawer' &&
     narrowOpenProbe.panelVisible &&
@@ -3516,9 +3520,64 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       (res) => res.inFlightReused === true || res.debounced === true,
     )
 
-    // Exercise the REAL ··· → 立即检查一次 UI menu trigger
-    console.log('[M3.5] clicking real ··· -> 立即检查一次')
-    const uiCheckMenuResult = await (async () => {
+    // Exercise the REAL ··· → 立即检查一次 UI menu trigger with a scoped fetch spy/delay
+    // to prove BOTH exact POST count === 1 AND client-side disabled/in-flight lock
+    console.log('[M3.5] clicking real ··· -> 立即检查一次 (with scoped fetch spy)')
+    const readMaxCheckedMs = async () => {
+      const [st, av] = await Promise.all([
+        apiGet(cdp, '/__dafeiyu/companion/state'),
+        apiGet(cdp, '/__dafeiyu/companion/activity-view'),
+      ])
+      const candidates = [
+        st.body?.checkTelemetry?.lastGlobalCheckAt,
+        ...(Array.isArray(av.body?.followUps) ? av.body.followUps.map((f) => f?.lastCheckedAt) : []),
+      ]
+      let maxMs = 0
+      for (const iso of candidates) {
+        if (typeof iso === 'string') {
+          const ms = Date.parse(iso)
+          if (Number.isFinite(ms) && ms > maxMs) maxMs = ms
+        }
+      }
+      return maxMs
+    }
+    const beforeCheckMs = await readMaxCheckedMs()
+    await cdp.eval(`(() => {
+      if (window.__dfyCheckNowSpy) return;
+      const origFetch = window.fetch.bind(window);
+      const spy = { origFetch, postCount: 0, inFlight: 0, resolved: 0, lastStatus: 0 };
+      window.__dfyCheckNowSpy = spy;
+      window.fetch = async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : (input?.url || '');
+        const method = String(init?.method || (typeof input !== 'string' ? input?.method : '') || 'GET').toUpperCase();
+        if (method === 'POST' && urlStr.includes('/__dafeiyu/companion/check-now')) {
+          spy.postCount += 1;
+          spy.inFlight += 1;
+          try {
+            const res = await origFetch(input, init);
+            spy.lastStatus = res.status;
+            await new Promise((r) => setTimeout(r, 550));
+            return res;
+          } finally {
+            spy.inFlight -= 1;
+            spy.resolved += 1;
+          }
+        }
+        return origFetch(input, init);
+      };
+    })()`)
+    let uiCheckMenuResult = {
+      clicked: false,
+      menuDisabledBefore: false,
+      disabledWhileInFlight: false,
+      postCount: 0,
+      lastStatus: 0,
+      completedCleanly: false,
+      reEnabledAfterResolve: false,
+      timestampUpdated: false,
+    }
+    try {
+      await sleep(5_200)
       await cdp.eval(`document.querySelector('[data-testid="dfy-stage-more-btn"]')?.click()`)
       await waitForCondition(
         cdp,
@@ -3529,26 +3588,78 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       const menuDisabledBefore = await cdp.eval(
         `Boolean(document.querySelector('[data-testid="dfy-menu-check-now"]').disabled)`,
       )
-      if (menuDisabledBefore) {
+      if (!menuDisabledBefore) {
+        await cdp.eval(`document.querySelector('[data-testid="dfy-menu-check-now"]').click()`)
+        await waitForCondition(
+          cdp,
+          `Boolean(window.__dfyCheckNowSpy && window.__dfyCheckNowSpy.postCount >= 1 && window.__dfyCheckNowSpy.inFlight >= 1)`,
+          5_000,
+          'check-now POST in flight',
+        )
+        // Reopen ··· menu while POST is held in flight -> button MUST be disabled and ignore extra click
+        await cdp.eval(`document.querySelector('[data-testid="dfy-stage-more-btn"]')?.click()`)
+        await waitForCondition(
+          cdp,
+          `Boolean(document.querySelector('[data-testid="dfy-menu-check-now"]'))`,
+          5_000,
+          'stage menu reopened during check-now',
+        )
+        const inFlightCheck = await cdp.eval(`(() => {
+          const btn = document.querySelector('[data-testid="dfy-menu-check-now"]');
+          const disabled = Boolean(btn && btn.disabled);
+          if (btn) btn.click();
+          return { disabled };
+        })()`)
         await cdp.pressKey('Escape', 'Escape', 27)
-        return { clicked: false, menuDisabledBefore, completedCleanly: false }
+        await waitForCondition(
+          cdp,
+          `Boolean(window.__dfyCheckNowSpy && window.__dfyCheckNowSpy.resolved >= 1 && window.__dfyCheckNowSpy.inFlight === 0)`,
+          15_000,
+          'UI check-now POST resolved',
+        )
+        await sleep(250)
+        // Reopen ··· menu after resolve -> button MUST be re-enabled
+        await cdp.eval(`document.querySelector('[data-testid="dfy-stage-more-btn"]')?.click()`)
+        await waitForCondition(
+          cdp,
+          `Boolean(document.querySelector('[data-testid="dfy-menu-check-now"]'))`,
+          5_000,
+          'stage menu reopened after check-now resolve',
+        )
+        const reEnabledAfterResolve = await cdp.eval(
+          `!document.querySelector('[data-testid="dfy-menu-check-now"]').disabled`,
+        )
+        await cdp.pressKey('Escape', 'Escape', 27)
+        const spyStats = await cdp.eval(`(() => {
+          const s = window.__dfyCheckNowSpy;
+          return s ? { postCount: s.postCount, lastStatus: s.lastStatus, resolved: s.resolved } : { postCount: 0, lastStatus: 0, resolved: 0 };
+        })()`)
+        const afterCheckMs = await readMaxCheckedMs()
+        uiCheckMenuResult = {
+          clicked: true,
+          menuDisabledBefore,
+          disabledWhileInFlight: inFlightCheck.disabled,
+          postCount: spyStats.postCount,
+          lastStatus: spyStats.lastStatus,
+          completedCleanly: spyStats.resolved === 1 && spyStats.lastStatus === 200,
+          reEnabledAfterResolve,
+          timestampUpdated: afterCheckMs > 0 && afterCheckMs >= beforeCheckMs && (beforeCheckMs === 0 || afterCheckMs > beforeCheckMs),
+          beforeCheckMs,
+          afterCheckMs,
+        }
+      } else {
+        await cdp.pressKey('Escape', 'Escape', 27)
+        uiCheckMenuResult.menuDisabledBefore = true
       }
-      await cdp.eval(`document.querySelector('[data-testid="dfy-menu-check-now"]').click()`)
-      await waitForCondition(
-        cdp,
-        `!document.querySelector('[data-testid="dfy-stage-menu"]')`,
-        5_000,
-        'stage menu closed after clicking check-now',
-      )
-      await sleep(300)
-      await waitForCondition(
-        cdp,
-        `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' }).then(r => r.json()).then(s => !s.checkTelemetry?.activeChecking).catch(() => false)`,
-        15_000,
-        'UI check-now settled',
-      )
-      return { clicked: true, menuDisabledBefore, completedCleanly: true }
-    })()
+    } finally {
+      await cdp.eval(`(() => {
+        const s = window.__dfyCheckNowSpy;
+        if (s && s.origFetch) {
+          window.fetch = s.origFetch;
+          delete window.__dfyCheckNowSpy;
+        }
+      })()`).catch(() => {})
+    }
     report.screenshots.shot_m35_activity_dedup = await cdp.shot('shot_m35_activity_dedup.png')
 
     // M3.5-5 (boot1): replyStyle warm_concise -> direct_calm + custom prefs instant-save
@@ -3836,7 +3947,11 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       checkedAllActive &&
       doubleClickProtected &&
       uiCheckMenuResult.clicked &&
-      uiCheckMenuResult.completedCleanly &&
+      uiCheckMenuResult.disabledWhileInFlight === true &&
+      uiCheckMenuResult.postCount === 1 &&
+      uiCheckMenuResult.completedCleanly === true &&
+      uiCheckMenuResult.reEnabledAfterResolve === true &&
+      uiCheckMenuResult.timestampUpdated === true &&
       aggProbe.found &&
       aggProbe.expandedTimes >= 3
     report.scenarios.activityDedupGlobalCheck = {
@@ -5422,6 +5537,10 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
       report.boot2ConsoleErrors = boot2.cdp.errors
       report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
     } catch (m35Err) {
+      if (boot2?.cdp) {
+        report.boot2ConsoleErrors = boot2.cdp.errors
+      }
+      report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
       report.scenarios.M35_dotPanelChecks = {
         pass: false,
         error: m35Err instanceof Error ? m35Err.message : String(m35Err),

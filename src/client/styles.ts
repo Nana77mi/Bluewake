@@ -2095,7 +2095,8 @@ const DAFEIYU_CSS = `
 
 .dfy-activity-detail-label {
   flex: none;
-  width: 78px;
+  min-width: 96px;
+  white-space: nowrap;
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
 }

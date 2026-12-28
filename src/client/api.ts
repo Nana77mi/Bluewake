@@ -240,6 +240,7 @@ export interface CompanionPublicState {
   onboarded: boolean
   activeSegmentId: string | null
   segmentsCount: number
+  lastUserTurnNumber?: number
   unreadCount: number
   sourceConsent: SourceConsentState
   globalBgProactiveEnabled: boolean
@@ -3034,6 +3035,7 @@ export interface DafeiyuStoreSnapshot {
   activityView: ActivityViewPayload | null
   checkingInFlight: boolean
   panelOpen: boolean
+  panelOpenSignalSeq: number
   panelWidthPx: number
   activePanelTab: CompanionPanelTab
   focusedCommitmentId: string | null
@@ -3223,6 +3225,7 @@ export function createDafeiyuClientStore(opts: {
     activityView: null,
     checkingInFlight: false,
     panelOpen: loadedPanelUi.prefs.panelOpen,
+    panelOpenSignalSeq: 0,
     panelWidthPx: loadedPanelUi.prefs.panelWidthPx,
     activePanelTab: loadedPanelUi.prefs.activeTab,
     focusedCommitmentId: null,
@@ -3811,10 +3814,21 @@ export function createDafeiyuClientStore(opts: {
       persistPanelUi()
     },
     setPanelOpen(open) {
-      if (snapshot.panelOpen === open) return
-      update({ panelOpen: open })
+      if (open) {
+        const nextSignalSeq = snapshot.panelOpenSignalSeq + 1
+        if (snapshot.panelOpen) {
+          update({ panelOpenSignalSeq: nextSignalSeq })
+          return
+        }
+        update({ panelOpen: true, panelOpenSignalSeq: nextSignalSeq })
+        persistPanelUi()
+        scheduleUiPrefsSync({ panelOpen: true })
+        return
+      }
+      if (!snapshot.panelOpen) return
+      update({ panelOpen: false })
       persistPanelUi()
-      scheduleUiPrefsSync({ panelOpen: open })
+      scheduleUiPrefsSync({ panelOpen: false })
     },
     setPanelWidth(px) {
       const clamped = clampStoredPanelWidth(px)

@@ -227,8 +227,9 @@ function parseCardCreatedAtMs(card: CompanionClientCard): number {
 /**
  * Filter pending actionable cards strictly for the active companion session and matching turn.
  * Cards without an explicit `turn` anchor render only on the single latest turn (`isLatestTurn`).
- * When the host omits `opts.turn`, all cards anchor to `isLatestTurn` and `commitment_receipt`
- * pills are scoped to the newest receipt turn and deduplicated by `commitmentId`.
+ * When the host omits `opts.turn`, all cards anchor to `isLatestTurn`, `commitment_receipt`
+ * pills are constrained to `latestTurn` (when supplied) so stale pills never migrate onto later
+ * unrelated turns, and duplicate pills for the same `commitmentId` collapse to the newest one.
  */
 export function selectCompanionTurnTailCards(opts: {
   mode: 'companion' | 'legacy_m2'
@@ -236,6 +237,7 @@ export function selectCompanionTurnTailCards(opts: {
   sessionId: string | undefined
   turn: number | undefined
   isLatestTurn?: boolean
+  latestTurn?: number
   cards: readonly CompanionClientCard[]
 }): CompanionClientCard[] {
   if (opts.mode !== 'companion') return []
@@ -250,6 +252,15 @@ export function selectCompanionTurnTailCards(opts: {
     if (card.turn !== undefined && opts.turn !== undefined) {
       return card.turn === opts.turn
     }
+    if (
+      card.kind === 'commitment_receipt' &&
+      opts.turn === undefined &&
+      isLatest &&
+      card.turn !== undefined &&
+      opts.latestTurn !== undefined
+    ) {
+      return card.turn === opts.latestTurn
+    }
     return isLatest
   })
 
@@ -262,36 +273,36 @@ export function selectCompanionTurnTailCards(opts: {
     return eligible
   }
 
-  const distinctTurns = new Set<number>()
-  let maxTurn = -Infinity
-  for (const r of receipts) {
-    if (typeof r.turn === 'number' && Number.isFinite(r.turn)) {
-      distinctTurns.add(r.turn)
-      if (r.turn > maxTurn) maxTurn = r.turn
+  const hasTurnedReceipt = receipts.some((r) => typeof r.turn === 'number' && Number.isFinite(r.turn))
+  if (hasTurnedReceipt) {
+    let maxTurn = -Infinity
+    for (const r of receipts) {
+      if (typeof r.turn === 'number' && Number.isFinite(r.turn) && r.turn > maxTurn) {
+        maxTurn = r.turn
+      }
     }
-  }
-  if (distinctTurns.size > 1) {
     receipts = receipts.filter(
       (r) => typeof r.turn === 'number' && Number.isFinite(r.turn) && r.turn === maxTurn,
     )
   }
 
-  const winnerByCommitment = new Map<string, { card: CompanionClientCard; createdMs: number; idx: number }>()
+  const winnerByCommitment = new Map<string, { card: CompanionClientCard; createdMs: number }>()
   const winningIds = new Set<string>()
-  receipts.forEach((card, idx) => {
-    const cmtId = typeof card.commitmentId === 'string' && card.commitmentId.length > 0
-      ? card.commitmentId
-      : null
+  for (const card of receipts) {
+    const cmtId =
+      typeof card.commitmentId === 'string' && card.commitmentId.length > 0
+        ? card.commitmentId
+        : null
     if (!cmtId) {
       winningIds.add(card.id)
-      return
+      continue
     }
     const createdMs = parseCardCreatedAtMs(card)
     const prev = winnerByCommitment.get(cmtId)
-    if (!prev || createdMs >= prev.createdMs || (createdMs === prev.createdMs && idx > prev.idx)) {
-      winnerByCommitment.set(cmtId, { card, createdMs, idx })
+    if (!prev || createdMs >= prev.createdMs) {
+      winnerByCommitment.set(cmtId, { card, createdMs })
     }
-  })
+  }
   for (const entry of winnerByCommitment.values()) {
     winningIds.add(entry.card.id)
   }
@@ -444,6 +455,7 @@ export function createCompanionTurnTail(
       sessionId,
       turn,
       isLatestTurn,
+      latestTurn: snap.companionState?.lastUserTurnNumber,
       cards: snap.companionCards,
     })
 
