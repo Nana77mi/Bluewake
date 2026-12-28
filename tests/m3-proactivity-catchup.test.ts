@@ -2216,4 +2216,85 @@ describe('Fix Round 1 regressions', () => {
     expect(sysPrompt).toContain('notify')
     expect(sysPrompt).toContain('silent')
   })
+
+  it('marks all Stage 3 budgetCandidates in recentSignalHashes after multi-signal notify and logs quiet check on deduped second cycle', async () => {
+    const tmp = await makeTempEnv()
+    const m3Store = new M3Store(createInMemoryM3Domain())
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      globalBgProactiveEnabled: true,
+      checkIntervalMinutes: 15,
+      proactiveContactLevel: 'balanced',
+      sourceConsent: { ...cur.sourceConsent, codex: true, agy: true },
+    }))
+    const companion = makeFakeCompanion(m3Store)
+    let nowMs = Date.parse('2026-12-28T06:00:00.000Z')
+    const thinkSpy = vi.fn(async () => ({
+      decision: 'notify' as const,
+      summary: '发现连续报错与停滞任务',
+      text: '支付对账连续报错且订单归档任务停滞超 3 小时。',
+      urgency: 'high' as const,
+      tokensUsed: 380,
+    }))
+
+    const engine = new ProactivityEngine({
+      m3Store,
+      companion,
+      isLeaseOwner: () => true,
+      isUserActive: () => false,
+      getAllowlistRoots: () => [tmp.workspaceRoot],
+      getQuietHours: () => undefined,
+      getTimezone: () => 'Asia/Shanghai',
+      getSentinelEnv: () => tmp.env,
+      collectConsentedSources: async () => ({
+        items: [
+          {
+            id: 'act_normal',
+            sourceId: 'codex',
+            sourceRef: 'codex:r11-normal',
+            timestamp: '2026-12-28T05:55:00.000Z',
+            title: '样式微调',
+            summary: '按钮间距微调完成，单测全部通过。',
+          },
+          {
+            id: 'act_err',
+            sourceId: 'codex',
+            sourceRef: 'codex:r11-err',
+            timestamp: '2026-12-28T05:56:00.000Z',
+            title: '支付对账重复报错',
+            summary: '连续 5 次抛出 ETIMEDOUT 写入失败，阻塞结算。',
+          },
+          {
+            id: 'act_stall',
+            sourceId: 'agy',
+            sourceRef: 'agy:r11-stall',
+            timestamp: '2026-12-28T05:57:00.000Z',
+            title: '归档迁移停滞',
+            summary: '核心迁移脚本卡住停滞 3.5 小时无输出。',
+          },
+        ],
+        bySource: {},
+      }),
+      think: thinkSpy,
+      now: () => nowMs,
+    })
+
+    // Cycle 1: notifies once for BOTH urgent signals, marks BOTH hashes
+    const c1 = await engine.runCycle({ kind: 'heartbeat' })
+    expect(c1.outcome).toBe('notified')
+    expect(c1.thinkCalled).toBe(true)
+    expect(companion.delivered).toHaveLength(1)
+    expect(Object.keys(m3Store.getProactivityState().recentSignalHashes)).toHaveLength(2)
+
+    // Cycle 2 (after 25 min, even past global cooldown): BOTH signals are deduped -> 0 tokens, no duplicate push, quiet timeline logged
+    nowMs += 25 * 60_000
+    const c2 = await engine.runCycle({ kind: 'heartbeat' })
+    expect(c2.outcome).toBe('silent')
+    expect(c2.reason).toBe('below_contact_threshold') // only act_normal (low urgency) remains after act_err & act_stall dedup!
+    expect(c2.thinkCalled).toBe(false)
+    expect(c2.tokensUsed).toBe(0)
+    expect(thinkSpy).toHaveBeenCalledTimes(1)
+    expect(companion.delivered).toHaveLength(1)
+    expect(m3Store.table('timeline_events').list().some((e) => e.kind === 'check_completed_quiet')).toBe(true)
+  })
 })

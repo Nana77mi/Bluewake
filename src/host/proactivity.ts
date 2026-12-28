@@ -1158,16 +1158,29 @@ export class ProactivityEngine {
     }
     if (nonDup.length === 0) {
       const outcomeText = naturalOutcomeForReason('no_new_signals')
-      await this.updateCheckTelemetry({
-        nowMs,
-        nowIso,
-        intervalMinutes: meta.checkIntervalMinutes,
-        checkedGlobal,
-        checkedCommitmentIds,
-        skipCommitmentIds: uncommittedOwnerIds(),
-        outcomeText,
-        silentReason: 'no_new_signals',
-      })
+      if (checkedGlobal || checkedCommitmentIds.length > 0) {
+        await this.updateCheckTelemetry({
+          nowMs,
+          nowIso,
+          intervalMinutes: meta.checkIntervalMinutes,
+          checkedGlobal,
+          checkedCommitmentIds,
+          skipCommitmentIds: uncommittedOwnerIds(),
+          outcomeText,
+          silentReason: 'no_new_signals',
+        })
+        await this.logTimeline(
+          {
+            kind: 'check_completed_quiet',
+            title: outcomeText,
+            sourceLabel: checkedGlobal ? '后台检查' : '跟进检查',
+            commitmentId: checkedGlobal ? undefined : checkedCommitmentIds[0],
+            silentReason: 'no_new_signals',
+            notifiedUser: false,
+          },
+          nowMs,
+        )
+      }
       return {
         outcome: 'silent',
         reason: 'duplicate_signal',
@@ -1761,9 +1774,11 @@ export class ProactivityEngine {
       date,
       meta,
       commitmentsById,
+      'dafeiyu-proactive',
+      budgetCandidates,
     )
     if (delivered.blockedByCap) {
-      const nextHashes = this.markSignalHashes(recentHashes, [finalSignal], nowIso)
+      const nextHashes = this.markSignalHashes(recentHashes, budgetCandidates, nowIso)
       await this.deps.m3Store.updateProactivityState((cur) => ({
         ...cur,
         recentSignalHashes: pruneRecentHashes(
@@ -1771,7 +1786,7 @@ export class ProactivityEngine {
           nowMs,
         ),
       }))
-      await commitSignals([primarySignal])
+      await commitSignals(budgetCandidates)
       const outcomeText = naturalOutcomeForReason('daily_message_cap')
       await this.updateCheckTelemetry({
         nowMs,
@@ -1806,7 +1821,7 @@ export class ProactivityEngine {
       }
     }
 
-    await commitSignals([primarySignal])
+    await commitSignals(budgetCandidates)
     await this.updateCheckTelemetry({
       nowMs,
       nowIso,
@@ -2550,6 +2565,7 @@ export class ProactivityEngine {
     meta: ReturnType<M3Store['getCompanionMeta']>,
     commitmentsById: ReadonlyMap<string, CommitmentItem>,
     kind: 'dafeiyu-proactive' | 'dafeiyu-task-result' = 'dafeiyu-proactive',
+    dedupSignals?: readonly ObservedSignal[],
   ): Promise<
     | { blockedByCap: true }
     | { blockedByCap: false; sessionId: string; unreadCount: number }
@@ -2573,7 +2589,8 @@ export class ProactivityEngine {
       incrementUnread: true,
     })
 
-    const nextHashes = this.markSignalHashes(recentHashes, [signal], nowIso)
+    const signalsToMark = dedupSignals && dedupSignals.length > 0 ? dedupSignals : [signal]
+    const nextHashes = this.markSignalHashes(recentHashes, signalsToMark, nowIso)
     const cooldownKey = !isTaskEvent ? (signal.matterId ?? signal.commitmentId) : undefined
     const contactCooldownMs =
       M3_DEFAULTS.contactLevelCooldownMinutes[meta.proactiveContactLevel] * 60_000
