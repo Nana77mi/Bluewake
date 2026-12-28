@@ -60,7 +60,7 @@ const JS_STACK_FRAME_DETECT_RE = new RegExp(JS_STACK_FRAME_SOURCE, 'm')
 const PY_TRACEBACK_HEADER_RE = /^[ \t]*Traceback \(most recent call last\):[^\r\n]*$/gm
 const PY_STACK_FRAME_RE = /^[ \t]*File "[^"]+", line \d+[^\r\n]*$/gm
 const RAW_ARTIFACT_DETECT_RE =
-  /```|^[ \t]*(?:user|assistant|tool|system|用户|助手|工具)[ \t]*[:：]|[a-zA-Z]:[\\/]|(?<![A-Za-z0-9:/._-])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*|(?<![A-Za-z0-9_.-])(?:transcript\.jsonl|rollout-[A-Za-z0-9._-]+\.jsonl|session\.v4\.jsonl(?:\.zstd)?)(?![A-Za-z0-9_.-])|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|^[ \t]*Traceback \(most recent call last\):|^[ \t]*File "[^"]+", line \d+/im
+  /```|^[ \t]*(?:user|assistant|tool|system|用户|助手|工具|系统)[ \t]*[:：]|[a-zA-Z]:[\\/]|(?<![A-Za-z0-9:/._-])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*|(?<![A-Za-z0-9_.-])(?:transcript\.jsonl|rollout-[A-Za-z0-9._-]+\.jsonl|session\.v4\.jsonl(?:\.zstd)?)(?![A-Za-z0-9_.-])|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|^[ \t]*Traceback \(most recent call last\):|^[ \t]*File "[^"]+", line \d+/im
 
 const NEGATION_INTENT_RE =
   /别改|不要改|不要再把[\s\S]*?(?:改|换)|别再把[\s\S]*?(?:改|换)|先不要把[\s\S]*?(?:改|换)|不要把[\s\S]*?(?:改|换)|别把[\s\S]*?(?:改|换)|不想(?:把[\s\S]*?)?(?:改|换)|不必(?:把[\s\S]*?)?(?:改|换)|不用(?:把[\s\S]*?)?(?:改|换)|先别(?:把[\s\S]*?)?(?:改|换)|不许(?:把[\s\S]*?)?(?:改|换)|别动|不要动|保持原样|别更正|不要更正|别重新记住|不要重新记住|don't\s+(?:want\s+to\s+)?(?:change|update|switch|rename|correct|call\s+me|remember)|do\s+not\s+(?:want\s+to\s+)?(?:change|update|switch|rename|correct|call\s+me|remember)|never\s+(?:change|update|switch|rename|correct|call\s+me|remember)|keep\s+.*\s+as\b/i
@@ -1176,10 +1176,13 @@ export function buildDistillPrompt(items: readonly MemoryRecord[], maxInputToken
         }
       }
       candidate.summary = bestSummary
-      if (estimatePromptTokens(`${header}${JSON.stringify([candidate])}`) <= budget) {
+      if (
+        (candidate.title.length > 0 || candidate.summary.length > 0) &&
+        estimatePromptTokens(`${header}${JSON.stringify([candidate])}`) <= budget
+      ) {
         accepted.push(candidate)
       } else {
-        let loTitle = 0
+        let loTitle = 1
         let hiTitle = Array.from(candidate.title).length
         let bestTitle = ''
         while (loTitle <= hiTitle) {
@@ -1192,9 +1195,11 @@ export function buildDistillPrompt(items: readonly MemoryRecord[], maxInputToken
             hiTitle = mid - 1
           }
         }
-        const minimal = { ...candidate, title: bestTitle, summary: '' }
-        if (estimatePromptTokens(`${header}${JSON.stringify([minimal])}`) <= budget) {
-          accepted.push(minimal)
+        if (bestTitle.length > 0) {
+          const minimal = { ...candidate, title: bestTitle, summary: '' }
+          if (estimatePromptTokens(`${header}${JSON.stringify([minimal])}`) <= budget) {
+            accepted.push(minimal)
+          }
         }
       }
     }

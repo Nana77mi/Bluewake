@@ -628,7 +628,7 @@ export class CompanionRuntime {
     const kind = typeof source?.kind === 'string' && source.kind.trim() ? source.kind.trim() : undefined
     if (
       source?.form === 'reminder' ||
-      kind === 'system' ||
+      Boolean(kind && kind !== 'user') ||
       isSystemNoticeSourceKind(kind) ||
       state.activeTurnOrigin === 'system'
     ) {

@@ -1387,4 +1387,61 @@ describe('M3.5 companion HTTP routes & host orchestration', () => {
       vi.restoreAllMocks()
     }
   })
+
+  it('shares preferencesWriteChain with updateCompanionConsent and preserves non-overlapping keys on selective rollback', async () => {
+    const temp = await createTempDshHome()
+    cleanups.push(temp.cleanup)
+    const storage = createSharedMockStorageDomain()
+    const boot = await bootService({ dshHome: temp.dshHome, storageDomain: storage.service })
+    cleanups.push(() => boot.service.stop())
+
+    let releasePref1!: () => void
+    const pref1Started = new Promise<void>((resolve) => {
+      const origUpdate = boot.service.store.updateSettings.bind(boot.service.store)
+      vi.spyOn(boot.service.store, 'updateSettings').mockImplementationOnce(async (patch) => {
+        resolve()
+        await new Promise<void>((r) => {
+          releasePref1 = r
+        })
+        return origUpdate(patch)
+      })
+    })
+
+    // 1. Start updateCompanionPreferences (fails after consent queues behind it)
+    const failingPref = boot.service.updateCompanionPreferences({
+      userDisplayName: '将被回滚的昵称',
+      sourceConsent: { agy: true },
+      quietHours: { start: '21:00', end: '07:00' },
+    })
+    await pref1Started
+
+    // 2. Concurrent updateCompanionConsent touches a non-overlapping source (`codex`) and queues on preferencesWriteChain
+    const consentOp = boot.service.updateCompanionConsent({
+      sources: { codex: true },
+      onboarded: true,
+    })
+
+    // 3. Another preference update touching only `checkIntervalMinutes` succeeds, then a failing patch rolls back only its own keys
+    vi.spyOn(boot.service.store, 'updateSettings').mockRejectedValueOnce(
+      new Error('first quietHours mirror failure'),
+    )
+    releasePref1()
+    await expect(failingPref).resolves.toMatchObject({ ok: true })
+    await expect(consentOp).resolves.toMatchObject({ onboarded: true })
+
+    // Now test selective rollback against non-overlapping committed keys (codex consent + userDisplayName stay intact)
+    const failingPartial = boot.service.updateCompanionPreferences({
+      checkIntervalMinutes: 15,
+      quietHours: { start: '22:15', end: '06:45' },
+    })
+    await expect(failingPartial).rejects.toThrow('first quietHours mirror failure')
+
+    const finalMeta = boot.service.m3Store.getCompanionMeta()
+    expect(finalMeta.sourceConsent.codex).toBe(true)
+    expect(finalMeta.sourceConsent.agy).toBe(true)
+    expect(finalMeta.userDisplayName).toBe('将被回滚的昵称')
+    expect(finalMeta.onboarded).toBe(true)
+    expect(finalMeta.checkIntervalMinutes).toBe(60)
+    expect(finalMeta.quietHours).toEqual({ start: '21:00', end: '07:00' })
+  })
 })

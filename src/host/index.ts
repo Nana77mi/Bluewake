@@ -4114,19 +4114,27 @@ export default class DafeiyuService extends Service {
     onboarded?: boolean
     userDisplayName?: string
   }): Promise<CompanionPublicState> {
-    await this.m3Store.updateCompanionMeta((cur) => ({
-      ...cur,
-      ...(patch.sources !== undefined
-        ? { sourceConsent: { ...cur.sourceConsent, ...patch.sources } }
-        : {}),
-      ...(patch.globalBgProactiveEnabled !== undefined
-        ? { globalBgProactiveEnabled: patch.globalBgProactiveEnabled }
-        : {}),
-      ...(patch.onboarded !== undefined ? { onboarded: patch.onboarded } : {}),
-      ...(patch.userDisplayName !== undefined ? { userDisplayName: patch.userDisplayName } : {}),
-    }))
-    await this.memory.buildCachedPromptSnapshot().catch(() => {})
-    return this.companion.getPublicState()
+    const runWrite = async (): Promise<CompanionPublicState> => {
+      await this.m3Store.updateCompanionMeta((cur) => ({
+        ...cur,
+        ...(patch.sources !== undefined
+          ? { sourceConsent: { ...cur.sourceConsent, ...patch.sources } }
+          : {}),
+        ...(patch.globalBgProactiveEnabled !== undefined
+          ? { globalBgProactiveEnabled: patch.globalBgProactiveEnabled }
+          : {}),
+        ...(patch.onboarded !== undefined ? { onboarded: patch.onboarded } : {}),
+        ...(patch.userDisplayName !== undefined ? { userDisplayName: patch.userDisplayName } : {}),
+      }))
+      await this.memory.buildCachedPromptSnapshot().catch(() => {})
+      return this.companion.getPublicState()
+    }
+    const op = this.preferencesWriteChain.then(runWrite, runWrite)
+    this.preferencesWriteChain = op.then(
+      () => undefined,
+      () => undefined,
+    )
+    return op
   }
 
   async setCompanionMode(mode: CompanionMode): Promise<CompanionPublicState> {

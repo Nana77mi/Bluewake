@@ -2104,5 +2104,31 @@ describe('M3 Companion Runtime (Task 2)', () => {
     })
     expect(h.adapter.resolveOwnership(sessionId)?.turnOrigin).toBe('system')
     expect(h.runtime.getCurrentTurnNumber(sessionId)).toBeUndefined()
+
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/end',
+      seq: 113,
+      data: { turn: 23 },
+    })
+
+    // 4. Pre-start user/message followed by arbitrary non-'user' user/message (e.g. 'cron-job') clears pending utterance even before source-less turn/start
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 114,
+      data: { turn: 24, source: { kind: 'user' }, content: '不要被定时任务继承' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBe('不要被定时任务继承')
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'user/message',
+      seq: 115,
+      data: { turn: 24, source: { kind: 'cron-job' }, content: 'cron payload' },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
+    rec.agent.ctx.emit('session/event', rec.agent.session, {
+      type: 'turn/start',
+      seq: 116,
+      data: { turn: 24 },
+    })
+    expect(h.runtime.getLatestUserUtterance(sessionId)).toBeUndefined()
   })
 })

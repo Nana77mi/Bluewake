@@ -1942,4 +1942,91 @@ describe('M3.5 Task 5 Fix Round 1 regressions', () => {
     expect(restoredRecall.memories.map((m) => m.id)).toContain(codexUnconfirmed.record!.id)
     expect(await engine.buildCachedPromptSnapshot()).toContain('CODEX_UNCONFIRMED_TOKEN')
   })
+
+  it('covers agy_session, dsh_session, userConfirmed: true, and mixed provenance under sourceConsent revocation', async () => {
+    const m3Store = createTestM3Store()
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { dsh: true, codex: true, agy: true, github: false, folder: false },
+    }))
+    const engine = new MemoryEngine({
+      m3Store,
+      getLanguage: () => 'zh',
+      getTimezone: () => 'Asia/Shanghai',
+    })
+
+    const agyUnconfirmed = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:agy-unconfirmed',
+      title: 'AGY 未确认项目',
+      summary: 'AGY_ONLY_TOKEN 来自 AGY 会话',
+      sourceKind: 'agy_session',
+      sourceRef: 'agy:conv_1',
+      userConfirmed: false,
+      userLocked: false,
+    })
+    const dshUnconfirmed = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:dsh-unconfirmed',
+      title: 'DSH 未确认项目',
+      summary: 'DSH_ONLY_TOKEN 来自 DSH 会话',
+      sourceKind: 'dsh_session',
+      sourceRef: 'dsh:sess_1',
+      userConfirmed: false,
+      userLocked: false,
+    })
+    const agyConfirmed = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:agy-confirmed',
+      title: 'AGY 用户确认项目',
+      summary: 'AGY_CONFIRMED_TOKEN 用户显式确认过',
+      sourceKind: 'agy_session',
+      sourceRef: 'agy:conv_2',
+      userConfirmed: true,
+      userLocked: false,
+    })
+    const mixedRec = await engine.writeMemory({
+      layer: 'project',
+      canonicalKey: 'project:mixed-provenance',
+      title: '混合来源项目',
+      summary: 'MIXED_PROV_TOKEN 同时来自 Codex 和对话',
+      sourceKind: 'codex_session',
+      sourceRef: 'codex:sess_mix',
+      userConfirmed: false,
+      userLocked: false,
+    })
+    // Append companion_chat provenance to mixedRec
+    await m3Store.table('memories').put(mixedRec.record!.id, {
+      ...mixedRec.record!,
+      provenance: [
+        ...mixedRec.record!.provenance,
+        {
+          sourceKind: 'companion_chat',
+          sourceRef: 'cmp:mix',
+          observedAt: '2026-12-26T00:00:00.000Z',
+          confidence: 0.9,
+          userConfirmed: false,
+        },
+      ],
+    })
+
+    // Revoke agy, dsh, and codex simultaneously
+    await m3Store.updateCompanionMeta((cur) => ({
+      ...cur,
+      sourceConsent: { dsh: false, codex: false, agy: false, github: false, folder: false },
+    }))
+
+    const recall = await engine.recall({ text: 'AGY DSH MIXED_PROV' })
+    const ids = recall.memories.map((m) => m.id)
+    expect(ids).not.toContain(agyUnconfirmed.record!.id)
+    expect(ids).not.toContain(dshUnconfirmed.record!.id)
+    expect(ids).toContain(agyConfirmed.record!.id)
+    expect(ids).toContain(mixedRec.record!.id)
+
+    const prompt = engine.getCachedPromptSnapshot()
+    expect(prompt).not.toContain('AGY_ONLY_TOKEN')
+    expect(prompt).not.toContain('DSH_ONLY_TOKEN')
+    expect(prompt).toContain('AGY_CONFIRMED_TOKEN')
+    expect(prompt).toContain('MIXED_PROV_TOKEN')
+  })
 })
