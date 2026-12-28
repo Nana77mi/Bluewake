@@ -38,6 +38,7 @@ interface HarnessModule {
     approvalOverlayVisible: boolean
     expandedProcessVisible: boolean
     techShownWhenOptIn: boolean
+    plainNodeSafe?: boolean
   }) => {
     pass: boolean
     failures: string[]
@@ -1489,8 +1490,24 @@ describe('M3.5 Dot panel harness contracts (Task 14)', () => {
         approvalOverlayVisible: true,
         expandedProcessVisible: true,
         techShownWhenOptIn: true,
+        plainNodeSafe: true,
       }).pass,
     ).toBe(true)
+
+    const badPlain = mod.evaluateQuietChromeVisibility({
+      defaultAttr: 'true',
+      composerStatHidden: true,
+      completedProcessHidden: true,
+      runningVisible: true,
+      errorVisible: true,
+      alertVisible: true,
+      approvalOverlayVisible: true,
+      expandedProcessVisible: true,
+      techShownWhenOptIn: true,
+      plainNodeSafe: false,
+    })
+    expect(badPlain.pass).toBe(false)
+    expect(badPlain.failures).toContain('plainNodeSafe')
 
     const badQuiet = mod.evaluateQuietChromeVisibility({
       defaultAttr: 'true',

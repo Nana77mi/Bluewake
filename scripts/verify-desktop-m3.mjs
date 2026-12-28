@@ -58,6 +58,7 @@ export function evaluateQuietChromeVisibility(probe) {
   if (probe.approvalOverlayVisible !== true) failures.push('approvalOverlayVisible')
   if (probe.expandedProcessVisible !== true) failures.push('expandedProcessVisible')
   if (probe.techShownWhenOptIn !== true) failures.push('techShownWhenOptIn')
+  if (probe.plainNodeSafe === false) failures.push('plainNodeSafe')
   return { pass: failures.length === 0, failures }
 }
 
@@ -1897,6 +1898,22 @@ async function openPanelTab(cdp, tabId, shotName = '') {
   return { text, textSnippet: text.slice(0, 800), forbiddenHits: findForbiddenTerms(text), shotPath }
 }
 
+async function clickStageMenuToggleTech(cdp) {
+  await cdp.eval(`(() => {
+    const moreBtn = document.querySelector('[data-testid="dfy-stage-more-btn"]');
+    if (!moreBtn) throw new Error('Stage more menu button not found');
+    moreBtn.click();
+  })()`)
+  await waitForCondition(
+    cdp,
+    `Boolean(document.querySelector('[data-testid="dfy-menu-toggle-tech"]'))`,
+    5_000,
+    'stage menu toggle-tech item visible',
+  )
+  await cdp.eval(`document.querySelector('[data-testid="dfy-menu-toggle-tech"]')?.click()`)
+  await sleep(300)
+}
+
 async function runQuietChromeAndCopySweep(cdp) {
   const panelTabTexts = {}
   const tabForbiddenHits = {}
@@ -1915,11 +1932,11 @@ async function runQuietChromeAndCopySweep(cdp) {
   )
   const memoryCleanScore = evaluateMemoryDefaultDomClean(panelTabTexts.memory || '')
 
-  // Measure real Chromium computed styles under data-dfy-quiet-chrome="true"
-  const probe = await cdp.eval(`(() => {
+  // Mount synthetic probe nodes inside main container (kept mounted while toggling real ··· menu)
+  const defaultAttr = await cdp.eval(`(() => {
     const main = document.querySelector('[data-dfy-companion-main]');
     if (!main) return null;
-    const defaultAttr = main.getAttribute('data-dfy-quiet-chrome');
+    document.querySelector('[data-dfy-probe-root="true"]')?.remove();
     const host = document.createElement('div');
     host.setAttribute('data-dfy-probe-root', 'true');
     host.style.position = 'fixed';
@@ -1933,11 +1950,8 @@ async function runQuietChromeAndCopySweep(cdp) {
       return el;
     };
 
-    const composerStat = mk('div', { 'data-composer-stat': 'true' });
-    composerStat.textContent = '1234 tokens';
-
-    const procIdle = mk('div', { 'data-chat-flow-kind': 'turn-process' });
-    procIdle.textContent = 'completed tool run';
+    mk('div', { 'data-composer-stat': 'true' }).textContent = '1234 tokens';
+    mk('div', { 'data-chat-flow-kind': 'turn-process' }).textContent = 'completed tool run';
 
     const procRunning = mk('div', { 'data-chat-flow-kind': 'turn-process' });
     mk('span', { 'data-chat-running': 'true' }, procRunning).textContent = 'running';
@@ -1954,34 +1968,109 @@ async function runQuietChromeAndCopySweep(cdp) {
     const procExpanded = mk('div', { 'data-chat-flow-kind': 'turn-process' });
     mk('button', { 'aria-expanded': 'true' }, procExpanded).textContent = 'expanded';
 
+    // RF #5 missing-data-* fallback probe (plain elements with no data-* attributes)
+    const plainFallback = document.createElement('div');
+    plainFallback.id = 'dfy-rf5-plain-fallback';
+    plainFallback.textContent = 'plain message without data attributes';
+    host.appendChild(plainFallback);
+
     main.appendChild(host);
-    const isHidden = (el) => getComputedStyle(el).display === 'none';
-
-    const trueResult = {
-      defaultAttr,
-      composerStatHidden: isHidden(composerStat),
-      completedProcessHidden: isHidden(procIdle),
-      runningVisible: !isHidden(procRunning),
-      errorVisible: !isHidden(procError),
-      alertVisible: !isHidden(procAlert),
-      approvalOverlayVisible: !isHidden(procOverlay),
-      expandedProcessVisible: !isHidden(procExpanded),
-    };
-
-    main.setAttribute('data-dfy-quiet-chrome', 'false');
-    const techShownWhenOptIn = !isHidden(composerStat) && !isHidden(procIdle);
-
-    if (defaultAttr === null) main.removeAttribute('data-dfy-quiet-chrome');
-    else main.setAttribute('data-dfy-quiet-chrome', defaultAttr);
-    host.remove();
-
-    return { ...trueResult, techShownWhenOptIn };
+    return main.getAttribute('data-dfy-quiet-chrome');
   })()`)
+
+  const trueResult = await cdp.eval(`(() => {
+    const host = document.querySelector('[data-dfy-probe-root="true"]');
+    if (!host) return null;
+    const isDisplayed = (el) => {
+      if (!el) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
+    };
+    const isHidden = (el) => Boolean(el) && getComputedStyle(el).display === 'none';
+    const procs = Array.from(host.querySelectorAll('[data-chat-flow-kind="turn-process"]'));
+    const stat = host.querySelector('[data-composer-stat]');
+    const plain = document.getElementById('dfy-rf5-plain-fallback');
+    return {
+      defaultAttr: ${JSON.stringify(defaultAttr)},
+      composerStatHidden: isHidden(stat),
+      completedProcessHidden: isHidden(procs[0]),
+      runningVisible: isDisplayed(procs[1]) && isDisplayed(procs[1]?.querySelector('[data-chat-running]')),
+      errorVisible: isDisplayed(procs[2]) && isDisplayed(procs[2]?.querySelector('[data-chat-flow-kind="turn-error"]')),
+      alertVisible: isDisplayed(procs[3]) && isDisplayed(procs[3]?.querySelector('[role="alert"]')),
+      approvalOverlayVisible: isDisplayed(procs[4]) && isDisplayed(procs[4]?.querySelector('[data-conversation-composer-overlay]')),
+      expandedProcessVisible: isDisplayed(procs[5]) && isDisplayed(procs[5]?.querySelector('[aria-expanded="true"]')),
+      plainNodeSafe: isDisplayed(plain),
+    };
+  })()`)
+
+  // Toggle quiet-chrome via the REAL ··· menu item ("显示执行过程与用量") and verify opt-in reveal
+  let toggledViaMenu = false
+  let attrAfterMenuShow = null
+  let techShownWhenOptIn = false
+  let attrAfterMenuRestore = null
+  try {
+    await clickStageMenuToggleTech(cdp)
+    await waitForCondition(
+      cdp,
+      `document.querySelector('[data-dfy-companion-main]')?.getAttribute('data-dfy-quiet-chrome') === 'false'`,
+      8_000,
+      'real ··· menu toggled data-dfy-quiet-chrome to false',
+    )
+    const optInCheck = await cdp.eval(`(() => {
+      const main = document.querySelector('[data-dfy-companion-main]');
+      const host = document.querySelector('[data-dfy-probe-root="true"]');
+      const stat = host?.querySelector('[data-composer-stat]');
+      const procIdle = host?.querySelector('[data-chat-flow-kind="turn-process"]');
+      const isDisplayed = (el) => {
+        if (!el) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
+      };
+      return {
+        attr: main?.getAttribute('data-dfy-quiet-chrome') || null,
+        visible: isDisplayed(stat) && isDisplayed(procIdle),
+      };
+    })()`)
+    attrAfterMenuShow = optInCheck.attr
+    techShownWhenOptIn = optInCheck.visible
+    toggledViaMenu = true
+
+    // Restore quiet-chrome via the REAL ··· menu item ("隐藏执行过程与用量")
+    await clickStageMenuToggleTech(cdp)
+    await waitForCondition(
+      cdp,
+      `document.querySelector('[data-dfy-companion-main]')?.getAttribute('data-dfy-quiet-chrome') === 'true'`,
+      8_000,
+      'real ··· menu restored data-dfy-quiet-chrome to true',
+    )
+    attrAfterMenuRestore = await cdp.eval(
+      `document.querySelector('[data-dfy-companion-main]')?.getAttribute('data-dfy-quiet-chrome') || null`,
+    )
+  } finally {
+    await cdp.eval(`document.querySelector('[data-dfy-probe-root="true"]')?.remove()`).catch(() => {})
+  }
+
+  const probe = trueResult
+    ? {
+        ...trueResult,
+        techShownWhenOptIn,
+        toggledViaMenu,
+        attrAfterMenuShow,
+        attrAfterMenuRestore,
+      }
+    : null
 
   const visibilityScore = evaluateQuietChromeVisibility(probe)
   const anyTabForbidden = Object.values(tabForbiddenHits).some((arr) => arr.length > 0)
   return {
-    pass: visibilityScore.pass && !anyTabForbidden && chromeForbiddenHits.length === 0 && memoryCleanScore.pass,
+    pass:
+      visibilityScore.pass &&
+      toggledViaMenu &&
+      attrAfterMenuShow === 'false' &&
+      attrAfterMenuRestore === 'true' &&
+      !anyTabForbidden &&
+      chromeForbiddenHits.length === 0 &&
+      memoryCleanScore.pass,
     probe,
     visibilityScore,
     tabForbiddenHits,
@@ -2087,14 +2176,25 @@ async function runDotLayoutAndNarrowChecks(cdp, { dragTargetPx = 440, takeShots 
     };
   })()`)
 
-  // Medium viewport (1024x768): stage keeps >= 420px without horizontal overflow
+  // Medium viewport (1024x768): either docked cleanly with zero overlap OR auto-collapsed drawer mode
   await setViewport(cdp, 1024, 768)
+  await sleep(200)
   const mediumProbe = await cdp.eval(`(() => {
+    const main = document.querySelector('[data-dfy-companion-main]');
     const panel = document.querySelector('.dfy-companion-panel');
     const stage = document.querySelector('.dfy-companion-stage');
+    const panelRect = panel ? panel.getBoundingClientRect() : null;
+    const stageRect = stage ? stage.getBoundingClientRect() : null;
+    const panelVisible = Boolean(panelRect && panelRect.width > 0 && getComputedStyle(panel).display !== 'none');
     return {
-      panelWidth: Math.round(panel?.getBoundingClientRect().width || 0),
-      stageWidth: Math.round(stage?.getBoundingClientRect().width || 0),
+      mainMode: main?.getAttribute('data-panel-mode') || null,
+      panelMode: panel?.getAttribute('data-panel-mode') || null,
+      panelVisible,
+      panelWidth: Math.round(panelRect?.width || 0),
+      panelLeft: panelRect ? Math.round(panelRect.left) : null,
+      stageWidth: Math.round(stageRect?.width || 0),
+      stageRight: stageRect ? Math.round(stageRect.right) : null,
+      overlapsStage: Boolean(panelVisible && panelRect && stageRect && panelRect.left < stageRect.right - 1),
       horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
     };
   })()`)
@@ -2102,12 +2202,16 @@ async function runDotLayoutAndNarrowChecks(cdp, { dragTargetPx = 440, takeShots 
     shots.medium1024 = await cdp.shot(`${shotPrefix}_medium_1024.png`)
   }
 
-  // Narrow viewport (760x880): drawer fallback + single Esc close
+  // Narrow viewport (760x880): explicitly open drawer via toggle button, verify drawer mode + single Esc close
   await setViewport(cdp, 760, 880)
+  await sleep(200)
+  const narrowInitialCollapsed = await cdp.eval(`!document.querySelector('.dfy-companion-panel')`)
+  await ensureRightPanelOpen(cdp)
   const narrowOpenProbe = await cdp.eval(`(() => {
     const main = document.querySelector('[data-dfy-companion-main]');
     const panel = document.querySelector('.dfy-companion-panel');
     return {
+      initialCollapsedOnTransition: ${narrowInitialCollapsed},
       mainMode: main?.getAttribute('data-panel-mode') || null,
       panelMode: panel?.getAttribute('data-panel-mode') || null,
       panelVisible: Boolean(panel && panel.getBoundingClientRect().width > 0),
@@ -2125,8 +2229,14 @@ async function runDotLayoutAndNarrowChecks(cdp, { dragTargetPx = 440, takeShots 
   })`)
 
   // Reopen & restore 1440x900
-  await ensureRightPanelOpen(cdp)
   await setViewport(cdp, 1440, 900)
+  await ensureRightPanelOpen(cdp)
+
+  const mediumLayoutClean =
+    mediumProbe.stageWidth >= 420 &&
+    !mediumProbe.horizontalOverflow &&
+    ((mediumProbe.mainMode === 'docked' && mediumProbe.panelVisible && !mediumProbe.overlapsStage) ||
+      (mediumProbe.mainMode === 'drawer' && !mediumProbe.panelVisible && !mediumProbe.overlapsStage))
 
   const layoutPass =
     wideProbe.panelMode === 'docked' &&
@@ -2139,8 +2249,7 @@ async function runDotLayoutAndNarrowChecks(cdp, { dragTargetPx = 440, takeShots 
     dragResult.afterDblClick >= 328 &&
     dragResult.afterDblClick <= 352 &&
     dragResult.savedFinalWidth >= dragTargetPx - 12 &&
-    mediumProbe.stageWidth >= 420 &&
-    !mediumProbe.horizontalOverflow &&
+    mediumLayoutClean &&
     scrollProbe.found &&
     scrollProbe.canScroll &&
     scrollProbe.scrollTopAfter > 0 &&
@@ -3318,7 +3427,9 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
     console.log(`[M3.5 dotLayoutResizeScroll] ${layoutAndNarrow.layoutPass ? 'PASS' : 'FAIL'}`, JSON.stringify(report.scenarios.dotLayoutResizeScroll))
     console.log(`[M3.5 narrowDrawerEsc] ${layoutAndNarrow.narrowPass ? 'PASS' : 'FAIL'}`, JSON.stringify(report.scenarios.narrowDrawerEsc))
 
-    // M3.5-3 (boot1): 2nd commitment, receipt pill jump, deduplicated follow-up, global check-now + anti-double-click lock
+    // M3.5-3 (boot1): 2nd commitment, organic non-duplicate receipt pill jump (NO remount fallback),
+    // deduplicated follow-ups, concurrent check-now host mutex, and real ··· → 立即检查一次 UI trigger
+    await openPanelTab(cdp, 'custom')
     console.log('[M3.5] sending 2nd commitment')
     await typeAndSendInComposer(cdp, '帮我盯着小程序构建')
     await waitForCondition(
@@ -3327,54 +3438,51 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       15_000,
       'second commitment reply',
     )
-    console.log('[M3.5] clicking receipt pill')
-    // Wait up to 8s for organic pill refresh; if still unrefreshed, remount panel via sidebar nav
+    console.log('[M3.5] waiting for organic receipt pill')
     const organicPill = await waitForCondition(
       cdp,
       `Array.from(document.querySelectorAll('[data-dfy-companion-main] .dfy-companion-receipt-pill')).some(el => (el.innerText || '').includes('小程序构建'))`,
-      8_000,
+      12_000,
       'organic commitment receipt pill',
     )
       .then(() => true)
       .catch(() => false)
-    if (!organicPill) {
-      await navigateAwayFromCompanion(cdp)
-      await sleep(250)
-      await clickSidebarDafeiyu(cdp)
-      await waitForCondition(
-        cdp,
-        `Boolean(document.querySelector('[data-dfy-companion-main] [data-composer-seat] [contenteditable="true"]'))`,
-        15_000,
-        'companion panel remounted for receipt pill',
-      )
-      await waitForCondition(
-        cdp,
-        `Array.from(document.querySelectorAll('[data-dfy-companion-main] .dfy-companion-receipt-pill')).some(el => (el.innerText || '').includes('小程序构建'))`,
-        10_000,
-        'commitment receipt pill after remount',
-      ).catch(() => {})
-    }
     const receiptJump = await cdp.eval(`(() => {
       const pills = Array.from(document.querySelectorAll('[data-dfy-companion-main] .dfy-companion-receipt-pill'));
-      const targetPill = pills.find(el => (el.innerText || '').includes('小程序构建')) || pills.at(-1);
-      if (!targetPill) return { found: false, organic: ${organicPill}, pillCount: 0, title: '' };
+      const targetPill = pills.find(el => (el.innerText || '').includes('小程序构建')) || null;
+      if (!targetPill) {
+        return { found: false, organic: ${organicPill}, pillCount: pills.length, title: '', tabBeforeClick: document.querySelector('.dfy-companion-panel-body')?.getAttribute('data-active-tab') || null };
+      }
+      const tabBeforeClick = document.querySelector('.dfy-companion-panel-body')?.getAttribute('data-active-tab') || null;
       const title = (targetPill.innerText || '').trim();
       targetPill.click();
-      return { found: true, organic: ${organicPill}, pillCount: pills.length, title };
+      return { found: true, organic: ${organicPill}, pillCount: pills.length, title, tabBeforeClick };
     })()`)
-    await sleep(500)
-    await openPanelTab(cdp, 'activity')
+    if (receiptJump.found) {
+      await waitForCondition(
+        cdp,
+        `document.querySelector('.dfy-companion-panel-body')?.getAttribute('data-active-tab') === 'activity'`,
+        8_000,
+        'receipt pill switched right panel to activity tab',
+      ).catch(() => {})
+    }
+    await sleep(450)
     const activityDedupProbe = await cdp.eval(`(() => {
+      const activeTab = document.querySelector('.dfy-companion-panel-body')?.getAttribute('data-active-tab') || null;
       const followupsEl = document.querySelector('[data-testid="dfy-activity-followups"]');
       const rows = Array.from(followupsEl?.querySelectorAll('.dfy-activity-row') || []);
       const titles = rows.map(r => (r.querySelector('.dfy-activity-row-title')?.innerText || '').trim());
-      const expandedCount = rows.filter(r => r.getAttribute('data-expanded') === 'true').length;
+      const expandedRows = rows
+        .filter(r => r.getAttribute('data-expanded') === 'true')
+        .map(r => (r.querySelector('.dfy-activity-row-title')?.innerText || '').trim());
       const crawlerMatches = titles.filter(t => t.includes('公众号采集')).length;
       const miniappMatches = titles.filter(t => t.includes('小程序构建')).length;
       return {
+        activeTab,
         rowCount: rows.length,
         titles,
-        expandedCount,
+        expandedCount: expandedRows.length,
+        expandedMiniappRow: expandedRows.some(t => t.includes('小程序构建')),
         crawlerMatches,
         miniappMatches,
       };
@@ -3407,6 +3515,40 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
     const doubleClickProtected = checkCandidates.some(
       (res) => res.inFlightReused === true || res.debounced === true,
     )
+
+    // Exercise the REAL ··· → 立即检查一次 UI menu trigger
+    console.log('[M3.5] clicking real ··· -> 立即检查一次')
+    const uiCheckMenuResult = await (async () => {
+      await cdp.eval(`document.querySelector('[data-testid="dfy-stage-more-btn"]')?.click()`)
+      await waitForCondition(
+        cdp,
+        `Boolean(document.querySelector('[data-testid="dfy-menu-check-now"]'))`,
+        5_000,
+        'stage menu check-now item visible',
+      )
+      const menuDisabledBefore = await cdp.eval(
+        `Boolean(document.querySelector('[data-testid="dfy-menu-check-now"]').disabled)`,
+      )
+      if (menuDisabledBefore) {
+        await cdp.pressKey('Escape', 'Escape', 27)
+        return { clicked: false, menuDisabledBefore, completedCleanly: false }
+      }
+      await cdp.eval(`document.querySelector('[data-testid="dfy-menu-check-now"]').click()`)
+      await waitForCondition(
+        cdp,
+        `!document.querySelector('[data-testid="dfy-stage-menu"]')`,
+        5_000,
+        'stage menu closed after clicking check-now',
+      )
+      await sleep(300)
+      await waitForCondition(
+        cdp,
+        `fetch('/__dafeiyu/companion/state', { credentials: 'same-origin' }).then(r => r.json()).then(s => !s.checkTelemetry?.activeChecking).catch(() => false)`,
+        15_000,
+        'UI check-now settled',
+      )
+      return { clicked: true, menuDisabledBefore, completedCleanly: true }
+    })()
     report.screenshots.shot_m35_activity_dedup = await cdp.shot('shot_m35_activity_dedup.png')
 
     // M3.5-5 (boot1): replyStyle warm_concise -> direct_calm + custom prefs instant-save
@@ -3630,7 +3772,8 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
     })()`)
     const boot2PrefsPass =
       panelPersistBoot2.panelOpen &&
-      (panelPersistBoot2.storedPanelWidthPx >= 428 || panelPersistBoot2.panelWidthRect >= 428) &&
+      state2?.uiPrefs?.panelWidthPx >= 428 &&
+      panelPersistBoot2.panelWidthRect >= 428 &&
       !customSaveProbe.hasSaveBtn &&
       warmStyleReq?.detectedReplyStyle === 'warm_concise' &&
       directStyleReq?.detectedReplyStyle === 'direct_calm' &&
@@ -3651,7 +3794,11 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       warmDetected: warmStyleReq?.detectedReplyStyle ?? null,
       directDetected: directStyleReq?.detectedReplyStyle ?? null,
       directNote: directStyleReq?.detectedCustomNote ?? null,
-      panelPersistBoot2,
+      panelPersistBoot2: {
+        ...panelPersistBoot2,
+        hostUiPrefsPanelWidthPx: state2?.uiPrefs?.panelWidthPx ?? null,
+        hostUiPrefsPanelOpen: state2?.uiPrefs?.panelOpen ?? null,
+      },
       persistedPrefs: {
         userDisplayName: state2?.userDisplayName,
         replyStyle: state2?.replyStyle,
@@ -3679,11 +3826,17 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
     report.screenshots.shot_m35_boot2_activity_agg = await cdp2.shot('shot_m35_boot2_activity_agg.png')
     const activityPass =
       receiptJump.found &&
+      receiptJump.organic === true &&
+      receiptJump.pillCount === 1 &&
+      receiptJump.tabBeforeClick !== 'activity' &&
+      activityDedupProbe.activeTab === 'activity' &&
       activityDedupProbe.crawlerMatches === 1 &&
       activityDedupProbe.miniappMatches === 1 &&
-      activityDedupProbe.expandedCount >= 1 &&
+      activityDedupProbe.expandedMiniappRow === true &&
       checkedAllActive &&
       doubleClickProtected &&
+      uiCheckMenuResult.clicked &&
+      uiCheckMenuResult.completedCleanly &&
       aggProbe.found &&
       aggProbe.expandedTimes >= 3
     report.scenarios.activityDedupGlobalCheck = {
@@ -3692,6 +3845,7 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       activityDedupProbe,
       checkedAllActive,
       doubleClickProtected,
+      uiCheckMenuResult,
       dualCheckRes,
       aggProbe,
     }
@@ -3741,6 +3895,19 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
     )
     await sleep(350)
 
+    // Verify UI undo actually restored BOTH seeded dirty memories to their exact pre-distill text
+    const memsAfterUiUndo = (await apiGet(cdp2, '/__dafeiyu/companion/memories?status=active')).body?.memories || []
+    const restoredClean = memsAfterUiUndo.find((m) => m.id === seededBoot2.dirtyMemoryIds[0])
+    const restoredConflict = memsAfterUiUndo.find((m) => m.id === seededBoot2.dirtyMemoryIds[1])
+    const uiUndoRestored = Boolean(
+      restoredClean &&
+        restoredClean.title === 'C:\\Users\\demo\\logs\\transcript.jsonl' &&
+        restoredClean.summary.includes('Assistant:') &&
+        restoredConflict &&
+        restoredConflict.title === '小程序构建缓存配置' &&
+        restoredConflict.summary.includes('C:\\Users\\demo\\build.log'),
+    )
+
     // Undo conflict safety: apply distill via API, manually edit one record, undo -> manual edit must survive!
     const apiApply = await apiPost(cdp2, '/__dafeiyu/companion/memories/distill', {
       mode: 'apply',
@@ -3783,6 +3950,7 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       distillPreviewText.includes('可免费清理') &&
       lockedClarifyOk &&
       lockedOverrideOk &&
+      uiUndoRestored &&
       Boolean(undoConflictRes?.body?.skippedConflicts?.length >= 1) &&
       manualEditPreserved
 
@@ -3795,6 +3963,7 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
       lockedMemId,
       lockedClarifyOk,
       lockedOverrideOk,
+      uiUndoRestored,
       conflictBatchId,
       conflictPatchStatus: conflictPatchRes?.status ?? null,
       undoConflictSkippedCount: undoConflictRes?.body?.skippedConflicts?.length ?? 0,
@@ -5192,19 +5361,6 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         'real_04_cold_restart_catchup.png',
       )
 
-      // Non-destructive M3.5 Dot panel UI, narrow drawer fallback, quiet-chrome safety & copy sweep
-      const m35RealLayout = await runDotLayoutAndNarrowChecks(cdp2, {
-        dragTargetPx: 440,
-        takeShots: false,
-      })
-      const m35RealQuietAndCopy = await runQuietChromeAndCopySweep(cdp2)
-      await clearViewport(cdp2)
-      report.scenarios.M35_dotPanelChecks = {
-        pass: m35RealLayout.layoutPass && m35RealLayout.narrowPass && m35RealQuietAndCopy.pass,
-        layout: m35RealLayout,
-        quietChromeAndCopy: m35RealQuietAndCopy,
-      }
-
       report.boot2ConsoleErrors = cdp2.errors
       report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
 
@@ -5244,6 +5400,33 @@ async function runRealMode({ args, desktopExe, dshHome, userDataDir, shotsDir, r
         error: r4Err instanceof Error ? r4Err.message : String(r4Err),
       }
       console.error('[R4 coldRestartCatchup] ERROR:', r4Err)
+    }
+
+    // Isolated non-destructive M3.5 Dot panel UI, narrow drawer fallback, quiet-chrome safety & copy sweep
+    try {
+      if (!boot2?.cdp) {
+        throw new Error('boot2 CDP unavailable for M35_dotPanelChecks')
+      }
+      const m35RealLayout = await runDotLayoutAndNarrowChecks(boot2.cdp, {
+        dragTargetPx: 440,
+        takeShots: true,
+        shotPrefix: 'real_m35',
+      })
+      const m35RealQuietAndCopy = await runQuietChromeAndCopySweep(boot2.cdp)
+      await clearViewport(boot2.cdp)
+      report.scenarios.M35_dotPanelChecks = {
+        pass: m35RealLayout.layoutPass && m35RealLayout.narrowPass && m35RealQuietAndCopy.pass,
+        layout: m35RealLayout,
+        quietChromeAndCopy: m35RealQuietAndCopy,
+      }
+      report.boot2ConsoleErrors = boot2.cdp.errors
+      report.consoleErrors = [...(report.boot1ConsoleErrors || []), ...(report.boot2ConsoleErrors || [])]
+    } catch (m35Err) {
+      report.scenarios.M35_dotPanelChecks = {
+        pass: false,
+        error: m35Err instanceof Error ? m35Err.message : String(m35Err),
+      }
+      console.error('[M35 dotPanelChecks] ERROR:', m35Err)
     }
 
     report.overallPass =
