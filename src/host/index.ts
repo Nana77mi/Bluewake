@@ -54,7 +54,11 @@ import {
   ensureTimelineBackfilled,
   type ActivityViewPayload,
 } from './activity-view.js'
-import { hasLegacyM2State, runIdempotentM2ToM3Migration } from './m3-migration.js'
+import {
+  auditAndMigrateLegacyWatchersAndSinks,
+  hasLegacyM2State,
+  runIdempotentM2ToM3Migration,
+} from './m3-migration.js'
 import { M3Store, type M3StorageHandle } from './m3-storage.js'
 import { MemoryEngine } from './memory-engine.js'
 import {
@@ -109,7 +113,7 @@ import {
   type TaskManagerEvent,
   type UpdateCardPatch,
 } from './tasks.js'
-import { isInQuietHours } from './time-utils.js'
+import { isDailyTimeDueToday, isInQuietHours } from './time-utils.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -251,6 +255,10 @@ function readAttentionDispatchCwd(attention: AttentionItem): string | undefined 
     const cwd = (dispatchReq as Record<string, unknown>).cwd
     if (typeof cwd === 'string' && cwd.trim()) return cwd.trim()
   }
+  const directWs = attention.payload?.targetWorkspace ?? attention.payload?.cwd
+  if (typeof directWs === 'string' && directWs.trim()) {
+    return directWs.trim()
+  }
   return undefined
 }
 
@@ -264,7 +272,9 @@ function extractSessionIdFromAgentArg(arg: unknown): string | undefined {
 function extractBillableTokensFromEvent(eventObj: unknown): number | null {
   if (!eventObj || typeof eventObj !== 'object') return null
   const rec = eventObj as Record<string, unknown>
-  const rawUsage = rec.usage
+  const dataObj =
+    rec.data && typeof rec.data === 'object' ? (rec.data as Record<string, unknown>) : undefined
+  const rawUsage = rec.usage ?? dataObj?.usage
   if (!rawUsage || typeof rawUsage !== 'object') return null
   const u = rawUsage as Record<string, unknown>
 
@@ -541,6 +551,7 @@ export default class DafeiyuService extends Service {
         listTaskRuns: (cardId) => this.tasks.listRuns(cardId),
         updateTaskCardStatus: (id, status) => this.tasks.updateCard(id, { status }),
         dispatchTask: (req) => this.dispatchTask(req),
+        answerTaskQuestion: (taskCardId, answer) => this.tasks.answerQuestion(taskCardId, answer),
         cancelTask: (id) => this.cancelTask(id),
         readTaskResult: (args) => this.readTaskResultForTools(args),
         waitForTaskRun: async (runId, timeoutMs, signal) => {
@@ -588,6 +599,9 @@ export default class DafeiyuService extends Service {
       getSentinelEnv: () => this.adapter.getSentinelEnv(),
       getCustomRedactionPatterns: () => this.store.getSettings().redactionPatterns,
       collectConsentedSources: (opts) => this.collectConsentedSources(opts),
+      readActivityDate: (date) => this.pool.readDate(date),
+      writeDailyRecap: (opts) => this.recaps.writeGenerated(opts),
+      getLanguage: () => this.store.getSettings().language,
       deferNotification: async (notice) => {
         const id = createId('dfn')
         await this.store.table('deferred_notifications').put(id, {
@@ -852,7 +866,7 @@ export default class DafeiyuService extends Service {
     const billable = extractBillableTokensFromEvent(eventObj)
     if (billable === null || billable <= 0) return
 
-    const origin = this.resolveOwnership(sessionId)?.turnOrigin ?? 'user'
+    const origin = this.companion.getTurnOriginForTurnEnd(sessionId, eventObj)
     if (origin !== 'user') return
 
     if (eventObj && typeof eventObj === 'object') {
@@ -966,6 +980,21 @@ export default class DafeiyuService extends Service {
       for (const cmt of commitments) {
         if (this.stopped || !this.lease?.status().isOwner) {
           return
+        }
+        if (cmt.triggerSpec.dailyTime || cmt.kind === 'daily_recap') {
+          const dailyTime = cmt.triggerSpec.dailyTime ?? '22:00'
+          const { due } = isDailyTimeDueToday(
+            dailyTime,
+            settings.timezone,
+            nowMs,
+            cmt.triggerSpec.lastTriggeredDate,
+          )
+          if (due) {
+            await this.proactivity
+              .runCycle({ kind: 'commitment_check', commitmentId: cmt.id })
+              .catch(() => {})
+          }
+          continue
         }
         const dueAtMs = cmt.triggerSpec.dueAt ? Date.parse(cmt.triggerSpec.dueAt) : NaN
         const dueAtReady = Number.isFinite(dueAtMs) && dueAtMs <= nowMs
@@ -1177,6 +1206,16 @@ export default class DafeiyuService extends Service {
         m2Store: this.store,
         m3Store: this.m3Store,
         memoryEngine: this.memory,
+      }).catch(() => {})
+      if (!this.isCurrentAcquireEpoch(epoch)) return
+    }
+
+    if (!this.m3Store.getCompanionMeta().legacyWatchersNoticedAt) {
+      await auditAndMigrateLegacyWatchersAndSinks({
+        m2Store: this.store,
+        m3Store: this.m3Store,
+        memoryEngine: this.memory,
+        language: this.store.getSettings().language,
       }).catch(() => {})
       if (!this.isCurrentAcquireEpoch(epoch)) return
     }
@@ -1400,7 +1439,142 @@ export default class DafeiyuService extends Service {
           ...(evt.card.cwd ? { targetWorkspace: evt.card.cwd } : {}),
         })
         .catch(() => {})
+      return
     }
+
+    if (evt.kind === 'attention.opened') {
+      if (!this.isCurrentAcquireEpoch(epoch) || !companionActive) return
+      const activeSeg = this.companion.getActiveSegment()
+      const settings = this.store.getSettings()
+      const redactor = compileRedactor(settings.redactionPatterns)
+      const notice = formatMatterBackflowNotice(evt, settings.language, (s) =>
+        redactor.redactText(s),
+      )
+
+      if (activeSeg) {
+        const cardKind =
+          evt.attention?.kind === 'cwd_allowlist'
+            ? 'workspace_confirm'
+            : evt.attention?.kind === 'approval'
+              ? evt.permissionLevel === 'L3'
+                ? 'l3_confirm'
+                : 'l2_confirm'
+              : 'task_result'
+
+        const existingOpen = this.m3Store
+          .table('companion_cards')
+          .list()
+          .find(
+            (c) =>
+              c.status === 'open' &&
+              c.kind === cardKind &&
+              c.taskCardId === evt.card.id &&
+              (evt.attention?.id ? c.payload.attentionId === evt.attention.id : true),
+          )
+        if (!existingOpen) {
+          const card: CompanionCard = {
+            id: createId('card'),
+            kind: cardKind,
+            sessionId: activeSeg.sessionId,
+            title: notice.summary,
+            summary: notice.text,
+            status: 'open',
+            taskCardId: evt.card.id,
+            ...(evt.run?.id ? { taskRunId: evt.run.id } : {}),
+            ...(evt.permissionLevel ? { permissionLevel: evt.permissionLevel } : {}),
+            ...(evt.card.cwd ? { targetWorkspace: evt.card.cwd } : {}),
+            payload: {
+              ...(evt.attention?.id ? { attentionId: evt.attention.id } : {}),
+              status: 'needs_input',
+              ...(evt.attention?.payload ? evt.attention.payload : {}),
+            },
+            createdAt: nowIso,
+          }
+          await this.m3Store.table('companion_cards').put(card.id, card).catch(() => {})
+        }
+      }
+
+      const extraHint =
+        evt.attention?.kind === 'question'
+          ? settings.language === 'zh'
+            ? `\n（任务编号 ${evt.card.id}，用户回复后可通过 dafeiyu_dispatch_task({ answerTaskCardId: "${evt.card.id}", prompt }) 转交回答继续执行）`
+            : `\n(Task ${evt.card.id}: forward the user's answer via dafeiyu_dispatch_task({ answerTaskCardId: "${evt.card.id}", prompt }) to resume)`
+          : ''
+
+      await this.companion
+        .deliverProactiveNotice({
+          kind: 'dafeiyu-task-result',
+          summary: notice.summary,
+          text: `${notice.text}${extraHint}`,
+          incrementUnread: !this.isCompanionBusy(),
+        })
+        .catch(() => {})
+    }
+  }
+
+  /**
+   * Surface an in-session `worker-write` approval request directly in the companion chat as an
+   * inline confirmation card linked to `attention.id`, preventing silent 30-minute approval hangs.
+   */
+  async notifyWorkerApprovalNeeded(
+    attention: AttentionItem,
+    ownership: SessionOwnership,
+  ): Promise<void> {
+    if (this.stopped || !this.lease?.status().isOwner || !this.isCompanionRuntimeActive()) {
+      return
+    }
+    const activeSeg = this.companion.getActiveSegment()
+    if (!activeSeg) return
+
+    const existingOpen = this.m3Store
+      .table('companion_cards')
+      .list()
+      .find(
+        (c) =>
+          c.status === 'open' &&
+          c.payload?.attentionId === attention.id,
+      )
+    const settings = this.store.getSettings()
+    const redactor = compileRedactor(settings.redactionPatterns)
+    const cleanTitle = redactor.redactText(attention.title).slice(0, 160)
+    const cleanSummary = redactor.redactText(attention.summary).slice(0, 600)
+    const nowIso = new Date().toISOString()
+
+    if (!existingOpen) {
+      const card: CompanionCard = {
+        id: createId('card'),
+        kind: 'l2_confirm',
+        sessionId: activeSeg.sessionId,
+        title: cleanTitle,
+        summary: cleanSummary,
+        status: 'open',
+        ...(ownership.taskCardId ? { taskCardId: ownership.taskCardId } : {}),
+        ...(ownership.taskRunId ? { taskRunId: ownership.taskRunId } : {}),
+        permissionLevel: 'L2',
+        ...(ownership.cwd ? { targetWorkspace: ownership.cwd } : {}),
+        payload: {
+          attentionId: attention.id,
+          ...(attention.payload ?? {}),
+          ...(ownership.cwd ? { targetWorkspace: ownership.cwd } : {}),
+        },
+        createdAt: nowIso,
+      }
+      await this.m3Store.table('companion_cards').put(card.id, card).catch(() => {})
+    }
+
+    const noticeText =
+      settings.language === 'zh'
+        ? `后台任务需要你确认操作「${cleanTitle}」：${cleanSummary}`
+        : `A background worker needs your approval for "${cleanTitle}": ${cleanSummary}`
+
+    await this.companion
+      .deliverProactiveNotice({
+        kind: 'dafeiyu-task-result',
+        summary: cleanTitle,
+        text: noticeText,
+        incrementUnread: !this.isCompanionBusy(),
+      })
+      .catch(() => {})
   }
 
   getBootstrapState(): DafeiyuBootstrapState {
@@ -2846,6 +3020,7 @@ export default class DafeiyuService extends Service {
     const inFlightOps: Promise<unknown>[] = [this.leaseTransitionChain]
     if (this.ownerReconcilePromise) inFlightOps.push(this.ownerReconcilePromise)
     if (this.maintenanceInFlight) inFlightOps.push(this.maintenanceInFlight)
+    if (this.companionHeartbeatInFlight) inFlightOps.push(this.companionHeartbeatInFlight)
     if (inFlightOps.length > 0) {
       await Promise.allSettled(inFlightOps)
     }

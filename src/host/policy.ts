@@ -31,6 +31,7 @@ export interface PolicyServiceHost {
   resolveOwnership(sessionId: string, agent?: DshAgent): SessionOwnership | undefined
   getSentinelEnv(): { homeDir: string; dshHome: string; platform?: NodeJS.Platform }
   trackAgentDisposer(sessionId: string, disposer: () => void): void
+  notifyWorkerApprovalNeeded?(attention: AttentionItem, ownership: SessionOwnership): Promise<void>
 }
 
 export interface CompanionPolicyHost {
@@ -453,6 +454,7 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
           toolName: req.toolName,
           ...(req.callId ? { callId: req.callId } : {}),
           reason: reasonText,
+          ...(ownership.cwd ? { targetWorkspace: ownership.cwd } : {}),
           ...(ownership.taskCardId ? { taskCardId: ownership.taskCardId } : {}),
           ...(ownership.taskRunId ? { taskRunId: ownership.taskRunId } : {}),
         },
@@ -478,6 +480,10 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
         service.sentinel.resolvePendingApproval(approvalId, 'denied')
         throw err
       }
+
+      // Surface an inline companion approval card so worker-write approvals resolve interactively
+      // instead of blocking silently until approvalTimeoutMs expires.
+      void service.notifyWorkerApprovalNeeded?.(attention, ownership).catch(() => {})
 
       let abortedBySignal = false
       const onSignalAbort = () => {

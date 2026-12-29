@@ -159,11 +159,11 @@ Bluewake 以**一段连续对话**搭配**可收起、可拖拽调整宽度的�
 | :--- | :---: | :--- |
 | Dot 风格三栏常驻伴侣面板与连续对话 | **已实现** | 可收起、可拖拽宽度的右侧伴侣面板（`动态` / `记忆` / `自定义`）与鲸鱼娘实时状态、短消息气泡与长篇技术排版兼顾、冷重启单飞恢复、浅/深色主题与中英双语界面 |
 | 五层本地记忆与三级智能治理 | **已实现** | 独立 `dafeiyu_m3_v1` 存储，覆盖 0 Token 规则清洗、对话顺带更新、默认关闭且带预算上限的独立模型提炼（预览 / 应用 / 冲突保护撤销）、用户锁定版本链与遗忘隔离 |
-| 自然语言委托与 10 个伴侣工具 | **已实现** | 去重长期跟进项、定向承诺、工作区日志增量尾读探针、后台任务派发与确定性行内行动卡 |
+| 自然语言委托与 10 个伴侣工具 | **已实现** | 去重长期跟进项、定向承诺、工作区日志增量尾读探针、后台任务派发、暂停任务问答续跑与确定性行内行动卡 |
+| 自然语言每日工作回顾 | **已实现** | 直接在对话中设定固定时间每日回顾（如「每天晚上十点帮我总结今天的工作」），每日一次汇总已授权的 `DSH` / `Codex` / `AGY` / `GitHub` 进展并在对话中呈报、同步保存本地回顾文件；无损自动接管旧版历史记录 |
 | 检查频率与联系程度解耦 + 断点补查 | **已实现** | 后台检查频率（`15分钟` / `30分钟` / `1小时` / 自定义）与主动联系程度（`安静` / `适中` / `积极`）独立可配，支持每日主动消息上限、免打扰时段、原子 Token 预算预留与休眠/重启补查 |
 | 个性化称呼、性格与回复风格 | **已实现** | 昵称、性格预设与补充表达偏好实时注入运行时 Prompt，并在冷重启后持续生效 |
 | Sentinel L0–L4 安全守卫与单主租约 | **已实现** | 工作区白名单、密钥脱敏、宿主根工具与 `system` 轮次写拦截、多进程 `owner.lease` 互斥 |
-| M2 兼容模式与每日回顾 | **已实现** | 无损迁移 `dafeiyu_v1`、自定义 → 高级设置支持一键切回兼容视图、内置面板 / Markdown 导出 / Webhook Sink |
 | 跨工具活动源（`DSH` / `Codex` / `AGY` / `GitHub` / `Folder`） | **需显式开启** | 全部 5 个数据源默认**关闭**，均为只读本地采集（`GitHub` 依赖本机 `gh` CLI 并支持仓库白/黑名单） |
 | 外部执行器（`Codex` / `Antigravity`） | **需环境配置** | `Codex` 需本机 `codex` CLI 或子代理；`Antigravity` 需启用 `@deepseek-ai/dsh-subagent-acp`（仅限用户主动轮次） |
 | Markdown 知识库 / `AgentKB` 桥接 | **可选配置** | 默认关闭；仅读取已确认目录（`projects/`、`decisions/`、`lessons/`、`people/`、`knowledge/`）；经首次显式授权后仅写入 `candidates/`，支持哈希校验撤销 |
@@ -188,7 +188,7 @@ Bluewake 以**一段连续对话**搭配**可收起、可拖拽调整宽度的�
 <br />
 
 - **零污染原生融入**：通过 `SLOTS.main` 独立面板内嵌 Harness 官方 `conversation.content`（`variant: 'embedded', phase: 'active', hero: false`），完整继承流式工具流、附件、`/` 指令、`@` 引用与审批弹窗，不向普通工作区或日常会话注入多余元素。
-- **隔离存储与单主租约**：伴侣数据独立存放在 `dafeiyu_m3_v1`，保留旧版 `dafeiyu_v1` 零破坏可回退；`$DSH_HOME/dafeiyu/owner.lease` 协调多窗口单主写入，其余窗口自动进入只读被动模式。
+- **隔离存储与单主租约**：伴侣数据独立存放在 `dafeiyu_m3_v1`，早期历史对话与任务记录仍无损保留在本地 `dafeiyu_v1` 并支持无缝回溯；`$DSH_HOME/dafeiyu/owner.lease` 协调多窗口单主写入，其余窗口自动进入只读被动模式。
 - **零原生 C++ 依赖**：纯 TypeScript / Node.js ESM（`>=22.19`）加 `esbuild` 打包，原生跨 Windows、macOS 与 Linux。
 
 <br />
@@ -203,7 +203,7 @@ Bluewake 以**一段连续对话**搭配**可收起、可拖拽调整宽度的�
 
 ### 环境要求
 
-- **DeepSeek Harness**：`>=0.3.0-rc.1 <0.4.0` *（已在 DeepSeek Harness Desktop `0.3.0-rc.4` 上实测验证）*
+- **DeepSeek Harness**：`>=0.3.0-rc.1 <0.5.0` *（已在 DeepSeek Harness Desktop `0.4.0-rc.1` 上实测验证）*
 - **Node.js**：`^22.19.0` 或 `>=24.0.0`
 - **包管理器**：`pnpm`
 - **操作系统**：Windows、macOS、Linux *（无需 C++ 编译环境）*
@@ -230,7 +230,7 @@ pnpm build
 3. 启用 **大肥鱼（`dsh-dafeiyu`）**。
 4. 点击左侧边栏中的鲸鱼娘图标即可和大肥鱼见面。
 
-**方式二：DeepSeek Harness CLI（`0.3.x`）**
+**方式二：DeepSeek Harness CLI（`0.3.x` / `0.4.x`）**
 
 ```bash
 dsh plugin add /path/to/Bluewake
@@ -242,6 +242,7 @@ dsh plugin add /path/to/Bluewake
 2. **所有工具数据源默认均未勾选**，仅按需勾选你愿意授权读取的来源；「后台持续留意」为独立开关且默认关闭。
 3. 在 **自定义 → 高级设置 → 允许的工作区目录** 中添加希望她协助的项目根目录，即可直接用自然语言委托任务：
    > 「帮我盯着 `my-service` 的日志，如果再次出现写入报错告诉我。」
+   > 「每天晚上十点帮我总结今天的工作：完成了什么、还有什么没收尾、明天优先处理什么。」
 
 ### 可选集成配置
 
@@ -279,7 +280,7 @@ dsh plugin add /path/to/Bluewake
 - **人类最终审批权**：用户交互轮次保留 Harness 原生审批流；即便在 Harness 中开启了 `danger-full-access`，Sentinel 依然拦截非白名单写入、未授权的宿主根级 CUA 工具、未逐次审批的 L3 Git 操作、L4 高危命令及所有 `system` 轮次写操作。插件 HTTP 路由（`/__dafeiyu/*`）强制鉴权、同源校验与 CSRF 校验头。
 - **本地存储与模型数据流向说明**：记忆、事项、承诺、运行日志与日报保存在本机 `$DSH_HOME/dafeiyu/` 及独立存储域（`dafeiyu_m3_v1` / `dafeiyu_v1`），入库与写候选前均执行密钥脱敏。**需如实说明**：对话消息、召回的记忆上下文及主动思考提示词会发送至你在 DeepSeek Harness 中配置的模型服务商，调用远端模型 API 时数据并不会“永远不离开本机”。
 - **静默时段**：默认 `23:00–08:00`（可按所在时区自定义），静默时段仅暂停主动消息打扰，低成本后台观察照常安静记录，待静默结束后再汇总呈报。
-- **模型与 Token 成本控制**：阶段 1 观察与阶段 2 六道预筛均消耗 **0 Token**；主动思考单次硬上限 `8,000` 输入 / `800` 输出 Token；默认每日主动上限 `proactiveDailyTokenCap = 300,000`（归入 `autonomousDailyTokenCap = 2,000,000`）；连续 5 次思考结果为 `silent` 自动按 2× 退避心跳周期（最高 6 小时）。
+- **模型与 Token 成本控制**：阶段 1 观察与阶段 2 六道预筛均消耗 **0 Token**；主动思考单次硬上限 `8,000` 输入 / `800` 输出 Token；默认每日主动上限 `proactiveDailyTokenCap = 300,000`（归入 `autonomousDailyTokenCap = 2,000,000`）；连续 5 次思考结果为 `silent` 自动按 2× 退避模型思考冷却（最高 6 小时），不影响已配置的低成本后台检查节奏。
 - **运行边界（重要）**：Bluewake 运行在 DeepSeek Harness 宿主进程内。**当 Harness 完全退出或电脑进入休眠时，后台监听与主动提醒随之暂停。** 重新打开 Harness 后，插件会执行有界断点补查（每源 ≤ 50 条、日志尾读 ≤ 128 KiB），若存在未完成、失败或跳过的检查项，会如实告知而绝不声称「没有异常」。
 - **外部集成边界披露**：外部 `codex` 子进程依赖 Codex 自身沙箱（L0 强制 `--sandbox read-only`，批准 L2 后使用 `workspace-write`），Sentinel 无法拦截外部子进程内部读取；Antigravity ACP 派发仅限用户主动轮次；可选外部 Wiki 桥接永不修改已确认目录、永不自动 promote、永不执行 `git`。
 
@@ -299,7 +300,7 @@ dsh plugin add /path/to/Bluewake
 - **[M3.5 分阶段实现计划与测试矩阵](./docs/superpowers/plans/2026-12-25-bluewake-dot-panel-plan.md)** — 14 项实现任务、预算并发与撤销冲突护栏、真机验收矩阵
 - **[M3 跨工具常驻个人伴侣设计方案](./docs/superpowers/specs/2026-12-21-dafeiyu-m3-companion-design.md)** — 原生内嵌伴侣架构、五层记忆、五阶段主动决策、L0–L4 守卫与桌面端实测记录
 - **[M3 实现计划与验收套件](./docs/superpowers/plans/2026-12-24-dafeiyu-m3-companion-plan.md)** — 分阶段任务契约、Review 重点与隔离桌面端 E2E 回归验证
-- **[M2 多源采集与多引擎设计](./docs/superpowers/specs/2026-12-16-dafeiyu-m2-design.md)** — 活动池、脱敏管线、外部执行器、输出 Sink 与每日预算控制
+- **[M2 多源采集与多引擎设计（历史演进文档）](./docs/superpowers/specs/2026-12-16-dafeiyu-m2-design.md)** — 活动池、脱敏管线、外部执行器与每日预算控制 *（旧版 M2 兼容视图、Webhook 与 Markdown 自动导出 Sink 已退役并统一为伴侣体验）*
 - **[M1 总管生命周期与哨兵基线](./docs/superpowers/specs/2026-12-15-dafeiyu-design.md)** — 分段轮换、`owner.lease` 协调与基础安全边界
 - **[常驻个人代理生态调研](./docs/research/2026-12-15-always-on-dsh-plugin-research.md)** — 个人常驻代理架构调研与取舍分析
 

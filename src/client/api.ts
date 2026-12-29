@@ -107,6 +107,7 @@ export interface FollowUpViewItem {
   title: string
   status: 'active' | 'paused' | 'waiting_external' | 'blocked' | 'snoozed'
   checkIntervalMinutes: number
+  dailyTime?: string
   scopeLabel: string
   conditionSummary: string
   lastCheckedAt?: string
@@ -1050,6 +1051,7 @@ export const FALLBACK_EN: Record<string, string> = {
   "companion.activity.intervalHours": "Every {hours} hr",
   "companion.activity.intervalHourly": "Hourly",
   "companion.activity.intervalDaily": "Daily",
+  "companion.activity.intervalDailyAt": "Daily at {time}",
   "companion.activity.fieldScope": "Scope",
   "companion.activity.fieldCondition": "When to notify",
   "companion.activity.fieldLastCheck": "Last checked",
@@ -1350,6 +1352,7 @@ export const FALLBACK_ZH: Record<string, string> = {
   "companion.activity.intervalHours": "每 {hours} 小时",
   "companion.activity.intervalHourly": "每小时",
   "companion.activity.intervalDaily": "每天",
+  "companion.activity.intervalDailyAt": "每天 {time}",
   "companion.activity.fieldScope": "查看范围",
   "companion.activity.fieldCondition": "提醒条件",
   "companion.activity.fieldLastCheck": "上次实际检查",

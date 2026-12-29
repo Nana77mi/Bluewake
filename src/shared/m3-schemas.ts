@@ -201,6 +201,8 @@ export const commitmentTriggerSpecSchema = z.object({
   sourceIds: z.array(z.string()).optional(),
   checkIntervalMinutes: z.number().int().positive().optional(),
   dueAt: z.string().optional(),
+  dailyTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+  lastTriggeredDate: z.string().optional(),
   linkedWatcherId: z.string().optional(),
   probe: commitmentProbeSchema.optional(),
   reminderPolicy: commitmentReminderPolicySchema.optional(),
@@ -215,6 +217,7 @@ export const commitmentKindSchema = z.enum([
   'follow_up_reminder',
   'deferred_action',
   'recurring_check',
+  'daily_recap',
 ])
 export type CommitmentKind = z.infer<typeof commitmentKindSchema>
 
@@ -437,6 +440,7 @@ export const companionMetaSchema = z.object({
     }),
   memoryGovernanceVersion: z.number().int().nonnegative().default(1),
   migratedFromM2At: z.string().optional(),
+  legacyWatchersNoticedAt: z.string().optional(),
   lastRecoveryError: z.string().optional(),
   updatedAt: z.string(),
 })

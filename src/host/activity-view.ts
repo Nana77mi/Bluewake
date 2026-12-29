@@ -12,7 +12,7 @@ import {
 } from '../shared/m3-schemas.js'
 import { formatDateInTimezone } from './budget.js'
 import type { M3Store } from './m3-storage.js'
-import { isInQuietHours } from './time-utils.js'
+import { computeNextDailyOccurrenceMs, isInQuietHours } from './time-utils.js'
 
 export interface FollowUpViewItem {
   id: string
@@ -21,6 +21,7 @@ export interface FollowUpViewItem {
   title: string
   status: 'active' | 'paused' | 'waiting_external' | 'blocked' | 'snoozed'
   checkIntervalMinutes: number
+  dailyTime?: string
   scopeLabel: string
   conditionSummary: string
   lastCheckedAt?: string
@@ -682,20 +683,31 @@ export function buildActivityView(
 
   const followUps: FollowUpViewItem[] = activeCommitments.map((c) => {
     const linkedMatter = linkedMatterMap.get(c.id)
+    const dailyTime =
+      c.triggerSpec.dailyTime ?? (c.kind === 'daily_recap' ? '22:00' : undefined)
     const intervalMinutes =
       c.triggerSpec.reminderPolicy?.checkIntervalMinutes ??
       c.triggerSpec.checkIntervalMinutes ??
-      meta.checkIntervalMinutes
+      (dailyTime ? 1440 : meta.checkIntervalMinutes)
 
     const status: 'active' | 'paused' = c.state === 'paused' ? 'paused' : 'active'
-    const nextCheckAt =
-      status === 'active'
-        ? computeNextCheckAt({
-            lastCheckedAt: c.lastCheckedAt,
-            intervalMinutes,
-            nowMs,
-          })
-        : undefined
+    let nextCheckAt: string | undefined
+    if (status === 'active') {
+      if (dailyTime) {
+        const nextDailyMs = computeNextDailyOccurrenceMs(dailyTime, timezone, nowMs, {
+          lastTriggeredDate: c.triggerSpec.lastTriggeredDate,
+        })
+        if (nextDailyMs !== null) {
+          nextCheckAt = new Date(nextDailyMs).toISOString()
+        }
+      } else {
+        nextCheckAt = computeNextCheckAt({
+          lastCheckedAt: c.lastCheckedAt,
+          intervalMinutes,
+          nowMs,
+        })
+      }
+    }
     const nextCheckInQuietHours = nextCheckAt ? isQuietAt(nextCheckAt) : false
 
     const rawTitle = linkedMatter?.title?.trim() || c.statement
@@ -710,6 +722,7 @@ export function buildActivityView(
       title,
       status,
       checkIntervalMinutes: intervalMinutes,
+      ...(dailyTime ? { dailyTime } : {}),
       scopeLabel: buildScopeLabel(
         {
           targetWorkspace: c.targetWorkspace ?? c.triggerSpec.probe?.targetWorkspace,

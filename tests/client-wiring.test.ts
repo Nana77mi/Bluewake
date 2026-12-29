@@ -851,6 +851,7 @@ describe('Task 9: Client UI bundle, unified companion slot wiring, styles & API 
 
   it('always reports companion effective mode and formats sidebar unread badges cleanly', async () => {
     const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
+    const { apply, inject } = await import('../src/client/index.js')
 
     const store = createDafeiyuClientStore({
       api: new DafeiyuApiClient(
@@ -871,6 +872,66 @@ describe('Task 9: Client UI bundle, unified companion slot wiring, styles & API 
     expect(failingStore.getSnapshot().companionUnavailable).toBe(true)
     expect(failingStore.getEffectiveMode()).toBe('companion')
 
+    // Verify SidebarTrailingBadge formatting: 0 -> null, 2 -> "2", 120 -> "99+"
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    for (const [unreadCount, expectedText] of [
+      [0, null],
+      [2, '2'],
+      [120, '99+'],
+    ] as const) {
+      const miniHost = createMiniReactHost()
+      const mockFetch = vi.fn(async (input: string | URL) => {
+        const url = String(input)
+        if (url.endsWith('/__dafeiyu/state')) {
+          return new Response(JSON.stringify(createBootstrapResponse()), { status: 200 })
+        }
+        if (url.endsWith('/__dafeiyu/companion/state')) {
+          return new Response(
+            JSON.stringify({
+              mode: 'companion',
+              onboarded: true,
+              activeSegmentId: 'cmp_badge_1',
+              segmentsCount: 1,
+              unreadCount,
+              sourceConsent: { dsh: false, codex: false, agy: false, github: false, folder: false },
+              globalBgProactiveEnabled: false,
+              legacyWorkspace: { workspaceId: null, hidden: true, archived: false },
+              kbConfig: { enabled: false, mode: 'standalone', writeAuthorized: false },
+              resumedFromDisk: false,
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      })
+      const { loadedModule } = loadBuiltClientInSandbox({
+        bundleCode,
+        reactImpl: miniHost.react,
+        fetchImpl: mockFetch,
+      })
+      const plugin = loadedModule!.factory((id: string) => {
+        if (id === 'react') return miniHost.react
+        throw new Error(`Unexpected require: ${id}`)
+      })
+      const fake = createFakeClientContext({ initialSessionId: null, declaredInject: inject })
+      plugin.apply(fake.ctx)
+      await flushAsync()
+
+      const badgeEntry = fake.activeRegistrations('sidebar.panellist.trailing', 'dafeiyu')[0]!
+      miniHost.mount(badgeEntry.component as any)
+      await flushMicrotasks()
+      const badgeNodes = miniHost.findAll((n) => n.props?.className === 'dfy-badge')
+      if (expectedText === null) {
+        expect(badgeNodes).toHaveLength(0)
+      } else {
+        expect(badgeNodes).toHaveLength(1)
+        expect(badgeNodes[0]!.props.children).toBe(expectedText)
+      }
+      miniHost.unmount()
+      fake.disposeAll()
+    }
+
+    expect(apply).toBeTypeOf('function')
     store.dispose()
     failingStore.dispose()
   })
@@ -1325,5 +1386,182 @@ describe('Task 9: Client UI bundle, unified companion slot wiring, styles & API 
 
     fake.disposeAll()
     expect(registrations.filter((r) => !r.disposed)).toHaveLength(0)
+  })
+
+  it('validates SettingsSection draft builders, engine probing/paths, allowlist editing, and passive-mode lease takeover', async () => {
+    const { settingsToDraft, buildSettingsPatchFromDraft } = await import('../src/client/settings-section.js')
+
+    // 1. Unit tests for settingsToDraft & buildSettingsPatchFromDraft
+    const baseSettings = createBootstrapResponse().settings
+    const draft = settingsToDraft({
+      ...baseSettings,
+      enginePaths: { codex: ' /usr/local/bin/codex ', agy: '' },
+      redactionPatterns: ['secret_[0-9]+'],
+    })
+    expect(draft.enginePaths).toEqual({ dsh: '', codex: ' /usr/local/bin/codex ', agy: '' })
+    expect(draft.redactionPatternsText).toBe('secret_[0-9]+')
+
+    const t = (k: string, p?: Record<string, unknown>) => (p ? `${k}:${JSON.stringify(p)}` : k)
+    expect(buildSettingsPatchFromDraft({ ...draft, timezone: '   ' }, t).ok).toBe(false)
+    expect(buildSettingsPatchFromDraft({ ...draft, redactionPatternsText: '[unclosed' }, t).ok).toBe(false)
+    const built = buildSettingsPatchFromDraft(draft, t)
+    expect(built.ok).toBe(true)
+    if (built.ok) {
+      expect(built.patch.enginePaths).toEqual({ codex: '/usr/local/bin/codex' })
+      expect(built.patch.redactionPatterns).toEqual(['secret_[0-9]+'])
+    }
+
+    // 2. Interactive SettingsSection: engine probing, Re-probe, allowlist add/remove, enginePaths save
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    const miniHost = createMiniReactHost()
+    let engineCalls = 0
+    let lastPatchBody: any = null
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrapResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/engines')) {
+        engineCalls += 1
+        return new Response(
+          JSON.stringify({
+            engines: [
+              { id: 'dsh', label: 'DSH', available: true, version: '0.4.0-rc.1' },
+              { id: 'codex', label: 'Codex', available: true, version: '0.12.0' },
+              { id: 'agy', label: 'AGY', available: false, reason: 'ACP not enabled' },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/settings') && init?.method === 'PATCH') {
+        lastPatchBody = JSON.parse(String(init.body))
+        return new Response(
+          JSON.stringify({ settings: { ...createBootstrapResponse().settings, ...lastPatchBody } }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const { loadedModule } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost.react,
+      fetchImpl: mockFetch,
+    })
+    const plugin = loadedModule!.factory((id: string) => {
+      if (id === 'react') return miniHost.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake = createFakeClientContext({ initialSessionId: null, declaredInject: plugin.inject })
+    plugin.apply(fake.ctx)
+    await flushAsync()
+
+    const settingsEntry = fake.activeRegistrations('settings.section', 'dafeiyu-settings')[0]!
+    miniHost.mount(settingsEntry.component as any)
+    await flushAsync()
+
+    expect(engineCalls).toBeGreaterThanOrEqual(1)
+    const callsBeforeReprobe = engineCalls
+    // Verify engine status text rendered and only codex & agy have engine path inputs (dsh omitted)
+    const allTexts = miniHost.findAll((n) => typeof n.props?.children === 'string').map((n) => n.props.children)
+    expect(allTexts.some((txt) => txt.includes('0.12.0'))).toBe(true)
+    expect(allTexts.some((txt) => txt.includes('ACP not enabled'))).toBe(true)
+    const engineInputs = miniHost.findAll(
+      (n) => n.type === 'input' && n.props?.placeholder === 'Optional custom executable path',
+    )
+    expect(engineInputs).toHaveLength(2)
+
+    // Re-probe button calls /engines again
+    const reprobeBtn = miniHost.findAll((n) => n.type === 'button' && n.props?.children === 'Re-probe')[0]!
+    await reprobeBtn.props.onClick()
+    await flushAsync()
+    expect(engineCalls).toBe(callsBeforeReprobe + 1)
+
+    // Add allowlist root & update codex engine path, then submit
+    const rootInput = miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-settings-allowlist-input')[0]!
+    rootInput.props.onChange({ target: { value: '/workspace/new-app' } })
+    const addBtn = miniHost.findAll((n) => n.type === 'button' && n.props?.children === 'Add')[0]!
+    addBtn.props.onClick()
+    engineInputs[0]!.props.onChange({ target: { value: '/opt/bin/codex' } })
+
+    const formNode = miniHost.findAll((n) => n.type === 'form')[0]!
+    await formNode.props.onSubmit({ preventDefault() {} })
+    await flushAsync()
+
+    expect(lastPatchBody.allowlistRoots).toContain('/workspace/new-app')
+    expect(lastPatchBody.enginePaths).toEqual({ codex: '/opt/bin/codex' })
+    miniHost.unmount()
+    fake.disposeAll()
+
+    // 3. Passive-mode (!isOwner) renders Take-Over button, invokes POST /lease/takeover, and surfaces errors
+    const miniHost3 = createMiniReactHost()
+    let takeoverCalls = 0
+    let failTakeover = true
+    const mockFetch3 = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(
+          JSON.stringify({
+            ...createBootstrapResponse(),
+            lease: {
+              isOwner: takeoverCalls > 0 && !failTakeover,
+              instanceId: 'inst_2',
+              current: { pid: 7777, instanceId: 'inst_1', acquiredAt: '2026-12-29T00:00:00Z', renewedAt: '2026-12-29T00:00:00Z', hostname: 'h' },
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/lease/takeover') && init?.method === 'POST') {
+        takeoverCalls += 1
+        if (failTakeover) {
+          return new Response(JSON.stringify({ error: 'takeover_denied', message: 'Busy owner' }), { status: 500 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/engines')) {
+        return new Response(JSON.stringify({ engines: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const { loadedModule: m3 } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost3.react,
+      fetchImpl: mockFetch3,
+    })
+    const plugin3 = m3!.factory((id: string) => {
+      if (id === 'react') return miniHost3.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake3 = createFakeClientContext({ initialSessionId: null, declaredInject: plugin3.inject })
+    plugin3.apply(fake3.ctx)
+    await flushAsync()
+
+    const settingsEntry3 = fake3.activeRegistrations('settings.section', 'dafeiyu-settings')[0]!
+    miniHost3.mount(settingsEntry3.component as any)
+    await flushAsync()
+
+    const takeOverBtn = miniHost3.findAll((n) => n.props?.['data-testid'] === 'dfy-settings-takeover-lease')[0]!
+    expect(takeOverBtn).toBeDefined()
+    expect(takeOverBtn.props.disabled).toBe(false)
+
+    // Failure surfaces alert banner
+    await takeOverBtn.props.onClick()
+    await flushAsync()
+    expect(takeoverCalls).toBe(1)
+    expect(miniHost3.findAll((n) => n.props?.role === 'alert')).toHaveLength(1)
+
+    // Retry succeeds -> owner lease restored
+    failTakeover = false
+    const takeOverBtn2 = miniHost3.findAll((n) => n.props?.['data-testid'] === 'dfy-settings-takeover-lease')[0]!
+    await takeOverBtn2.props.onClick()
+    await flushAsync()
+    expect(takeoverCalls).toBe(2)
+    expect(miniHost3.findAll((n) => n.props?.['data-testid'] === 'dfy-settings-takeover-lease')).toHaveLength(0)
+
+    miniHost3.unmount()
+    fake3.disposeAll()
   })
 })

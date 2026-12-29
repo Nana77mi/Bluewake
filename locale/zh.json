@@ -129,6 +129,7 @@
       "intervalHours": "每 {hours} 小时",
       "intervalHourly": "每小时",
       "intervalDaily": "每天",
+      "intervalDailyAt": "每天 {time}",
       "fieldScope": "查看范围",
       "fieldCondition": "提醒条件",
       "fieldLastCheck": "上次实际检查",

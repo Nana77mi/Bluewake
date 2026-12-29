@@ -23,13 +23,12 @@ import { isSourceIdConsented } from './companion-tools.js'
 import type { M3Store } from './m3-storage.js'
 import type { MemoryEngine } from './memory-engine.js'
 import { compileRedactor } from './redaction.js'
-import { isInQuietHours, type TriggerEvent } from './time-utils.js'
+import { isDailyTimeDueToday, isInQuietHours } from './time-utils.js'
 import type { SentinelEnv } from './sentinel.js'
 import type { SubprocessRunner } from './subprocess.js'
 
 export type ProactivityTrigger =
   | { kind: 'heartbeat' }
-  | { kind: 'event'; event: TriggerEvent }
   | {
       kind: 'task_event'
       cardId: string
@@ -42,9 +41,23 @@ export type ProactivityTrigger =
   | { kind: 'commitment_check'; commitmentId?: string }
   | { kind: 'manual_check'; signals?: ObservedSignal[] }
 
+export interface DailyRecapSignalMeta {
+  date: string
+  sourcesUsed: string[]
+  itemCounts: Record<string, number>
+  fallbackMarkdown: string
+}
+
 export interface ObservedSignal {
   id: string
-  kind: 'commitment_file_tail' | 'commitment_source' | 'commitment_due' | 'task_event' | 'global_source' | 'trigger_event'
+  kind:
+    | 'commitment_file_tail'
+    | 'commitment_source'
+    | 'commitment_due'
+    | 'commitment_daily_due'
+    | 'commitment_daily_recap'
+    | 'task_event'
+    | 'global_source'
   commitmentId?: string
   matterId?: string
   targetWorkspace?: string
@@ -54,6 +67,7 @@ export interface ObservedSignal {
   matchedEvidence?: string
   actionPolicy?: CommitmentItem['actionPolicy']
   verifyGitArgv?: readonly string[]
+  recapMeta?: DailyRecapSignalMeta
   signalHash: string
   title: string
   summary: string
@@ -150,6 +164,15 @@ export interface ProactivityEngineDeps {
     since?: string
     limit?: number
   }) => Promise<CollectSourcesResult>
+  readActivityDate?: (date: string) => Promise<ActivityItem[]>
+  writeDailyRecap?: (opts: {
+    date: string
+    markdown: string
+    sourcesUsed: string[]
+    itemCounts: Record<string, number>
+    automatic: boolean
+  }) => Promise<unknown>
+  getLanguage?: () => 'zh' | 'en'
   deferNotification?: (notice: DeferNotificationInput) => Promise<void>
   think?: (input: {
     contextText: string
@@ -309,7 +332,14 @@ function passesContactLevelStage2(
   commitment?: CommitmentItem,
 ): boolean {
   if (signal.kind === 'task_event') return true
-  if (signal.kind === 'commitment_due' || signal.kind === 'commitment_file_tail') return true
+  if (
+    signal.kind === 'commitment_due' ||
+    signal.kind === 'commitment_daily_due' ||
+    signal.kind === 'commitment_daily_recap' ||
+    signal.kind === 'commitment_file_tail'
+  ) {
+    return true
+  }
   if (commitment?.triggerSpec.reminderPolicy?.contactLevelOverride === 'priority') return true
 
   if (contactLevel === 'quiet') {
@@ -738,6 +768,13 @@ function buildBoundedThinkContext(
       lines.push(`- ${c.statement} (${c.triggerSpec.conditionSummary})`)
     }
   }
+  if (signals.some((s) => s.kind === 'commitment_daily_recap')) {
+    lines.push(
+      '',
+      '## Daily Work Recap Instructions',
+      'A scheduled Daily Work Recap commitment is due. Synthesize the candidate signals and open matters into a clear, factual, warm recap with decision="notify", urgency="high", a concise summary title, and structured Markdown in "text" covering: (1) Completed today, (2) Unfinished threads / blockers, (3) Suggested priorities for tomorrow. Reply in the user\'s language.',
+    )
+  }
   const full = lines.join('\n')
   if (full.length <= THINK_MAX_CONTEXT_CHARS) return full
   return `${full.slice(0, THINK_MAX_CONTEXT_CHARS - 14)}\n...[truncated]`
@@ -933,7 +970,7 @@ export class ProactivityEngine {
     }
 
     const meta = this.deps.m3Store.getCompanionMeta()
-    const checkedGlobal = trigger.kind === 'heartbeat' || trigger.kind === 'event'
+    const checkedGlobal = trigger.kind === 'heartbeat'
     const checkedCommitmentIds: string[] = []
     const deferredCommits = new Map<string, () => Promise<void>>()
     const deferredCommitOwner = new Map<string, string>()
@@ -1250,7 +1287,11 @@ export class ProactivityEngine {
     const cooledPassed = contactPassed.filter((sig) => {
       const canBypassCooldown =
         sig.kind === 'task_event' ||
-        (sig.fastPath && sig.urgency === 'high' && !inAntiSpamFloor)
+        ((sig.fastPath ||
+          sig.kind === 'commitment_daily_recap' ||
+          sig.kind === 'commitment_daily_due') &&
+          sig.urgency === 'high' &&
+          !inAntiSpamFloor)
       if (inGlobalCooldown && !canBypassCooldown) {
         sawGlobalCooldown = true
         return false
@@ -1462,6 +1503,47 @@ export class ProactivityEngine {
 
     // Stage 3: Bounded Think with atomic token reservation
     if (!this.deps.think) {
+      const fallbackRecap = budgetCandidates.find(
+        (s) => s.kind === 'commitment_daily_recap' && s.recapMeta?.fallbackMarkdown,
+      )
+      if (fallbackRecap?.recapMeta) {
+        const recapSummary = fallbackRecap.title
+        const recapText = fallbackRecap.recapMeta.fallbackMarkdown
+        const delivered = await this.deliverAndRecord(
+          fallbackRecap,
+          recapSummary,
+          recapText,
+          recentHashes,
+          nowMs,
+          nowIso,
+          date,
+          meta,
+          commitmentsById,
+          'dafeiyu-proactive',
+          [fallbackRecap],
+        )
+        if (!delivered.blockedByCap) {
+          await this.deps.writeDailyRecap
+            ?.({
+              date: fallbackRecap.recapMeta.date,
+              markdown: recapText,
+              sourcesUsed: fallbackRecap.recapMeta.sourcesUsed,
+              itemCounts: fallbackRecap.recapMeta.itemCounts,
+              automatic: true,
+            })
+            .catch(() => {})
+          await commitSignals([fallbackRecap])
+          return {
+            outcome: 'notified',
+            reason: 'daily_recap_fallback',
+            thinkCalled: false,
+            tokensUsed: 0,
+            signalsObserved: observed.length,
+            signalsPassedTriage: budgetCandidates.length,
+            unreadCount: delivered.unreadCount,
+          }
+        }
+      }
       return {
         outcome: 'silent',
         reason: 'no_think_handler',
@@ -1821,6 +1903,18 @@ export class ProactivityEngine {
       }
     }
 
+    if (finalSignal.kind === 'commitment_daily_recap' && finalSignal.recapMeta) {
+      await this.deps.writeDailyRecap
+        ?.({
+          date: finalSignal.recapMeta.date,
+          markdown: this.getRedactor().redactText(noticeText),
+          sourcesUsed: finalSignal.recapMeta.sourcesUsed,
+          itemCounts: finalSignal.recapMeta.itemCounts,
+          automatic: true,
+        })
+        .catch(() => {})
+    }
+
     await commitSignals(budgetCandidates)
     await this.updateCheckTelemetry({
       nowMs,
@@ -2052,6 +2146,7 @@ export class ProactivityEngine {
         nowIso,
         deferredCommits,
         deferredCommitOwner,
+        true,
       )
       observed.push(...cmtSignals)
     }
@@ -2158,6 +2253,28 @@ export class ProactivityEngine {
     // 2. Non-fast-path signals grouped per commitment (or 'global') so filtered slices are exact
     let anyThinkFailed = false
     const nonFastSignals = freshSignals.filter((s) => !s.fastPath)
+    if (nonFastSignals.length > 0 && !this.deps.think) {
+      for (const sig of nonFastSignals) {
+        if (sig.kind === 'commitment_daily_recap' && sig.recapMeta) {
+          findings.push(
+            buildManualFinding(sig, redactor, {
+              title: sig.title,
+              summary: sig.recapMeta.fallbackMarkdown,
+            }),
+          )
+          await this.deps.writeDailyRecap
+            ?.({
+              date: sig.recapMeta.date,
+              markdown: redactor.redactText(sig.recapMeta.fallbackMarkdown),
+              sourcesUsed: sig.recapMeta.sourcesUsed,
+              itemCounts: sig.recapMeta.itemCounts,
+              automatic: true,
+            })
+            .catch(() => {})
+          await commitSignals([sig])
+        }
+      }
+    }
     if (nonFastSignals.length > 0 && this.deps.think) {
       const grouped = new Map<string, ObservedSignal[]>()
       for (const sig of nonFastSignals) {
@@ -2312,12 +2429,22 @@ export class ProactivityEngine {
           }
         }
 
-        findings.push(
-          buildManualFinding(resolved, redactor, {
-            title: thinkOutput.summary ?? resolved.title,
-            summary: thinkOutput.text ?? resolved.summary,
-          }),
-        )
+        const manualFinding = buildManualFinding(resolved, redactor, {
+          title: thinkOutput.summary ?? resolved.title,
+          summary: thinkOutput.text ?? resolved.summary,
+        })
+        findings.push(manualFinding)
+        if (resolved.kind === 'commitment_daily_recap' && resolved.recapMeta) {
+          await this.deps.writeDailyRecap
+            ?.({
+              date: resolved.recapMeta.date,
+              markdown: redactor.redactText(thinkOutput.text ?? resolved.recapMeta.fallbackMarkdown),
+              sourcesUsed: resolved.recapMeta.sourcesUsed,
+              itemCounts: resolved.recapMeta.itemCounts,
+              automatic: true,
+            })
+            .catch(() => {})
+        }
         workingHashes = this.markSignalHashes(workingHashes, groupSignals, nowIso)
         await this.deps.m3Store.updateProactivityState((cur) => ({
           ...cur,
@@ -2626,9 +2753,16 @@ export class ProactivityEngine {
 
     if (signal.commitmentId) {
       const table = this.deps.m3Store.table('commitments')
-      if (table.get(signal.commitmentId)) {
+      const existing = table.get(signal.commitmentId)
+      if (existing) {
+        const shouldFulfillOneShotDue =
+          signal.kind === 'commitment_due' &&
+          !existing.triggerSpec.dailyTime &&
+          !existing.triggerSpec.probe &&
+          (existing.kind === 'follow_up_reminder' || existing.kind === 'deferred_action')
         await table.update(signal.commitmentId, (cur) => ({
           ...cur,
+          ...(shouldFulfillOneShotDue ? { state: 'fulfilled' as const } : {}),
           lastCheckedAt: nowIso,
           lastCheckOutcome: cleanSummary.slice(0, 120),
           lastSilentReason: undefined,
@@ -2825,6 +2959,7 @@ export class ProactivityEngine {
         nowIso,
         deferredCommits,
         deferredCommitOwner,
+        false,
       )
       signals.push(...cmtSignals)
     }
@@ -2846,34 +2981,6 @@ export class ProactivityEngine {
         for (const item of res.items) {
           signals.push(this.activityItemToSignal(item, nowIso, redactor))
         }
-      }
-    }
-
-    if (trigger.kind === 'event' && meta.globalBgProactiveEnabled === true) {
-      const ev = trigger.event
-      if (ev.kind === 'agent_idle' && isSourceIdConsented(ev.sourceId, meta.sourceConsent)) {
-        signals.push({
-          id: `sig_ev_${ev.sourceId}_${ev.refId}`,
-          kind: 'trigger_event',
-          signalHash: hashSignal(`agent_idle:${ev.sourceId}:${ev.refId}`),
-          title: `${ev.sourceId} 会话已结束`,
-          summary: `检测到 ${ev.sourceId} 会话 ${ev.refId} 已进入空闲状态`,
-          urgency: hasErrorOrStalledClue(ev.refId) ? 'normal' : 'low',
-          fastPath: false,
-          observedAt: nowIso,
-        })
-      } else if (ev.kind === 'file_burst' && isSourceIdConsented('folder', meta.sourceConsent)) {
-        signals.push({
-          id: `sig_burst_${hashSignal(ev.root)}`,
-          kind: 'trigger_event',
-          targetWorkspace: ev.root,
-          signalHash: hashSignal(`file_burst:${ev.root}:${ev.sampleFiles.slice(0, 5).join(',')}`),
-          title: `检测到工作区集中文件变更 (${ev.fileCount})`,
-          summary: ev.sampleFiles.slice(0, 5).join(', '),
-          urgency: 'low',
-          fastPath: false,
-          observedAt: nowIso,
-        })
       }
     }
 
@@ -2906,9 +3013,176 @@ export class ProactivityEngine {
     nowIso: string,
     deferredCommits: Map<string, () => Promise<void>>,
     deferredCommitOwner?: Map<string, string>,
+    isManualCheck: boolean = false,
   ): Promise<ObservedSignal[]> {
     const signals: ObservedSignal[] = []
     const redactor = this.getRedactor()
+    const tz = this.deps.getTimezone()
+
+    // Fixed daily schedule (e.g. daily 22:00 work recap or recurring daily check-in)
+    if (cmt.triggerSpec.dailyTime || cmt.kind === 'daily_recap') {
+      const dailyTime = cmt.triggerSpec.dailyTime ?? '22:00'
+      const { due, todayDate } = isDailyTimeDueToday(
+        dailyTime,
+        tz,
+        nowMs,
+        cmt.triggerSpec.lastTriggeredDate,
+      )
+      if (!due && !isManualCheck) {
+        return signals
+      }
+
+      const markDailyTriggered = async (): Promise<void> => {
+        await this.deps.m3Store.table('commitments').update(cmt.id, (cur) => ({
+          ...cur,
+          lastCheckedAt: nowIso,
+          updatedAt: nowIso,
+          triggerSpec: {
+            ...cur.triggerSpec,
+            ...(due ? { lastTriggeredDate: todayDate } : {}),
+          },
+        }))
+      }
+
+      if (cmt.kind === 'daily_recap') {
+        const requestedSources =
+          cmt.triggerSpec.sourceIds && cmt.triggerSpec.sourceIds.length > 0
+            ? cmt.triggerSpec.sourceIds
+            : [...GLOBAL_BG_SOURCES]
+        const allowedSources = Array.from(new Set(requestedSources)).filter((id) =>
+          isSourceIdConsented(id, consent),
+        )
+
+        const mergedByKey = new Map<string, ActivityItem>()
+        if (allowedSources.length > 0 && this.deps.collectConsentedSources) {
+          const live = await this.deps.collectConsentedSources({
+            sourceIds: allowedSources,
+            limit: M3_DEFAULTS.catchupMaxItemsPerSource,
+          })
+          for (const item of live.items) {
+            if (!isSourceIdConsented(item.sourceId, consent)) continue
+            const ts = Date.parse(item.timestamp)
+            if (Number.isFinite(ts) && formatDateInTimezone(ts, tz) !== todayDate) continue
+            mergedByKey.set(`${item.sourceId}:${item.sourceRef}:${item.id}`, item)
+          }
+        }
+        if (allowedSources.length > 0 && this.deps.readActivityDate) {
+          const allowedSet = new Set(allowedSources)
+          const pooled = await this.deps.readActivityDate(todayDate).catch(() => [])
+          for (const item of pooled) {
+            if (!allowedSet.has(item.sourceId) || !isSourceIdConsented(item.sourceId, consent)) {
+              continue
+            }
+            mergedByKey.set(`${item.sourceId}:${item.sourceRef}:${item.id}`, item)
+          }
+        }
+
+        const todayItems = Array.from(mergedByKey.values()).sort((a, b) =>
+          a.timestamp.localeCompare(b.timestamp),
+        )
+        const openMatters = this.deps.m3Store
+          .table('matters')
+          .list()
+          .filter((m) => m.state === 'active' || m.state === 'blocked' || m.state === 'waiting_external')
+
+        if (todayItems.length === 0 && openMatters.length === 0 && !isManualCheck) {
+          await markDailyTriggered()
+          return signals
+        }
+
+        const itemCounts: Record<string, number> = {}
+        const sourcesUsedSet = new Set<string>()
+        const itemLines: string[] = []
+        for (const item of todayItems.slice(-40)) {
+          sourcesUsedSet.add(item.sourceId)
+          itemCounts[item.sourceId] = (itemCounts[item.sourceId] ?? 0) + 1
+          const title = redactor.redactText(item.title).replace(/\s+/g, ' ').trim().slice(0, 120)
+          const summary = redactor.redactText(item.summary).replace(/\s+/g, ' ').trim().slice(0, 200)
+          itemLines.push(`- [${item.sourceId}] ${title}${summary && summary !== title ? `：${summary}` : ''}`)
+        }
+        const openMatterLines = openMatters.slice(0, 12).map((m) => {
+          const next = m.nextStep ? `（下一步：${redactor.redactText(m.nextStep).slice(0, 100)}）` : ''
+          return `- [${m.state}] ${redactor.redactText(m.title).slice(0, 100)}${next}`
+        })
+
+        const lang = this.deps.getLanguage?.() ?? 'zh'
+        const fallbackParts: string[] =
+          lang === 'en'
+            ? [`# Daily Work Recap (${todayDate})`, '']
+            : [`# 今日工作回顾（${todayDate}）`, '']
+        if (itemLines.length > 0) {
+          fallbackParts.push(
+            lang === 'en' ? '## Today\'s Recorded Work' : '## 今日已完成与记录进展',
+            ...itemLines,
+            '',
+          )
+        } else {
+          fallbackParts.push(
+            lang === 'en'
+              ? '## Today\'s Recorded Work\n- No new activity recorded from consented sources today.'
+              : '## 今日已完成与记录进展\n- 今日在已授权来源中暂无新活动记录。',
+            '',
+          )
+        }
+        if (openMatterLines.length > 0) {
+          fallbackParts.push(
+            lang === 'en' ? '## Open Threads & Next Priorities' : '## 尚未收尾与明日值得优先处理',
+            ...openMatterLines,
+          )
+        }
+        const fallbackMarkdown = fallbackParts.join('\n').trim()
+        const recapTitle =
+          lang === 'en' ? `Daily work recap (${todayDate})` : `今日工作回顾（${todayDate}）`
+        const summaryForThink = fallbackMarkdown.slice(0, 3200)
+
+        const sig: ObservedSignal = {
+          id: `sig_daily_recap_${cmt.id}_${todayDate}${isManualCheck ? '_manual' : ''}`,
+          kind: 'commitment_daily_recap',
+          commitmentId: cmt.id,
+          matterId: cmt.matterId,
+          targetWorkspace: cmt.targetWorkspace,
+          actionPolicy: 'notify_only',
+          recapMeta: {
+            date: todayDate,
+            sourcesUsed: Array.from(sourcesUsedSet),
+            itemCounts,
+            fallbackMarkdown,
+          },
+          signalHash: hashSignal(
+            `daily_recap:${cmt.id}:${todayDate}${isManualCheck ? `:${nowMs}` : ''}`,
+          ),
+          title: recapTitle,
+          summary: summaryForThink,
+          urgency: 'high',
+          fastPath: false,
+          observedAt: nowIso,
+        }
+        signals.push(sig)
+        deferredCommits.set(sig.id, markDailyTriggered)
+        deferredCommitOwner?.set(sig.id, cmt.id)
+        return signals
+      }
+
+      // General recurring fixed-time daily reminder commitment
+      const sig: ObservedSignal = {
+        id: `sig_daily_due_${cmt.id}_${todayDate}`,
+        kind: 'commitment_daily_due',
+        commitmentId: cmt.id,
+        matterId: cmt.matterId,
+        targetWorkspace: cmt.targetWorkspace,
+        actionPolicy: cmt.actionPolicy,
+        signalHash: hashSignal(`daily_due:${cmt.id}:${todayDate}`),
+        title: `每日定时提醒：${redactor.redactText(cmt.statement).slice(0, 100)}`,
+        summary: redactor.redactText(cmt.triggerSpec.conditionSummary).slice(0, 300),
+        urgency: 'high',
+        fastPath: true,
+        observedAt: nowIso,
+      }
+      signals.push(sig)
+      deferredCommits.set(sig.id, markDailyTriggered)
+      deferredCommitOwner?.set(sig.id, cmt.id)
+      return signals
+    }
 
     // Due reminder check
     if (cmt.triggerSpec.dueAt) {

@@ -353,7 +353,9 @@ export function createCompanionActivityTab(store: DafeiyuClientStore): React.FC 
       const metaText =
         item.status === 'paused' || !isCommitment
           ? statusLabelForItem(item.status, t)
-          : formatInterval(item.checkIntervalMinutes, t)
+          : item.dailyTime
+            ? t('companion.activity.intervalDailyAt', { time: item.dailyTime })
+            : formatInterval(item.checkIntervalMinutes, t)
 
       const lastCheckValue = item.lastCheckedAt
         ? item.lastCheckOutcome

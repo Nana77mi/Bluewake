@@ -322,7 +322,8 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
           '- 记忆写入规则：调用 `dafeiyu_memory_write` 时只写自然语言摘要，绝不写入裸文件路径、日志文件名（如 `transcript.jsonl`）、JSON 片段、代码块或 `User:`/`Assistant:` 前缀。',
           '- 锁定记忆澄清规则：若记忆写入返回 `needs_clarification`，说明目标涉及用户手动锁定的记忆或存在歧义；必须先用自然语言列出候选记忆并请用户确认，确认后再重试。',
           '- 跨项目歧义规则：当存在多个已知工作区且用户本轮消息未明确指明目标项目（例如只说「跑一下单测」「帮我查一下」）时，**严禁**沿用上一轮项目提前派发任务；必须先列出候选工作区请用户确认要操作哪一个。',
-          '- 任务派发规则：默认使用 `engine: "dsh"`，不要尝试未配置的 `codex`/`agy`；派发后调用一次 `dafeiyu_read_task_result` 等待并读取真实输出，不要为同一件事重复派工，也不要凭空编造未拿到的结果。',
+          '- 定时每日回顾规则：当用户希望每天在固定时间总结工作或每日提醒（例如「每天晚上十点帮我总结今天的工作」）时，调用 `dafeiyu_manage_commitment(action: "create", kind: "daily_recap", dailyTime: "22:00", ...)` 建立按日固定时刻的跟进承诺；仅会汇总用户已授权的数据来源。',
+          '- 任务派发规则：默认使用 `engine: "dsh"`，不要尝试未配置的 `codex`/`agy`；派发后调用一次 `dafeiyu_read_task_result` 等待并读取真实输出，不要为同一件事重复派工，也不要凭空编造未拿到的结果；若后台任务因等待回答暂停，收到用户回复后使用 `dafeiyu_dispatch_task({ answerTaskCardId, prompt })` 转交回答继续执行。',
           '- 未经用户明确勾选授权，绝不读取、提及或沉淀外部工具记录；涉及修改代码、提交/推送或破坏性操作前，必须先明确目标工作区并取得确认。',
         ]
       : [
@@ -338,7 +339,8 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
           '- Memory hygiene rule: when calling `dafeiyu_memory_write`, write clean natural-language summaries only; never store raw file paths, log filenames (such as `transcript.jsonl`), JSON blobs, code blocks, or `User:`/`Assistant:` prefixes.',
           '- Locked-memory clarification rule: if a memory write returns `needs_clarification`, the target touches a user-locked memory or is ambiguous; list the candidate memories naturally and ask the user to confirm before retrying.',
           '- Cross-project disambiguation: when multiple known workspaces exist and the user\'s latest message does not explicitly name a project (e.g. "run the tests"), NEVER assume the previous project or dispatch early — list the candidate workspaces and ask the user which one to target first.',
-          '- Task execution discipline: default to `engine: "dsh"`, do not try unconfigured `codex`/`agy`, call `dafeiyu_read_task_result` once after dispatch to wait for and read real output, never dispatch duplicate workers for the same request, and never fabricate results.',
+          '- Daily work recap rule: when the user asks for a daily work summary or recurring fixed-time daily check-in (e.g. "summarize my work every night at 22:00"), call `dafeiyu_manage_commitment(action: "create", kind: "daily_recap", dailyTime: "22:00", ...)`; recaps strictly summarize explicitly consented sources.',
+          '- Task execution discipline: default to `engine: "dsh"`, do not try unconfigured `codex`/`agy`, call `dafeiyu_read_task_result` once after dispatch to wait for and read real output, never dispatch duplicate workers for the same request, and never fabricate results; when a paused worker asks a question and the user replies, forward the answer via `dafeiyu_dispatch_task({ answerTaskCardId, prompt })`.',
           '- Never read, mention, or persist records from external tools without explicit user consent. Always confirm the target workspace and ask approval before editing code, committing/pushing, or performing destructive operations.',
         ]
 

@@ -493,9 +493,14 @@ export function createCompanionTurnTail(
       { className: 'dfy-companion-turn-cards' },
       ...cards.map((card) => {
         if (card.kind === 'commitment_receipt') {
+          const payloadDailyTime =
+            typeof card.payload?.dailyTime === 'string' && card.payload.dailyTime.trim()
+              ? card.payload.dailyTime.trim()
+              : null
           const payloadMinutes = card.payload?.checkIntervalMinutes
-          const fallbackInterval =
-            typeof payloadMinutes === 'number' && Number.isFinite(payloadMinutes) && payloadMinutes > 0
+          const fallbackInterval = payloadDailyTime
+            ? t('companion.activity.intervalDailyAt', { time: payloadDailyTime })
+            : typeof payloadMinutes === 'number' && Number.isFinite(payloadMinutes) && payloadMinutes > 0
               ? payloadMinutes === 60
                 ? t('companion.activity.intervalHourly')
                 : payloadMinutes === 1440

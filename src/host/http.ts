@@ -697,10 +697,6 @@ function handleCaughtError(res: ServerResponse, err: unknown): void {
   }
 
   const message = err instanceof Error ? err.message : 'Request failed'
-  if (/credentials service is unavailable/i.test(message)) {
-    sendJson(res, 503, { error: 'credentials_unavailable', code: 'credentials_unavailable', message })
-    return
-  }
   if (/not found/i.test(message)) {
     sendJson(res, 404, { error: 'not_found', message })
     return

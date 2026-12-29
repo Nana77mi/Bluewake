@@ -316,6 +316,11 @@ interface CompanionTurnState {
   currentTurnNumber?: number
   pendingPreStartMessage: boolean
   pendingPreStartTurnNumber?: number
+  lastClosedTurnOrigin?: {
+    origin: TurnOrigin
+    dedupKey: string | null
+    atMs: number
+  }
 }
 
 type TurnEventChannel = 'session/event' | 'direct'
@@ -845,6 +850,20 @@ export class CompanionRuntime {
     this.clearUserUtterance(state)
     state.currentTurnNumber = undefined
 
+    const closedOrigin: TurnOrigin =
+      state.activeTurnOrigin === 'system'
+        ? 'system'
+        : state.activeTurnOrigin === 'user'
+          ? 'user'
+          : state.preFlippedSystem
+            ? 'system'
+            : (this.deps.adapter.resolveOwnership(sessionId)?.turnOrigin ?? 'user')
+    state.lastClosedTurnOrigin = {
+      origin: closedOrigin,
+      dedupKey: buildTurnEventDedupKey(sessionId, eventObj),
+      atMs: Date.now(),
+    }
+
     // Self-heal pre-login provider mismatch if the turn ended with a missing credential error.
     if (eventObj && typeof eventObj === 'object') {
       const serialized = JSON.stringify(eventObj)
@@ -882,6 +901,30 @@ export class CompanionRuntime {
         this.deps.adapter.setTurnOrigin(sessionId, 'user')
       }
     }
+  }
+
+  /**
+   * Return the true `TurnOrigin` of a turn ending on `sessionId` even after `handleTurnEnd`
+   * has reset the live ownership back to `'user'`, preventing proactive system turns from
+   * being miscounted as interactive user tokens.
+   */
+  getTurnOriginForTurnEnd(sessionId: string, eventObj?: unknown): TurnOrigin {
+    const state = this.turnStates.get(sessionId)
+    if (state) {
+      if (state.activeTurnOrigin === 'system' || state.activeTurnOrigin === 'user') {
+        return state.activeTurnOrigin
+      }
+      if (state.lastClosedTurnOrigin) {
+        const key = buildTurnEventDedupKey(sessionId, eventObj)
+        if (
+          (key !== null && state.lastClosedTurnOrigin.dedupKey === key) ||
+          Date.now() - state.lastClosedTurnOrigin.atMs < 5_000
+        ) {
+          return state.lastClosedTurnOrigin.origin
+        }
+      }
+    }
+    return this.deps.adapter.resolveOwnership(sessionId)?.turnOrigin ?? 'user'
   }
 
   listSegments(): CompanionSegment[] {

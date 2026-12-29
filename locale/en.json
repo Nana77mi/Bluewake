@@ -129,6 +129,7 @@
       "intervalHours": "Every {hours} hr",
       "intervalHourly": "Hourly",
       "intervalDaily": "Daily",
+      "intervalDailyAt": "Daily at {time}",
       "fieldScope": "Scope",
       "fieldCondition": "When to notify",
       "fieldLastCheck": "Last checked",

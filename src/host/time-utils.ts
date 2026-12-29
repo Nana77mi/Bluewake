@@ -1,8 +1,3 @@
-export type TriggerEvent =
-  | { kind: 'schedule' }
-  | { kind: 'agent_idle'; sourceId: 'dsh' | 'codex' | 'agy'; refId: string }
-  | { kind: 'file_burst'; root: string; fileCount: number; sampleFiles: string[] }
-
 interface ZonedParts {
   year: number
   month: number
@@ -135,4 +130,145 @@ export function isInQuietHours(
     return currentMin >= startMin || currentMin < endMin
   }
   return currentMin >= startMin && currentMin < endMin
+}
+
+/** Normalize a 24-hour `H:MM` / `HH:MM` string to canonical `HH:MM`, or `null` if invalid. */
+export function normalizeDailyTime(raw: string | undefined): string | null {
+  if (!raw) return null
+  const mins = parseTimeMinutes(raw)
+  if (mins === null) return null
+  const hh = String(Math.floor(mins / 60)).padStart(2, '0')
+  const mm = String(mins % 60).padStart(2, '0')
+  return `${hh}:${mm}`
+}
+
+/** Format `ms` as `YYYY-MM-DD` in `timezone` (falling back to UTC for invalid timezones). */
+export function formatLocalCalendarDate(ms: number, timezone: string): string {
+  const parts = getZonedParts(ms, timezone || 'UTC')
+  return `${String(parts.year).padStart(4, '0')}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`
+}
+
+/**
+ * Evaluate whether a daily fixed-time schedule (`HH:MM` in `timezone`) is due today
+ * and has not already been triggered for today's local calendar date.
+ */
+export function isDailyTimeDueToday(
+  dailyTime: string,
+  timezone: string,
+  nowMs: number,
+  lastTriggeredDate?: string,
+): { due: boolean; todayDate: string } {
+  const tz = timezone || 'UTC'
+  const parts = getZonedParts(nowMs, tz)
+  const todayDate = `${String(parts.year).padStart(4, '0')}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`
+  const targetMin = parseTimeMinutes(dailyTime)
+  if (targetMin === null) {
+    return { due: false, todayDate }
+  }
+  if (lastTriggeredDate === todayDate) {
+    return { due: false, todayDate }
+  }
+  const currentMin = parts.hour * 60 + parts.minute
+  return { due: currentMin >= targetMin, todayDate }
+}
+
+function addCalendarDays(year: number, month: number, day: number, deltaDays: number): {
+  year: number
+  month: number
+  day: number
+} {
+  const dt = new Date(Date.UTC(year, month - 1, day + deltaDays))
+  return {
+    year: dt.getUTCFullYear(),
+    month: dt.getUTCMonth() + 1,
+    day: dt.getUTCDate(),
+  }
+}
+
+function zonedWallClockToUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timezone: string,
+): number {
+  const targetWallUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0)
+  let guess = targetWallUtc
+  for (let i = 0; i < 3; i += 1) {
+    const zp = getZonedParts(guess, timezone)
+    const observedWallUtc = Date.UTC(zp.year, zp.month - 1, zp.day, zp.hour, zp.minute, 0, 0)
+    const diff = targetWallUtc - observedWallUtc
+    if (diff === 0) return guess
+    guess += diff
+  }
+  // Handle DST spring-forward nonexistent local wall-clock time by advancing in 1-minute steps
+  // up to 90 minutes until local date/time is at or past the target wall clock.
+  for (let step = 0; step <= 90; step += 1) {
+    const candidate = guess + step * 60_000
+    const zp = getZonedParts(candidate, timezone)
+    const observedWallUtc = Date.UTC(zp.year, zp.month - 1, zp.day, zp.hour, zp.minute, 0, 0)
+    if (observedWallUtc >= targetWallUtc) return candidate
+  }
+  return guess
+}
+
+/**
+ * Compute the next UTC epoch timestamp (ms) when `dailyTime` (`HH:MM`) occurs in `timezone`.
+ * Advances to tomorrow when today's occurrence has already passed or `lastTriggeredDate === today`.
+ */
+export function computeNextDailyOccurrenceMs(
+  dailyTime: string,
+  timezone: string,
+  nowMs: number,
+  opts?: { lastTriggeredDate?: string },
+): number | null {
+  const targetMin = parseTimeMinutes(dailyTime)
+  if (targetMin === null) return null
+  const tz = timezone || 'UTC'
+  const parts = getZonedParts(nowMs, tz)
+  const todayDate = `${String(parts.year).padStart(4, '0')}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`
+  const currentMin = parts.hour * 60 + parts.minute
+  const targetHour = Math.floor(targetMin / 60)
+  const targetMinute = targetMin % 60
+
+  const useTomorrow = opts?.lastTriggeredDate === todayDate || currentMin >= targetMin
+  const targetDay = useTomorrow
+    ? addCalendarDays(parts.year, parts.month, parts.day, 1)
+    : { year: parts.year, month: parts.month, day: parts.day }
+
+  let nextMs = zonedWallClockToUtcMs(
+    targetDay.year,
+    targetDay.month,
+    targetDay.day,
+    targetHour,
+    targetMinute,
+    tz,
+  )
+  if (nextMs <= nowMs) {
+    const nextDay = addCalendarDays(targetDay.year, targetDay.month, targetDay.day, 1)
+    nextMs = zonedWallClockToUtcMs(
+      nextDay.year,
+      nextDay.month,
+      nextDay.day,
+      targetHour,
+      targetMinute,
+      tz,
+    )
+  }
+  return nextMs
+}
+
+/** Parse a simple daily cron expression like `"0 22 * * *"` or `"30 9 * * *"` into `"HH:MM"`. */
+export function parseDailyTimeFromCron(expression: string | undefined): string | null {
+  if (!expression) return null
+  const fields = expression.trim().split(/\s+/)
+  if (fields.length !== 5) return null
+  const [minField, hourField, domField, monField, dowField] = fields
+  if (domField !== '*' || monField !== '*' || dowField !== '*') return null
+  if (!/^\d{1,2}$/.test(minField!) || !/^\d{1,2}$/.test(hourField!)) return null
+  const m = Number(minField)
+  const h = Number(hourField)
+  if (h < 0 || h > 23 || m < 0 || m > 59) return null
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
 }
