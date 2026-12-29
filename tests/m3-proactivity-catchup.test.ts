@@ -29,7 +29,6 @@ import {
 } from '../src/host/proactivity.js'
 import { DafeiyuPaths, DafeiyuStore, createInMemoryDomain } from '../src/host/storage.js'
 import type { SubprocessRunner } from '../src/host/subprocess.js'
-import { SEEDED_WATCHER_IDS } from '../src/host/templates.js'
 import { DEFAULTS, M3_DEFAULTS } from '../src/shared/constants.js'
 import {
   createDefaultProactivityState,
@@ -1805,83 +1804,8 @@ describe('Fix Round 1 regressions', () => {
       await svc.tickCompanionProactivity(baseNowMs + 60 * 60_000)
       expect(cycleSpy).toHaveBeenCalledWith({ kind: 'heartbeat' })
 
-      // Fix #3: Trigger skips dot-companion watcher in companion mode, routes to proactivity
-      const launchSpy = vi.spyOn(svc as any, 'launchWatcherRun')
-      await svc.watcherStore.update(SEEDED_WATCHER_IDS.dotCompanion, {
-        mode: 'auto',
-        triggers: ['agent_idle'],
-      })
-      await svc.updateSettings({ proactive: { enabled: true } })
-      cycleSpy.mockClear()
-      ;(svc as any).handleTriggerEvent({ kind: 'agent_idle', sourceId: 'dsh', refId: 'ext_1' })
-      expect(cycleSpy).toHaveBeenCalledWith({
-        kind: 'event',
-        event: { kind: 'agent_idle', sourceId: 'dsh', refId: 'ext_1' },
-      })
-      expect(launchSpy).not.toHaveBeenCalled()
-
-      // Fix #3: task.completed suppresses legacy panel sink in companion mode
-      const sinkSpy = vi
-        .spyOn(svc.sinkDispatcher, 'dispatch')
-        .mockResolvedValue({ delivered: [], errors: [] })
-      await (svc as any).handleTaskManagerEvent({
-        kind: 'task.completed',
-        card: {
-          id: 'tc_iso',
-          title: 'Iso Task',
-          description: '',
-          status: 'done',
-          priority: 'normal',
-          engine: 'dsh',
-          origin: 'manual',
-          isCandidate: false,
-          followUpCount: 0,
-          createdAt: new Date(baseNowMs).toISOString(),
-          updatedAt: new Date(baseNowMs).toISOString(),
-          tags: [],
-        },
-        run: { origin: 'user', resultSummary: 'ok' },
-      })
-      expect(sinkSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ kind: 'task.completed' }),
-        expect.objectContaining({ includePanel: false }),
-      )
-
-      // Fix #3: flushDeferred skips companion-prefixed deferrals while draining legacy M2 deferrals
-      const seg = await svc.segments.ensureActiveSegment()
-      await svc.store.table('deferred_notifications').put('dfn_m3', {
-        id: 'dfn_m3',
-        kind: 'companion:task_event',
-        title: 'M3 deferred',
-        summary: 'Should stay for CatchupManager',
-        wakeSteward: true,
-        createdAt: new Date(baseNowMs).toISOString(),
-      })
-      await svc.store.table('deferred_notifications').put('dfn_m2', {
-        id: 'dfn_m2',
-        kind: 'task.completed',
-        title: 'M2 deferred',
-        summary: 'Legacy steward summary',
-        wakeSteward: true,
-        createdAt: new Date(baseNowMs).toISOString(),
-      })
-      await svc.flushDeferred()
-      expect(svc.store.table('deferred_notifications').get('dfn_m3')!.deliveredAt).toBeUndefined()
-      expect(svc.store.table('deferred_notifications').get('dfn_m2')!.deliveredAt).toBeDefined()
-      expect(followups.some((f) => f.sessionId === seg.sessionId && JSON.stringify(f.msg).includes('M3 deferred'))).toBe(false)
-
-      // Fix #5: setCompanionMode toggles catchup monitor & companion heartbeat timer
-      const stopCatchupSpy = vi.spyOn(svc.catchup, 'stopMonitor')
-      const startCatchupSpy = vi.spyOn(svc.catchup, 'startMonitor')
-      await svc.setCompanionMode('legacy_m2')
-      expect(stopCatchupSpy).toHaveBeenCalledTimes(1)
-      expect((svc as any).companionHeartbeatTimer).toBeNull()
-      cycleSpy.mockClear()
-      await svc.tickCompanionProactivity(baseNowMs + 120 * 60_000)
-      expect(cycleSpy).not.toHaveBeenCalled()
-
-      await svc.setCompanionMode('companion')
-      expect(startCatchupSpy).toHaveBeenCalledTimes(1)
+      // Companion heartbeat timer and catchup monitor remain active (unified companion mode)
+      expect(svc.getCompanionMode()).toBe('companion')
       expect((svc as any).companionHeartbeatTimer).not.toBeNull()
     } finally {
       await svc.stop()
@@ -2096,32 +2020,6 @@ describe('Fix Round 1 regressions', () => {
       // 4) Subsequent tick does NOT re-deliver
       await svc.tickCompanionProactivity(awakeNowMs + 120_000)
       expect(deliverSpy).toHaveBeenCalledTimes(2)
-
-      // Finding 6: createAndDispatchAttention passes includePanel: !companionActive
-      const sinkSpy = vi
-        .spyOn(svc.sinkDispatcher, 'dispatch')
-        .mockResolvedValue({ delivered: [], errors: [] })
-
-      await (svc as any).createAndDispatchAttention({
-        kind: 'recovery_needed',
-        title: 'Check needed',
-        summary: 'Companion active',
-      })
-      expect(sinkSpy).toHaveBeenLastCalledWith(
-        expect.objectContaining({ kind: 'attention.opened', title: 'Check needed' }),
-        expect.objectContaining({ includePanel: false }),
-      )
-
-      await svc.setCompanionMode('legacy_m2')
-      await (svc as any).createAndDispatchAttention({
-        kind: 'recovery_needed',
-        title: 'Check needed legacy',
-        summary: 'Companion inactive',
-      })
-      expect(sinkSpy).toHaveBeenLastCalledWith(
-        expect.objectContaining({ kind: 'attention.opened', title: 'Check needed legacy' }),
-        expect.objectContaining({ includePanel: true }),
-      )
     } finally {
       await svc.stop()
     }

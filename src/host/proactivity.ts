@@ -23,7 +23,7 @@ import { isSourceIdConsented } from './companion-tools.js'
 import type { M3Store } from './m3-storage.js'
 import type { MemoryEngine } from './memory-engine.js'
 import { compileRedactor } from './redaction.js'
-import { isInQuietHours, type TriggerEvent } from './scheduler.js'
+import { isInQuietHours, type TriggerEvent } from './time-utils.js'
 import type { SentinelEnv } from './sentinel.js'
 import type { SubprocessRunner } from './subprocess.js'
 

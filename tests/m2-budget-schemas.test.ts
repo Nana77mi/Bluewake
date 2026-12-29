@@ -15,7 +15,6 @@ import {
   type WatcherInstance,
 } from '../src/shared/schemas.js'
 import { BudgetTracker, formatDateInTimezone } from '../src/host/budget.js'
-import { buildStewardFrozenPrompt } from '../src/host/prompts.js'
 import { Sentinel, type SentinelEnv, type SessionOwnership } from '../src/host/sentinel.js'
 import { DafeiyuPaths, dafeiyuDomainSchemas } from '../src/host/storage.js'
 import { createTempDshHome, createTestStore } from './setup.js'
@@ -62,8 +61,8 @@ describe('M2 constants, backward-compatible schemas, and resolveM2Settings', () 
     expect(DOMAIN_VERSION).toBe(1)
     expect(Object.keys(dafeiyuDomainSchemas)).toHaveLength(14)
 
-    expect(SLOTS.conversationHeroBrandMark).toBe('conversation.hero.brand.mark')
-    expect(SLOTS.conversationHeroHeadline).toBe('conversation.hero.headline')
+    expect(SLOTS.main).toBe('main')
+    expect(SLOTS.settingsSection).toBe('settings.section')
 
     expect(DEFAULTS.watcherMaxWallMs).toBe(180_000)
     expect(M2_DEFAULTS).toEqual({
@@ -472,25 +471,5 @@ describe('Sentinel M2 system-turn guard and Steward frozen prompt', () => {
     expect(
       sentinel.evaluatePreExecute(userSteward, 'dafeiyu_run_watcher', { watcherId: 'dot-companion' }, posixEnv).action,
     ).toBe('allow')
-  })
-
-  it('removes dangling dafeiyu_propose_habit and HabitProposal from buildStewardFrozenPrompt and adds Dot-style guidance', () => {
-    const prompt = buildStewardFrozenPrompt({
-      memory: {
-        user: 'Prefers concise updates.',
-        memory: 'Working on dsh-dafeiyu.',
-        habits: 'Runs tests first.',
-      },
-      displayName: 'Dafeiyu',
-      timezone: 'UTC',
-    })
-
-    expect(prompt).not.toContain('dafeiyu_propose_habit')
-    expect(prompt).not.toContain('HabitProposal')
-    expect(prompt).toContain('USER.md')
-    expect(prompt).toContain('MEMORY.md')
-    expect(prompt).toContain('HABITS.md')
-    expect(prompt).toContain('1-3')
-    expect(prompt.toLowerCase()).toContain('dismissed')
   })
 })

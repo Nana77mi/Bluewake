@@ -9,7 +9,7 @@ import { CompanionRuntime } from '../src/host/companion-runtime.js'
 import { registerDafeiyuHttpRoutes, type DafeiyuHttpHost } from '../src/host/http.js'
 import { M3Store, createInMemoryM3Domain } from '../src/host/m3-storage.js'
 import { MemoryEngine, type WikiBridgeLike } from '../src/host/memory-engine.js'
-import { buildCompanionSystemPrompt, buildStewardFrozenPrompt } from '../src/host/prompts.js'
+import { buildCompanionSystemPrompt } from '../src/host/prompts.js'
 import { Sentinel } from '../src/host/sentinel.js'
 import { DafeiyuPaths, DafeiyuStore, createInMemoryDomain } from '../src/host/storage.js'
 
@@ -864,14 +864,6 @@ describe('buildCompanionSystemPrompt & CompanionRuntime live dynamic getter', ()
     expect(pePart.length).toBeLessThanOrEqual(M3_DEFAULTS.promptBudgets.projectEpisodicChars)
     expect(kbPart.length).toBeGreaterThan(0)
     expect(kbPart.length).toBeLessThanOrEqual(M3_DEFAULTS.promptBudgets.kbChars)
-
-    // M2 frozen prompt still intact
-    const m2 = buildStewardFrozenPrompt({
-      memory: { user: 'u', memory: 'm', habits: 'h' },
-      displayName: 'Dafeiyu',
-      timezone: 'UTC',
-    })
-    expect(m2).toContain('Continuous Personal Steward')
   })
 
   it('CompanionRuntime systemPrompt.section getter dynamically reflects live MemoryEngine mutations on next turn', async () => {
@@ -883,8 +875,7 @@ describe('buildCompanionSystemPrompt & CompanionRuntime live dynamic getter', ()
     const adapter = new DshRuntimeAdapter({
       ctx,
       store,
-      isArchivedStewardSession: () => false,
-      getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+      isArchivedSession: () => false,
     })
 
     const runtime = new CompanionRuntime({

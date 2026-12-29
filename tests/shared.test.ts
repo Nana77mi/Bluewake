@@ -82,8 +82,9 @@ describe('shared schemas and helpers', () => {
   it('exposes verified slot names and valid default settings', () => {
     expect(SLOTS.sidebarPanellist).toBe('sidebar.panellist')
     expect(SLOTS.sidebarPanellistTrailing).toBe('sidebar.panellist.trailing')
-    expect(SLOTS.conversationView).toBe('conversation.view')
-    expect(SLOTS.sessionPanelSection).toBe('conversation.session.panel.section')
+    expect(SLOTS.main).toBe('main')
+    expect(SLOTS.conversationChatTurnTail).toBe('conversation.chat.turnTail')
+    expect(SLOTS.settingsSection).toBe('settings.section')
 
     const defaults = createDefaultSettings()
     expect(settingsStateSchema.safeParse(defaults).success).toBe(true)

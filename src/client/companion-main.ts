@@ -328,6 +328,13 @@ export function createCompanionMain(
     )
     const [recovering, setRecovering] = React.useState(false)
     const [recoveryFailed, setRecoveryFailed] = React.useState(false)
+    const [retryingConnection, setRetryingConnection] = React.useState(false)
+    const [takingOverLease, setTakingOverLease] = React.useState(false)
+    const [takeoverError, setTakeoverError] = React.useState<string | null>(null)
+    const [retainExhausted, setRetainExhausted] = React.useState(false)
+    const [retainAttemptSeq, setRetainAttemptSeq] = React.useState(0)
+    const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false)
+    const [diagnosticsCopied, setDiagnosticsCopied] = React.useState(false)
     const [menuOpen, setMenuOpen] = React.useState(false)
     const [containerWidth, setContainerWidth] = React.useState<number>(getInitialContainerWidth)
     const [narrowDrawerOpen, setNarrowDrawerOpen] = React.useState(false)
@@ -495,6 +502,7 @@ export function createCompanionMain(
     }, [unreadCount])
 
     React.useEffect(() => {
+      setRetainExhausted(false)
       if (!activeSegmentId || typeof sessions?.retain !== 'function') {
         retainedRef.current = null
         setRetainedSession(null)
@@ -541,6 +549,7 @@ export function createCompanionMain(
             retained && typeof retained === 'object' ? (retained as RetainedSessionHandleLike) : null
           retainedRef.current = currentHandle
           setRetainedSession(currentHandle)
+          setRetainExhausted(false)
           clearRetry()
           detachList()
           return true
@@ -553,7 +562,11 @@ export function createCompanionMain(
       }
 
       const scheduleRetry = (immediate = false) => {
-        if (disposed || currentRetained || retryTimer !== null || (!immediate && attempts >= MAX_RETRIES)) {
+        if (disposed || currentRetained || retryTimer !== null) {
+          return
+        }
+        if (!immediate && attempts >= MAX_RETRIES) {
+          setRetainExhausted(true)
           return
         }
         const delayMs = immediate ? 0 : Math.min(1000, 150 * Math.pow(1.4, attempts))
@@ -595,7 +608,7 @@ export function createCompanionMain(
           currentHandle.dispose()
         }
       }
-    }, [activeSegmentId, sessions])
+    }, [activeSegmentId, sessions, retainAttemptSeq])
 
     React.useEffect(() => {
       let disposed = false
@@ -780,11 +793,76 @@ export function createCompanionMain(
         const ok = await store.recoverCompanionSession()
         if (!ok) {
           setRecoveryFailed(true)
+        } else {
+          setRetainExhausted(false)
+          setRetainAttemptSeq((n) => n + 1)
         }
       } catch {
         setRecoveryFailed(true)
       } finally {
         setRecovering(false)
+      }
+    }
+
+    async function handleRetryConnection(): Promise<void> {
+      if (retryingConnection) return
+      setRetryingConnection(true)
+      setRecoveryFailed(false)
+      setRetainExhausted(false)
+      try {
+        await Promise.allSettled([
+          store.refresh({ force: true }),
+          store.refreshCompanionState({ force: true }),
+        ])
+        setRetainAttemptSeq((n) => n + 1)
+      } finally {
+        setRetryingConnection(false)
+      }
+    }
+
+    async function handleTakeoverLease(): Promise<void> {
+      if (takingOverLease) return
+      setTakingOverLease(true)
+      setTakeoverError(null)
+      try {
+        const ok = await store.takeoverLease()
+        if (!ok) {
+          setTakeoverError(t('companion.takeoverFailed'))
+        } else {
+          setRetainExhausted(false)
+          setRetainAttemptSeq((n) => n + 1)
+        }
+      } catch (err) {
+        setTakeoverError(err instanceof Error ? err.message : t('companion.takeoverFailed'))
+      } finally {
+        setTakingOverLease(false)
+      }
+    }
+
+    const leaseInfo = snap.bootstrap?.lease
+    const diagnosticsLines: string[] = [
+      `state: ${snap.companionUnavailable ? 'unavailable' : state ? 'loaded' : 'loading'}`,
+      `activeSegmentId: ${activeSegmentId ?? 'none'}`,
+      `leaseOwner: ${leaseInfo ? (leaseInfo.isOwner ? 'yes' : `no (pid=${leaseInfo.current?.pid ?? '?'})`) : 'unknown'}`,
+      ...(snap.companionErrorStatus ? [`httpStatus: ${snap.companionErrorStatus}`] : []),
+      ...(snap.companionErrorCode ? [`errorCode: ${snap.companionErrorCode}`] : []),
+      ...(snap.companionError ? [`error: ${snap.companionError}`] : []),
+      ...(recoveryError ? [`recoveryError: ${recoveryError}`] : []),
+      ...(retainExhausted ? ['sessionAttach: retry_exhausted'] : []),
+      ...(snap.lastCompanionSyncAt ? [`lastSyncAt: ${snap.lastCompanionSyncAt}`] : []),
+    ]
+    const diagnosticsText = diagnosticsLines.join('\n')
+
+    function handleCopyDiagnostics(): void {
+      try {
+        const nav = (globalThis as { navigator?: { clipboard?: { writeText?: (s: string) => Promise<void> } } }).navigator
+        if (typeof nav?.clipboard?.writeText === 'function') {
+          void nav.clipboard.writeText(diagnosticsText).catch(() => {})
+        }
+        setDiagnosticsCopied(true)
+        globalThis.setTimeout(() => setDiagnosticsCopied(false), 1800)
+      } catch {
+        // Ignore clipboard unavailability in non-secure test environments
       }
     }
 
@@ -794,13 +872,133 @@ export function createCompanionMain(
       typeof props.renderSlot === 'function' &&
       Boolean(retainedSession)
 
-    const bodyContent = canMountConversation
-      ? h(
-          SessionProvider!,
-          { session: retainedSession },
-          props.renderSlot!(COMPANION_CONVERSATION_SLOT, {}),
-        )
-      : h('div', { className: 'dfy-companion-loading' }, t('companion.loading'))
+    const isUnavailable = Boolean(snap.companionUnavailable || (!state && snap.companionError))
+    const isSessionAttachFailed =
+      !isUnavailable &&
+      Boolean(state) &&
+      !canMountConversation &&
+      (retainExhausted || !activeSegmentId)
+
+    let bodyContent: React.ReactElement
+    if (canMountConversation && !isUnavailable) {
+      bodyContent = h(
+        SessionProvider!,
+        { session: retainedSession },
+        props.renderSlot!(COMPANION_CONVERSATION_SLOT, {}),
+      )
+    } else if (isUnavailable || isSessionAttachFailed) {
+      bodyContent = h(
+        'div',
+        {
+          className: 'dfy-companion-error-card',
+          'data-testid': 'dfy-companion-error-card',
+          role: 'alert',
+        },
+        h(
+          'h3',
+          { className: 'dfy-companion-error-title' },
+          isUnavailable
+            ? t('companion.unavailableTitle')
+            : t('companion.sessionConnectFailedTitle'),
+        ),
+        h(
+          'p',
+          { className: 'dfy-companion-error-body' },
+          isUnavailable
+            ? t('companion.unavailableBody')
+            : t('companion.sessionConnectFailedBody'),
+        ),
+        recoveryFailed
+          ? h(
+              'p',
+              { className: 'dfy-companion-recovery-error', role: 'alert' },
+              t('companion.recoveryFailed'),
+            )
+          : null,
+        h(
+          'div',
+          { className: 'dfy-companion-error-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dfy-btn dfy-btn-primary dfy-btn-sm',
+              'data-testid': 'dfy-companion-retry-btn',
+              disabled: retryingConnection || snap.companionLoading,
+              onClick: () => void handleRetryConnection(),
+            },
+            retryingConnection || snap.companionLoading
+              ? t('companion.retrying')
+              : t('companion.retryAction'),
+          ),
+          !isPassiveLease
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-sm',
+                  'data-testid': 'dfy-companion-recover-btn',
+                  disabled: recovering,
+                  onClick: () => void handleRecover(),
+                },
+                recovering ? t('companion.reconnecting') : t('companion.recoveryAction'),
+              )
+            : null,
+          isPassiveLease
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-sm',
+                  'data-testid': 'dfy-companion-takeover-btn',
+                  disabled: takingOverLease,
+                  onClick: () => void handleTakeoverLease(),
+                },
+                takingOverLease ? t('companion.takingOver') : t('companion.takeoverAction'),
+              )
+            : null,
+        ),
+        h(
+          'div',
+          {
+            className: 'dfy-companion-diagnostics',
+            'data-testid': 'dfy-companion-diagnostics',
+          },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+              'data-testid': 'dfy-companion-diagnostics-toggle',
+              'aria-expanded': diagnosticsOpen,
+              onClick: () => setDiagnosticsOpen((prev) => !prev),
+            },
+            t('companion.diagnosticsToggle'),
+          ),
+          diagnosticsOpen
+            ? h(
+                React.Fragment,
+                null,
+                h('pre', { className: 'dfy-companion-diagnostics-pre' }, diagnosticsText),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+                    'data-testid': 'dfy-companion-copy-diagnostics',
+                    onClick: handleCopyDiagnostics,
+                  },
+                  diagnosticsCopied
+                    ? t('companion.diagnosticsCopied')
+                    : t('companion.diagnosticsCopy'),
+                ),
+              )
+            : null,
+        ),
+      )
+    } else {
+      bodyContent = h('div', { className: 'dfy-companion-loading' }, t('companion.loading'))
+    }
 
     const stageBar = h(
       'header',
@@ -905,22 +1103,6 @@ export function createCompanionMain(
                 },
                 t('companion.menu.organizeMemory'),
               ),
-              h('div', { className: 'dfy-companion-menu-divider', role: 'separator' }),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  role: 'menuitem',
-                  className: 'dfy-companion-menu-item dfy-companion-menu-item--subtle',
-                  'data-testid': 'dfy-menu-switch-legacy',
-                  disabled: isPassiveLease,
-                  onClick: () => {
-                    setMenuOpen(false)
-                    void store.setCompanionMode('legacy_m2').catch(() => {})
-                  },
-                },
-                t('companion.menu.switchLegacyView'),
-              ),
             )
           : null,
         h(
@@ -965,6 +1147,43 @@ export function createCompanionMain(
         'div',
         { className: 'dfy-companion-stage' },
         stageBar,
+        isPassiveLease && !isUnavailable
+          ? h(
+              'div',
+              {
+                className: 'dfy-companion-passive-bar',
+                'data-testid': 'dfy-companion-passive-bar',
+                role: 'status',
+              },
+              h(
+                'div',
+                { className: 'dfy-companion-recovery-text' },
+                h(
+                  'span',
+                  null,
+                  t('companion.passiveBanner', { pid: leaseInfo?.current?.pid ?? '?' }),
+                ),
+                takeoverError
+                  ? h(
+                      'span',
+                      { className: 'dfy-companion-recovery-error', role: 'alert' },
+                      takeoverError,
+                    )
+                  : null,
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dfy-btn dfy-btn-sm',
+                  'data-testid': 'dfy-companion-takeover-btn',
+                  disabled: takingOverLease,
+                  onClick: () => void handleTakeoverLease(),
+                },
+                takingOverLease ? t('companion.takingOver') : t('companion.takeoverAction'),
+              ),
+            )
+          : null,
         recoveryError
           ? h(
               'div',
@@ -980,6 +1199,24 @@ export function createCompanionMain(
                       t('companion.recoveryFailed'),
                     )
                   : null,
+                h(
+                  'div',
+                  { className: 'dfy-companion-diagnostics dfy-companion-diagnostics--inline' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dfy-btn dfy-btn-ghost dfy-btn-sm',
+                      'data-testid': 'dfy-companion-recovery-diagnostics-toggle',
+                      'aria-expanded': diagnosticsOpen,
+                      onClick: () => setDiagnosticsOpen((prev) => !prev),
+                    },
+                    t('companion.diagnosticsToggle'),
+                  ),
+                  diagnosticsOpen
+                    ? h('pre', { className: 'dfy-companion-diagnostics-pre' }, diagnosticsText)
+                    : null,
+                ),
               ),
               h(
                 'button',

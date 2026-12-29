@@ -1,8 +1,5 @@
-import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
-import { DEFAULTS, M2_DEFAULTS } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
 import { isPathWithinRoot, normalizeFsPath } from '../shared/paths.js'
 import {
@@ -10,23 +7,14 @@ import {
   resolveM2Settings,
   type ActivityItem,
   type AttentionItem,
-  type DailyBudget,
   type DailyRecap,
-  type DeferredNotification,
   type ExecutorAdapter,
   type ModelRef,
   type SettingsState,
-  type SinkAdapter,
-  type SinkConnection,
   type SourceAdapter,
-  type StewardSegment,
   type TaskCard,
   type TaskCardStatus,
   type TaskRun,
-  type TemplateDefinition,
-  type TurnOrigin,
-  type WatcherEnvelope,
-  type WatcherInstance,
 } from '../shared/schemas.js'
 import { ActivityPool, collectSources, type CollectSourcesResult } from './activity-pool.js'
 import {
@@ -90,7 +78,6 @@ import {
   BudgetTracker,
   formatDateInTimezone,
 } from './budget.js'
-import { CredentialHelper, toSinkCredentialRef, type DshCredentialsService } from './credentials.js'
 import { createAgyExecutor } from './executors/agy-executor.js'
 import { createCodexExecutor } from './executors/codex-executor.js'
 import { createDshExecutor } from './executors/dsh-executor.js'
@@ -106,17 +93,8 @@ import { OwnerLease } from './lease.js'
 import { RecapManager } from './recaps.js'
 import { compileRedactor, validateRedactionPattern } from './redaction.js'
 import { createDafeiyuRegistries, type DafeiyuRegistries, type ExtensionRegistry } from './registry.js'
-import { WatcherScheduler, isInQuietHours, type TriggerEvent } from './scheduler.js'
-import { SegmentManager } from './segments.js'
 import { Sentinel, type SentinelEnv, type SessionOwnership } from './sentinel.js'
-import {
-  SinkDispatcher,
-  createBuiltinSinks,
-  scrubSecret,
-  validateExportTargetDir,
-  validateWebhookUrl,
-  type CreateAttentionInput,
-} from './sinks/index.js'
+import type { EngineStatusInfo, SourceStatusInfo } from './service-types.js'
 import {
   createBuiltinSources,
   type DshSessionPersistenceLike,
@@ -131,18 +109,7 @@ import {
   type TaskManagerEvent,
   type UpdateCardPatch,
 } from './tasks.js'
-import { BUILTIN_TEMPLATES, SEEDED_WATCHER_IDS } from './templates.js'
-import type {
-  EngineStatusInfo,
-  GreetStewardResult,
-  MemorySearchHit,
-  SinkConnectionView,
-  SourceStatusInfo,
-  UpdateWatcherPatch,
-} from './tools.js'
-import { EventTriggerMonitor } from './triggers.js'
-import { WatcherStore, type CreateWatcherInput, type WatcherRunRecord } from './watcher-store.js'
-import { WatcherRunner } from './watchers.js'
+import { isInQuietHours } from './time-utils.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -161,8 +128,6 @@ const ACTIVE_TASK_STATUSES = new Set<TaskCardStatus>([
   'review',
 ])
 
-const SEARCH_MAX_HITS = 10
-const SEARCH_MAX_SNIPPET_CHARS = 300
 const RUN_OUTPUT_DEFAULT_MAX_CHARS = 12_000
 const MAINTENANCE_INTERVAL_MS = 60_000
 const COMPANION_HEARTBEAT_CHECK_MS = 30_000
@@ -171,34 +136,6 @@ const MAX_DEFERRED_FLUSH_ITEMS = 10
 const MAX_DEFERRED_FLUSH_CHARS = 2000
 const MAX_TURN_DEDUP_KEYS = 256
 const DAILY_RECAP_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
-const WEBHOOK_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
-const DEFAULT_PROACTIVE_SOURCES = ['dsh', 'agy', 'codex'] as const
-
-function clipSnippetAroundMatch(line: string, queryLower: string): string {
-  const trimmed = line.trim()
-  if (trimmed.length <= SEARCH_MAX_SNIPPET_CHARS) {
-    return trimmed
-  }
-  const idx = trimmed.toLowerCase().indexOf(queryLower)
-  if (idx === -1) {
-    return `${trimmed.slice(0, SEARCH_MAX_SNIPPET_CHARS - 3)}...`
-  }
-  const half = Math.floor((SEARCH_MAX_SNIPPET_CHARS - 6) / 2)
-  const start = Math.max(0, idx - half)
-  const end = Math.min(trimmed.length, start + SEARCH_MAX_SNIPPET_CHARS - 6)
-  const prefix = start > 0 ? '...' : ''
-  const suffix = end < trimmed.length ? '...' : ''
-  return `${prefix}${trimmed.slice(start, end)}${suffix}`.slice(0, SEARCH_MAX_SNIPPET_CHARS)
-}
-
-function subtractCalendarDays(dateStr: string, days: number): string {
-  const [year, month, day] = dateStr.split('-').map(Number)
-  const dt = new Date(Date.UTC(year!, month! - 1, day! - Math.max(0, Math.floor(days))))
-  const yy = String(dt.getUTCFullYear()).padStart(4, '0')
-  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0')
-  const dd = String(dt.getUTCDate()).padStart(2, '0')
-  return `${yy}-${mm}-${dd}`
-}
 
 function formatTaskEventNotice(evt: TaskManagerEvent): string {
   const card = evt.card
@@ -371,81 +308,6 @@ function buildTurnUsageDedupKey(sessionId: string, eventObj: unknown): string | 
   return null
 }
 
-function validateSinkConnectionConfig(
-  sinkId: string,
-  rawConfig: Record<string, unknown>,
-  dshHome: string,
-  homeDir: string,
-): Record<string, unknown> {
-  if (sinkId === 'webhook') {
-    const rawUrl = rawConfig.url
-    if (typeof rawUrl !== 'string') {
-      throw new Error('Webhook sink connection requires config.url')
-    }
-    const parsed = validateWebhookUrl(rawUrl)
-    if (rawConfig.headerName !== undefined) {
-      if (typeof rawConfig.headerName !== 'string' || !WEBHOOK_HEADER_NAME_RE.test(rawConfig.headerName)) {
-        throw new Error('Invalid webhook headerName')
-      }
-    }
-    return { ...rawConfig, url: parsed.toString() }
-  }
-
-  if (sinkId === 'markdown-export') {
-    const rawTargetDir = rawConfig.targetDir
-    if (typeof rawTargetDir !== 'string') {
-      throw new Error('markdown-export sink connection requires config.targetDir')
-    }
-    const validated = validateExportTargetDir(rawTargetDir, { dshHome, homeDir })
-    return { ...rawConfig, targetDir: validated }
-  }
-
-  return { ...rawConfig }
-}
-
-function buildGreetingPrompt(opts: {
-  displayName: string
-  language: 'zh' | 'en'
-  items: ActivityItem[]
-}): string {
-  const lines = opts.items.map((item) => {
-    const title = item.title.replace(/\s+/g, ' ').trim().slice(0, 120)
-    const summary = item.summary.replace(/\s+/g, ' ').trim().slice(0, 160)
-    return `- [${item.sourceId}] ${title}${summary && summary !== title ? `: ${summary}` : ''}`
-  })
-
-  if (opts.language === 'zh') {
-    return [
-      `[Dot Greeting] 请以 ${opts.displayName}（温暖、简练的个人总管）的口吻，用中文写 2-4 句开场问候。`,
-      lines.length > 0
-        ? '自然提及下面 1-3 条最近进展，并询问用户是否要继续推进其中哪一项；不要强行打断或编造细节：'
-        : '暂时没有新的历史记录，温暖打招呼并询问今天想推进什么工作即可。',
-      ...(lines.length > 0 ? ['', ...lines] : []),
-    ].join('\n')
-  }
-
-  return [
-    `[Dot Greeting] Greet the user warmly in English as ${opts.displayName} in 2-4 concise sentences.`,
-    lines.length > 0
-      ? 'Mention 1-3 concrete recent threads from below and ask which one they want to move forward without being pushy:'
-      : 'There are no recent activity items yet; say hello warmly and ask what they would like to focus on today.',
-    ...(lines.length > 0 ? ['', ...lines] : []),
-  ].join('\n')
-}
-
-function buildPostRotationBridgePrompt(oneLine: string, language: 'zh' | 'en'): string {
-  if (language === 'zh') {
-    return [
-      '[Segment Handoff Bridge] 已切换至新对话段。请用中文写 1-2 句自然、温和的衔接语，承接上一段的摘要并询问是否继续当前方向：',
-      `上一对话段摘要：${oneLine}`,
-    ].join('\n')
-  }
-  return [
-    '[Segment Handoff Bridge] A fresh Steward segment is now active. Write 1-2 brief, natural sentences bridging from the previous segment summary and ask how to proceed:',
-    `Previous segment summary: ${oneLine}`,
-  ].join('\n')
-}
-
 class PassiveModeError extends Error {
   readonly code = 'passive_mode'
   readonly ownerPid?: number
@@ -461,8 +323,6 @@ export default class DafeiyuService extends Service {
   static inject = ['storageDomain']
 
   readonly sources: ExtensionRegistry<SourceAdapter>
-  readonly sinks: ExtensionRegistry<SinkAdapter>
-  readonly templates: ExtensionRegistry<TemplateDefinition>
   readonly executors: ExtensionRegistry<ExecutorAdapter>
 
   private readonly registries: DafeiyuRegistries
@@ -479,16 +339,9 @@ export default class DafeiyuService extends Service {
   catchup!: CatchupManager
   lease!: OwnerLease
   tasks!: TaskManager
-  segments!: SegmentManager
   budget!: BudgetTracker
   pool!: ActivityPool
   recaps!: RecapManager
-  watcherStore!: WatcherStore
-  sinkDispatcher!: SinkDispatcher
-  watcherRunner!: WatcherRunner
-  scheduler!: WatcherScheduler
-  triggers!: EventTriggerMonitor
-  credentials!: CredentialHelper
 
   private domain: StorageDomainHandle | null = null
   private m3Domain: M3StorageHandle | null = null
@@ -502,16 +355,14 @@ export default class DafeiyuService extends Service {
   private companionHeartbeatInFlight: Promise<void> | null = null
   private ownerReconcilePromise: Promise<void> | null = null
   private ownerReconcileEpoch: number | null = null
-  private flushDeferredPromise: Promise<void> | null = null
   private leaseTransitionChain: Promise<void> = Promise.resolve()
   private leaseTransitionEpoch = 0
-  private lastGreetAt: number | undefined
+  private lastActivityPruneDate: string | null = null
   private activeManualCheckCount = 0
   private legacyRemediationSummary: CompanionLegacyRemediationSummary | undefined
   private activityIngestChain: Promise<void> = Promise.resolve()
   private preferencesWriteChain: Promise<void> = Promise.resolve()
   private readonly seenIngestedActivityKeys = new Set<string>()
-  private readonly inFlightWatcherRuns = new Set<Promise<unknown>>()
   private readonly interactiveUsageDedup = {
     objects: new WeakSet<object>(),
     keys: new Set<string>(),
@@ -522,8 +373,6 @@ export default class DafeiyuService extends Service {
     super(ctx, 'dafeiyu')
     this.registries = createDafeiyuRegistries()
     this.sources = this.registries.sources
-    this.sinks = this.registries.sinks
-    this.templates = this.registries.templates
     this.executors = this.registries.executors
     this.sentinel = new Sentinel()
   }
@@ -546,49 +395,23 @@ export default class DafeiyuService extends Service {
     this.m3Domain = await openM3StorageDomain(storageDomain)
     this.m3Store = new M3Store(this.m3Domain)
 
-    this.credentials = new CredentialHelper(() =>
-      getOptionalService<DshCredentialsService>(this.ctx, 'credentials'),
-    )
     this.pool = new ActivityPool(this.store)
     this.recaps = new RecapManager({ store: this.store, pool: this.pool })
-    this.watcherStore = new WatcherStore(this.store, {
-      resolveTemplate: (id) => this.templates.get(id),
-    })
 
     this.budget = new BudgetTracker({
       store: this.store,
-      onAttention: async (item) => {
-        if (this.stopped || !this.lease?.status().isOwner) return
-        await this.sinkDispatcher
-          .dispatch({
-            id: createId('evt'),
-            kind: 'attention.opened',
-            timestamp: item.createdAt,
-            title: item.title,
-            summary: item.summary,
-            attentionId: item.id,
-            metadata: { kind: item.kind },
-          })
-          .catch(() => {})
-      },
     })
 
     this.adapter = new DshRuntimeAdapter({
       ctx: this.ctx,
       store: this.store,
-      isArchivedStewardSession: (sessionId) => {
+      isArchivedSession: (sessionId) => {
         if (this.companion?.isArchivedCompanionSession(sessionId)) return true
-        const seg = this.segments?.listSegments().find((s) => s.sessionId === sessionId)
+        const seg = this.store
+          .table('segments')
+          .list()
+          .find((s) => s.sessionId === sessionId)
         return seg?.status === 'archived'
-      },
-      getActiveStewardSessionId: () => this.segments?.getActiveSegment()?.sessionId,
-      getHandoffContext: (sessionId) => {
-        const seg = this.segments?.listSegments().find((s) => s.sessionId === sessionId)
-        return {
-          segmentSeq: seg?.seq ?? 1,
-          activeCards: this.tasks?.listCards({ status: Array.from(ACTIVE_TASK_STATUSES) }) ?? [],
-          openAttention: this.tasks?.listAttention('open') ?? [],
-        }
       },
     })
 
@@ -740,6 +563,14 @@ export default class DafeiyuService extends Service {
       },
     })
 
+    this.adapter.setSubagentParentResolver(async () => {
+      const ensured = await this.companion.ensureActiveSession()
+      const sessionId = ensured?.segment?.sessionId
+      if (!sessionId) return undefined
+      const agent = this.adapter.getAgent(sessionId)
+      return agent ? { sessionId, agent } : undefined
+    })
+
     this.proactivity = new ProactivityEngine({
       m3Store: this.m3Store,
       memory: this.memory,
@@ -750,7 +581,7 @@ export default class DafeiyuService extends Service {
       getLegacyAutonomousTokens: (date) =>
         this.store.table('daily_budgets').get(date)?.autonomousTokens ?? 0,
       isLeaseOwner: () => Boolean(this.lease?.status().isOwner),
-      isUserActive: () => this.isCompanionOrStewardBusy(),
+      isUserActive: () => this.isCompanionBusy(),
       getAllowlistRoots: () => this.store.getSettings().allowlistRoots,
       getQuietHours: () => this.store.getSettings().quietHours,
       getTimezone: () => this.store.getSettings().timezone,
@@ -842,56 +673,23 @@ export default class DafeiyuService extends Service {
       budget: this.budget,
       ownershipRegistry,
       onEvent: (evt) => this.handleTaskManagerEvent(evt),
-      onApproveWatcherUpgrade: async (watcherId) => {
-        await this.watcherStore.update(watcherId, { mode: 'auto' })
-      },
       trackExternalRef: (id, active) => {
         this.adapter.trackExternalRunId(id, active)
       },
     })
 
-    const bridge = this.adapter.createSegmentHostBridge({
-      onBeforeWake: (sessionId, origin) => {
-        const pre = this.segments.getTurnState(sessionId)
-        // Preserve an active 'system' turn rather than downgrading it mid-turn if another input arrives.
-        if (pre.wasOpen && pre.turnOrigin === 'system') {
-          return { ...pre, mutated: false }
-        }
-        return this.segments.markTurnStart(sessionId, origin)
-      },
-      onWakeFailed: (sessionId, snapshot) => {
-        this.segments.rollbackTurnStart(sessionId, snapshot)
-      },
-    })
-
-    this.segments = new SegmentManager({
-      store: this.store,
-      bridge,
-      taskManager: this.tasks,
-      ownershipRegistry,
-      onPostRotationBridge: async (seg, oneLine) => {
-        if (this.stopped || !this.lease?.status().isOwner) return
-        const settings = this.store.getSettings()
-        if (!resolveM2Settings(settings).proactive.enabled) return
-        if (isInQuietHours(settings.quietHours, settings.timezone, Date.now())) return
-        if (this.segments.getActiveSegment()?.id !== seg.id) return
-        const prompt = buildPostRotationBridgePrompt(oneLine, settings.language)
-        await this.segments.enqueueInput(prompt, { origin: 'system', wake: true }).catch(() => {})
-      },
-    })
-
-    // Register built-in templates, sources, sinks, and executors
-    for (const tpl of BUILTIN_TEMPLATES) {
-      this.extensionDisposers.push(this.templates.register(tpl))
-    }
-
+    // Register built-in read-only sources and task executors
     for (const src of createBuiltinSources({
       getSessionQuery: () => getOptionalService<DshSessionQueryLike>(this.ctx, 'sessionQuery'),
       getSessionPersistence: () =>
         getOptionalService<DshSessionPersistenceLike>(this.ctx, 'sessionPersistence'),
       getExcludedSessionIds: () => {
         const excluded = this.adapter.getExcludedExternalRunIds()
-        for (const seg of this.segments.listSegments()) {
+        // Keep historical legacy segment IDs excluded so old conversations are never re-ingested as DSH source items.
+        for (const seg of this.store.table('segments').list()) {
+          excluded.add(seg.sessionId)
+        }
+        for (const seg of this.m3Store.table('companion_segments').list()) {
           excluded.add(seg.sessionId)
         }
         return excluded
@@ -902,28 +700,6 @@ export default class DafeiyuService extends Service {
     })) {
       this.extensionDisposers.push(this.sources.register(src))
     }
-
-    for (const sink of createBuiltinSinks({
-      panel: {
-        store: this.store,
-        getSettings: () => this.store.getSettings(),
-        wakeSteward: (text, opts) => this.wakeStewardIfMounted(text, opts),
-        createAttention: (input) => this.createAndDispatchAttention(input),
-      },
-      markdownExport: {
-        dshHome: paths.dshHome,
-        homeDir: os.homedir(),
-      },
-      webhook: {},
-    })) {
-      this.extensionDisposers.push(this.sinks.register(sink))
-    }
-
-    this.sinkDispatcher = new SinkDispatcher({
-      store: this.store,
-      registry: this.sinks,
-      credentials: this.credentials,
-    })
 
     const builtinDshExecutor = createDshExecutor(this.adapter.createDshSessionRunner(), {
       onSessionStart: (info) => {
@@ -967,61 +743,7 @@ export default class DafeiyuService extends Service {
     })
     this.extensionDisposers.push(this.executors.register(agyExecutor))
 
-    this.watcherRunner = new WatcherRunner({
-      store: this.store,
-      watcherStore: this.watcherStore,
-      pool: this.pool,
-      sourceRegistry: this.sources,
-      budget: this.budget,
-      recaps: this.recaps,
-      sinkDispatcher: this.sinkDispatcher,
-      tasks: this.tasks,
-      createAttention: (input) => this.createAndDispatchAttention(input),
-      structuredLlm: (opts) => this.adapter.callLlm(opts),
-      getDefaultModel: () => {
-        const defaultModelSvc = getOptionalService<DshAgentDefaultModelService>(
-          this.ctx,
-          'agentDefaultModel',
-        )
-        return defaultModelSvc?.currentSelection?.()
-      },
-    })
-
-    this.scheduler = new WatcherScheduler({
-      listWatchers: () => this.watcherStore.list(),
-      saveWatcher: async (w) => {
-        if (this.stopped || !this.lease?.status().isOwner) return
-        if (!this.watcherStore.get(w.id)) return
-        await this.watcherStore.update(w.id, w)
-      },
-      runWatcher: async (id, trigger) => {
-        await this.launchWatcherRun(id, trigger)
-      },
-      isRunning: (id) => this.watcherRunner.isRunning(id),
-      flushDeferred: () => this.flushDeferred(),
-      pruneActivity: async () => {
-        if (this.stopped || !this.lease?.status().isOwner) return
-        const settings = this.store.getSettings()
-        await this.pool.pruneExpired(settings.retentionDays.activity, Date.now(), settings.timezone)
-      },
-      getSettings: () => this.store.getSettings(),
-    })
-
-    this.triggers = new EventTriggerMonitor({
-      dafeiyuRoot: paths.root,
-      getSettings: () => this.store.getSettings(),
-      getExcludedExternalIds: () => this.adapter.getExcludedExternalRunIds(),
-      getOwnedDshSessionIds: () => new Set(this.segments.listSegments().map((s) => s.sessionId)),
-      getCooldownMs: () =>
-        (this.watcherStore.get(SEEDED_WATCHER_IDS.dotCompanion)?.cooldownMinutes ??
-          resolveM2Settings(this.store.getSettings()).proactive.cooldownMinutes) * 60_000,
-      onTrigger: (evt) => this.handleTriggerEvent(evt),
-    })
-
-    // Load existing watchers read-only so passive instances can also serve GET /watchers
-    await this.watcherStore.loadAll()
-
-    // Watch DSH session/turn/agent disposal events for worker turn tracking, triggers, budget, & C26 cleanup
+    // Watch DSH session/turn/agent disposal events for companion turns, worker tracking, budget, & C26 cleanup
     const onEvent = this.ctx.on.bind(this.ctx) as (
       eventName: string,
       listener: (...args: any[]) => any,
@@ -1042,9 +764,6 @@ export default class DafeiyuService extends Service {
           this.recordInteractiveUsageIfApplicable(session.id, evt)
           this.adapter.notifyTurnEnd(session.id, evt)
         }
-        if (!this.stopped && this.lease?.status().isOwner && typeof evt.type === 'string') {
-          this.triggers.handleDshSessionEvent(session.id, evt.type)
-        }
       },
       { global: true },
     )
@@ -1057,9 +776,6 @@ export default class DafeiyuService extends Service {
           const eventObj = arg1 ?? arg0
           this.recordInteractiveUsageIfApplicable(sessionId, eventObj)
           this.adapter.notifyTurnEnd(sessionId, eventObj)
-          if (!this.stopped && this.lease?.status().isOwner) {
-            this.triggers.handleDshSessionEvent(sessionId, 'turn/end')
-          }
         }
       },
       { global: true },
@@ -1076,7 +792,6 @@ export default class DafeiyuService extends Service {
           ) {
             void this.proactivity?.onUserInteractiveTurn().catch(() => {})
           }
-          this.triggers.handleDshSessionEvent(sessionId, 'turn/start')
         }
       },
       { global: true },
@@ -1108,13 +823,6 @@ export default class DafeiyuService extends Service {
     this.ctx.on('internal/service', (svcName, value) => {
       if (svcName === 'webServer') {
         mountHttp(value as DshWebServerService | undefined)
-      } else if (
-        svcName === 'workspaceRegistry' &&
-        !this.stopped &&
-        this.lease?.status().isOwner &&
-        this.shouldSyncLegacyStewardWorkspace()
-      ) {
-        void this.adapter.syncStewardWorkspace().catch(() => {})
       }
     })
 
@@ -1139,12 +847,12 @@ export default class DafeiyuService extends Service {
 
   private recordInteractiveUsageIfApplicable(sessionId: string, eventObj: unknown): void {
     if (this.stopped || !this.lease?.status().isOwner) return
-    if (!this.segments?.isStewardSession(sessionId)) return
+    if (!this.companion?.isActiveCompanionSession(sessionId)) return
 
     const billable = extractBillableTokensFromEvent(eventObj)
     if (billable === null || billable <= 0) return
 
-    const origin = this.segments.getTurnOriginForTurnEnd(sessionId)
+    const origin = this.resolveOwnership(sessionId)?.turnOrigin ?? 'user'
     if (origin !== 'user') return
 
     if (eventObj && typeof eventObj === 'object') {
@@ -1164,159 +872,6 @@ export default class DafeiyuService extends Service {
     void this.budget.recordInteractive(billable).catch(() => {})
   }
 
-  private launchWatcherRun(
-    watcherId: string,
-    trigger: TriggerEvent | { kind: 'manual' },
-    opts?: { force?: boolean; date?: string; confirmOverwrite?: boolean },
-  ): Promise<WatcherEnvelope> {
-    const op = this.watcherRunner
-      .run(watcherId, {
-        trigger,
-        force: opts?.force,
-        date: opts?.date,
-        confirmOverwrite: opts?.confirmOverwrite,
-      })
-      .finally(() => {
-        this.inFlightWatcherRuns.delete(op)
-        if (!this.stopped && this.lease?.status().isOwner) {
-          void this.scheduler.notifyRunFinished(watcherId).catch(() => {})
-        }
-      })
-    this.inFlightWatcherRuns.add(op)
-    return op
-  }
-
-  private handleTriggerEvent(evt: TriggerEvent): void {
-    if (this.stopped || !this.lease?.status().isOwner) return
-    const companionActive = this.isCompanionRuntimeActive()
-    if (companionActive) {
-      void this.proactivity?.runCycle({ kind: 'event', event: evt }).catch(() => {})
-    }
-    const m2 = resolveM2Settings(this.store.getSettings())
-    for (const watcher of this.watcherStore.list()) {
-      if (watcher.mode === 'off') continue
-      const isDot =
-        watcher.id === SEEDED_WATCHER_IDS.dotCompanion ||
-        watcher.templateId === SEEDED_WATCHER_IDS.dotCompanion
-      if (isDot && (companionActive || !m2.proactive.enabled)) continue
-      const triggers = watcher.triggers ?? ['schedule']
-      if (!triggers.includes(evt.kind)) continue
-      if (this.watcherRunner.isRunning(watcher.id)) continue
-      void this.launchWatcherRun(watcher.id, evt).catch(() => {})
-    }
-  }
-
-  private async wakeStewardIfMounted(
-    text: string,
-    opts: { wake: boolean },
-  ): Promise<void> {
-    if (this.stopped || !this.lease?.status().isOwner) return
-    const hasSegmentOrOnboarded =
-      Boolean(this.segments.getActiveSegment()) || this.store.getMeta().onboarded
-    if (!hasSegmentOrOnboarded) return
-    await this.segments.enqueueInput(text, { wake: opts.wake, origin: 'system' }).catch(() => {})
-  }
-
-  private async createAndDispatchAttention(input: CreateAttentionInput): Promise<AttentionItem> {
-    const nowMs = Date.now()
-    const item: AttentionItem = {
-      id: createId('att', nowMs),
-      kind: input.kind,
-      title: input.title,
-      summary: input.summary,
-      ...(input.relatedId !== undefined ? { relatedId: input.relatedId } : {}),
-      ...(input.payload !== undefined ? { payload: input.payload } : {}),
-      status: 'open',
-      ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
-      createdAt: new Date(nowMs).toISOString(),
-    }
-    await this.store.table('attention_items').put(item.id, item)
-
-    if (
-      !this.stopped &&
-      this.lease?.status().isOwner &&
-      input.kind !== 'watcher_actionable'
-    ) {
-      await this.sinkDispatcher
-        .dispatch(
-          {
-            id: createId('evt', nowMs),
-            kind: 'attention.opened',
-            timestamp: item.createdAt,
-            title: item.title,
-            summary: item.summary,
-            attentionId: item.id,
-            metadata: { kind: item.kind },
-          },
-          { includePanel: !this.isCompanionRuntimeActive() },
-        )
-        .catch(() => {})
-    }
-
-    return item
-  }
-
-  async flushDeferred(): Promise<void> {
-    if (this.flushDeferredPromise) {
-      return this.flushDeferredPromise
-    }
-    const op = this.runFlushDeferred().finally(() => {
-      if (this.flushDeferredPromise === op) {
-        this.flushDeferredPromise = null
-      }
-    })
-    this.flushDeferredPromise = op
-    return op
-  }
-
-  private async runFlushDeferred(): Promise<void> {
-    const epoch = this.leaseTransitionEpoch
-    if (this.stopped || !this.lease?.status().isOwner) return
-
-    const hasSegmentOrOnboarded =
-      Boolean(this.segments.getActiveSegment()) || this.store.getMeta().onboarded
-    if (!hasSegmentOrOnboarded) return
-
-    const pending = this.store
-      .table('deferred_notifications')
-      .list()
-      .filter((item) => !item.deliveredAt && !item.kind.startsWith(COMPANION_DEFERRED_KIND_PREFIX))
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-
-    if (pending.length === 0) return
-
-    const anyWake = pending.some((item) => item.wakeSteward === true)
-    const lines = [
-      `[Dafeiyu Deferred Summary] ${pending.length} notification(s) queued during quiet hours:`,
-    ]
-    for (const item of pending.slice(0, MAX_DEFERRED_FLUSH_ITEMS)) {
-      const snippet = item.summary.replace(/\s+/g, ' ').trim().slice(0, 140)
-      lines.push(
-        `- [${item.kind}] ${item.title}${snippet && snippet !== item.title ? `: ${snippet}` : ''}`,
-      )
-    }
-    if (pending.length > MAX_DEFERRED_FLUSH_ITEMS) {
-      lines.push(`- ... and ${pending.length - MAX_DEFERRED_FLUSH_ITEMS} more notification(s).`)
-    }
-    let merged = lines.join('\n')
-    if (merged.length > MAX_DEFERRED_FLUSH_CHARS) {
-      merged = `${merged.slice(0, MAX_DEFERRED_FLUSH_CHARS - 14)}\n...[truncated]`
-    }
-
-    if (!this.isCurrentAcquireEpoch(epoch)) return
-
-    await this.segments.enqueueInput(merged, { origin: 'system', wake: anyWake })
-
-    const deliveredAt = new Date().toISOString()
-    for (const item of pending) {
-      if (!this.isCurrentAcquireEpoch(epoch)) break
-      await this.store
-        .table('deferred_notifications')
-        .update(item.id, (cur) => (cur.deliveredAt ? cur : { ...cur, deliveredAt }))
-        .catch(() => {})
-    }
-  }
-
   private startMaintenanceTimer(): void {
     if (this.stopped || this.maintenanceTimer || !this.lease?.status().isOwner) return
     this.maintenanceTimer = globalThis.setInterval(() => {
@@ -1334,23 +889,14 @@ export default class DafeiyuService extends Service {
   }
 
   private startCompanionHeartbeatTimer(): void {
-    if (
-      this.stopped ||
-      this.companionHeartbeatTimer ||
-      !this.lease?.status().isOwner ||
-      this.getCompanionMode() !== 'companion'
-    ) {
+    if (this.stopped || this.companionHeartbeatTimer || !this.lease?.status().isOwner) {
       return
     }
     if (this.lastCompanionHeartbeatAt === null) {
       this.lastCompanionHeartbeatAt = Date.now()
     }
     this.companionHeartbeatTimer = globalThis.setInterval(() => {
-      if (
-        this.stopped ||
-        !this.lease?.status().isOwner ||
-        this.getCompanionMode() !== 'companion'
-      ) {
+      if (this.stopped || !this.lease?.status().isOwner) {
         return
       }
       void this.tickCompanionProactivity().catch(() => {})
@@ -1395,12 +941,7 @@ export default class DafeiyuService extends Service {
    * and triggers `proactivity.runCycle({ kind: 'heartbeat' })` strictly using `meta.checkIntervalMinutes`.
    */
   async tickCompanionProactivity(nowMs: number = Date.now()): Promise<void> {
-    if (
-      this.stopped ||
-      !this.lease?.status().isOwner ||
-      this.getCompanionMode() !== 'companion' ||
-      !this.proactivity
-    ) {
+    if (this.stopped || !this.lease?.status().isOwner || !this.proactivity) {
       return
     }
     if (this.companionHeartbeatInFlight) {
@@ -1423,7 +964,7 @@ export default class DafeiyuService extends Service {
         .filter((c) => c.state === 'active')
 
       for (const cmt of commitments) {
-        if (this.stopped || !this.lease?.status().isOwner || this.getCompanionMode() !== 'companion') {
+        if (this.stopped || !this.lease?.status().isOwner) {
           return
         }
         const dueAtMs = cmt.triggerSpec.dueAt ? Date.parse(cmt.triggerSpec.dueAt) : NaN
@@ -1443,7 +984,7 @@ export default class DafeiyuService extends Service {
         }
       }
 
-      if (this.stopped || !this.lease?.status().isOwner || this.getCompanionMode() !== 'companion') {
+      if (this.stopped || !this.lease?.status().isOwner) {
         return
       }
       const heartbeatMs = Math.max(1, meta.checkIntervalMinutes) * 60_000
@@ -1540,10 +1081,7 @@ export default class DafeiyuService extends Service {
     this.leaseTransitionEpoch += 1
     this.stopMaintenanceTimer()
     this.stopCompanionHeartbeatTimer()
-    this.scheduler?.stop()
-    this.triggers?.stop()
     this.catchup?.stopMonitor()
-    this.watcherRunner?.abortAll()
     this.sentinel.cancelAllPending()
     this.ownerReconcilePromise = null
     this.ownerReconcileEpoch = null
@@ -1555,10 +1093,7 @@ export default class DafeiyuService extends Service {
       await suspendPromise.catch(() => {})
       this.stopMaintenanceTimer()
       this.stopCompanionHeartbeatTimer()
-      this.scheduler?.stop()
-      this.triggers?.stop()
       this.catchup?.stopMonitor()
-      this.watcherRunner?.abortAll()
       this.sentinel.cancelAllPending()
       await this.tasks.suspendOnLeaseLoss().catch(() => {})
       await this.adapter.disposeAllWorkers().catch(() => {})
@@ -1573,11 +1108,18 @@ export default class DafeiyuService extends Service {
       if (this.stopped || !this.lease.status().isOwner) return
       await this.tasks.tickFollowUps()
       if (this.stopped || !this.lease.status().isOwner) return
-      await this.segments.maybeDailyRollover()
-      if (this.stopped || !this.lease.status().isOwner) return
       await this.tasks.pruneOldTaskSessions()
       if (this.stopped || !this.lease.status().isOwner) return
       await this.memory?.pruneExpiredEpisodic().catch(() => {})
+      if (this.stopped || !this.lease.status().isOwner) return
+      const settings = this.store.getSettings()
+      const todayKey = formatDateInTimezone(Date.now(), settings.timezone)
+      if (this.lastActivityPruneDate !== todayKey) {
+        this.lastActivityPruneDate = todayKey
+        await this.pool
+          .pruneExpired(settings.retentionDays.activity, Date.now(), settings.timezone)
+          .catch(() => {})
+      }
     })().finally(() => {
       if (this.maintenanceInFlight === tick) {
         this.maintenanceInFlight = null
@@ -1612,8 +1154,25 @@ export default class DafeiyuService extends Service {
     if (!this.isCurrentAcquireEpoch(epoch)) return
     await this.tasks.reconcileOnOwnerStart()
     if (!this.isCurrentAcquireEpoch(epoch)) return
-    const companionMeta = this.m3Store.getCompanionMeta()
-    if (!companionMeta.migratedFromM2At && (await hasLegacyM2State(this.store).catch(() => false))) {
+
+    // Phase 2 lossless migration: auto-migrate any persisted `legacy_m2` user to `companion`
+    // while strictly preserving sourceConsent, globalBgProactiveEnabled, memories, commitments,
+    // settings, and all historical `dafeiyu_v1` data on disk.
+    const initialCompanionMeta = this.m3Store.getCompanionMeta()
+    let migratedFromLegacyMode = false
+    if (initialCompanionMeta.mode === 'legacy_m2') {
+      migratedFromLegacyMode = true
+      await this.m3Store.updateCompanionMeta((cur) => ({
+        ...cur,
+        mode: 'companion',
+      }))
+      if (!this.isCurrentAcquireEpoch(epoch)) return
+    }
+
+    if (
+      !this.m3Store.getCompanionMeta().migratedFromM2At &&
+      (await hasLegacyM2State(this.store).catch(() => false))
+    ) {
       await runIdempotentM2ToM3Migration({
         m2Store: this.store,
         m3Store: this.m3Store,
@@ -1621,68 +1180,44 @@ export default class DafeiyuService extends Service {
       }).catch(() => {})
       if (!this.isCurrentAcquireEpoch(epoch)) return
     }
-    const latestCompanionMeta = this.m3Store.getCompanionMeta()
-    if (latestCompanionMeta.mode === 'companion') {
-      const rem = await remediateLegacyDirtyMemories(this.m3Store, {
-        allowlistRoots: this.store.getSettings().allowlistRoots,
-        redactor: compileRedactor(this.store.getSettings().redactionPatterns),
-        nowIso: new Date().toISOString(),
-      }).catch(() => null)
-      if (!this.isCurrentAcquireEpoch(epoch)) return
-      if (rem?.ran && (rem.cleanedCount > 0 || rem.archivedCount > 0)) {
-        this.legacyRemediationSummary = rem
-      }
-      await ensureTimelineBackfilled(this.m3Store).catch(() => {})
-      if (!this.isCurrentAcquireEpoch(epoch)) return
+
+    const rem = await remediateLegacyDirtyMemories(this.m3Store, {
+      allowlistRoots: this.store.getSettings().allowlistRoots,
+      redactor: compileRedactor(this.store.getSettings().redactionPatterns),
+      nowIso: new Date().toISOString(),
+    }).catch(() => null)
+    if (!this.isCurrentAcquireEpoch(epoch)) return
+    if (rem?.ran && (rem.cleanedCount > 0 || rem.archivedCount > 0)) {
+      this.legacyRemediationSummary = rem
     }
-    if (latestCompanionMeta.mode === 'companion' && latestCompanionMeta.activeCompanionSegmentId) {
+
+    await ensureTimelineBackfilled(this.m3Store).catch(() => {})
+    if (!this.isCurrentAcquireEpoch(epoch)) return
+
+    const latestCompanionMeta = this.m3Store.getCompanionMeta()
+    const hasActiveCommitments = this.m3Store
+      .table('commitments')
+      .list()
+      .some((c) => c.state === 'active')
+    if (
+      latestCompanionMeta.activeCompanionSegmentId ||
+      migratedFromLegacyMode ||
+      latestCompanionMeta.onboarded ||
+      latestCompanionMeta.globalBgProactiveEnabled ||
+      hasActiveCommitments
+    ) {
       await this.companion.ensureActiveSession().catch(() => {})
       if (!this.isCurrentAcquireEpoch(epoch)) return
-    } else if (
-      companionMeta.mode === 'legacy_m2' ||
-      this.store.getMeta().onboarded ||
-      this.segments.listSegments().length > 0
-    ) {
-      await this.segments.recoverOnOwnerStart()
-      if (!this.isCurrentAcquireEpoch(epoch)) return
-      if (this.store.getMeta().onboarded) {
-        const seg = await this.segments.ensureActiveSegment()
-        if (!this.isCurrentAcquireEpoch(epoch)) return
-        await this.adapter.ensureStewardFrozenPrompt(seg.sessionId)
-        if (!this.isCurrentAcquireEpoch(epoch)) return
-        await this.adapter.syncStewardWorkspace().catch(() => {})
-      } else {
-        const active = this.segments.getActiveSegment()
-        if (active && this.isCurrentAcquireEpoch(epoch)) {
-          await this.adapter.ensureStewardFrozenPrompt(active.sessionId)
-          if (!this.isCurrentAcquireEpoch(epoch)) return
-          await this.adapter.syncStewardWorkspace().catch(() => {})
-        }
-      }
     }
-    if (!this.isCurrentAcquireEpoch(epoch)) return
-    await this.watcherStore.loadAll()
-    if (!this.isCurrentAcquireEpoch(epoch)) return
-    const settings = this.store.getSettings()
-    await this.watcherStore.seedDefaults(settings.timezone)
-    if (!this.isCurrentAcquireEpoch(epoch)) return
-    await this.watcherStore.syncFromSettings(settings)
-    if (!this.isCurrentAcquireEpoch(epoch)) return
-    this.scheduler.start()
-    await this.triggers.start()
+
     if (!this.isCurrentAcquireEpoch(epoch)) {
-      this.scheduler.stop()
-      this.triggers.stop()
       this.stopCompanionHeartbeatTimer()
       this.catchup?.stopMonitor()
-      this.watcherRunner.abortAll()
       return
     }
-    if (companionMeta.mode === 'companion') {
-      this.catchup?.startMonitor()
-      this.startCompanionHeartbeatTimer()
-      void this.catchup?.checkRestartGapOnBoot().catch(() => {})
-    }
+    this.catchup?.startMonitor()
+    this.startCompanionHeartbeatTimer()
+    void this.catchup?.checkRestartGapOnBoot().catch(() => {})
   }
 
   private async handleTaskManagerEvent(evt: TaskManagerEvent): Promise<void> {
@@ -1808,155 +1343,62 @@ export default class DafeiyuService extends Service {
             kind: 'dafeiyu-task-result',
             summary: notice.summary,
             text: notice.text,
-            incrementUnread: !this.isCompanionOrStewardBusy(),
+            incrementUnread: !this.isCompanionBusy(),
           })
-          .catch(() => {})
-
-        await this.sinkDispatcher
-          .dispatch(
-            {
-              id: createId('evt'),
-              kind: evt.kind,
-              timestamp: nowIso,
-              title: evt.attention?.title ?? evt.card.title,
-              summary: text,
-              taskCardId: evt.card.id,
-              ...(evt.attention?.id ? { attentionId: evt.attention.id } : {}),
-              ...(evt.attention?.kind ? { metadata: { kind: evt.attention.kind } } : {}),
-            },
-            {
-              ...(evt.kind === 'task.completed'
-                ? { isUserTaskCompletion: evt.run?.origin === 'user' }
-                : {}),
-              includePanel: false,
-            },
-          )
           .catch(() => {})
         return
       }
     }
 
     if (evt.kind === 'followup.due') {
-      if (companionActive) {
-        if (!this.isCurrentAcquireEpoch(epoch)) return
-        await this.proactivity
-          ?.runCycle({
-            kind: 'manual_check',
-            signals: [
-              {
-                id: `sig_followup_${evt.card.id}`,
-                kind: 'task_event',
-                targetWorkspace: evt.card.cwd,
-                signalHash: hashSignal(`followup:${evt.card.id}:${evt.card.followUpCount}`),
-                title: `任务跟进到期：${evt.card.title}`,
-                summary: text,
-                urgency: 'high',
-                fastPath: true,
-                observedAt: nowIso,
-              },
-            ],
-          })
-          .catch(() => {})
-        return
-      }
-      if (this.segments.isQuietHours()) {
-        if (!this.isCurrentAcquireEpoch(epoch)) return
-        const notice: DeferredNotification = {
-          id: createId('dfn'),
-          kind: evt.kind,
-          title: evt.card.title,
-          summary: text,
-          relatedId: evt.card.id,
-          wakeSteward: true,
-          createdAt: nowIso,
-        }
-        await this.store.table('deferred_notifications').put(notice.id, notice).catch(() => {})
-        return
-      }
-      if (!this.isCurrentAcquireEpoch(epoch)) return
-      await this.wakeStewardIfMounted(text, { wake: true })
+      if (!companionActive || !this.isCurrentAcquireEpoch(epoch)) return
+      await this.proactivity
+        ?.runCycle({
+          kind: 'manual_check',
+          signals: [
+            {
+              id: `sig_followup_${evt.card.id}`,
+              kind: 'task_event',
+              targetWorkspace: evt.card.cwd,
+              signalHash: hashSignal(`followup:${evt.card.id}:${evt.card.followUpCount}`),
+              title: `任务跟进到期：${evt.card.title}`,
+              summary: text,
+              urgency: 'high',
+              fastPath: true,
+              observedAt: nowIso,
+            },
+          ],
+        })
+        .catch(() => {})
       return
     }
 
     if (evt.kind === 'task.completed') {
-      if (!this.isCurrentAcquireEpoch(epoch)) return
-      if (companionActive) {
-        void this.proactivity
-          ?.runCycle({
-            kind: 'task_event',
-            cardId: evt.card.id,
-            ...(evt.run?.id ? { runId: evt.run.id } : {}),
-            status: 'completed',
-            summary: evt.run?.resultSummary ?? text,
-            ...(evt.card.cwd ? { targetWorkspace: evt.card.cwd } : {}),
-          })
-          .catch(() => {})
-      }
-      await this.sinkDispatcher
-        .dispatch(
-          {
-            id: createId('evt'),
-            kind: 'task.completed',
-            timestamp: nowIso,
-            title: evt.card.title,
-            summary: text,
-            taskCardId: evt.card.id,
-          },
-          {
-            isUserTaskCompletion: evt.run?.origin === 'user',
-            includePanel: !companionActive,
-          },
-        )
+      if (!this.isCurrentAcquireEpoch(epoch) || !companionActive) return
+      void this.proactivity
+        ?.runCycle({
+          kind: 'task_event',
+          cardId: evt.card.id,
+          ...(evt.run?.id ? { runId: evt.run.id } : {}),
+          status: 'completed',
+          summary: evt.run?.resultSummary ?? text,
+          ...(evt.card.cwd ? { targetWorkspace: evt.card.cwd } : {}),
+        })
         .catch(() => {})
       return
     }
 
     if (evt.kind === 'task.failed') {
-      if (!this.isCurrentAcquireEpoch(epoch)) return
-      if (companionActive) {
-        void this.proactivity
-          ?.runCycle({
-            kind: 'task_event',
-            cardId: evt.card.id,
-            ...(evt.run?.id ? { runId: evt.run.id } : {}),
-            status: 'failed',
-            summary: evt.run?.errorRaw ?? evt.attention?.summary ?? text,
-            ...(evt.card.cwd ? { targetWorkspace: evt.card.cwd } : {}),
-          })
-          .catch(() => {})
-      }
-      await this.sinkDispatcher
-        .dispatch(
-          {
-            id: createId('evt'),
-            kind: 'task.failed',
-            timestamp: nowIso,
-            title: evt.card.title,
-            summary: text,
-            taskCardId: evt.card.id,
-          },
-          { includePanel: !companionActive },
-        )
-        .catch(() => {})
-      return
-    }
-
-    if (evt.kind === 'attention.opened') {
-      if (!this.isCurrentAcquireEpoch(epoch)) return
-      await this.sinkDispatcher
-        .dispatch(
-          {
-            id: createId('evt'),
-            kind: 'attention.opened',
-            timestamp: nowIso,
-            title: evt.attention?.title ?? evt.card.title,
-            summary: text,
-            taskCardId: evt.card.id,
-            ...(evt.attention?.id ? { attentionId: evt.attention.id } : {}),
-            ...(evt.attention?.kind ? { metadata: { kind: evt.attention.kind } } : {}),
-          },
-          { includePanel: !companionActive && evt.attention?.kind !== 'watcher_actionable' },
-        )
+      if (!this.isCurrentAcquireEpoch(epoch) || !companionActive) return
+      void this.proactivity
+        ?.runCycle({
+          kind: 'task_event',
+          cardId: evt.card.id,
+          ...(evt.run?.id ? { runId: evt.run.id } : {}),
+          status: 'failed',
+          summary: evt.run?.errorRaw ?? evt.attention?.summary ?? text,
+          ...(evt.card.cwd ? { targetWorkspace: evt.card.cwd } : {}),
+        })
         .catch(() => {})
     }
   }
@@ -1984,11 +1426,16 @@ export default class DafeiyuService extends Service {
       }
     }
 
+    const legacySegments = this.store
+      .table('segments')
+      .list()
+      .sort((a, b) => a.seq - b.seq)
+
     return {
-      onboarded: meta.onboarded,
+      onboarded: this.m3Store?.getCompanionMeta().onboarded ?? meta.onboarded,
       lease: this.lease.status(),
-      activeSegment: this.segments.getActiveSegment() ?? null,
-      segments: this.segments.listSegments(),
+      activeSegment: null,
+      segments: legacySegments,
       counts: {
         totalTasks: cards.length,
         activeTasks,
@@ -1999,42 +1446,6 @@ export default class DafeiyuService extends Service {
         byStatus,
       },
       settings: meta.settings,
-    }
-  }
-
-  async completeOnboarding(
-    patch: Partial<SettingsState>,
-  ): Promise<{ state: DafeiyuBootstrapState; activeSegment: StewardSegment }> {
-    const enabledIds = Object.entries(patch.enabledSources ?? {})
-      .filter(([, enabled]) => enabled === true)
-      .map(([id]) => id)
-
-    const currentSettings = this.store.getSettings()
-    const settingsPatch: Partial<SettingsState> = {
-      ...patch,
-      onboarded: true,
-    }
-
-    if (enabledIds.length === 0 && patch.proactive?.enabled === undefined) {
-      settingsPatch.proactive = {
-        ...(currentSettings.proactive ?? {}),
-        ...(patch.proactive ?? {}),
-        enabled: false,
-      }
-    }
-
-    const updated = await this.store.updateSettings(settingsPatch)
-    const activeSegment = await this.segments.ensureActiveSegment()
-    await this.watcherStore.seedDefaults(updated.timezone)
-    await this.watcherStore.syncFromSettings(updated)
-
-    if (enabledIds.length > 0) {
-      await this.enableProactive({ sources: enabledIds })
-    }
-
-    return {
-      state: this.getBootstrapState(),
-      activeSegment,
     }
   }
 
@@ -2067,10 +1478,6 @@ export default class DafeiyuService extends Service {
 
     const updated = await this.store.updateSettings(normalizedPatch)
     await this.memory?.buildCachedPromptSnapshot().catch(() => {})
-    if (!this.stopped && this.lease?.status().isOwner) {
-      await this.watcherStore.syncFromSettings(updated)
-      await this.triggers.reconfigure()
-    }
     return updated
   }
 
@@ -2256,195 +1663,6 @@ export default class DafeiyuService extends Service {
     return { ...(card ? { card } : {}), run, output }
   }
 
-  async enableProactive(opts?: {
-    sources?: string[]
-    greet?: boolean
-  }): Promise<{
-    settings: SettingsState
-    watcher: WatcherInstance | null
-    greeting?: GreetStewardResult
-  }> {
-    const epoch = this.leaseTransitionEpoch
-    this.assertCurrentAcquireEpoch(epoch)
-
-    const targetSources =
-      opts?.sources !== undefined
-        ? Array.from(new Set(opts.sources))
-        : DEFAULT_PROACTIVE_SOURCES.filter((id) => Boolean(this.sources.get(id)))
-
-    if (targetSources.length === 0) {
-      throw new Error('At least one valid source must be selected to enable proactive mode')
-    }
-
-    for (const sourceId of targetSources) {
-      if (!this.sources.get(sourceId)) {
-        throw new Error(`Unknown source "${sourceId}"`)
-      }
-    }
-
-    const currentSettings = this.store.getSettings()
-    const nextEnabledSources: Record<string, boolean> = { ...currentSettings.enabledSources }
-    for (const sourceId of targetSources) {
-      nextEnabledSources[sourceId] = true
-    }
-
-    await this.watcherStore.seedDefaults(currentSettings.timezone)
-    this.assertCurrentAcquireEpoch(epoch)
-
-    const nextSettings = await this.store.updateSettings({
-      enabledSources: nextEnabledSources,
-      proactive: {
-        ...(currentSettings.proactive ?? {}),
-        enabled: true,
-      },
-    })
-    this.assertCurrentAcquireEpoch(epoch)
-
-    let dotWatcher = this.watcherStore.get(SEEDED_WATCHER_IDS.dotCompanion)
-    if (dotWatcher) {
-      dotWatcher = await this.watcherStore.update(dotWatcher.id, { mode: 'auto' })
-      this.assertCurrentAcquireEpoch(epoch)
-    }
-    await this.watcherStore.syncFromSettings(nextSettings)
-    this.assertCurrentAcquireEpoch(epoch)
-    dotWatcher = this.watcherStore.get(SEEDED_WATCHER_IDS.dotCompanion)
-    await this.triggers.reconfigure()
-    if (!this.isCurrentAcquireEpoch(epoch)) {
-      this.triggers.stop()
-      throw new PassiveModeError(this.lease?.status().current?.pid)
-    }
-
-    const m2 = resolveM2Settings(nextSettings)
-    const activeSeg = this.segments.getActiveSegment()
-    let greeting: GreetStewardResult | undefined
-    if (
-      opts?.greet !== false &&
-      m2.proactive.greetOnFirstEnable &&
-      activeSeg &&
-      (activeSeg.turnCount ?? 0) === 0
-    ) {
-      greeting = await this.greetSteward({ scan: true, force: true }).catch(() => ({
-        status: 'skipped_busy' as const,
-      }))
-    }
-
-    return {
-      settings: nextSettings,
-      watcher: dotWatcher ?? null,
-      ...(greeting ? { greeting } : {}),
-    }
-  }
-
-  async greetSteward(opts?: { scan?: boolean; force?: boolean }): Promise<GreetStewardResult> {
-    const epoch = this.leaseTransitionEpoch
-    if (!this.isCurrentAcquireEpoch(epoch)) {
-      return { status: 'no_active_segment' }
-    }
-    if (this.segments.isBusy()) {
-      return { status: 'skipped_busy' }
-    }
-
-    const activeSegment = this.segments.getActiveSegment()
-    if (!activeSegment) {
-      return { status: 'no_active_segment' }
-    }
-
-    const liveAgent = this.adapter.getAgent(activeSegment.sessionId)
-    if (liveAgent?.status && liveAgent.status !== 'idle' && liveAgent.status !== 'ready') {
-      return { status: 'skipped_busy' }
-    }
-
-    const settings = this.store.getSettings()
-    const nowMs = Date.now()
-    const m2 = resolveM2Settings(settings)
-
-    if (!opts?.force) {
-      if (isInQuietHours(settings.quietHours, settings.timezone, nowMs)) {
-        return { status: 'skipped_quiet_hours' }
-      }
-      const cooldownMs =
-        (this.watcherStore.get(SEEDED_WATCHER_IDS.dotCompanion)?.cooldownMinutes ??
-          m2.proactive.cooldownMinutes) * 60_000
-      if (cooldownMs > 0) {
-        if (this.lastGreetAt !== undefined && nowMs - this.lastGreetAt < cooldownMs) {
-          return { status: 'skipped_busy' }
-        }
-        if (activeSegment.lastTurnAt) {
-          const lastTurnMs = Date.parse(activeSegment.lastTurnAt)
-          if (Number.isFinite(lastTurnMs) && nowMs - lastTurnMs < cooldownMs) {
-            return { status: 'skipped_busy' }
-          }
-        }
-      }
-    }
-
-    if (opts?.scan !== false) {
-      await collectSources({
-        store: this.store,
-        registry: this.sources,
-        pool: this.pool,
-        scopeKey: 'global',
-        writeToPool: true,
-      }).catch(() => {})
-      if (!this.isCurrentAcquireEpoch(epoch)) {
-        return { status: 'no_active_segment' }
-      }
-      if (this.segments.isBusy()) {
-        return { status: 'skipped_busy' }
-      }
-      if (this.segments.getActiveSegment()?.id !== activeSegment.id) {
-        return { status: 'no_active_segment' }
-      }
-    }
-
-    const today = formatDateInTimezone(nowMs, settings.timezone)
-    const yesterday = subtractCalendarDays(today, 1)
-    const [yesterdayItems, todayItems] = await Promise.all([
-      this.pool.readDate(yesterday),
-      this.pool.readDate(today),
-    ])
-    if (!this.isCurrentAcquireEpoch(epoch)) {
-      return { status: 'no_active_segment' }
-    }
-    if (this.segments.isBusy()) {
-      return { status: 'skipped_busy' }
-    }
-    if (this.segments.getActiveSegment()?.id !== activeSegment.id) {
-      return { status: 'no_active_segment' }
-    }
-    const latestAgent = this.adapter.getAgent(activeSegment.sessionId)
-    if (latestAgent?.status && latestAgent.status !== 'idle' && latestAgent.status !== 'ready') {
-      return { status: 'skipped_busy' }
-    }
-
-    const recentItems = [...yesterdayItems, ...todayItems]
-      .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-      .slice(0, 10)
-
-    const prompt = buildGreetingPrompt({
-      displayName: settings.displayName,
-      language: settings.language,
-      items: recentItems,
-    })
-
-    try {
-      await this.segments.enqueueInput(prompt, { origin: 'system', wake: true })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (/busy|queued|in[- ]progress|active turn/i.test(msg)) {
-        return { status: 'skipped_busy' }
-      }
-      throw err
-    }
-
-    if (!this.isCurrentAcquireEpoch(epoch) || this.segments.getActiveSegment()?.id !== activeSegment.id) {
-      return { status: 'no_active_segment' }
-    }
-
-    this.lastGreetAt = Date.now()
-    return { status: 'sent' }
-  }
-
   async listEngines(): Promise<EngineStatusInfo[]> {
     const settings = this.store.getSettings()
     return Promise.all(
@@ -2464,442 +1682,11 @@ export default class DafeiyuService extends Service {
     )
   }
 
-  listTemplates(): TemplateDefinition[] {
-    return this.templates.list()
-  }
-
-  listWatchers(): WatcherInstance[] {
-    return this.watcherStore.list()
-  }
-
-  async getWatcher(
-    id: string,
-  ): Promise<{ watcher: WatcherInstance; prompt: string; habits: string } | undefined> {
-    const watcher = this.watcherStore.get(id)
-    if (!watcher) return undefined
-    const [prompt, habits] = await Promise.all([
-      this.watcherStore.readPrompt(id),
-      this.watcherStore.readHabits(id),
-    ])
-    return { watcher, prompt, habits }
-  }
-
-  private isStewardFullAccess(): boolean {
-    const active = this.segments.getActiveSegment()
-    if (!active) return false
-    return this.resolveOwnership(active.sessionId)?.accessMode === 'danger-full-access'
-  }
-
-  private async openWatcherUpgradeAttention(watcher: WatcherInstance): Promise<AttentionItem> {
-    return this.createAndDispatchAttention({
-      kind: 'watcher_auto_upgrade',
-      title: `Approve auto mode for watcher "${watcher.name}"`,
-      summary: `Watcher "${watcher.name}" requested mode="auto" while Steward is not in danger-full-access mode.`,
-      relatedId: watcher.id,
-      payload: {
-        watcherId: watcher.id,
-        requestedMode: 'auto',
-      },
-    })
-  }
-
-  async createWatcher(
-    input: CreateWatcherInput,
-  ): Promise<{ watcher: WatcherInstance; pendingUpgradeAttentionId?: string }> {
-    if (input.mode === 'auto' && !this.isStewardFullAccess()) {
-      const watcher = await this.watcherStore.create({ ...input, mode: 'observe' })
-      const attention = await this.openWatcherUpgradeAttention(watcher)
-      return { watcher, pendingUpgradeAttentionId: attention.id }
-    }
-    const watcher = await this.watcherStore.create(input)
-    return { watcher }
-  }
-
-  async updateWatcher(
-    id: string,
-    patch: UpdateWatcherPatch,
-  ): Promise<{ watcher: WatcherInstance; pendingUpgradeAttentionId?: string }> {
-    const existing = this.watcherStore.get(id)
-    if (!existing) {
-      throw new Error(`Watcher "${id}" not found`)
-    }
-
-    const { schedule, budget, outputPolicy, ...rest } = patch
-    const mergedPatch: Partial<WatcherInstance> & { prompt?: string } = {
-      ...rest,
-      ...(schedule ? { schedule: { ...existing.schedule, ...schedule } } : {}),
-      ...(budget ? { budget: { ...existing.budget, ...budget } } : {}),
-      ...(outputPolicy ? { outputPolicy: { ...existing.outputPolicy, ...outputPolicy } } : {}),
-    }
-
-    if (mergedPatch.mode === 'auto' && existing.mode !== 'auto' && !this.isStewardFullAccess()) {
-      const { mode: _ignored, ...safePatch } = mergedPatch
-      const watcher = await this.watcherStore.update(id, safePatch)
-      const attention = await this.openWatcherUpgradeAttention(watcher)
-      return { watcher, pendingUpgradeAttentionId: attention.id }
-    }
-
-    const watcher = await this.watcherStore.update(id, mergedPatch)
-    if (patch.cooldownMinutes === 0) {
-      this.triggers.notifyWatcherCooldownCleared(id)
-    }
-    return { watcher }
-  }
-
-  async setWatcherMode(
-    id: string,
-    mode: WatcherInstance['mode'],
-    opts: { origin: TurnOrigin; accessMode?: string },
-  ): Promise<{ watcher: WatcherInstance; pendingUpgradeAttentionId?: string }> {
-    const existing = this.watcherStore.get(id)
-    if (!existing) {
-      throw new Error(`Watcher "${id}" not found`)
-    }
-    if (opts.origin === 'system' && mode === 'auto') {
-      throw new Error('System-initiated turns cannot set a watcher to auto mode')
-    }
-    if (mode === 'auto' && existing.mode !== 'auto' && opts.accessMode !== 'danger-full-access') {
-      const attention = await this.openWatcherUpgradeAttention(existing)
-      return { watcher: existing, pendingUpgradeAttentionId: attention.id }
-    }
-    const watcher = await this.watcherStore.update(id, { mode })
-    return { watcher }
-  }
-
-  async deleteWatcher(id: string): Promise<{ ok: true }> {
-    const existing = this.watcherStore.get(id)
-    if (!existing) {
-      throw new Error(`Watcher "${id}" not found`)
-    }
-    await this.watcherStore.delete(id)
-    return { ok: true }
-  }
-
-  async runWatcher(
-    id: string,
-    opts?: { force?: boolean; date?: string; confirmOverwrite?: boolean },
-  ): Promise<{ envelope: WatcherEnvelope }> {
-    const envelope = await this.launchWatcherRun(id, { kind: 'manual' }, opts)
-    return { envelope }
-  }
-
-  async listWatcherRuns(id: string, limit = 20): Promise<WatcherRunRecord[]> {
-    if (!this.watcherStore.get(id)) {
-      throw new Error(`Watcher "${id}" not found`)
-    }
-    return this.watcherStore.listRuns(id, limit)
-  }
-
-  listRecaps(): DailyRecap[] {
-    return this.recaps.list()
-  }
-
   async readRecap(
     date: string,
   ): Promise<{ recap: DailyRecap | null; markdown: string; canRegenerate: boolean }> {
     this.store.paths.recapFile(date)
     return this.recaps.read(date)
-  }
-
-  async saveRecapEdit(
-    date: string,
-    markdown: string,
-  ): Promise<{ recap: DailyRecap; diffPath: string }> {
-    this.store.paths.recapFile(date)
-    return this.recaps.saveEdit(date, markdown)
-  }
-
-  async regenerateRecap(
-    date: string,
-    opts?: { confirmOverwrite?: boolean },
-  ): Promise<{ envelope: WatcherEnvelope; recap: DailyRecap | null; markdown: string }> {
-    this.store.paths.recapFile(date)
-    if (!this.watcherStore.get(SEEDED_WATCHER_IDS.dailyRecap)) {
-      throw new Error(`Watcher "${SEEDED_WATCHER_IDS.dailyRecap}" not found`)
-    }
-    const envelope = await this.launchWatcherRun(
-      SEEDED_WATCHER_IDS.dailyRecap,
-      { kind: 'manual' },
-      {
-        force: true,
-        date,
-        confirmOverwrite: opts?.confirmOverwrite,
-      },
-    )
-    const { recap, markdown } = await this.recaps.read(date)
-    return { envelope, recap, markdown }
-  }
-
-  async exportRecap(
-    date: string,
-    connectionId?: string,
-  ): Promise<{ ok: true; connectionId: string; date: string }> {
-    this.store.paths.recapFile(date)
-    const { recap, markdown } = await this.recaps.read(date)
-    if (!recap && !markdown) {
-      throw new Error(`Recap for "${date}" not found`)
-    }
-
-    const conn = connectionId
-      ? this.store.table('sink_connections').get(connectionId)
-      : this.store
-          .table('sink_connections')
-          .list()
-          .sort((a, b) => a.id.localeCompare(b.id))
-          .find((c) => c.sinkId === 'markdown-export' && c.enabled !== false)
-
-    if (!conn) {
-      throw new Error(
-        connectionId
-          ? `SinkConnection "${connectionId}" not found`
-          : 'Enabled markdown-export sink connection not found',
-      )
-    }
-    if (conn.sinkId !== 'markdown-export') {
-      throw new Error(
-        `SinkConnection "${conn.id}" has sinkId "${conn.sinkId}", expected "markdown-export"`,
-      )
-    }
-
-    const adapter = this.sinks.get('markdown-export')
-    if (!adapter) {
-      throw new Error('markdown-export sink adapter not found')
-    }
-
-    await adapter.deliver(
-      {
-        id: createId('evt'),
-        kind: 'recap.written',
-        timestamp: new Date().toISOString(),
-        title: `Daily Recap (${date})`,
-        summary: `Exported daily recap for ${date}`,
-        markdown,
-        recapDate: date,
-        ...(recap?.filePath ? { filePath: recap.filePath } : {}),
-      },
-      { config: conn.config },
-    )
-
-    return { ok: true, connectionId: conn.id, date }
-  }
-
-  listSinks(): Array<{ id: string; label: string }> {
-    return this.sinks.list().map((s) => ({ id: s.id, label: s.label }))
-  }
-
-  async listSinkConnections(): Promise<SinkConnectionView[]> {
-    const conns = this.store
-      .table('sink_connections')
-      .list()
-      .sort((a, b) => a.id.localeCompare(b.id))
-    return Promise.all(
-      conns.map(async (conn) => {
-        const credentialConfigured = conn.credentialRef
-          ? await this.credentials.isConfigured(conn.credentialRef).catch(() => false)
-          : false
-        return { ...conn, credentialConfigured }
-      }),
-    )
-  }
-
-  private async setCredentialSafely(ref: string, secret: string): Promise<void> {
-    try {
-      await this.credentials.set(ref, secret)
-    } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err)
-      const scrubbedMsg = scrubSecret(rawMsg, secret)
-      if (err instanceof Error) {
-        const scrubbedErr = new Error(scrubbedMsg)
-        scrubbedErr.name = err.name
-        const rec = err as unknown as Record<string, unknown>
-        const outRec = scrubbedErr as unknown as Record<string, unknown>
-        if (rec.code !== undefined) outRec.code = rec.code
-        if (rec.status !== undefined) outRec.status = rec.status
-        throw scrubbedErr
-      }
-      throw new Error(scrubbedMsg)
-    }
-  }
-
-  async createSinkConnection(input: {
-    id?: string
-    sinkId: string
-    label: string
-    config: Record<string, unknown>
-    enabled?: boolean
-    secret?: string
-  }): Promise<SinkConnectionView> {
-    if (!this.sinks.get(input.sinkId)) {
-      throw new Error(`Unknown sink "${input.sinkId}"`)
-    }
-
-    const validatedConfig = validateSinkConnectionConfig(
-      input.sinkId,
-      input.config,
-      this.store.paths.dshHome,
-      os.homedir(),
-    )
-
-    const id = input.id?.trim() || createId('snk')
-    if (
-      id === '.' ||
-      id === '..' ||
-      id.includes('/') ||
-      id.includes('\\') ||
-      id.includes('..') ||
-      id.includes('\0')
-    ) {
-      throw new Error(`Invalid sink connection id "${id}"`)
-    }
-    if (this.store.table('sink_connections').get(id)) {
-      throw new Error(`SinkConnection "${id}" already exists`)
-    }
-
-    let credentialRef: string | undefined
-    if (typeof input.secret === 'string' && input.secret.length > 0) {
-      if (input.sinkId === 'webhook' && /[\r\n\0]/.test(input.secret)) {
-        throw new Error('Webhook credential contains invalid header characters')
-      }
-      const ref = toSinkCredentialRef(id)
-      await this.setCredentialSafely(ref, input.secret)
-      credentialRef = ref
-    }
-
-    const conn: SinkConnection = {
-      id,
-      sinkId: input.sinkId,
-      label: input.label,
-      config: validatedConfig,
-      enabled: input.enabled ?? true,
-      ...(credentialRef ? { credentialRef } : {}),
-    }
-
-    try {
-      await this.store.table('sink_connections').put(id, conn)
-    } catch (err) {
-      if (credentialRef) {
-        await this.credentials.unset(credentialRef).catch(() => {})
-      }
-      throw err
-    }
-
-    return {
-      ...conn,
-      credentialConfigured: Boolean(credentialRef),
-    }
-  }
-
-  async updateSinkConnection(
-    id: string,
-    patch: {
-      label?: string
-      config?: Record<string, unknown>
-      enabled?: boolean
-      secret?: string | null
-    },
-  ): Promise<SinkConnectionView> {
-    const existing = this.store.table('sink_connections').get(id)
-    if (!existing) {
-      throw new Error(`SinkConnection "${id}" not found`)
-    }
-
-    const nextConfig =
-      patch.config !== undefined
-        ? validateSinkConnectionConfig(
-            existing.sinkId,
-            patch.config,
-            this.store.paths.dshHome,
-            os.homedir(),
-          )
-        : existing.config
-
-    const isUpdatingSecret = typeof patch.secret === 'string' && patch.secret.length > 0
-    const isClearingSecret = patch.secret === null || patch.secret === ''
-
-    if (isUpdatingSecret && existing.sinkId === 'webhook' && /[\r\n\0]/.test(patch.secret!)) {
-      throw new Error('Webhook credential contains invalid header characters')
-    }
-
-    const prevSecret =
-      (isUpdatingSecret || isClearingSecret) && existing.credentialRef
-        ? await this.credentials.resolve(existing.credentialRef).catch(() => undefined)
-        : undefined
-
-    let nextCredentialRef = existing.credentialRef
-    let wroteNewSecretRef: string | undefined
-    if (isUpdatingSecret) {
-      const ref = existing.credentialRef ?? toSinkCredentialRef(id)
-      await this.setCredentialSafely(ref, patch.secret!)
-      nextCredentialRef = ref
-      wroteNewSecretRef = ref
-    } else if (isClearingSecret) {
-      if (existing.credentialRef) {
-        await this.credentials.unset(existing.credentialRef).catch(() => {})
-      }
-      nextCredentialRef = undefined
-    }
-
-    const updated: SinkConnection = {
-      id: existing.id,
-      sinkId: existing.sinkId,
-      label: patch.label ?? existing.label,
-      config: nextConfig,
-      enabled: patch.enabled ?? existing.enabled ?? true,
-      ...(nextCredentialRef ? { credentialRef: nextCredentialRef } : {}),
-    }
-
-    try {
-      await this.store.table('sink_connections').put(id, updated)
-    } catch (err) {
-      if (isUpdatingSecret || isClearingSecret) {
-        if (prevSecret !== undefined && existing.credentialRef) {
-          await this.credentials.set(existing.credentialRef, prevSecret).catch(() => {})
-        } else if (wroteNewSecretRef) {
-          await this.credentials.unset(wroteNewSecretRef).catch(() => {})
-        }
-      }
-      throw err
-    }
-
-    const credentialConfigured = nextCredentialRef
-      ? await this.credentials.isConfigured(nextCredentialRef).catch(() => false)
-      : false
-
-    return {
-      ...updated,
-      credentialConfigured,
-    }
-  }
-
-  async deleteSinkConnection(id: string): Promise<{ ok: true }> {
-    const existing = this.store.table('sink_connections').get(id)
-    if (!existing) {
-      throw new Error(`SinkConnection "${id}" not found`)
-    }
-    if (existing.credentialRef) {
-      await this.credentials.unset(existing.credentialRef).catch(() => {})
-    }
-    await this.store.table('sink_connections').delete(id)
-    return { ok: true }
-  }
-
-  getBudget(): {
-    today: DailyBudget
-    caps: {
-      autonomousDailyTokenCap: number
-      watcherDailyTokenCap: number
-      autonomousMissingUsageRunCap: number
-    }
-  } {
-    const settings = this.store.getSettings()
-    return {
-      today: this.budget.getToday(settings.timezone),
-      caps: {
-        autonomousDailyTokenCap: settings.autonomousDailyTokenCap,
-        watcherDailyTokenCap: settings.watcherDailyTokenCap,
-        autonomousMissingUsageRunCap: settings.autonomousMissingUsageRunCap,
-      },
-    }
   }
 
   async createTask(
@@ -2941,78 +1728,6 @@ export default class DafeiyuService extends Service {
     return { run, output: bounded }
   }
 
-  async searchMemory(query: string, limit: number = SEARCH_MAX_HITS): Promise<MemorySearchHit[]> {
-    const trimmed = query.trim()
-    if (!trimmed) return []
-
-    const maxHits = Math.min(SEARCH_MAX_HITS, Math.max(1, Math.floor(limit)))
-    const queryLower = trimmed.toLowerCase()
-    const rootDir = this.store.paths.root
-    const realRoot = await fs.realpath(rootDir).catch(() => null)
-    if (!realRoot) return []
-
-    const candidateRelPaths: string[] = [
-      'memory/USER.md',
-      'memory/MEMORY.md',
-      'memory/HABITS.md',
-    ]
-
-    const listDirMd = async (
-      dirPath: string,
-      relDir: string,
-      filter: (name: string) => boolean,
-    ) => {
-      try {
-        const entries = await fs.readdir(dirPath, { withFileTypes: true })
-        for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-          if (entry.isFile() && filter(entry.name)) {
-            candidateRelPaths.push(`${relDir}/${entry.name}`)
-          }
-        }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
-      }
-    }
-
-    await listDirMd(
-      this.store.paths.segmentsDir,
-      'segments',
-      (name) => name.endsWith('.md') && (name.startsWith('handoff-') || name.endsWith('-handoff.md')),
-    )
-    await listDirMd(this.store.paths.recapsDir, 'recaps', (name) => name.endsWith('.md'))
-
-    const hits: MemorySearchHit[] = []
-    for (const rel of candidateRelPaths) {
-      if (hits.length >= maxHits) break
-      const absTarget = path.resolve(rootDir, rel)
-      if (!isPathWithinRoot(absTarget, rootDir)) continue
-
-      let content: string
-      try {
-        const realTarget = await fs.realpath(absTarget)
-        if (!isPathWithinRoot(realTarget, realRoot)) continue
-        content = await fs.readFile(realTarget, 'utf8')
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
-        throw err
-      }
-
-      const lines = content.split(/\r?\n/)
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i]!
-        if (!line.toLowerCase().includes(queryLower)) continue
-        hits.push({
-          file: rel,
-          line: i + 1,
-          snippet: clipSnippetAroundMatch(line, queryLower),
-        })
-        if (hits.length >= maxHits) break
-      }
-    }
-
-    return hits
-  }
-
   resolveOwnership(sessionId: string, agent?: DshAgent): SessionOwnership | undefined {
     return this.adapter.resolveOwnership(sessionId, agent)
   }
@@ -3027,14 +1742,6 @@ export default class DafeiyuService extends Service {
 
   getSentinelEnv(): SentinelEnv {
     return this.adapter.getSentinelEnv()
-  }
-
-  getStewardFrozenPrompt(sessionId: string): string | undefined {
-    return this.adapter.getStewardFrozenPrompt(sessionId)
-  }
-
-  async ensureStewardFrozenPrompt(sessionId: string): Promise<string | undefined> {
-    return this.adapter.ensureStewardFrozenPrompt(sessionId)
   }
 
   async listCompanionCards(filter?: {
@@ -3663,23 +2370,14 @@ export default class DafeiyuService extends Service {
   }
 
   getCompanionMode(): CompanionMode {
-    return this.m3Store?.getCompanionMeta().mode ?? 'companion'
+    return 'companion'
   }
 
   private isCompanionRuntimeActive(): boolean {
-    return this.getCompanionMode() === 'companion' && Boolean(this.companion?.getActiveSegment())
+    return Boolean(this.companion?.getActiveSegment())
   }
 
-  private shouldSyncLegacyStewardWorkspace(): boolean {
-    if (this.getCompanionMode() === 'legacy_m2') return true
-    return (
-      !this.m3Store?.getCompanionMeta().activeCompanionSegmentId &&
-      Boolean(this.segments?.listSegments().length)
-    )
-  }
-
-  private isCompanionOrStewardBusy(): boolean {
-    if (this.segments?.isBusy()) return true
+  private isCompanionBusy(): boolean {
     const activeSeg = this.companion?.getActiveSegment()
     if (!activeSeg) return false
     const liveAgent = this.adapter.getAgent(activeSeg.sessionId)
@@ -4131,45 +2829,6 @@ export default class DafeiyuService extends Service {
     return op
   }
 
-  async setCompanionMode(mode: CompanionMode): Promise<CompanionPublicState> {
-    await this.m3Store.updateCompanionMeta((cur) => ({
-      ...cur,
-      mode,
-    }))
-    if (mode === 'legacy_m2') {
-      this.catchup?.stopMonitor()
-      this.stopCompanionHeartbeatTimer()
-      if (!this.stopped && this.lease?.status().isOwner) {
-        await this.adapter.syncStewardWorkspace().catch(() => {})
-      }
-    } else if (!this.stopped && this.lease?.status().isOwner) {
-      this.catchup?.startMonitor()
-      this.startCompanionHeartbeatTimer()
-    }
-    return this.companion.getPublicState()
-  }
-
-  async updateLegacyWorkspaceState(patch: {
-    hidden?: boolean
-    archived?: boolean
-  }): Promise<{ workspaceId: string | null; hidden: boolean; archived: boolean }> {
-    const updated = await this.m3Store.updateCompanionMeta((cur) => ({
-      ...cur,
-      ...(patch.hidden !== undefined ? { legacyWorkspaceHidden: patch.hidden } : {}),
-      ...(patch.archived !== undefined ? { legacyWorkspaceArchived: patch.archived } : {}),
-    }))
-    const detected = await this.companion.detectLegacyWorkspace().catch(() => null)
-    const workspaceId = detected?.workspaceId ?? updated.legacyWorkspaceId ?? null
-    if (patch.archived === true && workspaceId) {
-      await this.adapter.tryRemoveWorkspaceFromRegistry(workspaceId).catch(() => {})
-    }
-    return {
-      workspaceId,
-      hidden: updated.legacyWorkspaceHidden,
-      archived: updated.legacyWorkspaceArchived,
-    }
-  }
-
   trackAgentDisposer(sessionId: string, disposer: () => void): void {
     this.adapter.trackAgentDisposer(sessionId, disposer)
   }
@@ -4181,25 +2840,16 @@ export default class DafeiyuService extends Service {
 
     this.stopMaintenanceTimer()
     this.stopCompanionHeartbeatTimer()
-    this.scheduler?.stop()
-    this.triggers?.stop()
     this.catchup?.stopMonitor()
-    this.watcherRunner?.abortAll()
     this.sentinel.cancelAllPending()
-    this.adapter?.abortInFlightHandoffs('Dafeiyu service stopped')
 
-    const inFlightOps: Promise<unknown>[] = [
-      this.leaseTransitionChain,
-      ...Array.from(this.inFlightWatcherRuns),
-    ]
+    const inFlightOps: Promise<unknown>[] = [this.leaseTransitionChain]
     if (this.ownerReconcilePromise) inFlightOps.push(this.ownerReconcilePromise)
     if (this.maintenanceInFlight) inFlightOps.push(this.maintenanceInFlight)
-    if (this.flushDeferredPromise) inFlightOps.push(this.flushDeferredPromise)
     if (inFlightOps.length > 0) {
       await Promise.allSettled(inFlightOps)
     }
 
-    this.segments?.dispose()
     await this.tasks?.dispose().catch(() => {})
     await this.adapter?.disposeAll().catch(() => {})
 

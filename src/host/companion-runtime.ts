@@ -1431,13 +1431,9 @@ export class CompanionRuntime {
     }
   }
 
-  /** Return the companion public snapshot, ensuring the active session first in `companion` mode. */
+  /** Return the companion public snapshot, ensuring the active session first when lease owner. */
   async getPublicState(): Promise<CompanionPublicState> {
-    const initialMeta = this.deps.m3Store.getCompanionMeta()
-    if (
-      initialMeta.mode === 'companion' &&
-      (this.deps.isLeaseOwner ? this.deps.isLeaseOwner() : true)
-    ) {
+    if (this.deps.isLeaseOwner ? this.deps.isLeaseOwner() : true) {
       await this.ensureActiveSession()
     }
 
@@ -1533,7 +1529,7 @@ export class CompanionRuntime {
         : segTurnCount
 
     return {
-      mode: latestMeta.mode,
+      mode: 'companion',
       onboarded: latestMeta.onboarded,
       activeSegmentId: activeSegId,
       segmentsCount,

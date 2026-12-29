@@ -12,7 +12,7 @@ import {
 } from '../shared/m3-schemas.js'
 import { formatDateInTimezone } from './budget.js'
 import type { M3Store } from './m3-storage.js'
-import { isInQuietHours } from './scheduler.js'
+import { isInQuietHours } from './time-utils.js'
 
 export interface FollowUpViewItem {
   id: string

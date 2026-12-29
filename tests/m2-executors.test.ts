@@ -579,26 +579,20 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
       const adapter = new DshRuntimeAdapter({
         ctx,
         store: testStore.store,
-        isArchivedStewardSession: () => false,
-        getActiveStewardSessionId: () => activeSessionId,
-        getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        isArchivedSession: () => false,
+        ensureSubagentParent: async () => {
+          const agent = activeSessionId ? createdAgents.get(activeSessionId) : undefined
+          return activeSessionId && agent ? { sessionId: activeSessionId, agent } : undefined
+        },
       })
 
-      const bridge = adapter.createSegmentHostBridge({
-        onBeforeWake: () => ({
-          hadTurnOrigin: false,
-          wasOpen: false,
-          mutated: true,
-          expectedEpoch: 0,
-        }),
-        onWakeFailed: () => {},
-      })
-
-      const seg1 = await bridge.createStewardSession({
+      await adapter.createCompanionSideSession({
+        sessionId: 'cmp_seg_1',
         cwd: testStore.paths.workspaceDir,
         title: 'Seg 1',
-        frozenPrompt: 'Frozen 1',
+        setup: () => {},
       })
+      const seg1 = { sessionId: 'cmp_seg_1' }
       activeSessionId = seg1.sessionId
 
       const ac = new AbortController()
@@ -619,14 +613,16 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
       expect(startActivationCalls[0].parent).toBe(createdAgents.get(seg1.sessionId))
       expect(startActivationCalls[0].delivery).toBe('caller')
 
-      // Rotate segment and archive seg1 while activations are still pending
-      const seg2 = await bridge.createStewardSession({
+      // Rotate segment and dispose seg1 while activations are still pending
+      await adapter.createCompanionSideSession({
+        sessionId: 'cmp_seg_2',
         cwd: testStore.paths.workspaceDir,
         title: 'Seg 2',
-        frozenPrompt: 'Frozen 2',
+        setup: () => {},
       })
+      const seg2 = { sessionId: 'cmp_seg_2' }
       activeSessionId = seg2.sessionId
-      await bridge.archiveSession(seg1.sessionId)
+      await adapter.disposeAgentHandle(seg1.sessionId)
 
       // CRITICAL: handle.dispose() must NOT be called yet!
       expect(handleDisposeSpy).not.toHaveBeenCalled()
@@ -642,7 +638,7 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
       expect(handleDisposeSpy).toHaveBeenCalledTimes(1)
       expect(handleDisposeSpy).toHaveBeenCalledWith(seg1.sessionId)
 
-      // Also verify count decrements if startActivation throws, so archiveSession disposes immediately
+      // Also verify count decrements if startActivation throws, so disposeAgentHandle disposes immediately
       throwOnStart = true
       await expect(
         adapter.startSubagentActivation({
@@ -654,7 +650,7 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
         }),
       ).rejects.toThrow(/subagent launch boom/)
 
-      await bridge.archiveSession(seg2.sessionId)
+      await adapter.disposeAgentHandle(seg2.sessionId)
       expect(handleDisposeSpy).toHaveBeenCalledTimes(2)
       expect(handleDisposeSpy).toHaveBeenCalledWith(seg2.sessionId)
     })
@@ -693,8 +689,7 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
       const adapter = new DshRuntimeAdapter({
         ctx,
         store: testStore.store,
-        isArchivedStewardSession: () => false,
-        getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        isArchivedSession: () => false,
       })
 
       // 1. Default model + cacheReadTokens -> cachedTokens + finish stop
@@ -842,8 +837,7 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
       const adapter = new DshRuntimeAdapter({
         ctx: new Context(),
         store: testStore.store,
-        isArchivedStewardSession: () => false,
-        getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        isArchivedSession: () => false,
       })
 
       adapter.trackExternalRunId('thr_inflight_1', true)
@@ -1193,8 +1187,7 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
       const adapter = new DshRuntimeAdapter({
         ctx: new Context(),
         store: testStore.store,
-        isArchivedStewardSession: () => false,
-        getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+        isArchivedSession: () => false,
       })
 
       let runMode: 'succeed' | 'fail' | 'hang' = 'succeed'
@@ -1639,9 +1632,14 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
         const adapter = new DshRuntimeAdapter({
           ctx,
           store: testStore.store,
-          isArchivedStewardSession: () => false,
-          getActiveStewardSessionId: () => 'steward_resume_1',
-          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+          isArchivedSession: () => false,
+        })
+        adapter.setSubagentParentResolver(async () => {
+          const agent = await adapter.resumeCompanionSideSession({
+            sessionId: 'steward_resume_1',
+            setup: () => {},
+          })
+          return { sessionId: 'steward_resume_1', agent }
         })
 
         const actPromise = adapter.startSubagentActivation({
@@ -1704,9 +1702,8 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
         const adapter = new DshRuntimeAdapter({
           ctx,
           store: testStore.store,
-          isArchivedStewardSession: () => false,
-          getActiveStewardSessionId: () => 'steward_live_b',
-          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+          isArchivedSession: () => false,
+          ensureSubagentParent: async () => ({ sessionId: 'steward_live_b', agent: liveAgent as any }),
         })
 
         const actPromise = adapter.startSubagentActivation({
@@ -1774,25 +1771,20 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
         const adapter = new DshRuntimeAdapter({
           ctx,
           store: testStore.store,
-          isArchivedStewardSession: () => false,
-          getActiveStewardSessionId: () => activeSid,
-          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
-        })
-        const bridge = adapter.createSegmentHostBridge({
-          onBeforeWake: () => ({
-            hadTurnOrigin: false,
-            wasOpen: false,
-            mutated: true,
-            expectedEpoch: 0,
-          }),
-          onWakeFailed: () => {},
+          isArchivedSession: () => false,
+          ensureSubagentParent: async () => {
+            const agent = activeSid ? liveAgents.get(activeSid) : undefined
+            return activeSid && agent ? { sessionId: activeSid, agent } : undefined
+          },
         })
 
-        const seg1 = await bridge.createStewardSession({
+        await adapter.createCompanionSideSession({
+          sessionId: 'cmp_cancel_1',
           cwd: testStore.paths.workspaceDir,
-          title: 'Seg 1',
-          frozenPrompt: 'F1',
+          title: 'F1',
+          setup: () => {},
         })
+        const seg1 = { sessionId: 'cmp_cancel_1' }
         activeSid = seg1.sessionId
 
         const act = await adapter.startSubagentActivation({
@@ -1803,7 +1795,7 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
           signal: new AbortController().signal,
         })
 
-        await bridge.archiveSession(seg1.sessionId)
+        await adapter.disposeAgentHandle(seg1.sessionId)
         expect(parentDisposeSpy).not.toHaveBeenCalled()
 
         // Calling dispose() starts teardown while activation.result is still unwinding -> parent dispose MUST stay deferred!
@@ -1826,8 +1818,7 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
         const adapter = new DshRuntimeAdapter({
           ctx: new Context(),
           store: testStore.store,
-          isArchivedStewardSession: () => false,
-          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+          isArchivedSession: () => false,
         })
 
         let capturedOnExternalRef: ((ref: string) => void) | undefined
@@ -1875,8 +1866,7 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
         const adapter = new DshRuntimeAdapter({
           ctx: new Context(),
           store: testStore.store,
-          isArchivedStewardSession: () => false,
-          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+          isArchivedSession: () => false,
         })
 
         let capturedOnExternalRef: ((ref: string) => void) | undefined
@@ -1926,8 +1916,7 @@ describe('M2 Executors, Adapter LLM/Subagents & TaskManager Integration', () => 
         const adapter = new DshRuntimeAdapter({
           ctx: new Context(),
           store: testStore.store,
-          isArchivedStewardSession: () => false,
-          getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+          isArchivedSession: () => false,
         })
 
         const startEntered = createDeferred<void>()

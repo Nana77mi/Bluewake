@@ -445,7 +445,7 @@ export async function collectSources(opts: {
       await opts.store.table('source_cursors').put(cursorKey, {
         sourceId,
         scopeKey: opts.scopeKey,
-        cursor: nextCursor,
+        cursor: nextCursor ?? null,
         updatedAt: new Date().toISOString(),
         lastItemCount: safeItems.length,
       })
@@ -461,7 +461,7 @@ export async function collectSources(opts: {
       await opts.store.table('source_cursors').put(cursorKey, {
         sourceId,
         scopeKey: opts.scopeKey,
-        cursor: prevCursor,
+        cursor: prevCursor ?? null,
         updatedAt: new Date().toISOString(),
         lastItemCount: existingRecord?.lastItemCount ?? 0,
         lastError: errorMessage,

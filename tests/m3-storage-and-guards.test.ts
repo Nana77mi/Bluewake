@@ -212,8 +212,7 @@ describe('M3 constants and sensitive path rules', () => {
     expect(SLOTS.sidebarPanellist).toBe('sidebar.panellist')
     expect(SLOTS.sidebarPanellistTrailing).toBe('sidebar.panellist.trailing')
     expect(SLOTS.main).toBe('main')
-    expect(SLOTS.conversationView).toBe('conversation.view')
-    expect(SLOTS.sessionPanelSection).toBe('conversation.session.panel.section')
+    expect(SLOTS.settingsSection).toBe('settings.section')
   })
 
   it('classifies .env and .env.* as sensitive on both POSIX and Windows paths', () => {
@@ -1311,39 +1310,28 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
     expect(fake.listeners.get('approval/request') ?? []).toHaveLength(0)
   })
 
-  it('policy apply() passes approval/request through next() for steward in companion mode user turns while keeping legacy_m2 attention_items', async () => {
+  it('mountCompanionPolicy passes approval/request through next() for companion user turns without creating attention_items', async () => {
     const tmp = await createTempDshHome()
     try {
       const store = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(tmp.dshHome))
       const sentinel = new Sentinel()
-      let mode: 'companion' | 'legacy_m2' = 'companion'
-
-      const host: PolicyServiceHost = {
-        sentinel,
-        store,
-        lease: { status: () => ({ isOwner: true }) } as any,
-        tasks: {} as any,
-        segments: {
-          getActiveSegment: () => ({ sessionId: 'sess_s1' }),
-          isStewardSession: () => true,
-          onTurnEnd: async () => {},
-        } as any,
-        watcherStore: {} as any,
-        getSentinelEnv: () => posixEnv,
-        getStewardFrozenPrompt: () => 'prompt',
-        trackAgentDisposer: () => {},
-        getCompanionMode: () => mode,
-        resolveOwnership: (sid: string) =>
-          sid === 'sess_s1'
-            ? { role: 'steward', turnOrigin: 'user', accessMode: 'workspace-write', cwd: targetPosix }
-            : undefined,
-      } as any
-
       const fake = createFakePolicyContext({ sessionId: 'sess_s1' })
-      fake.serviceMap.set('dafeiyu', host)
-      applyPolicy(fake.ctx, { role: 'steward' })
 
-      // Companion mode user turn passes through via next() without creating attention_items
+      mountCompanionPolicy(
+        fake.ctx,
+        {
+          sentinel,
+          getSentinelEnv: () => posixEnv,
+          getCompanionGuardOptions: () => ({ allowlistRoots: allowlistPosix }),
+          resolveOwnership: (sid: string) =>
+            sid === 'sess_s1'
+              ? { role: 'steward', turnOrigin: 'user', accessMode: 'workspace-write', cwd: targetPosix }
+              : undefined,
+        },
+        'sess_s1',
+      )
+
+      // Companion user turn passes through via next() without creating attention_items
       const nextNative = vi.fn(async () => 'allowed-once' as const)
       expect(
         await fake.emitWaterfall(
@@ -1354,22 +1342,6 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
       ).toBe('allowed-once')
       expect(nextNative).toHaveBeenCalledTimes(1)
       expect(store.table('attention_items').list()).toHaveLength(0)
-
-      // Legacy M2 mode still creates attention_items and waits on Sentinel
-      mode = 'legacy_m2'
-      const nextLegacy = vi.fn(async () => 'allowed-once' as const)
-      const legacyPromise = fake.emitWaterfall(
-        'approval/request',
-        { toolName: 'tool-fs-read', sessionId: 'sess_s1', reason: 'outside cwd' },
-        nextLegacy,
-      )
-      await Promise.resolve()
-      const items = store.table('attention_items').list()
-      expect(items).toHaveLength(1)
-      const approvalId = String(items[0]!.payload?.approvalId)
-      sentinel.resolvePendingApproval(approvalId, 'denied')
-      await expect(legacyPromise).resolves.toBe('rejected')
-      expect(nextLegacy).not.toHaveBeenCalled()
     } finally {
       await tmp.cleanup()
     }
@@ -1512,33 +1484,24 @@ describe('L0-L4 tiered execution guard and Host root-tool guards [Review Focus #
       ).toMatchObject({ action: 'allow', level: 'L1' })
     }
 
-    // 3. apply() in companion mode hard-rejects system turns on approval/request without creating attention_items
+    // 3. mountCompanionPolicy hard-rejects system turns on approval/request without creating attention_items
     const tmp = await createTempDshHome()
     try {
       const store = new DafeiyuStore(createInMemoryDomain(), new DafeiyuPaths(tmp.dshHome))
-      const host: PolicyServiceHost = {
-        sentinel,
-        store,
-        lease: { status: () => ({ isOwner: true }) } as any,
-        tasks: {} as any,
-        segments: {
-          getActiveSegment: () => ({ sessionId: 'sess_s2' }),
-          isStewardSession: () => true,
-          onTurnEnd: async () => {},
-        } as any,
-        watcherStore: {} as any,
-        getSentinelEnv: () => posixEnv,
-        getStewardFrozenPrompt: () => 'prompt',
-        trackAgentDisposer: () => {},
-        getCompanionMode: () => 'companion',
-        resolveOwnership: (sid: string) =>
-          sid === 'sess_s2'
-            ? { role: 'steward', turnOrigin: 'system', accessMode: 'danger-full-access', cwd: targetPosix }
-            : undefined,
-      } as any
       const fake = createFakePolicyContext({ sessionId: 'sess_s2' })
-      fake.serviceMap.set('dafeiyu', host)
-      applyPolicy(fake.ctx, { role: 'steward' })
+      mountCompanionPolicy(
+        fake.ctx,
+        {
+          sentinel,
+          getSentinelEnv: () => posixEnv,
+          getCompanionGuardOptions: () => ({ allowlistRoots: allowlistPosix }),
+          resolveOwnership: (sid: string) =>
+            sid === 'sess_s2'
+              ? { role: 'steward', turnOrigin: 'system', accessMode: 'danger-full-access', cwd: targetPosix }
+              : undefined,
+        },
+        'sess_s2',
+      )
 
       const nextSys = vi.fn(async () => 'allowed-once' as const)
       expect(

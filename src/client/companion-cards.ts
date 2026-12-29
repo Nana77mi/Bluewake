@@ -232,7 +232,7 @@ function parseCardCreatedAtMs(card: CompanionClientCard): number {
  * unrelated turns, and duplicate pills for the same `commitmentId` collapse to the newest one.
  */
 export function selectCompanionTurnTailCards(opts: {
-  mode: 'companion' | 'legacy_m2'
+  mode?: 'companion' | 'unavailable' | 'legacy_m2'
   activeSegmentId: string | null
   sessionId: string | undefined
   turn: number | undefined
@@ -240,7 +240,7 @@ export function selectCompanionTurnTailCards(opts: {
   latestTurn?: number
   cards: readonly CompanionClientCard[]
 }): CompanionClientCard[] {
-  if (opts.mode !== 'companion') return []
+  if (opts.mode && opts.mode !== 'companion') return []
   if (!opts.activeSegmentId || !opts.sessionId || opts.sessionId !== opts.activeSegmentId) {
     return []
   }
@@ -450,7 +450,7 @@ export function createCompanionTurnTail(
           : true
 
     const cards = selectCompanionTurnTailCards({
-      mode: store.getEffectiveMode(),
+      mode: snap.companionUnavailable ? 'unavailable' : 'companion',
       activeSegmentId: snap.companionState?.activeSegmentId ?? null,
       sessionId,
       turn,

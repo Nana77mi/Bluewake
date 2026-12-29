@@ -5,7 +5,6 @@ export const M3_DOMAIN_NAME = 'dafeiyu_m3_v1'
 export const M3_DOMAIN_VERSION = 1
 export const API_PREFIX = '/__dafeiyu'
 
-export const PRESET_STEWARD = 'dafeiyu-steward'
 export const PRESET_WORKER_READONLY = 'dafeiyu-worker-readonly'
 export const PRESET_WORKER_WRITE = 'dafeiyu-worker-write'
 
@@ -13,13 +12,7 @@ export const SLOTS = {
   sidebarPanellist: 'sidebar.panellist',
   sidebarPanellistTrailing: 'sidebar.panellist.trailing',
   main: 'main',
-  conversationHeader: 'conversation.header',
-  conversationView: 'conversation.view',
   conversationChatTurnTail: 'conversation.chat.turnTail',
-  conversationInputDock: 'conversation.input.dock',
-  conversationHeroBrandMark: 'conversation.hero.brand.mark',
-  conversationHeroHeadline: 'conversation.hero.headline',
-  sessionPanelSection: 'conversation.session.panel.section',
   settingsSection: 'settings.section',
 } as const
 

@@ -3007,39 +3007,86 @@ const DAFEIYU_CSS = `
   font-variant-numeric: tabular-nums;
 }
 
-.dfy-custom-legacy-group {
+.dfy-companion-passive-bar {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-}
-
-/* Shared details block retained by settings-section.ts */
-.dfy-companion-details {
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 20px 8px;
+  padding: 10px 14px;
   border-radius: var(--dsw-radius-md, 12px);
   border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-card-fill);
-  padding: 10px 14px;
-}
-
-.dfy-companion-details > summary {
-  cursor: pointer;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
+  background: var(--dsw-alias-bg-module-platform);
   color: var(--dsw-alias-label-secondary);
-  list-style: none;
+  font-size: 13px;
 }
 
-.dfy-companion-details[open] > summary {
-  margin-bottom: 10px;
+.dfy-companion-error-card {
+  max-width: 460px;
+  margin: 56px auto 0;
+  padding: 22px 24px;
+  border-radius: var(--dsw-radius-lg, 16px);
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-card-fill);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
   color: var(--dsw-alias-label-primary);
 }
 
-.dfy-companion-details-body {
+.dfy-companion-error-title {
+  margin: 0;
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+}
+
+.dfy-companion-error-body {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.dfy-companion-error-actions {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.dfy-companion-diagnostics {
+  margin-top: 4px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-module-platform);
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.dfy-companion-diagnostics--inline {
+  margin-top: 6px;
+}
+
+.dfy-companion-diagnostics > summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.dfy-companion-diagnostics-pre {
+  margin: 8px 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer, var(--dsw-alias-bg-base));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 16px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--dsw-alias-label-primary);
 }
 
 /* ---- Scoped native chat progressive enhancement (M3.5 safe selectors) ---- */
