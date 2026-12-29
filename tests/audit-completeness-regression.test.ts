@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ActivityPool } from '../src/host/activity-pool.js'
 import { buildActivityView } from '../src/host/activity-view.js'
 import { DshRuntimeAdapter, type DshToolDefinition } from '../src/host/adapter.js'
+import { PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT } from '../src/host/companion-runtime.js'
 import { createCompanionToolsRegistrar } from '../src/host/companion-tools.js'
 import DafeiyuService from '../src/host/index.js'
 import { auditAndMigrateLegacyWatchersAndSinks } from '../src/host/m3-migration.js'
@@ -14,6 +15,7 @@ import { M3Store, createInMemoryM3Domain, m3DomainSchemas } from '../src/host/m3
 import { MemoryEngine } from '../src/host/memory-engine.js'
 import { apply as applyWorkerPolicy } from '../src/host/policy.js'
 import { ProactivityEngine } from '../src/host/proactivity.js'
+import { buildCompanionSystemPrompt } from '../src/host/prompts.js'
 import { RecapConflictError, RecapManager } from '../src/host/recaps.js'
 import { Sentinel } from '../src/host/sentinel.js'
 import {
@@ -568,9 +570,121 @@ describe('Audit Completeness & Regression Suite (P0/P1 Restorations, Daily Recap
     const readGuardRes = guards.map((g) => g({ name: 'dafeiyu_memory_recall', args: { query: 'status' }, sessionId: sid }))
     expect(readGuardRes.every((r) => r === undefined)).toBe(true)
 
+    // Sentinel STILL hard-blocks ask_user_question during proactive system turns (hard enforcement intact)
+    const askGuardRes = guards.map((g) =>
+      g({ name: 'ask_user_question', args: { questions: [] }, sessionId: sid }),
+    )
+    expect(askGuardRes.some((r) => typeof r === 'string' && /ask_user_question/i.test(r))).toBe(true)
+    const askPreRes = await Promise.all(
+      preHooks.map((h) =>
+        (h as any)(
+          { name: 'ask_user_question', args: { questions: [] }, sessionId: sid },
+          async () => ({ kind: 'allow' }),
+        ),
+      ),
+    )
+    expect(askPreRes.some((r) => r && r.kind === 'deny' && /ask_user_question/i.test(String(r.reason)))).toBe(true)
+
     // turn/end restores turnOrigin back to 'user'
     ;(harness.ctx as any).emit('session/event', { id: sid }, { type: 'turn/end', turn: 1 })
     expect(svc.resolveOwnership(sid)?.turnOrigin).toBe('user')
+  })
+
+  it('Proactive Prompt Constraint: injects ask_user_question prohibition in base prompt (ZH/EN) and dynamically on system wakeup turns only', async () => {
+    // 1. Base system prompt includes explicit prohibition in both Chinese and English
+    const zhPrompt = buildCompanionSystemPrompt({
+      language: 'zh',
+      userMemories: [],
+      matters: [],
+      commitments: [],
+      projectMemories: [],
+      episodicMemories: [],
+    })
+    const enPrompt = buildCompanionSystemPrompt({
+      language: 'en',
+      userMemories: [],
+      matters: [],
+      commitments: [],
+      projectMemories: [],
+      episodicMemories: [],
+    })
+    expect(zhPrompt).toContain('ask_user_question')
+    expect(zhPrompt).toMatch(/严禁调用.*ask_user_question/)
+    expect(enPrompt).toContain('ask_user_question')
+    expect(enPrompt).toMatch(/never call.*ask_user_question/i)
+
+    // 2. Live CompanionRuntime systemPrompt.section dynamically appends PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT
+    //    strictly when turnOrigin === 'system' and omits it on normal user turns
+    const temp = await createTempDshHome('dsh-audit-proactive-prompt-')
+    cleanups.push(temp.cleanup)
+
+    const storage = createSharedPersistentStorage()
+    storage.getTableMap('dafeiyu_m3_v1', 'companion_meta').set('companion', createDefaultCompanionMeta({ onboarded: true }))
+    const ctx = new Context()
+    let promptGetter: (() => string) | null = null
+    const handles = new Map<string, any>()
+    ctx.provide('storageDomain', storage.service)
+    ctx.provide('homePaths', { resolveDshHome: () => temp.dshHome })
+    ctx.provide('agents', {
+      async create(createOpts: any) {
+        const sid = createOpts.sessionId
+        const agentCtx = new Context()
+        agentCtx.provide('systemPrompt', {
+          section(opts: { text: string | (() => string) }) {
+            promptGetter = typeof opts.text === 'function' ? opts.text : () => opts.text as string
+            return () => {}
+          },
+        })
+        const agent = {
+          id: sid,
+          session: { id: sid, header: { sandbox: 'workspace-write', approval: 'ask' } },
+          ctx: agentCtx,
+          status: 'idle',
+          async inject() {},
+          async followup() {},
+          async cancel() {},
+        }
+        if (createOpts.setup) await createOpts.setup(agentCtx, agent)
+        const handle = { agent, async dispose() { handles.delete(sid) } }
+        handles.set(sid, handle)
+        return handle
+      },
+      async resume(resumeOpts: any) {
+        return this.create({ ...resumeOpts, sessionId: resumeOpts.resumeSessionId })
+      },
+      get(sid: string) {
+        return handles.get(sid)?.agent
+      },
+    })
+
+    const fiber = ctx.plugin(DafeiyuService)
+    await fiber
+    cleanups.push(async () => {
+      await fiber.dispose()
+    })
+    const svc = (ctx as any).dafeiyu as DafeiyuService
+    const sid = svc.companion.getActiveSegment()!.sessionId
+    expect(promptGetter).not.toBeNull()
+
+    // Normal user turn -> omits the system-turn-only addendum
+    expect(svc.resolveOwnership(sid)?.turnOrigin).toBe('user')
+    expect(promptGetter!()).not.toContain(PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT)
+
+    // Proactive system wakeup -> appends PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT dynamically
+    await svc.companion.deliverProactiveNotice({
+      kind: 'dafeiyu-proactive',
+      summary: 'Test proactive alert',
+      text: 'Checking alert',
+    })
+    expect(svc.resolveOwnership(sid)?.turnOrigin).toBe('system')
+    const sysPromptText = promptGetter!()
+    expect(sysPromptText).toContain(PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT)
+    expect(sysPromptText).toContain('NEVER call `ask_user_question`')
+
+    // After turn/end -> restored to user turn, addendum removed automatically
+    ;(ctx as any).emit('session/event', { id: sid }, { type: 'turn/end', turn: 1 })
+    expect(svc.resolveOwnership(sid)?.turnOrigin).toBe('user')
+    expect(promptGetter!()).not.toContain(PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT)
   })
 
   // ============================================================================

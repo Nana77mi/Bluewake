@@ -151,6 +151,12 @@ const ZERO_PRESET_SUPPORT_PACKAGES = [
 const DSH_AGENT_PKG = '@deepseek-ai/dsh-agent'
 const DSH_SYSTEM_PROMPT_PKG = '@deepseek-ai/dsh-system-prompt'
 
+export const PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT = [
+  '## Active Turn Constraint (System Proactive Wakeup)',
+  '- This is a background system-initiated wakeup turn. NEVER call `ask_user_question` or any other interactive question/form/prompt tool.',
+  '- Deliver ONE single, concise, natural conversational message directly without calling interactive tools; if you need confirmation or a workspace choice from the user, ask in plain text at the end of your single reply so there are no tool-denial retries or duplicate bubbles.',
+].join('\n')
+
 interface DshAgentModule {
   installModelSelection?(agentCtx: Context): void
 }
@@ -1017,27 +1023,35 @@ export class CompanionRuntime {
           name: sectionName,
           order,
           text: () => {
+            let baseText: string
             if (this.deps.getLiveSystemPromptText) {
-              return this.deps.getLiveSystemPromptText()
+              baseText = this.deps.getLiveSystemPromptText()
+            } else {
+              const next = this.deps.getSystemPromptText()
+              if (typeof next === 'string') {
+                cachedPromptText = next
+                baseText = next
+              } else {
+                if (!refreshInFlight) {
+                  refreshInFlight = true
+                  void next.then(
+                    (val) => {
+                      cachedPromptText = val
+                      refreshInFlight = false
+                    },
+                    () => {
+                      refreshInFlight = false
+                    },
+                  )
+                }
+                baseText = cachedPromptText
+              }
             }
-            const next = this.deps.getSystemPromptText()
-            if (typeof next === 'string') {
-              cachedPromptText = next
-              return next
+            const turnOrigin = this.deps.adapter.resolveOwnership(sessionId)?.turnOrigin
+            if (turnOrigin === 'system') {
+              return `${baseText}\n\n${PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT}`
             }
-            if (!refreshInFlight) {
-              refreshInFlight = true
-              void next.then(
-                (val) => {
-                  cachedPromptText = val
-                  refreshInFlight = false
-                },
-                () => {
-                  refreshInFlight = false
-                },
-              )
-            }
-            return cachedPromptText
+            return baseText
           },
           complete: false,
         })
