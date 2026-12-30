@@ -809,32 +809,20 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     fake.disposeAll()
   })
 
-  it('injects reversible legacy workspace hide CSS in companion mode and removes it on legacy_m2 or hidden=false', async () => {
+  it('silently injects legacy workspace hide CSS in companion mode without exposing legacy management controls', async () => {
     const { apply, inject } = await import('../src/client/index.js')
     const fakeDom = createFakeDom()
     ;(globalThis as any).document = fakeDom.doc
 
-    let state = createCompanionStateResponse({
+    const state = createCompanionStateResponse({
       mode: 'companion',
       legacyWorkspace: { workspaceId: 'ws_legacy_42', hidden: true, archived: false },
     })
 
-    ;(globalThis as any).fetch = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+    ;(globalThis as any).fetch = vi.fn(async (input: string | URL) => {
       const url = String(input)
       if (url.endsWith('/__dafeiyu/companion/state')) {
         return new Response(JSON.stringify(state), { status: 200 })
-      }
-      if (url.endsWith('/__dafeiyu/companion/mode') && init.method === 'POST') {
-        const body = JSON.parse(String(init.body))
-        state = { ...state, mode: body.mode }
-        return new Response(JSON.stringify({ ok: true, state }), { status: 200 })
-      }
-      if (url.endsWith('/__dafeiyu/companion/legacy-workspace') && init.method === 'POST') {
-        const body = JSON.parse(String(init.body))
-        state = { ...state, legacyWorkspace: { ...state.legacyWorkspace, ...body } }
-        return new Response(JSON.stringify({ ok: true, legacyWorkspace: state.legacyWorkspace }), {
-          status: 200,
-        })
       }
       if (url.endsWith('/__dafeiyu/state')) {
         return new Response(JSON.stringify(createLegacyBootstrap()), { status: 200 })
@@ -846,12 +834,12 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     apply(fake.ctx)
     await flushAsync()
 
-    let styleEl = fakeDom.doc.getElementById('dfy-legacy-ws-hide')
+    const styleEl = fakeDom.doc.getElementById('dfy-legacy-ws-hide')
     expect(styleEl).not.toBeNull()
     expect(styleEl.textContent).toContain('[data-row-key="workspace:ws_legacy_42"]')
     expect(styleEl.textContent).toContain('display: none !important')
 
-    // Open companion settings drawer -> toggle legacy workspace visible -> style removed
+    // Open Custom tab -> no legacy workspace or M2 switch controls exist in the UI
     const mainComp = fake.active('main').find((r) => r.decl.key === 'dafeiyu')!.component
     miniHost.mount(mainComp, {})
     await flushAsync()
@@ -861,31 +849,20 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
     )[0]!
     customTab.props.onClick()
 
-    const toggleWsBtn = miniHost.findAll(
-      (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-legacy-ws-toggle',
-    )[0]!
-    await toggleWsBtn.props.onClick()
-    await flushAsync()
-    expect(fakeDom.doc.getElementById('dfy-legacy-ws-hide')).toBeNull()
-
-    // Re-hide -> style re-injected
-    const reToggleWsBtn = miniHost.findAll(
-      (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-legacy-ws-toggle',
-    )[0]!
-    await reToggleWsBtn.props.onClick()
-    await flushAsync()
-    expect(fakeDom.doc.getElementById('dfy-legacy-ws-hide')).not.toBeNull()
-
-    // Switch to legacy_m2 -> style removed immediately
-    const switchModeBtn = miniHost.findAll(
-      (n) => n.type === 'button' && n.props?.['data-testid'] === 'dfy-switch-legacy-mode',
-    )[0]!
-    await switchModeBtn.props.onClick()
-    await flushAsync()
-    expect(fakeDom.doc.getElementById('dfy-legacy-ws-hide')).toBeNull()
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-legacy-ws-toggle'),
+    ).toHaveLength(0)
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-legacy-ws-archive'),
+    ).toHaveLength(0)
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-switch-legacy-mode'),
+    ).toHaveLength(0)
 
     miniHost.unmount()
     fake.disposeAll()
+    // Disposing plugin removes injected style cleanly
+    expect(fakeDom.doc.getElementById('dfy-legacy-ws-hide')).toBeNull()
   })
 
   it('cancels an active running companion session only on double-Esc within 400ms', async () => {
@@ -1655,14 +1632,16 @@ describe('M3 Task 3: Native embedded companion shell, consent, minimal cards & j
 
     const enJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'locale/en.json'), 'utf8'))
     const zhJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'locale/zh.json'), 'utf8'))
-    for (const key of ['legacyWorkspaceArchive', 'legacyWorkspaceArchived'] as const) {
-      const fullKey = `companion.drawers.${key}`
-      expect(enJson.companion.drawers[key]).toBe(FALLBACK_EN[fullKey])
-      expect(zhJson.companion.drawers[key]).toBe(FALLBACK_ZH[fullKey])
-      expect(enJson.companion.drawers[key].toLowerCase()).toContain('local files')
-      expect(zhJson.companion.drawers[key]).toContain('本地文件')
-      assertNoForbiddenJargon(enJson.companion.drawers[key], fullKey)
-      assertNoForbiddenJargon(zhJson.companion.drawers[key], fullKey)
+    expect(enJson.companion.drawers).toBeUndefined()
+    expect(zhJson.companion.drawers).toBeUndefined()
+    for (const retiredKey of [
+      'companion.drawers.legacyWorkspaceArchive',
+      'companion.drawers.legacyWorkspaceArchived',
+      'companion.custom.switchLegacyView',
+      'companion.custom.legacyWorkspaceHide',
+    ]) {
+      expect(FALLBACK_EN[retiredKey]).toBeUndefined()
+      expect(FALLBACK_ZH[retiredKey]).toBeUndefined()
     }
   })
 

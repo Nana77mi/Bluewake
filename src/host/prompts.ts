@@ -1,12 +1,11 @@
 import path from 'node:path'
-import { DEFAULTS, M3_DEFAULTS } from '../shared/constants.js'
+import { M3_DEFAULTS } from '../shared/constants.js'
 import type {
   CommitmentItem,
   MatterItem,
   MemoryRecord,
   ReplyStylePreset,
 } from '../shared/m3-schemas.js'
-import type { AttentionItem, TaskCard } from '../shared/schemas.js'
 
 export interface CompanionPromptWikiSnippet {
   docPath: string
@@ -43,38 +42,7 @@ export interface BuildCompanionSystemPromptOptions {
   budgets?: CompanionPromptBudgets
 }
 
-export interface StewardMemorySnapshot {
-  user: string
-  memory: string
-  habits: string
-}
-
-export interface BuildStewardFrozenPromptOptions {
-  memory: StewardMemorySnapshot
-  handoffMarkdown?: string
-  displayName: string
-  timezone: string
-}
-
-export interface BuildDeterministicHandoffOptions {
-  segmentSeq: number
-  activeCards: TaskCard[]
-  openAttention: AttentionItem[]
-  recentConclusions: string[]
-}
-
-export interface DeterministicHandoffResult {
-  markdown: string
-  oneLine: string
-}
-
 const TRUNCATION_MARKER = '\n[truncated]'
-const HANDOFF_MAX_CHARS = 8000
-const MAX_HANDOFF_CARDS = 50
-const MAX_HANDOFF_ATTENTION = 50
-const MAX_HANDOFF_CONCLUSIONS = 8
-const MAX_HANDOFF_QUESTIONS = 16
-const ONE_LINE_MAX_CHARS = 200
 
 function truncateBlock(raw: string, limit: number): string {
   if (raw.length <= limit) return raw
@@ -89,176 +57,6 @@ function toSingleLine(raw: string, maxChars: number): string {
   if (normalized.length <= maxChars) return normalized
   if (maxChars <= 3) return normalized.slice(0, maxChars)
   return `${normalized.slice(0, maxChars - 3).trimEnd()}...`
-}
-
-function renderMemorySection(filename: string, rawContent: string, limit: number): string {
-  const bounded = truncateBlock(rawContent.trim(), limit)
-  return [`## ${filename}`, bounded || '(empty)'].join('\n')
-}
-
-/**
- * Build the deterministic, cache-friendly frozen prefix injected once at Steward segment creation.
- * Never embeds wall-clock timestamps so KV prompt caching stays intact across turns.
- */
-export function buildStewardFrozenPrompt(opts: BuildStewardFrozenPromptOptions): string {
-  const displayName = toSingleLine(opts.displayName, 80) || 'Dafeiyu'
-  const timezone = toSingleLine(opts.timezone, 80) || 'UTC'
-
-  const sections = [
-    `# ${displayName} — Continuous Personal Steward`,
-    '',
-    `You are ${displayName}, the user's continuous personal assistant (Steward).`,
-    `Configured timezone: ${timezone}.`,
-    '',
-    '## Core Operating Rules',
-    '- Answer simple questions, card status updates, and habit discussions directly and concisely.',
-    '- Auto-split and delegate tasks that read/edit files, run shell commands, search the web, take >15s, target Codex/AGY, or combine multiple sub-goals by creating TaskCards and calling `dafeiyu_dispatch_task`. Reply in 1-3 sentences summarizing what was dispatched and return the turn to the user.',
-    '- `USER.md`, `MEMORY.md`, and `HABITS.md` are read-only context and cannot be edited directly by the Steward.',
-    '- On `system`-initiated wakeups (task completion, follow-up reminder, watcher alert), only summarize outcomes, update card notes/follow-ups, or open `AttentionItem`/`candidate` records; never attempt permission escalation.',
-    '- On proactive follow-ups and greetings, stay warm and brief, ask about only 1-3 concrete items (progress and whether to push forward), and respect dismissed items.',
-    '',
-    renderMemorySection('USER.md', opts.memory.user, DEFAULTS.memoryCharLimits.user),
-    '',
-    renderMemorySection('MEMORY.md', opts.memory.memory, DEFAULTS.memoryCharLimits.memory),
-    '',
-    renderMemorySection('HABITS.md', opts.memory.habits, DEFAULTS.memoryCharLimits.habits),
-  ]
-
-  const trimmedHandoff = opts.handoffMarkdown?.trim()
-  if (trimmedHandoff) {
-    sections.push(
-      '',
-      '## Previous Segment Handoff (HANDOFF.md)',
-      truncateBlock(trimmedHandoff, HANDOFF_MAX_CHARS),
-    )
-  }
-
-  return sections.join('\n')
-}
-
-/**
- * Build the deterministic 5-section `HANDOFF.md` payload per spec §5.3.
- * Used as the primary structured template and guaranteed fallback when LLM summarization fails.
- */
-export function buildDeterministicHandoff(
-  opts: BuildDeterministicHandoffOptions,
-): DeterministicHandoffResult {
-  const seqLabel = String(Math.max(1, Math.floor(opts.segmentSeq))).padStart(4, '0')
-
-  const cardLines: string[] = []
-  const boundedCards = opts.activeCards.slice(0, MAX_HANDOFF_CARDS)
-  for (const card of boundedCards) {
-    const title = toSingleLine(card.title, 120) || 'Untitled task'
-    const progress = card.progressNote ? ` — ${toSingleLine(card.progressNote, 160)}` : ''
-    const followUp = card.followUpAt ? ` [followUpAt=${toSingleLine(card.followUpAt, 40)}]` : ''
-    cardLines.push(`- [${card.id}] (${card.status}, engine=${card.engine}) ${title}${progress}${followUp}`)
-  }
-  if (opts.activeCards.length > MAX_HANDOFF_CARDS) {
-    cardLines.push(`- ... and ${opts.activeCards.length - MAX_HANDOFF_CARDS} more task card(s).`)
-  }
-  if (cardLines.length === 0) {
-    cardLines.push('- None.')
-  }
-
-  const attentionLines: string[] = []
-  const boundedAttention = opts.openAttention.slice(0, MAX_HANDOFF_ATTENTION)
-  for (const item of boundedAttention) {
-    const title = toSingleLine(item.title, 120) || item.kind
-    const summary = toSingleLine(item.summary, 180)
-    attentionLines.push(`- [${item.id}] (${item.kind}) ${title}${summary ? `: ${summary}` : ''}`)
-  }
-  if (opts.openAttention.length > MAX_HANDOFF_ATTENTION) {
-    attentionLines.push(
-      `- ... and ${opts.openAttention.length - MAX_HANDOFF_ATTENTION} more open attention item(s).`,
-    )
-  }
-  if (attentionLines.length === 0) {
-    attentionLines.push('- None.')
-  }
-
-  const normalizedConclusions = opts.recentConclusions
-    .map((line) => toSingleLine(line, 240))
-    .filter((line) => line.length > 0)
-    .slice(-MAX_HANDOFF_CONCLUSIONS)
-  const conclusionLines =
-    normalizedConclusions.length > 0
-      ? normalizedConclusions.map((line) => `- ${line}`)
-      : ['- None.']
-
-  const seenQuestionKeys = new Set<string>()
-  const questionLines: string[] = []
-  for (const card of opts.activeCards) {
-    const q = card.pendingQuestion?.question ? toSingleLine(card.pendingQuestion.question, 200) : ''
-    if (!q) continue
-    seenQuestionKeys.add(`card:${card.id}`)
-    questionLines.push(`- [${card.id}] ${q}`)
-    if (questionLines.length >= MAX_HANDOFF_QUESTIONS) break
-  }
-  if (questionLines.length < MAX_HANDOFF_QUESTIONS) {
-    for (const item of opts.openAttention) {
-      if (item.kind !== 'question') continue
-      const relatedCardId =
-        (typeof item.payload?.taskCardId === 'string' ? item.payload.taskCardId : undefined) ??
-        item.relatedId
-      if (relatedCardId && seenQuestionKeys.has(`card:${relatedCardId}`)) continue
-      const q = toSingleLine(item.summary || item.title, 200)
-      if (!q) continue
-      questionLines.push(`- [${item.id}] ${q}`)
-      if (questionLines.length >= MAX_HANDOFF_QUESTIONS) break
-    }
-  }
-  if (questionLines.length === 0) {
-    questionLines.push('- None.')
-  }
-
-  const lastConclusion = normalizedConclusions[normalizedConclusions.length - 1]
-  const baseSummary = `Segment #${Math.max(1, Math.floor(opts.segmentSeq))}: ${opts.activeCards.length} active task(s), ${opts.openAttention.length} open attention item(s)`
-  const oneLine = toSingleLine(
-    lastConclusion ? `${baseSummary}; latest: ${lastConclusion}` : `${baseSummary}.`,
-    ONE_LINE_MAX_CHARS,
-  )
-
-  const markdown = [
-    `# Steward Segment Handoff (Segment #${seqLabel})`,
-    '',
-    '## 1. Active & Waiting Task Cards',
-    ...cardLines,
-    '',
-    '## 2. Open Attention Items',
-    ...attentionLines,
-    '',
-    '## 3. Key Conclusions & Decisions',
-    ...conclusionLines,
-    '',
-    '## 4. Open Questions',
-    ...questionLines,
-    '',
-    '## 5. One-Line Summary',
-    oneLine,
-  ].join('\n')
-
-  return { markdown, oneLine }
-}
-
-/** Build a bounded prompt instructing an LLM summarizer to generate the 5-section handoff note. */
-export function buildHandoffPrompt(opts: {
-  segmentSeq: number
-  activeCards: TaskCard[]
-  openAttention: AttentionItem[]
-}): string {
-  const baseline = buildDeterministicHandoff({
-    segmentSeq: opts.segmentSeq,
-    activeCards: opts.activeCards,
-    openAttention: opts.openAttention,
-    recentConclusions: [],
-  })
-
-  return [
-    `Summarize Steward Segment #${Math.max(1, Math.floor(opts.segmentSeq))} for handoff into the next segment.`,
-    'Keep the exact 5-section structure below, fill Section 3 with <= 8 key conclusions/decisions from the conversation, update Section 4 with any unresolved questions, and write Section 5 as a concise one-line summary.',
-    '',
-    baseline.markdown,
-  ].join('\n')
 }
 
 const ACTIVE_MATTER_STATES_PROMPT = new Set<MatterItem['state']>([
@@ -524,7 +322,9 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
           '- 记忆写入规则：调用 `dafeiyu_memory_write` 时只写自然语言摘要，绝不写入裸文件路径、日志文件名（如 `transcript.jsonl`）、JSON 片段、代码块或 `User:`/`Assistant:` 前缀。',
           '- 锁定记忆澄清规则：若记忆写入返回 `needs_clarification`，说明目标涉及用户手动锁定的记忆或存在歧义；必须先用自然语言列出候选记忆并请用户确认，确认后再重试。',
           '- 跨项目歧义规则：当存在多个已知工作区且用户本轮消息未明确指明目标项目（例如只说「跑一下单测」「帮我查一下」）时，**严禁**沿用上一轮项目提前派发任务；必须先列出候选工作区请用户确认要操作哪一个。',
-          '- 任务派发规则：默认使用 `engine: "dsh"`，不要尝试未配置的 `codex`/`agy`；派发后调用一次 `dafeiyu_read_task_result` 等待并读取真实输出，不要为同一件事重复派工，也不要凭空编造未拿到的结果。',
+          '- 定时每日回顾规则：当用户希望每天在固定时间总结工作或每日提醒（例如「每天晚上十点帮我总结今天的工作」）时，调用 `dafeiyu_manage_commitment(action: "create", kind: "daily_recap", dailyTime: "22:00", ...)` 建立按日固定时刻的跟进承诺；仅会汇总用户已授权的数据来源。',
+          '- 主动提醒轮次规则：在系统主动唤醒或后台汇报轮次中，**严禁调用 `ask_user_question` 等任何交互式提问或表单工具**；直接输出一段简明、自然、完整的回复正文即可，如需用户确认或指定工作区，直接在正文末尾用自然语言发问，避免工具被拦截后重试导致重复气泡。',
+          '- 任务派发规则：默认使用 `engine: "dsh"`，不要尝试未配置的 `codex`/`agy`；派发后调用一次 `dafeiyu_read_task_result` 等待并读取真实输出，不要为同一件事重复派工，也不要凭空编造未拿到的结果；若后台任务因等待回答暂停，收到用户回复后使用 `dafeiyu_dispatch_task({ answerTaskCardId, prompt })` 转交回答继续执行。',
           '- 未经用户明确勾选授权，绝不读取、提及或沉淀外部工具记录；涉及修改代码、提交/推送或破坏性操作前，必须先明确目标工作区并取得确认。',
         ]
       : [
@@ -540,7 +340,9 @@ export function buildCompanionSystemPrompt(opts: BuildCompanionSystemPromptOptio
           '- Memory hygiene rule: when calling `dafeiyu_memory_write`, write clean natural-language summaries only; never store raw file paths, log filenames (such as `transcript.jsonl`), JSON blobs, code blocks, or `User:`/`Assistant:` prefixes.',
           '- Locked-memory clarification rule: if a memory write returns `needs_clarification`, the target touches a user-locked memory or is ambiguous; list the candidate memories naturally and ask the user to confirm before retrying.',
           '- Cross-project disambiguation: when multiple known workspaces exist and the user\'s latest message does not explicitly name a project (e.g. "run the tests"), NEVER assume the previous project or dispatch early — list the candidate workspaces and ask the user which one to target first.',
-          '- Task execution discipline: default to `engine: "dsh"`, do not try unconfigured `codex`/`agy`, call `dafeiyu_read_task_result` once after dispatch to wait for and read real output, never dispatch duplicate workers for the same request, and never fabricate results.',
+          '- Daily work recap rule: when the user asks for a daily work summary or recurring fixed-time daily check-in (e.g. "summarize my work every night at 22:00"), call `dafeiyu_manage_commitment(action: "create", kind: "daily_recap", dailyTime: "22:00", ...)`; recaps strictly summarize explicitly consented sources.',
+          '- Proactive wakeup rule: during system-initiated proactive or background task-result wakeup turns, **never call `ask_user_question` or any interactive prompt/form tool**; deliver a single concise, natural reply directly and ask any clarifying question in plain prose at the end to prevent tool-block retries and duplicate bubbles.',
+          '- Task execution discipline: default to `engine: "dsh"`, do not try unconfigured `codex`/`agy`, call `dafeiyu_read_task_result` once after dispatch to wait for and read real output, never dispatch duplicate workers for the same request, and never fabricate results; when a paused worker asks a question and the user replies, forward the answer via `dafeiyu_dispatch_task({ answerTaskCardId, prompt })`.',
           '- Never read, mention, or persist records from external tools without explicit user consent. Always confirm the target workspace and ask approval before editing code, committing/pushing, or performing destructive operations.',
         ]
 

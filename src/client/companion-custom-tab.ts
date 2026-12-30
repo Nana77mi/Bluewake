@@ -130,7 +130,6 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
     const [kbRecords, setKbRecords] = React.useState<CompanionKbSyncRecord[]>([])
     const [kbBusy, setKbBusy] = React.useState(false)
     const [kbError, setKbError] = React.useState<string | null>(null)
-    const [legacyBusy, setLegacyBusy] = React.useState(false)
 
     // Inline feedback
     const [savedField, setSavedField] = React.useState<string | null>(null)
@@ -586,61 +585,7 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
       }
     }
 
-    async function handleToggleLegacyWorkspaceHidden(): Promise<void> {
-      if (isPassiveLease || legacyBusy || !state?.legacyWorkspace) return
-      setLegacyBusy(true)
-      setToast(null)
-      try {
-        await store.updateLegacyWorkspace({ hidden: !state.legacyWorkspace.hidden })
-      } catch (err) {
-        if (mountedRef.current) {
-          setToast(formatApiError(err))
-        }
-      } finally {
-        if (mountedRef.current) {
-          setLegacyBusy(false)
-        }
-      }
-    }
-
-    async function handleArchiveLegacyWorkspace(): Promise<void> {
-      if (isPassiveLease || legacyBusy || !state?.legacyWorkspace || state.legacyWorkspace.archived) {
-        return
-      }
-      setLegacyBusy(true)
-      setToast(null)
-      try {
-        await store.updateLegacyWorkspace({ archived: true, hidden: true })
-      } catch (err) {
-        if (mountedRef.current) {
-          setToast(formatApiError(err))
-        }
-      } finally {
-        if (mountedRef.current) {
-          setLegacyBusy(false)
-        }
-      }
-    }
-
-    async function handleSwitchToLegacyMode(): Promise<void> {
-      if (isPassiveLease || legacyBusy) return
-      setLegacyBusy(true)
-      setToast(null)
-      try {
-        await store.setCompanionMode('legacy_m2')
-      } catch (err) {
-        if (mountedRef.current) {
-          setToast(formatApiError(err))
-        }
-      } finally {
-        if (mountedRef.current) {
-          setLegacyBusy(false)
-        }
-      }
-    }
-
     const catchup = state?.catchupStatus
-    const legacyWs = state?.legacyWorkspace
     const budget = state?.budgetStatus ?? {
       proactiveUsed: 0,
       proactiveCap: M3_DEFAULTS.proactiveDailyTokenCap,
@@ -1420,55 +1365,6 @@ export function createCompanionCustomTab(store: DafeiyuClientStore): React.FC {
               ),
             ),
           ),
-          legacyWs?.workspaceId
-            ? h(
-                'div',
-                { className: 'dfy-custom-legacy-group' },
-                h(
-                  'div',
-                  { className: 'dfy-custom-budget-title' },
-                  t('companion.custom.legacyWorkspaceLabel'),
-                ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dfy-btn dfy-btn-sm',
-                    'data-testid': 'dfy-legacy-ws-toggle',
-                    disabled: isPassiveLease || legacyBusy,
-                    onClick: () => void handleToggleLegacyWorkspaceHidden(),
-                  },
-                  legacyWs.hidden
-                    ? t('companion.custom.legacyWorkspaceShow')
-                    : t('companion.custom.legacyWorkspaceHide'),
-                ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dfy-btn dfy-btn-sm',
-                    'data-testid': 'dfy-legacy-ws-archive',
-                    disabled: isPassiveLease || legacyBusy || legacyWs.archived,
-                    onClick: () => void handleArchiveLegacyWorkspace(),
-                  },
-                  legacyWs.archived
-                    ? t('companion.custom.legacyWorkspaceArchived')
-                    : t('companion.custom.legacyWorkspaceArchive'),
-                ),
-              )
-            : null,
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dfy-btn dfy-btn-sm',
-              'data-testid': 'dfy-switch-legacy-mode',
-              disabled: isPassiveLease || legacyBusy,
-              onClick: () => void handleSwitchToLegacyMode(),
-            },
-            t('companion.custom.switchLegacyView'),
-          ),
-          h('p', { className: 'dfy-muted dfy-custom-hint' }, t('companion.custom.modeHint')),
         ),
       ),
     )

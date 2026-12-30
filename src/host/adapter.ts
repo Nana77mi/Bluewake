@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import type { Context } from '@deepseek-ai/cordis'
-import { DEFAULTS, PRESET_STEWARD } from '../shared/constants.js'
+import { DEFAULTS } from '../shared/constants.js'
 import { createId } from '../shared/ids.js'
 import {
   computeBillableEquivalentTokens,
@@ -14,8 +14,6 @@ import {
   type TurnOrigin,
 } from '../shared/schemas.js'
 import type { DshSessionRunner } from './executors/dsh-executor.js'
-import { buildHandoffPrompt, buildStewardFrozenPrompt } from './prompts.js'
-import type { SegmentHostBridge, TurnStateSnapshot } from './segments.js'
 import type { SentinelEnv, SessionAccessMode, SessionOwnership } from './sentinel.js'
 import { SubprocessRunner, type DshSubprocessService } from './subprocess.js'
 import type { M3StorageHandle, M3Tables } from './m3-storage.js'
@@ -764,64 +762,6 @@ function extractUsageFromSession(session: DshSession): TaskRun['usage'] {
   return extractUsageFromEvents(events)
 }
 
-const HANDOFF_TIMEOUT_MS = 30_000
-const HANDOFF_HISTORY_MAX_MESSAGES = 20
-const HANDOFF_HISTORY_MAX_CHARS = 12_000
-const HANDOFF_MSG_EXCERPT_CHARS = 1200
-
-function extractRecentConversationForHandoff(
-  session: DshSession | undefined,
-): Array<{ role: 'user' | 'assistant'; content: Array<{ type: 'text'; text: string }> }> {
-  const events = session?.getEvents?.() ?? session?.events
-  if (!Array.isArray(events) || events.length === 0) return []
-
-  const collected: Array<{ role: 'user' | 'assistant'; text: string }> = []
-  let totalChars = 0
-
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    if (collected.length >= HANDOFF_HISTORY_MAX_MESSAGES) break
-    const evt = events[i]
-    if (!evt || typeof evt !== 'object') continue
-    const rec = evt as Record<string, unknown>
-
-    let role: 'user' | 'assistant' | null = null
-    if (rec.type === 'user/message' || rec.role === 'user') {
-      role = 'user'
-    } else if (rec.type === 'assistant/message' || rec.role === 'assistant') {
-      role = 'assistant'
-    }
-    if (!role) continue
-
-    const rawText = extractTextFromAssistantPayload(rec.message ?? rec).trim()
-    if (!rawText) continue
-
-    const excerpt =
-      rawText.length <= HANDOFF_MSG_EXCERPT_CHARS
-        ? rawText
-        : `${rawText.slice(0, HANDOFF_MSG_EXCERPT_CHARS - 3)}...`
-
-    if (totalChars + excerpt.length > HANDOFF_HISTORY_MAX_CHARS && collected.length > 0) {
-      break
-    }
-    totalChars += excerpt.length
-    collected.push({ role, text: excerpt })
-  }
-
-  if (collected.length === 0) return []
-  collected.reverse()
-
-  const merged: Array<{ role: 'user' | 'assistant'; content: Array<{ type: 'text'; text: string }> }> = []
-  for (const item of collected) {
-    const prev = merged[merged.length - 1]
-    if (prev && prev.role === item.role) {
-      prev.content[0]!.text = `${prev.content[0]!.text}\n\n${item.text}`
-    } else {
-      merged.push({ role: item.role, content: [{ type: 'text', text: item.text }] })
-    }
-  }
-  return merged
-}
-
 function formatErrorDetail(detail: unknown): string {
   if (detail instanceof Error) return detail.message
   if (typeof detail === 'string') return detail
@@ -875,18 +815,6 @@ function extractTurnEndFailure(rec: Record<string, unknown>): string | null {
     return 'Worker turn aborted'
   }
   return null
-}
-
-function parseHandoffOneLine(markdown: string): string {
-  const match = markdown.match(/##\s*5\.\s*One-Line Summary\s*\r?\n+([^\r\n]+)/i)
-  if (match?.[1]) {
-    return match[1].trim()
-  }
-  const firstNonHeading = markdown
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.length > 0 && !l.startsWith('#'))
-  return firstNonHeading ?? 'Segment handoff completed.'
 }
 
 function mapAccessModeFromHeader(header?: DshSessionHeader): SessionAccessMode | undefined {
@@ -1070,40 +998,30 @@ async function streamLlmCompletion(opts: {
 export interface DshRuntimeAdapterOptions {
   ctx: Context
   store: DafeiyuStore
-  isArchivedStewardSession: (sessionId: string) => boolean
-  getActiveStewardSessionId?: () => string | undefined
-  onActiveSegmentChanged?: (sessionId: string) => void
-  getHandoffContext: (sessionId: string) => {
-    segmentSeq: number
-    activeCards: any[]
-    openAttention: any[]
-  }
+  isArchivedSession?: (sessionId: string) => boolean
+  ensureSubagentParent?: () => Promise<{ sessionId: string; agent: DshAgent } | undefined>
 }
 
 /**
- * Coordinates DSH `0.3.0-rc.2` runtime primitives (`agents`, `tokenMeter`, `compaction`, `llm`,
+ * Coordinates DSH runtime primitives (`agents`, `tokenMeter`, `compaction`, `llm`,
  * `sessionController`, `systemPrompt`, `subagents`, `subprocess`) and guarantees `AgentHandle`
  * + per-agent disposer cleanup (`C26`).
  */
 export class DshRuntimeAdapter {
   private readonly ctx: Context
   private readonly store: DafeiyuStore
-  private readonly isArchivedStewardSession: (sessionId: string) => boolean
-  private readonly getActiveStewardSessionId?: () => string | undefined
-  private readonly onActiveSegmentChangedCb?: (sessionId: string) => void
-  private readonly getHandoffContext: DshRuntimeAdapterOptions['getHandoffContext']
+  private readonly isArchivedSession: (sessionId: string) => boolean
+  private ensureSubagentParent?: () => Promise<{ sessionId: string; agent: DshAgent } | undefined>
 
   readonly agentHandles = new Map<string, DshAgentHandle>()
   readonly agentDisposers = new Map<string, () => void>()
   readonly ownershipMap = new Map<string, SessionOwnership>()
-  readonly frozenPrompts = new Map<string, string>()
   readonly inFlightExternalRunIds = new Set<string>()
 
   private readonly turnEndListeners = new Map<string, Set<(event: unknown) => void>>()
   private readonly liveWorkerLastText = new Map<string, string>()
   private readonly liveWorkerLastUsage = new Map<string, TaskRun['usage']>()
   private readonly activeSendSessions = new Set<string>()
-  private readonly handoffAbortControllers = new Set<AbortController>()
   private readonly externalRunRefCounts = new Map<string, number>()
   private readonly activeSubagentCounts = new Map<string, number>()
   private readonly deferredDisposals = new Map<string, Array<() => Promise<void> | void>>()
@@ -1113,10 +1031,14 @@ export class DshRuntimeAdapter {
   constructor(opts: DshRuntimeAdapterOptions) {
     this.ctx = opts.ctx
     this.store = opts.store
-    this.isArchivedStewardSession = opts.isArchivedStewardSession
-    this.getActiveStewardSessionId = opts.getActiveStewardSessionId
-    this.onActiveSegmentChangedCb = opts.onActiveSegmentChanged
-    this.getHandoffContext = opts.getHandoffContext
+    this.isArchivedSession = opts.isArchivedSession ?? (() => false)
+    this.ensureSubagentParent = opts.ensureSubagentParent
+  }
+
+  setSubagentParentResolver(
+    resolver: () => Promise<{ sessionId: string; agent: DshAgent } | undefined>,
+  ): void {
+    this.ensureSubagentParent = resolver
   }
 
   getSubprocessRunner(): SubprocessRunner {
@@ -1261,67 +1183,35 @@ export class DshRuntimeAdapter {
     await Promise.allSettled(queue.map((fn) => Promise.resolve(fn())))
   }
 
-  private resolveActiveStewardSessionId(explicitSessionId?: string): string | undefined {
-    if (explicitSessionId) return explicitSessionId
-    const fromCallback = this.getActiveStewardSessionId?.()
-    if (fromCallback) return fromCallback
-
-    const segments = this.store.table('segments').list()
-    const activeSeg = segments.find((s) => s.status === 'active')
-    if (activeSeg) return activeSeg.sessionId
-
-    const activeSegId = this.store.getMeta().activeSegmentId
-    if (activeSegId) {
-      const byId = segments.find((s) => s.id === activeSegId)
-      if (byId) return byId.sessionId
+  private async resolveSubagentParent(
+    explicitSessionId?: string,
+  ): Promise<{ sessionId: string; agent: DshAgent }> {
+    if (explicitSessionId) {
+      const explicitAgent = this.getAgent(explicitSessionId)
+      if (explicitAgent) {
+        return { sessionId: explicitSessionId, agent: explicitAgent }
+      }
     }
-
+    if (this.ensureSubagentParent) {
+      const resolved = await this.ensureSubagentParent()
+      if (resolved?.sessionId && resolved.agent) {
+        return resolved
+      }
+    }
     for (const [sessionId, ownership] of this.ownershipMap.entries()) {
-      if (ownership.role === 'steward' && !this.isArchivedStewardSession(sessionId)) {
-        return sessionId
-      }
-    }
-    return undefined
-  }
-
-  private async ensureLiveStewardAgent(sessionId: string): Promise<DshAgent> {
-    let agent = this.getAgent(sessionId)
-    if (!agent) {
-      const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
-      if (agents?.resume) {
-        const handle = await agents.resume({
-          sessionId,
-          meta: {
-            cwd: this.store.paths.workspaceDir,
-            agentPreset: PRESET_STEWARD,
-          },
-          agentOptions: {
-            ...this.getModelOptions(),
-          },
-          setup: async (agentCtx) => {
-            const presets = getOptionalService<DshAgentPresetsService>(this.ctx, 'agentPresets')
-            if (presets?.mount) {
-              await presets.mount(agentCtx, PRESET_STEWARD)
-            }
-          },
-        })
-        if (this.disposed) {
-          await handle.dispose().catch(() => {})
-          throw new Error('Dafeiyu adapter disposed')
+      if (ownership.role === 'steward' && !this.isArchivedSession(sessionId)) {
+        const agent = this.getAgent(sessionId)
+        if (agent) {
+          return { sessionId, agent }
         }
-        this.agentHandles.set(sessionId, handle)
-        agent = handle.agent
       }
     }
-    if (!agent) {
-      throw new Error(`Steward agent "${sessionId}" is not live`)
-    }
-    return agent
+    throw new Error('No active companion session available as subagent parent')
   }
 
   /**
-   * Start a `ctx.subagents` activation anchored to the live active Steward parent agent and
-   * reference-count that parent session so `archiveSession` defers `handle.dispose()` until settle.
+   * Start a `ctx.subagents` activation anchored to the live active companion parent agent and
+   * reference-count that parent session so handle disposal waits until settle.
    */
   async startSubagentActivation(opts: {
     provider: string
@@ -1343,12 +1233,9 @@ export class DshRuntimeAdapter {
       throw new Error('DSH subagents service is unavailable')
     }
 
-    const parentSessionId = this.resolveActiveStewardSessionId(opts.parentSessionId)
-    if (!parentSessionId) {
-      throw new Error('No active Steward segment session available as subagent parent')
-    }
-
-    const parentAgent = await this.ensureLiveStewardAgent(parentSessionId)
+    const { sessionId: parentSessionId, agent: parentAgent } = await this.resolveSubagentParent(
+      opts.parentSessionId,
+    )
     if (this.disposed) {
       throw new Error('Dafeiyu adapter disposed')
     }
@@ -1439,15 +1326,6 @@ export class DshRuntimeAdapter {
     return previous
   }
 
-  private resolveStewardWorkspaceTitle(): string {
-    const settings = this.store.getSettings()
-    const custom = settings.displayName.trim()
-    if (settings.language === 'zh' && (!custom || custom === 'Dafeiyu')) {
-      return '大肥鱼'
-    }
-    return custom || 'Dafeiyu'
-  }
-
   /** Best-effort unregister of a legacy workspace ID if the host registry exposes remove/delete. */
   async tryRemoveWorkspaceFromRegistry(workspaceId: string): Promise<boolean> {
     const registry = getOptionalService<DshWorkspaceRegistryService>(this.ctx, 'workspaceRegistry')
@@ -1460,14 +1338,6 @@ export class DshRuntimeAdapter {
     } catch {
       return false
     }
-  }
-
-  /** Idempotently register `$DSH_HOME/dafeiyu/workspace` in DSH's `workspaceRegistry` when present. */
-  async ensureStewardWorkspace(): Promise<DshWorkspaceEntity | undefined> {
-    const registry = getOptionalService<DshWorkspaceRegistryService>(this.ctx, 'workspaceRegistry')
-    if (!registry?.create) return undefined
-    await this.store.paths.ensureLayout()
-    return registry.create(this.store.paths.workspaceDir, this.resolveStewardWorkspaceTitle())
   }
 
   /** Resolve a legacy M2 workspace strictly by filesystem path — never by display name. */
@@ -1681,24 +1551,15 @@ export class DshRuntimeAdapter {
   async disposeAgentHandle(sessionId: string): Promise<void> {
     this.cleanupAgent(sessionId)
     this.activeSendSessions.delete(sessionId)
-    this.frozenPrompts.delete(sessionId)
     const handle = this.agentHandles.get(sessionId)
     this.agentHandles.delete(sessionId)
     if (handle) {
-      await handle.dispose().catch(() => {})
-    }
-  }
-
-  /** Attach every known Steward segment (active & historical) to the Dafeiyu workspace best-effort. */
-  async syncStewardWorkspace(): Promise<void> {
-    const workspace = await this.ensureStewardWorkspace()
-    if (!workspace) return
-    for (const seg of this.store.table('segments').list()) {
-      if (this.disposed) return
-      try {
-        await workspace.attachSession(seg.sessionId)
-      } catch {
-        // Ignore missing/deleted legacy session files; other valid segments still attach.
+      if ((this.activeSubagentCounts.get(sessionId) ?? 0) > 0) {
+        const queue = this.deferredDisposals.get(sessionId) ?? []
+        queue.push(() => handle.dispose())
+        this.deferredDisposals.set(sessionId, queue)
+      } else {
+        await handle.dispose().catch(() => {})
       }
     }
   }
@@ -1710,7 +1571,7 @@ export class DshRuntimeAdapter {
   resolveOwnership(sessionId: string, agent?: DshAgent): SessionOwnership | undefined {
     if (!sessionId) return undefined
 
-    if (this.isArchivedStewardSession(sessionId)) {
+    if (this.isArchivedSession(sessionId)) {
       return {
         role: 'steward',
         turnOrigin: 'user',
@@ -1740,45 +1601,6 @@ export class DshRuntimeAdapter {
     const handle = this.agentHandles.get(sessionId)
     if (handle) return handle.agent
     return getOptionalService<DshAgentsService>(this.ctx, 'agents')?.get?.(sessionId)
-  }
-
-  getStewardFrozenPrompt(sessionId: string): string | undefined {
-    return this.frozenPrompts.get(sessionId)
-  }
-
-  /**
-   * Ensure the frozen system prompt for `sessionId` is cached (reconstructing from memory
-   * snapshot + prior archived `handoffFile` after a Host restart or agent resume).
-   */
-  async ensureStewardFrozenPrompt(sessionId: string): Promise<string | undefined> {
-    const existing = this.frozenPrompts.get(sessionId)
-    if (existing !== undefined) return existing
-
-    const segments = this.store.table('segments').list().sort((a, b) => a.seq - b.seq)
-    const seg = segments.find((s) => s.sessionId === sessionId)
-    if (!seg) return undefined
-
-    let handoffMarkdown: string | undefined
-    const prevArchived = [...segments]
-      .reverse()
-      .find((s) => s.seq < seg.seq && s.status === 'archived' && s.handoffFile)
-    if (prevArchived?.handoffFile) {
-      const loaded = await this.store.readRelativeFile(prevArchived.handoffFile).catch(() => null)
-      if (loaded) {
-        handoffMarkdown = loaded
-      }
-    }
-
-    const settings = this.store.getSettings()
-    const memory = await this.store.readMemorySnapshot()
-    const frozenPrompt = buildStewardFrozenPrompt({
-      memory: { user: memory.user, memory: memory.memory, habits: memory.habits },
-      ...(handoffMarkdown ? { handoffMarkdown } : {}),
-      displayName: settings.displayName,
-      timezone: settings.timezone,
-    })
-    this.frozenPrompts.set(sessionId, frozenPrompt)
-    return frozenPrompt
   }
 
   trackAgentDisposer(sessionId: string, disposer: () => void): void {
@@ -1837,7 +1659,6 @@ export class DshRuntimeAdapter {
     this.liveWorkerLastText.delete(sessionId)
     this.liveWorkerLastUsage.delete(sessionId)
     this.agentHandles.delete(sessionId)
-    this.frozenPrompts.delete(sessionId)
     const owned = this.ownershipMap.get(sessionId)
     if (owned?.role === 'worker') {
       this.ownershipMap.delete(sessionId)
@@ -1879,226 +1700,6 @@ export class DshRuntimeAdapter {
       }
     }
     return {}
-  }
-
-  createSegmentHostBridge(callbacks: {
-    onBeforeWake: (sessionId: string, origin: TurnOrigin) => TurnStateSnapshot
-    onWakeFailed: (sessionId: string, snapshot: TurnStateSnapshot) => void
-  }): SegmentHostBridge {
-    return {
-      createStewardSession: async ({ cwd, title, frozenPrompt }) => {
-        const agents = getOptionalService<DshAgentsService>(this.ctx, 'agents')
-        if (!agents) {
-          throw new Error('DSH agents service is unavailable')
-        }
-        const workspace = await this.ensureStewardWorkspace().catch(() => undefined)
-        const targetCwd = workspace?.path ?? cwd
-        const sessionId = createId('steward')
-        this.frozenPrompts.set(sessionId, frozenPrompt)
-
-        let handle: DshAgentHandle | undefined
-        let attached = false
-        try {
-          handle = await agents.create({
-            sessionId,
-            meta: {
-              cwd: targetCwd,
-              // Omit `origin: 'side'` so Steward segments appear as browsable sessions inside
-              // the dedicated Dafeiyu workspace in DSH's sidebar (workers stay `origin: 'side'`).
-              agentPreset: PRESET_STEWARD,
-            },
-            agentOptions: {
-              ...this.getModelOptions(),
-            },
-            setup: async (agentCtx) => {
-              const presets = getOptionalService<DshAgentPresetsService>(this.ctx, 'agentPresets')
-              if (presets?.mount) {
-                await presets.mount(agentCtx, PRESET_STEWARD)
-              }
-            },
-          })
-          if (workspace) {
-            await workspace.attachSession(sessionId)
-            attached = true
-          }
-          if (title) {
-            const sessionTitle = getOptionalService<DshSessionTitleService>(this.ctx, 'sessionTitle')
-            try {
-              sessionTitle?.rename?.(handle.agent.session, title)
-            } catch {
-              // Session title assignment is best-effort.
-            }
-          }
-        } catch (err) {
-          if (attached && workspace?.detachSession) {
-            await workspace.detachSession(sessionId).catch(() => {})
-          }
-          this.frozenPrompts.delete(sessionId)
-          this.cleanupAgent(sessionId)
-          if (handle) {
-            await handle.dispose().catch(() => {})
-          }
-          throw err
-        }
-
-        this.agentHandles.set(sessionId, handle)
-        return { sessionId }
-      },
-
-      measureTokens: async (sessionId) => {
-        const agent = this.getAgent(sessionId)
-        const tokenMeter = getOptionalService<DshTokenMeterService>(this.ctx, 'tokenMeter')
-        if (!agent || !tokenMeter) return null
-
-        const measured = tokenMeter.measure(agent.session)
-        let contextWindow = tokenMeter.contextPressure(agent.session)?.contextWindow
-
-        if (!contextWindow || contextWindow <= 0) {
-          const llm = getOptionalService<DshLlmService>(this.ctx, 'llm')
-          const provider = agent.options?.provider ?? this.store.getSettings().models.primary?.provider
-          const model = agent.options?.model ?? this.store.getSettings().models.primary?.model
-          if (llm?.resolveModelInfo && provider && model) {
-            const info = await llm.resolveModelInfo(provider, model).catch(() => undefined)
-            contextWindow = info?.context?.contextWindow
-          }
-        }
-
-        if (!contextWindow || contextWindow <= 0) return null
-        return {
-          totalTokens: measured.totalTokens,
-          surfaceTokens: measured.surfaceTokens,
-          contextWindow,
-        }
-      },
-
-      compactSession: async (sessionId) => {
-        const agent = this.getAgent(sessionId)
-        const compaction = getOptionalService<DshCompactionService>(this.ctx, 'compaction')
-        if (!agent || !compaction) {
-          return { ok: false, error: 'DSH compaction service or agent unavailable' }
-        }
-        try {
-          const res = await compaction.compactNow(agent, new AbortController().signal)
-          if (!res) {
-            return { ok: false, error: 'compactNow returned null' }
-          }
-          return { ok: true }
-        } catch (err) {
-          return { ok: false, error: err instanceof Error ? err.message : String(err) }
-        }
-      },
-
-      summarizeForHandoff: async (sessionId) => {
-        if (this.disposed) {
-          throw new Error('Dafeiyu adapter disposed')
-        }
-        const llm = getOptionalService<DshLlmService>(this.ctx, 'llm')
-        const settings = this.store.getSettings()
-        const agent = this.getAgent(sessionId)
-        const modelCfg = settings.models.handoff ?? settings.models.primary
-        const provider = modelCfg?.provider ?? agent?.options?.provider
-        const model = modelCfg?.model ?? agent?.options?.model
-        if (!llm?.prepareCall || !provider || !model) {
-          throw new Error('LLM handoff summarizer unavailable')
-        }
-
-        const handoffCtx = this.getHandoffContext(sessionId)
-        const prompt = buildHandoffPrompt(handoffCtx)
-        const historyMessages = extractRecentConversationForHandoff(agent?.session)
-        const messages: Array<{ role: 'user' | 'assistant'; content: Array<{ type: 'text'; text: string }> }> =
-          historyMessages.length > 0 && historyMessages[historyMessages.length - 1]!.role === 'user'
-            ? [
-                ...historyMessages.slice(0, -1),
-                {
-                  role: 'user',
-                  content: [
-                    {
-                      type: 'text',
-                      text: `${historyMessages[historyMessages.length - 1]!.content[0]!.text}\n\n${prompt}`,
-                    },
-                  ],
-                },
-              ]
-            : [...historyMessages, { role: 'user', content: [{ type: 'text', text: prompt }] }]
-
-        const ac = new AbortController()
-        this.handoffAbortControllers.add(ac)
-        const timeoutTimer = globalThis.setTimeout(() => {
-          ac.abort(new Error('Handoff summarization timed out'))
-        }, HANDOFF_TIMEOUT_MS)
-        timeoutTimer.unref?.()
-
-        try {
-          const { text: markdown } = await streamLlmCompletion({
-            llm,
-            model: {
-              provider,
-              model,
-              ...(modelCfg?.reasoningEffort ? { reasoningEffort: modelCfg.reasoningEffort } : {}),
-            },
-            maxTokens: 2048,
-            system: 'Summarize the Steward session cleanly using the exact 5-section Markdown structure.',
-            messages,
-            signal: ac.signal,
-          })
-
-          return {
-            markdown,
-            oneLine: parseHandoffOneLine(markdown),
-          }
-        } finally {
-          globalThis.clearTimeout(timeoutTimer)
-          this.handoffAbortControllers.delete(ac)
-        }
-      },
-
-      archiveSession: async (sessionId) => {
-        this.cleanupAgent(sessionId)
-        const handle = this.agentHandles.get(sessionId)
-        this.agentHandles.delete(sessionId)
-        this.frozenPrompts.delete(sessionId)
-        if (handle) {
-          if ((this.activeSubagentCounts.get(sessionId) ?? 0) > 0) {
-            const queue = this.deferredDisposals.get(sessionId) ?? []
-            queue.push(() => handle.dispose())
-            this.deferredDisposals.set(sessionId, queue)
-          } else {
-            await handle.dispose().catch(() => {})
-          }
-        }
-        // Leave rotated Steward segments unarchived in DSH's workspaceRegistry so historical
-        // segments remain visible in the Dafeiyu workspace (read-only is enforced by policy).
-      },
-
-      deliverMessage: async (sessionId, text, opts) => {
-        await this.ensureStewardFrozenPrompt(sessionId)
-        const agent = await this.ensureLiveStewardAgent(sessionId)
-
-        const msg = createDshUserMessage(text, opts.origin)
-        if (!opts.wake) {
-          await agent.inject(msg)
-          return
-        }
-
-        // CRITICAL (Review Focus #4): mark turn origin strictly BEFORE waking the agent
-        // so system-initiated wakeups never inherit 'user' ahead of tool guards.
-        const snapshot = callbacks.onBeforeWake(sessionId, opts.origin)
-        try {
-          await agent.followup(msg)
-        } catch (err) {
-          callbacks.onWakeFailed(sessionId, snapshot)
-          throw err
-        }
-      },
-
-      detachSessionListeners: (sessionId) => {
-        this.cleanupAgent(sessionId)
-      },
-
-      onActiveSegmentChanged: (seg) => {
-        this.onActiveSegmentChangedCb?.(seg.sessionId)
-      },
-    }
   }
 
   createDshSessionRunner(): DshSessionRunner {
@@ -2343,18 +1944,9 @@ export class DshRuntimeAdapter {
     )
   }
 
-  abortInFlightHandoffs(reason = 'Dafeiyu adapter disposed'): void {
-    for (const ac of Array.from(this.handoffAbortControllers)) {
-      ac.abort(new Error(reason))
-    }
-    this.handoffAbortControllers.clear()
-  }
-
   async disposeAll(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
-
-    this.abortInFlightHandoffs('Dafeiyu adapter disposed')
 
     for (const sessionId of Array.from(this.agentDisposers.keys())) {
       this.cleanupAgent(sessionId)
@@ -2363,7 +1955,6 @@ export class DshRuntimeAdapter {
     const handles = Array.from(this.agentHandles.values())
     const deferred = Array.from(this.deferredDisposals.values()).flat()
     this.agentHandles.clear()
-    this.frozenPrompts.clear()
     this.ownershipMap.clear()
     this.turnEndListeners.clear()
     this.liveWorkerLastText.clear()

@@ -246,7 +246,7 @@ export type WatcherLlmOutput = z.infer<typeof watcherLlmOutputSchema>
 export const sourceCursorSchema = z.object({
   sourceId: z.string(),
   scopeKey: z.string(),
-  cursor: z.unknown(),
+  cursor: z.unknown().optional(),
   updatedAt: z.string(),
   lastItemCount: z.number().int().nonnegative(),
   lastError: z.string().optional(),

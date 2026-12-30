@@ -11,30 +11,27 @@ import {
   type DshApprovalRequest,
   type DshApprovalService,
   type DshPreToolDecision,
-  type DshSystemPromptService,
   type DshToolExecution,
   type DshToolsService,
 } from './adapter.js'
 import type { CompanionToolGuardOptions, Sentinel, SentinelEnv, SessionOwnership } from './sentinel.js'
-import type { CompanionMode } from '../shared/m3-schemas.js'
-import type { DafeiyuServiceApi } from './tools.js'
-import { registerStewardTools } from './tools.js'
+import type { DafeiyuStore } from './storage.js'
 
 export const name = 'dafeiyu-policy'
 export const inject = ['dafeiyu']
 
 export const Config = z.object({
-  role: z.enum(['steward', 'worker-readonly', 'worker-write']),
+  role: z.enum(['worker-readonly', 'worker-write']),
 })
 export type PolicyConfig = z.infer<typeof Config>
 
-export interface PolicyServiceHost extends DafeiyuServiceApi {
+export interface PolicyServiceHost {
+  readonly store: DafeiyuStore
   readonly sentinel: Sentinel
+  resolveOwnership(sessionId: string, agent?: DshAgent): SessionOwnership | undefined
   getSentinelEnv(): { homeDir: string; dshHome: string; platform?: NodeJS.Platform }
-  getStewardFrozenPrompt(sessionId: string): string | undefined
-  ensureStewardFrozenPrompt?(sessionId: string): Promise<string | undefined>
   trackAgentDisposer(sessionId: string, disposer: () => void): void
-  getCompanionMode?(): CompanionMode
+  notifyWorkerApprovalNeeded?(attention: AttentionItem, ownership: SessionOwnership): Promise<void>
 }
 
 export interface CompanionPolicyHost {
@@ -51,58 +48,8 @@ export interface CompanionPolicyHost {
   trackAgentDisposer?(sessionId: string, disposer: () => void): void
 }
 
-interface TurnDedupState {
-  objects: WeakSet<object>
-  keys: Set<string>
-}
-
-const turnDedupByService = new WeakMap<object, TurnDedupState>()
-const MAX_TURN_DEDUP_KEYS = 256
-
-function getTurnDedupState(service: object): TurnDedupState {
-  let state = turnDedupByService.get(service)
-  if (!state) {
-    state = { objects: new WeakSet<object>(), keys: new Set<string>() }
-    turnDedupByService.set(service, state)
-  }
-  return state
-}
-
-function buildTurnDedupKey(sessionId: string, eventObj: unknown): string | null {
-  if (!eventObj || typeof eventObj !== 'object') return null
-  const rec = eventObj as Record<string, unknown>
-  const idPart = rec.eventId ?? rec.id ?? rec.turnId
-  if (typeof idPart === 'string' || typeof idPart === 'number') {
-    return `${sessionId}:id:${String(idPart)}`
-  }
-  if (typeof rec.turn === 'number' || typeof rec.turn === 'string') {
-    return `${sessionId}:turn:${String(rec.turn)}`
-  }
-  if (typeof rec.seq === 'number' || typeof rec.seq === 'string') {
-    return `${sessionId}:seq:${String(rec.seq)}`
-  }
-  return null
-}
-
-function isDuplicateTurnEnd(service: object, sessionId: string, eventObj: unknown): boolean {
-  const state = getTurnDedupState(service)
-  if (eventObj && typeof eventObj === 'object') {
-    if (state.objects.has(eventObj)) return true
-    state.objects.add(eventObj)
-  }
-  const key = buildTurnDedupKey(sessionId, eventObj)
-  if (!key) return false
-  if (state.keys.has(key)) return true
-  if (state.keys.size >= MAX_TURN_DEDUP_KEYS) {
-    const oldest = state.keys.values().next().value
-    if (oldest !== undefined) state.keys.delete(oldest)
-  }
-  state.keys.add(key)
-  return false
-}
-
-function matchesPolicyRole(role: PolicyConfig['role'], ownershipRole: 'steward' | 'worker'): boolean {
-  return role === 'steward' ? ownershipRole === 'steward' : ownershipRole === 'worker'
+function matchesPolicyRole(_role: PolicyConfig['role'], ownershipRole: 'steward' | 'worker'): boolean {
+  return ownershipRole === 'worker'
 }
 
 function resolveExecSessionId(
@@ -162,14 +109,6 @@ export function normalizeLocalizedText(value: unknown, fallback = ''): string {
 
 function isSandboxEscalationText(text: string): boolean {
   return /\bdanger-full-access\b|escalat(?:e|ing|ion)\s+sandbox/i.test(text)
-}
-
-function extractTurnSummary(event: unknown): string | undefined {
-  if (!event || typeof event !== 'object') return undefined
-  const rec = event as Record<string, unknown>
-  if (typeof rec.summary === 'string' && rec.summary.trim()) return rec.summary.trim()
-  if (typeof rec.text === 'string' && rec.text.trim()) return rec.text.trim()
-  return undefined
 }
 
 /**
@@ -330,9 +269,9 @@ export function mountCompanionPolicy(
 }
 
 /**
- * Policy subpath (`dsh-dafeiyu/policy`) mounted inside Dafeiyu Steward and Worker presets.
- * Non-owned sessions always pass through `guard`, `tools/pre-execute`, `approval/request`,
- * `turn/end`, and `systemPrompt.section` untouched.
+ * Policy subpath (`dsh-dafeiyu/policy`) mounted inside Dafeiyu Worker presets.
+ * Non-owned sessions always pass through `guard`, `tools/pre-execute`, and `approval/request`
+ * untouched.
  */
 export function apply(ctx: Context, rawConfig: PolicyConfig): void {
   const config = Config.parse(rawConfig)
@@ -350,7 +289,7 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
     return wrapped
   }
 
-  // 1. Tools guard + Steward-only tool registration
+  // 1. Worker tools guard
   let disposeToolsMount: (() => void) | null = null
   const mountTools = (toolsSvc: DshToolsService | undefined) => {
     if (disposeToolsMount) {
@@ -359,51 +298,32 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
     }
     if (!toolsSvc) return
 
-    const disposers: Array<() => void> = []
-    disposers.push(
-      toolsSvc.guard((exec: Readonly<DshToolExecution>) => {
-        const sessionId = resolveExecSessionId(exec, ctx)
-        if (!sessionId) return undefined
-        if (scopedSessionId && sessionId !== scopedSessionId) return undefined
+    const disposer = toolsSvc.guard((exec: Readonly<DshToolExecution>) => {
+      const sessionId = resolveExecSessionId(exec, ctx)
+      if (!sessionId) return undefined
+      if (scopedSessionId && sessionId !== scopedSessionId) return undefined
 
-        const ownership = service.resolveOwnership(sessionId, exec.agent)
-        if (!ownership || !matchesPolicyRole(config.role, ownership.role)) return undefined
+      const ownership = service.resolveOwnership(sessionId, exec.agent)
+      if (!ownership || !matchesPolicyRole(config.role, ownership.role)) return undefined
 
-        if (ownership.role === 'steward' && exec.name.startsWith('dafeiyu_')) {
-          const leaseStatus = service.lease.status()
-          if (!leaseStatus.isOwner) {
-            return `Passive mode: host PID ${leaseStatus.current?.pid ?? 'unknown'} holds owner lease`
-          }
-          if (service.segments.getActiveSegment()?.sessionId !== sessionId) {
-            return 'Steward tool denied: session is not the active Steward segment'
-          }
-        }
-
-        const args = normalizeToolArgs(exec.arguments ?? exec.args)
-        const guard = service.sentinel.evaluateSyncGuard(
-          ownership,
-          exec.name,
-          args,
-          service.getSentinelEnv(),
-        )
-        return guard.allow ? undefined : (guard.reason ?? 'Blocked by Dafeiyu Sentinel guard')
-      }),
-    )
-
-    if (config.role === 'steward') {
-      disposers.push(registerStewardTools(ctx, service))
-    }
+      const args = normalizeToolArgs(exec.arguments ?? exec.args)
+      const guard = service.sentinel.evaluateSyncGuard(
+        ownership,
+        exec.name,
+        args,
+        service.getSentinelEnv(),
+      )
+      return guard.allow ? undefined : (guard.reason ?? 'Blocked by Dafeiyu Sentinel guard')
+    })
 
     let cleaned = false
     disposeToolsMount = () => {
       if (cleaned) return
       cleaned = true
-      for (let i = disposers.length - 1; i >= 0; i -= 1) {
-        try {
-          disposers[i]!()
-        } catch {
-          // Best-effort cleanup
-        }
+      try {
+        disposer()
+      } catch {
+        // Best-effort cleanup
       }
     }
   }
@@ -417,51 +337,9 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
     'dafeiyu-policy:tools',
   )
 
-  // 2. Steward frozen system prompt section (only for role === 'steward')
-  let disposePromptMount: (() => void) | null = null
-  const mountSystemPrompt = (sysPrompt: DshSystemPromptService | undefined) => {
-    if (disposePromptMount) {
-      disposePromptMount()
-      disposePromptMount = null
-    }
-    if (!sysPrompt || config.role !== 'steward') return
-
-    disposePromptMount = sysPrompt.section({
-      name: 'dafeiyu-steward-frozen',
-      order: 20,
-      interpolate: false,
-      text: () => {
-        const targetId = scopedSessionId ?? service.segments.getActiveSegment()?.sessionId
-        if (!targetId || !service.segments.isStewardSession(targetId)) {
-          return ''
-        }
-        const cached = service.getStewardFrozenPrompt(targetId)
-        if (cached !== undefined) {
-          return cached
-        }
-        void service.ensureStewardFrozenPrompt?.(targetId).catch(() => {})
-        return ''
-      },
-    })
-    if (scopedSessionId && service.segments.isStewardSession(scopedSessionId)) {
-      void service.ensureStewardFrozenPrompt?.(scopedSessionId).catch(() => {})
-    }
-  }
-
-  mountSystemPrompt(getOptionalService<DshSystemPromptService>(ctx, 'systemPrompt'))
-  registerEffect(
-    () => {
-      disposePromptMount?.()
-      disposePromptMount = null
-    },
-    'dafeiyu-policy:system-prompt',
-  )
-
   const offServiceWatch = ctx.on('internal/service', (svcName, value) => {
     if (svcName === 'tools') {
       mountTools(value as DshToolsService | undefined)
-    } else if (svcName === 'systemPrompt') {
-      mountSystemPrompt(value as DshSystemPromptService | undefined)
     }
   })
   if (scopedSessionId) {
@@ -541,13 +419,6 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
         return 'rejected'
       }
 
-      if (config.role === 'steward' && service.getCompanionMode?.() === 'companion') {
-        if (ownership.turnOrigin === 'system') {
-          return 'rejected'
-        }
-        return next()
-      }
-
       const reasonText = normalizeLocalizedText(
         req.reason,
         `Approval required for ${req.toolName}`,
@@ -583,6 +454,7 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
           toolName: req.toolName,
           ...(req.callId ? { callId: req.callId } : {}),
           reason: reasonText,
+          ...(ownership.cwd ? { targetWorkspace: ownership.cwd } : {}),
           ...(ownership.taskCardId ? { taskCardId: ownership.taskCardId } : {}),
           ...(ownership.taskRunId ? { taskRunId: ownership.taskRunId } : {}),
         },
@@ -608,6 +480,10 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
         service.sentinel.resolvePendingApproval(approvalId, 'denied')
         throw err
       }
+
+      // Surface an inline companion approval card so worker-write approvals resolve interactively
+      // instead of blocking silently until approvalTimeoutMs expires.
+      void service.notifyWorkerApprovalNeeded?.(attention, ownership).catch(() => {})
 
       let abortedBySignal = false
       const onSignalAbort = () => {
@@ -646,35 +522,5 @@ export function apply(ctx: Context, rawConfig: PolicyConfig): void {
   )
   if (scopedSessionId) {
     service.trackAgentDisposer(scopedSessionId, offApproval)
-  }
-
-  // 5. turn/end lifecycle hook (Steward-only; handles both direct 'turn/end' and DSH 'session/event')
-  if (config.role === 'steward') {
-    const handleTurnEnd = (sessionId: string | undefined, eventObj: unknown) => {
-      if (!sessionId) return
-      if (scopedSessionId && sessionId !== scopedSessionId) return
-      if (!service.segments.isStewardSession(sessionId)) return
-      if (!service.lease.status().isOwner) return
-      if (isDuplicateTurnEnd(service, sessionId, eventObj)) return
-      const summary = extractTurnSummary(eventObj)
-      void service.segments.onTurnEnd(sessionId, summary ? { summary } : undefined).catch(() => {})
-    }
-
-    const offSessionEvt = onEvent('session/event', (session: { id?: string } | undefined, evt: any) => {
-      if (evt?.type !== 'turn/end') return
-      handleTurnEnd(session?.id ?? scopedSessionId, evt)
-    })
-    const offTurnEnd = onEvent('turn/end', (arg0: any, arg1: any) => {
-      const sessionId =
-        typeof arg0 === 'string'
-          ? arg0
-          : (arg0?.session?.id ?? arg0?.agent?.session?.id ?? arg0?.id ?? scopedSessionId)
-      handleTurnEnd(sessionId, arg1 ?? arg0)
-    })
-
-    if (scopedSessionId) {
-      service.trackAgentDisposer(scopedSessionId, offSessionEvt)
-      service.trackAgentDisposer(scopedSessionId, offTurnEnd)
-    }
   }
 }

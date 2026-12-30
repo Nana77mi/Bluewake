@@ -52,6 +52,7 @@ import {
 } from './memory-engine.js'
 import type { Sentinel, SentinelEnv, SessionAccessMode, SessionOwnership } from './sentinel.js'
 import type { DispatchTaskRequest, DispatchTaskResult } from './tasks.js'
+import { normalizeDailyTime } from './time-utils.js'
 import type { WikiKnowledgeBridge } from './wiki-bridge.js'
 
 export const SUPPORTED_COMPANION_CARD_KINDS = [
@@ -95,6 +96,7 @@ export interface CompanionToolsHost {
   listTaskRuns?(cardId: string): TaskRun[]
   updateTaskCardStatus(id: string, status: TaskCardStatus): Promise<TaskCard>
   dispatchTask(req: DispatchTaskRequest): Promise<DispatchTaskResult>
+  answerTaskQuestion?(taskCardId: string, answer: string): Promise<TaskRun>
   cancelTask(id: string): Promise<TaskCard>
   readTaskResult(args: { taskCardId?: string; runId?: string; maxChars?: number }): Promise<{
     card?: TaskCard
@@ -162,6 +164,7 @@ const manageCommitmentArgsSchema = z.object({
   sourceIds: z.array(z.string().trim().min(1)).optional(),
   checkIntervalMinutes: z.number().int().positive().optional(),
   dueAt: z.string().trim().min(1).optional(),
+  dailyTime: z.string().trim().min(1).optional(),
   actionPolicy: commitmentActionPolicySchema.optional(),
   probe: commitmentProbeSchema.omit({ lastByteOffset: true }).optional(),
   state: z.union([commitmentStateSchema, z.array(commitmentStateSchema)]).optional(),
@@ -217,6 +220,7 @@ const dispatchTaskArgsSchema = z.object({
   matterId: optionalNonEmptyString,
   commitmentId: optionalNonEmptyString,
   commandPreview: optionalNonEmptyString,
+  answerTaskCardId: optionalNonEmptyString,
 })
 
 function isProseDescriptionNotShellCommand(raw: string | undefined): boolean {
@@ -619,7 +623,8 @@ async function emitCommitmentReceipt(
     commitment.triggerSpec.checkIntervalMinutes ??
     host.m3Store.getCompanionMeta().checkIntervalMinutes
   const scopeLabel = extractScopeLabel(commitment)
-  const intervalLabel = formatIntervalLabel(checkIntervalMinutes)
+  const dailyTime = commitment.triggerSpec.dailyTime
+  const intervalLabel = dailyTime ? `每天 ${dailyTime}` : formatIntervalLabel(checkIntervalMinutes)
   const rawStatement = commitment.statement.replace(/\s+/g, ' ').trim()
   const shortStatement = rawStatement.length > 60 ? `${rawStatement.slice(0, 60)}…` : rawStatement
   const title = action === 'update' ? `已更新跟进：${shortStatement}` : `已开始跟进：${shortStatement}`
@@ -636,6 +641,7 @@ async function emitCommitmentReceipt(
     ...(commitment.targetWorkspace ? { targetWorkspace: commitment.targetWorkspace } : {}),
     payload: {
       checkIntervalMinutes,
+      ...(dailyTime ? { dailyTime } : {}),
       scopeLabel,
     },
   })
@@ -973,7 +979,7 @@ function buildCompanionToolDefinitions(
     {
       name: 'dafeiyu_manage_commitment',
       description:
-        'Create, update, list, pause, resume, cancel, or fulfill scoped user commitments and watch conditions. When watching project log files, set probe={ kind: "workspace_file_tail", targetWorkspace, fileGlobs } and checkIntervalMinutes. Never enables global background proactive monitoring.',
+        'Create, update, list, pause, resume, cancel, or fulfill scoped user commitments, watch conditions, and fixed-time daily work recaps. For a daily work summary (e.g. "每天晚上十点帮我总结今天的工作"), pass kind="daily_recap" and dailyTime="22:00" (24h HH:MM in user timezone). When watching project log files, set probe={ kind: "workspace_file_tail", targetWorkspace, fileGlobs } and checkIntervalMinutes. Never enables global background proactive monitoring.',
       parameters: {
         type: 'object',
         properties: {
@@ -986,7 +992,13 @@ function buildCompanionToolDefinitions(
           statement: { type: 'string' },
           kind: {
             type: 'string',
-            enum: ['watch_condition', 'follow_up_reminder', 'deferred_action', 'recurring_check'],
+            enum: [
+              'watch_condition',
+              'follow_up_reminder',
+              'deferred_action',
+              'recurring_check',
+              'daily_recap',
+            ],
           },
           projectId: { type: 'string' },
           targetWorkspace: { type: 'string' },
@@ -996,6 +1008,11 @@ function buildCompanionToolDefinitions(
           sourceIds: { type: 'array', items: { type: 'string' } },
           checkIntervalMinutes: { type: 'number' },
           dueAt: { type: 'string' },
+          dailyTime: {
+            type: 'string',
+            description:
+              'Optional fixed daily time in 24-hour HH:MM format (e.g. "22:00") evaluated in the user timezone for daily_recap or recurring daily check-ins.',
+          },
           actionPolicy: { type: 'string', enum: ['notify_only', 'verify_readonly_then_notify'] },
           probe: {
             type: 'object',
@@ -1048,6 +1065,16 @@ function buildCompanionToolDefinitions(
           if (args.dueAt && Number.isNaN(Date.parse(args.dueAt))) {
             throw new Error(`Invalid dueAt ISO timestamp: "${args.dueAt}"`)
           }
+          let normalizedDailyTime: string | undefined
+          if (args.dailyTime !== undefined) {
+            const parsed = normalizeDailyTime(args.dailyTime)
+            if (!parsed) {
+              throw new Error(`Invalid dailyTime "${args.dailyTime}": expected 24-hour HH:MM`)
+            }
+            normalizedDailyTime = parsed
+          } else if (args.kind === 'daily_recap') {
+            normalizedDailyTime = '22:00'
+          }
 
           const probe = validateWorkspaceFileTailProbe(host, args.probe, args.targetWorkspace)
 
@@ -1059,7 +1086,9 @@ function buildCompanionToolDefinitions(
             projectId: args.projectId,
             targetWorkspace: args.targetWorkspace ?? probe?.targetWorkspace,
             matterId: args.matterId,
-            actionPolicy: args.actionPolicy ?? 'verify_readonly_then_notify',
+            actionPolicy:
+              args.actionPolicy ??
+              (args.kind === 'daily_recap' ? 'notify_only' : 'verify_readonly_then_notify'),
             triggerSpec: {
               conditionSummary: args.conditionSummary ?? args.statement,
               ...(args.keywords ? { keywords: args.keywords } : {}),
@@ -1068,6 +1097,7 @@ function buildCompanionToolDefinitions(
                 ? { checkIntervalMinutes: args.checkIntervalMinutes }
                 : {}),
               ...(args.dueAt ? { dueAt: args.dueAt } : {}),
+              ...(normalizedDailyTime ? { dailyTime: normalizedDailyTime } : {}),
               ...(probe ? { probe } : {}),
             },
           })
@@ -1095,6 +1125,14 @@ function buildCompanionToolDefinitions(
           if (args.dueAt && Number.isNaN(Date.parse(args.dueAt))) {
             throw new Error(`Invalid dueAt ISO timestamp: "${args.dueAt}"`)
           }
+          let normalizedDailyTime: string | undefined
+          if (args.dailyTime !== undefined) {
+            const parsed = normalizeDailyTime(args.dailyTime)
+            if (!parsed) {
+              throw new Error(`Invalid dailyTime "${args.dailyTime}": expected 24-hour HH:MM`)
+            }
+            normalizedDailyTime = parsed
+          }
 
           const fallbackWs = args.targetWorkspace ?? existing.targetWorkspace
           const probe = args.probe
@@ -1121,6 +1159,7 @@ function buildCompanionToolDefinitions(
                 ? { checkIntervalMinutes: args.checkIntervalMinutes }
                 : {}),
               ...(args.dueAt !== undefined ? { dueAt: args.dueAt } : {}),
+              ...(normalizedDailyTime !== undefined ? { dailyTime: normalizedDailyTime } : {}),
               ...(probe ? { probe } : {}),
             },
           })
@@ -1419,7 +1458,7 @@ function buildCompanionToolDefinitions(
     {
       name: 'dafeiyu_dispatch_task',
       description:
-        'Dispatch a background worker task (default engine="dsh"; avoid unconfigured codex/agy) bound to an unambiguous targetWorkspace and gated by Sentinel L0-L4 permissions. Use permissionLevel="L0" for read-only inspection, "L1" for running local tests/typecheck/lint, "L2" for editing code files (triggers ONE host approval card automatically — do not emit another card), "L3" for git commit/push/PR. If the user\'s latest message did not specify which project to target and multiple workspaces exist, omit cwd or ask the user first instead of guessing from an earlier turn.',
+        'Dispatch a background worker task (default engine="dsh"; avoid unconfigured codex/agy) bound to an unambiguous targetWorkspace and gated by Sentinel L0-L4 permissions. Use permissionLevel="L0" for read-only inspection, "L1" for running local tests/typecheck/lint, "L2" for editing code files (triggers ONE host approval card automatically — do not emit another card), "L3" for git commit/push/PR. To answer a paused worker question (waiting_human), pass answerTaskCardId and the user\'s answer in prompt. If the user\'s latest message did not specify which project to target and multiple workspaces exist, omit cwd or ask the user first instead of guessing from an earlier turn.',
       parameters: {
         type: 'object',
         properties: {
@@ -1438,6 +1477,11 @@ function buildCompanionToolDefinitions(
             description:
               'Optional exact shell command preview ONLY when executing an exact shell command (e.g. "npm test", "git commit -m ..."). Omit for natural-language descriptions.',
           },
+          answerTaskCardId: {
+            type: 'string',
+            description:
+              'Optional ID of a waiting_human TaskCard whose pending question is being answered by the user; puts the user answer in prompt and resumes that worker.',
+          },
         },
         required: ['prompt'],
         additionalProperties: false,
@@ -1446,6 +1490,28 @@ function buildCompanionToolDefinitions(
       execute: async (rawArgs, exec) => {
         const caller = assertActiveCompanionCaller(host, boundSessionId, exec, agentCtx)
         const args = dispatchTaskArgsSchema.parse(rawArgs)
+
+        if (args.answerTaskCardId) {
+          if (caller.turnOrigin !== 'user') {
+            return {
+              status: 'denied',
+              ruleId: 'SYSTEM_TURN_ANSWER_DENIED',
+              reason: 'Background system turns cannot answer human-required task questions.',
+              taskCardId: args.answerTaskCardId,
+            }
+          }
+          if (!host.answerTaskQuestion) {
+            throw new Error('Answering worker questions is unavailable on this host')
+          }
+          const run = await host.answerTaskQuestion(args.answerTaskCardId, args.prompt)
+          const card = host.getTaskCard(args.answerTaskCardId)
+          return {
+            status: 'answered',
+            taskCardId: args.answerTaskCardId,
+            ...(card ? { card: projectTaskCardForTool(card) } : {}),
+            run: projectTaskRunForTool(run),
+          }
+        }
         const allowlistRoots = host.getAllowlistRoots()
         const turnEpoch = host.getCurrentTurnEpoch?.(caller.sessionId)
 

@@ -151,6 +151,12 @@ const ZERO_PRESET_SUPPORT_PACKAGES = [
 const DSH_AGENT_PKG = '@deepseek-ai/dsh-agent'
 const DSH_SYSTEM_PROMPT_PKG = '@deepseek-ai/dsh-system-prompt'
 
+export const PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT = [
+  '## Active Turn Constraint (System Proactive Wakeup)',
+  '- This is a background system-initiated wakeup turn. NEVER call `ask_user_question` or any other interactive question/form/prompt tool.',
+  '- Deliver ONE single, concise, natural conversational message directly without calling interactive tools; if you need confirmation or a workspace choice from the user, ask in plain text at the end of your single reply so there are no tool-denial retries or duplicate bubbles.',
+].join('\n')
+
 interface DshAgentModule {
   installModelSelection?(agentCtx: Context): void
 }
@@ -316,6 +322,11 @@ interface CompanionTurnState {
   currentTurnNumber?: number
   pendingPreStartMessage: boolean
   pendingPreStartTurnNumber?: number
+  lastClosedTurnOrigin?: {
+    origin: TurnOrigin
+    dedupKey: string | null
+    atMs: number
+  }
 }
 
 type TurnEventChannel = 'session/event' | 'direct'
@@ -845,6 +856,20 @@ export class CompanionRuntime {
     this.clearUserUtterance(state)
     state.currentTurnNumber = undefined
 
+    const closedOrigin: TurnOrigin =
+      state.activeTurnOrigin === 'system'
+        ? 'system'
+        : state.activeTurnOrigin === 'user'
+          ? 'user'
+          : state.preFlippedSystem
+            ? 'system'
+            : (this.deps.adapter.resolveOwnership(sessionId)?.turnOrigin ?? 'user')
+    state.lastClosedTurnOrigin = {
+      origin: closedOrigin,
+      dedupKey: buildTurnEventDedupKey(sessionId, eventObj),
+      atMs: Date.now(),
+    }
+
     // Self-heal pre-login provider mismatch if the turn ended with a missing credential error.
     if (eventObj && typeof eventObj === 'object') {
       const serialized = JSON.stringify(eventObj)
@@ -882,6 +907,30 @@ export class CompanionRuntime {
         this.deps.adapter.setTurnOrigin(sessionId, 'user')
       }
     }
+  }
+
+  /**
+   * Return the true `TurnOrigin` of a turn ending on `sessionId` even after `handleTurnEnd`
+   * has reset the live ownership back to `'user'`, preventing proactive system turns from
+   * being miscounted as interactive user tokens.
+   */
+  getTurnOriginForTurnEnd(sessionId: string, eventObj?: unknown): TurnOrigin {
+    const state = this.turnStates.get(sessionId)
+    if (state) {
+      if (state.activeTurnOrigin === 'system' || state.activeTurnOrigin === 'user') {
+        return state.activeTurnOrigin
+      }
+      if (state.lastClosedTurnOrigin) {
+        const key = buildTurnEventDedupKey(sessionId, eventObj)
+        if (
+          (key !== null && state.lastClosedTurnOrigin.dedupKey === key) ||
+          Date.now() - state.lastClosedTurnOrigin.atMs < 5_000
+        ) {
+          return state.lastClosedTurnOrigin.origin
+        }
+      }
+    }
+    return this.deps.adapter.resolveOwnership(sessionId)?.turnOrigin ?? 'user'
   }
 
   listSegments(): CompanionSegment[] {
@@ -974,27 +1023,35 @@ export class CompanionRuntime {
           name: sectionName,
           order,
           text: () => {
+            let baseText: string
             if (this.deps.getLiveSystemPromptText) {
-              return this.deps.getLiveSystemPromptText()
+              baseText = this.deps.getLiveSystemPromptText()
+            } else {
+              const next = this.deps.getSystemPromptText()
+              if (typeof next === 'string') {
+                cachedPromptText = next
+                baseText = next
+              } else {
+                if (!refreshInFlight) {
+                  refreshInFlight = true
+                  void next.then(
+                    (val) => {
+                      cachedPromptText = val
+                      refreshInFlight = false
+                    },
+                    () => {
+                      refreshInFlight = false
+                    },
+                  )
+                }
+                baseText = cachedPromptText
+              }
             }
-            const next = this.deps.getSystemPromptText()
-            if (typeof next === 'string') {
-              cachedPromptText = next
-              return next
+            const turnOrigin = this.deps.adapter.resolveOwnership(sessionId)?.turnOrigin
+            if (turnOrigin === 'system') {
+              return `${baseText}\n\n${PROACTIVE_SYSTEM_TURN_PROMPT_CONSTRAINT}`
             }
-            if (!refreshInFlight) {
-              refreshInFlight = true
-              void next.then(
-                (val) => {
-                  cachedPromptText = val
-                  refreshInFlight = false
-                },
-                () => {
-                  refreshInFlight = false
-                },
-              )
-            }
-            return cachedPromptText
+            return baseText
           },
           complete: false,
         })
@@ -1431,13 +1488,9 @@ export class CompanionRuntime {
     }
   }
 
-  /** Return the companion public snapshot, ensuring the active session first in `companion` mode. */
+  /** Return the companion public snapshot, ensuring the active session first when lease owner. */
   async getPublicState(): Promise<CompanionPublicState> {
-    const initialMeta = this.deps.m3Store.getCompanionMeta()
-    if (
-      initialMeta.mode === 'companion' &&
-      (this.deps.isLeaseOwner ? this.deps.isLeaseOwner() : true)
-    ) {
+    if (this.deps.isLeaseOwner ? this.deps.isLeaseOwner() : true) {
       await this.ensureActiveSession()
     }
 
@@ -1533,7 +1586,7 @@ export class CompanionRuntime {
         : segTurnCount
 
     return {
-      mode: latestMeta.mode,
+      mode: 'companion',
       onboarded: latestMeta.onboarded,
       activeSegmentId: activeSegId,
       segmentsCount,

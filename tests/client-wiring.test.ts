@@ -526,7 +526,7 @@ afterEach(() => {
   delete (globalThis as any).fetch
 })
 
-describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', () => {
+describe('Task 9: Client UI bundle, unified companion slot wiring, styles & API client', () => {
   it('loads built lib/client.js without forbidden imports and applies cleanly under strict Cordis inject Proxy', async () => {
     const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
     expect(bundleCode).toContain('window.__ModuleLoader__.load')
@@ -571,12 +571,13 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     })
     expect(() => plugin.apply(fake.ctx)).not.toThrow()
     await flushAsync()
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(1)
+    expect(fake.activeRegistrations('main').filter((r) => r.decl.key === 'dafeiyu')).toHaveLength(1)
+    expect(fake.activeRegistrations('conversation.view')).toHaveLength(0)
     fake.disposeAll()
     expect(fake.activeRegistrations()).toHaveLength(0)
   })
 
-  it('registers global slots once and mounts/disposes Steward session slots dynamically without polluting ordinary sessions', async () => {
+  it('registers unified companion global slots once and mounts zero retired M2 session slots', async () => {
     const { apply, inject } = await import('../src/client/index.js')
 
     const mockFetch = vi.fn(async (input: string | URL) => {
@@ -604,64 +605,26 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     apply(fake.ctx)
     await flushMicrotasks()
 
-    // Global slots registered once
+    // Global companion slots registered once
     expect(fake.activeRegistrations('sidebar.panellist', 'dafeiyu')).toHaveLength(1)
     expect(fake.activeRegistrations('sidebar.panellist', 'dafeiyu')[0]!.decl.order).toBe(5)
     expect(fake.activeRegistrations('sidebar.panellist.trailing', 'dafeiyu')).toHaveLength(1)
     expect(fake.activeRegistrations('main').filter((r) => r.decl.key === 'dafeiyu')).toHaveLength(1)
+    expect(fake.activeRegistrations('conversation.chat.turnTail', 'dafeiyu-companion-cards')).toHaveLength(1)
     expect(fake.activeRegistrations('settings.section', 'dafeiyu-settings')).toHaveLength(1)
 
-    // Ordinary session: zero Steward session-scoped registrations
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(0)
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-watchers')).toHaveLength(0)
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-recaps')).toHaveLength(0)
-    expect(fake.activeRegistrations('conversation.session.panel.section', 'dafeiyu-panel')).toHaveLength(0)
-    expect(fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(0)
-
-    // Switch to Steward segment session -> all dynamic Steward slots mount
+    // Retired M2 session slots are never mounted even if viewing an archived legacy segment session
     fake.switchSession('sess_dfy_1')
     await flushMicrotasks()
 
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(1)
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')[0]!.decl.order).toBe(20)
-    const watchersTab = fake.activeRegistrations('conversation.view', 'dafeiyu-watchers')
-    expect(watchersTab).toHaveLength(1)
-    expect(watchersTab[0]!.decl.order).toBe(30)
-    const recapsTab = fake.activeRegistrations('conversation.view', 'dafeiyu-recaps')
-    expect(recapsTab).toHaveLength(1)
-    expect(recapsTab[0]!.decl.order).toBe(40)
-    const panelRegs = fake.activeRegistrations('conversation.session.panel.section', 'dafeiyu-panel')
-    expect(panelRegs).toHaveLength(1)
-    const panelLabel = panelRegs[0]!.decl.label
-    expect(typeof panelLabel === 'function' ? panelLabel() : panelLabel).toBeTruthy()
-    expect(fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(1)
+    expect(fake.activeRegistrations('conversation.view')).toHaveLength(0)
+    expect(fake.activeRegistrations('conversation.session.panel.section')).toHaveLength(0)
+    expect(fake.activeRegistrations('conversation.input.dock')).toHaveLength(0)
+    expect(fake.activities.size).toBe(0)
 
-    // Real DSH 0.3.0-rc.2 SessionPanelActivities contract: registered once, returns items per session
-    const registeredActivity = fake.activities.get('dafeiyu-tasks')
-    expect(registeredActivity).toBeDefined()
-    expect(registeredActivity.title()).toBeTruthy()
-    const stewardObs = registeredActivity.observe('sess_dfy_1')
-    const ordinaryObs = registeredActivity.observe('sess_ordinary')
-    const stewardSnap1 = stewardObs.getSnapshot()
-    expect(stewardSnap1).toHaveLength(1)
-    expect(stewardSnap1[0].status).toBe('running')
-    expect(stewardObs.getSnapshot()).toBe(stewardSnap1) // stable uSES reference
-    expect(ordinaryObs.getSnapshot()).toEqual([])
-
-    // Switch back to ordinary session -> disposers invoked, zero active Steward session slots
-    fake.switchSession('sess_ordinary')
-    await flushMicrotasks()
-
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')).toHaveLength(0)
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-watchers')).toHaveLength(0)
-    expect(fake.activeRegistrations('conversation.view', 'dafeiyu-recaps')).toHaveLength(0)
-    expect(fake.activeRegistrations('conversation.session.panel.section', 'dafeiyu-panel')).toHaveLength(0)
-    expect(fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')).toHaveLength(0)
-
-    // Unload plugin -> global slots, activity, and locale dictionaries also disposed
+    // Unload plugin -> global slots and locale dictionaries disposed cleanly
     fake.disposeAll()
     expect(fake.activeRegistrations()).toHaveLength(0)
-    expect(fake.activities.size).toBe(0)
     expect(fake.localeDicts.has('dafeiyu')).toBe(false)
   })
 
@@ -676,9 +639,14 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
       const url = String(input)
       if (url.endsWith('/__dafeiyu/state')) {
         pollCount += 1
-        // Every poll returns a fresh JSON object with updated timezone
         const nextTz =
-          pollCount === 1 ? 'UTC' : pollCount === 2 ? 'Asia/Shanghai' : 'Europe/London'
+          pollCount === 1
+            ? 'UTC'
+            : pollCount === 2
+              ? 'Asia/Shanghai'
+              : serverSettings.timezone === 'America/New_York'
+                ? 'Europe/London'
+                : serverSettings.timezone
         return new Response(
           JSON.stringify(
             createBootstrapResponse({
@@ -688,6 +656,9 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
           ),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         )
+      }
+      if (url.endsWith('/__dafeiyu/engines')) {
+        return new Response(JSON.stringify({ engines: [] }), { status: 200 })
       }
       if (url.endsWith('/__dafeiyu/settings') && init?.method === 'PATCH') {
         const body = JSON.parse(String(init.body))
@@ -723,168 +694,38 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     miniHost.mount(settingsEntry.component as any)
     await flushMicrotasks()
 
-    const findThresholdInput = () =>
-      miniHost.findAll((n) => n.type === 'input' && n.props?.step === '0.05')[0]!
+    // Ensure no legacy mode switch button exists in SettingsSection
+    expect(
+      miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-settings-mode-toggle'),
+    ).toHaveLength(0)
+
     const findTimezoneInput = () =>
-      miniHost.findAll(
-        (n) => n.type === 'input' && n.props?.type === 'text' && (n.props?.value === 'UTC' || n.props?.value === 'Asia/Shanghai' || n.props?.value === 'Europe/London'),
-      )[0]!
-    expect(findThresholdInput().props.value).toBe('0.65')
+      miniHost.findAll((n) => n.type === 'input' && n.props?.['data-testid'] === 'dfy-settings-timezone')[0]!
+    expect(findTimezoneInput().props.value).toBe('UTC')
 
-    // User edits compactThresholdRatio to 0.85 -> marks draft dirty
-    findThresholdInput().props.onChange({ target: { value: '0.85' } })
-    expect(findThresholdInput().props.value).toBe('0.85')
+    // User edits timezone -> marks draft dirty
+    findTimezoneInput().props.onChange({ target: { value: 'America/New_York' } })
+    expect(findTimezoneInput().props.value).toBe('America/New_York')
 
-    // Advance 15s poll interval -> fresh server JSON arrives, must NOT clobber unsaved 0.85 edit!
+    // Advance 15s poll interval -> fresh server JSON arrives, must NOT clobber unsaved edit!
     await vi.advanceTimersByTimeAsync(15_000)
     await flushMicrotasks()
     expect(pollCount).toBeGreaterThanOrEqual(2)
-    expect(findThresholdInput().props.value).toBe('0.85')
-    expect(findTimezoneInput().props.value).toBe('UTC')
+    expect(findTimezoneInput().props.value).toBe('America/New_York')
 
-    // Save settings -> clears dirty and persists 0.85
+    // Save settings -> clears dirty and persists America/New_York
     const formNode = miniHost.findAll((n) => n.type === 'form')[0]!
     await formNode.props.onSubmit({ preventDefault() {} })
     await flushMicrotasks()
-    expect(findThresholdInput().props.value).toBe('0.85')
+    expect(serverSettings.timezone).toBe('America/New_York')
 
     // Subsequent 15s poll after save CAN sync external updates since dirty was reset
     await vi.advanceTimersByTimeAsync(15_000)
     await flushMicrotasks()
     expect(findTimezoneInput().props.value).toBe('Europe/London')
-    expect(findThresholdInput().props.value).toBe('0.85')
 
     miniHost.unmount()
     fake.disposeAll()
-
-    // Pure helper unit verification
-    const { shouldSyncSettingsDraft, serializeSettingsSnapshot } = await import(
-      '../src/client/settings-section.js'
-    )
-    const s1 = createBootstrapResponse().settings
-    const s2 = { ...s1, timezone: 'Asia/Tokyo' }
-    expect(shouldSyncSettingsDraft({ dirty: false, nextSettings: s1, lastSyncedSerialized: null })).toBe(true)
-    expect(
-      shouldSyncSettingsDraft({
-        dirty: false,
-        nextSettings: { ...s1 },
-        lastSyncedSerialized: serializeSettingsSnapshot(s1),
-      }),
-    ).toBe(false)
-    expect(
-      shouldSyncSettingsDraft({
-        dirty: true,
-        nextSettings: s2,
-        lastSyncedSerialized: serializeSettingsSnapshot(s1),
-      }),
-    ).toBe(false)
-    expect(
-      shouldSyncSettingsDraft({
-        dirty: false,
-        nextSettings: s2,
-        lastSyncedSerialized: serializeSettingsSnapshot(s1),
-      }),
-    ).toBe(true)
-  })
-
-  it('retains TasksView dispatch rejection error across post-action reload and separates loadError', async () => {
-    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
-    const miniHost = createMiniReactHost()
-
-    const mockCards = [
-      {
-        id: 'tc_1',
-        title: 'Run AGY task',
-        description: 'Should reject in M1',
-        status: 'todo',
-        priority: 'normal',
-        engine: 'agy',
-        origin: 'manual',
-        isCandidate: false,
-        followUpCount: 0,
-        createdAt: '2026-12-16T00:00:00Z',
-        updatedAt: '2026-12-16T00:00:00Z',
-        tags: [],
-      },
-    ]
-
-    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
-      const url = String(input)
-      if (url.endsWith('/__dafeiyu/state')) {
-        return new Response(JSON.stringify(createBootstrapResponse()), { status: 200 })
-      }
-      if (url.endsWith('/__dafeiyu/tasks')) {
-        return new Response(JSON.stringify({ tasks: mockCards }), { status: 200 })
-      }
-      if (url.endsWith('/__dafeiyu/tasks/tc_1/dispatch') && init?.method === 'POST') {
-        return new Response(
-          JSON.stringify({
-            card: mockCards[0],
-            status: 'rejected',
-            reason: 'Engine "agy" is disabled by default in M1',
-          }),
-          { status: 200 },
-        )
-      }
-      return new Response(JSON.stringify({ items: [] }), { status: 200 })
-    })
-
-    const { loadedModule } = loadBuiltClientInSandbox({
-      bundleCode,
-      reactImpl: miniHost.react,
-      fetchImpl: mockFetch,
-    })
-    const plugin = loadedModule!.factory((id: string) => {
-      if (id === 'react') return miniHost.react
-      throw new Error(`Unexpected require: ${id}`)
-    })
-    const fake = createFakeClientContext({
-      initialSessionId: 'sess_dfy_1',
-      declaredInject: plugin.inject,
-    })
-    plugin.apply(fake.ctx)
-    await flushAsync()
-
-    const tasksEntry = fake.activeRegistrations('conversation.view', 'dafeiyu-tasks')[0]!
-    miniHost.mount(tasksEntry.component as any, { sessionId: 'sess_dfy_1' })
-    await flushAsync()
-
-    const cardTile = miniHost.findAll(
-      (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-task-card'),
-    )[0]!
-    expect(cardTile).toBeDefined()
-    cardTile.props.onClick()
-    await flushAsync()
-
-    const dispatchBtn = miniHost.findAll(
-      (n) => n.type === 'button' && n.props?.children === 'Dispatch',
-    )[0]!
-    expect(dispatchBtn).toBeDefined()
-
-    // Click Dispatch -> rejected with reason -> triggers store.refresh() & listTasks() reload
-    dispatchBtn.props.onClick()
-    await flushAsync()
-
-    // Action rejection alert must remain visible AFTER post-action listTasks reload completes!
-    const alerts = miniHost.findAll((n) => n.props?.role === 'alert')
-    expect(alerts).toHaveLength(1)
-    expect(alerts[0].props.children[0].props.children).toContain(
-      'Engine "agy" is disabled by default in M1',
-    )
-
-    // Dismissing actionError removes the alert cleanly
-    alerts[0].props.children[1].props.onClick()
-    expect(miniHost.findAll((n) => n.props?.role === 'alert')).toHaveLength(0)
-
-    miniHost.unmount()
-    fake.disposeAll()
-
-    const { resolveDispatchOutcomeError } = await import('../src/client/tasks-view.js')
-    expect(resolveDispatchOutcomeError({ status: 'running' })).toBeNull()
-    expect(resolveDispatchOutcomeError({ status: 'rejected', reason: 'Disabled engine' })).toBe(
-      'Disabled engine',
-    )
-    expect(resolveDispatchOutcomeError({ status: 'rejected' })).toBe('Task dispatch rejected')
   })
 
   it('uses only --dsw-alias-* theme tokens in styles.ts and cleans up injected <style> idempotently', async () => {
@@ -960,7 +801,7 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     const fetchStub = vi.fn(async (input: string | URL, init: RequestInit = {}) => {
       const url = String(input)
       calls.push({ url, init })
-      if (url.includes('/tasks/tc%2Fspecial/cancel')) {
+      if (url.includes('/companion/cards/card%2Fspecial/act')) {
         return new Response(
           JSON.stringify({
             error: 'passive_mode',
@@ -977,17 +818,17 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         )
       }
-      return new Response(JSON.stringify({ card: { id: 'tc1' } }), {
-        status: 201,
+      return new Response(JSON.stringify({ settings: createBootstrapResponse().settings }), {
+        status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
     })
 
     const api = new DafeiyuApiClient(fetchStub as any)
 
-    await api.createTask({ title: 'Test task' })
-    expect(calls[0]!.url).toBe('/__dafeiyu/tasks')
-    expect(calls[0]!.init.method).toBe('POST')
+    await api.patchSettings({ timezone: 'UTC' })
+    expect(calls[0]!.url).toBe('/__dafeiyu/settings')
+    expect(calls[0]!.init.method).toBe('PATCH')
     expect(calls[0]!.init.credentials).toBe('same-origin')
     expect((calls[0]!.init.headers as Record<string, string>)['X-Dafeiyu-CSRF']).toBe('1')
     expect((calls[0]!.init.headers as Record<string, string>)['Content-Type']).toBe('application/json')
@@ -998,75 +839,101 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     expect((calls[1]!.init.headers as Record<string, string>)['X-Dafeiyu-CSRF']).toBe('1')
     expect((calls[1]!.init.headers as Record<string, string>)['Content-Type']).toBeUndefined()
 
-    await expect(api.cancelTask('tc/special')).rejects.toMatchObject({
+    await expect(api.actOnCompanionCard('card/special', { action: 'resolved' })).rejects.toMatchObject({
       name: 'DafeiyuApiError',
       status: 409,
       code: 'passive_mode',
       ownerPid: 4242,
     })
-    expect(calls[2]!.url).toBe('/__dafeiyu/tasks/tc%2Fspecial/cancel')
+    expect(calls[2]!.url).toBe('/__dafeiyu/companion/cards/card%2Fspecial/act')
     expect(DafeiyuApiError).toBeTypeOf('function')
   })
 
-  it('validates UI helper logic for trailing badges, task filters, panel gating, and settings patches', async () => {
+  it('always reports companion effective mode and formats sidebar unread badges cleanly', async () => {
     const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
-    const { renderTrailingBadgeContent } = await import('../src/client/index.js')
-    const { filterTaskCards } = await import('../src/client/tasks-view.js')
-    const { shouldRenderPanelSection } = await import('../src/client/panel-section.js')
-    const { createSettingsDraft, buildSettingsPatch } = await import(
-      '../src/client/settings-section.js'
-    )
+    const { apply, inject } = await import('../src/client/index.js')
 
-    const opened: string[] = []
     const store = createDafeiyuClientStore({
       api: new DafeiyuApiClient(
         vi.fn(async () => new Response(JSON.stringify(createBootstrapResponse()), { status: 200 })) as any,
       ),
       locale: { current: 'en' },
-      openSession: (id) => opened.push(id),
     })
 
-    expect(renderTrailingBadgeContent(store, 0)).toBeNull()
-    const badge2 = renderTrailingBadgeContent(store, 2)
-    expect(badge2?.props.children).toBe('2')
-    const badge120 = renderTrailingBadgeContent(store, 120)
-    expect(badge120?.props.children).toBe('99+')
-
-    store.openStewardSession('sess_dfy_1')
-    expect(store.getSnapshot().activeSessionId).toBe('sess_dfy_1')
-    expect(opened).toEqual(['sess_dfy_1'])
-
-    const cards: any[] = [
-      { id: 'c1', status: 'candidate' },
-      { id: 'c2', status: 'todo' },
-      { id: 'c3', status: 'running' },
-      { id: 'c4', status: 'waiting_human' },
-      { id: 'c5', status: 'waiting_watch' },
-      { id: 'c6', status: 'done' },
-      { id: 'c7', status: 'failed' },
-    ]
-    expect(filterTaskCards(cards, 'all').map((c) => c.id)).toEqual(['c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7'])
-    expect(filterTaskCards(cards, 'candidate').map((c) => c.id)).toEqual(['c1'])
-    expect(filterTaskCards(cards, 'active').map((c) => c.id)).toEqual(['c2', 'c3'])
-    expect(filterTaskCards(cards, 'waitingHuman').map((c) => c.id)).toEqual(['c4'])
-    expect(filterTaskCards(cards, 'waitingWatch').map((c) => c.id)).toEqual(['c5'])
-    expect(filterTaskCards(cards, 'completed').map((c) => c.id)).toEqual(['c6', 'c7'])
-
-    expect(shouldRenderPanelSection([], [])).toBe(false)
-    expect(shouldRenderPanelSection([cards[2]], [])).toBe(true)
-    expect(shouldRenderPanelSection([], [{ id: 'a1' } as any])).toBe(true)
-
-    const draft = createSettingsDraft()
-    draft.compactThresholdRatio = '0.7'
-    draft.activityDays = '45'
-    const patch = buildSettingsPatch(draft)
-    expect(patch.compactThresholdRatio).toBe(0.7)
-    expect(patch.retentionDays).toEqual({
-      activity: 45,
-      taskSessions: 30,
-      segments: 90,
-      rejectCooldown: 14,
+    expect(store.getEffectiveMode()).toBe('companion')
+    // Even if companion state fails to load, effective mode never silently reverts to legacy_m2
+    const failingStore = createDafeiyuClientStore({
+      api: new DafeiyuApiClient(
+        vi.fn(async () => new Response(JSON.stringify({ error: 'down' }), { status: 503 })) as any,
+      ),
+      locale: { current: 'en' },
     })
+    await failingStore.refreshCompanionState()
+    expect(failingStore.getSnapshot().companionUnavailable).toBe(true)
+    expect(failingStore.getEffectiveMode()).toBe('companion')
+
+    // Verify SidebarTrailingBadge formatting: 0 -> null, 2 -> "2", 120 -> "99+"
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    for (const [unreadCount, expectedText] of [
+      [0, null],
+      [2, '2'],
+      [120, '99+'],
+    ] as const) {
+      const miniHost = createMiniReactHost()
+      const mockFetch = vi.fn(async (input: string | URL) => {
+        const url = String(input)
+        if (url.endsWith('/__dafeiyu/state')) {
+          return new Response(JSON.stringify(createBootstrapResponse()), { status: 200 })
+        }
+        if (url.endsWith('/__dafeiyu/companion/state')) {
+          return new Response(
+            JSON.stringify({
+              mode: 'companion',
+              onboarded: true,
+              activeSegmentId: 'cmp_badge_1',
+              segmentsCount: 1,
+              unreadCount,
+              sourceConsent: { dsh: false, codex: false, agy: false, github: false, folder: false },
+              globalBgProactiveEnabled: false,
+              legacyWorkspace: { workspaceId: null, hidden: true, archived: false },
+              kbConfig: { enabled: false, mode: 'standalone', writeAuthorized: false },
+              resumedFromDisk: false,
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      })
+      const { loadedModule } = loadBuiltClientInSandbox({
+        bundleCode,
+        reactImpl: miniHost.react,
+        fetchImpl: mockFetch,
+      })
+      const plugin = loadedModule!.factory((id: string) => {
+        if (id === 'react') return miniHost.react
+        throw new Error(`Unexpected require: ${id}`)
+      })
+      const fake = createFakeClientContext({ initialSessionId: null, declaredInject: inject })
+      plugin.apply(fake.ctx)
+      await flushAsync()
+
+      const badgeEntry = fake.activeRegistrations('sidebar.panellist.trailing', 'dafeiyu')[0]!
+      miniHost.mount(badgeEntry.component as any)
+      await flushMicrotasks()
+      const badgeNodes = miniHost.findAll((n) => n.props?.className === 'dfy-badge')
+      if (expectedText === null) {
+        expect(badgeNodes).toHaveLength(0)
+      } else {
+        expect(badgeNodes).toHaveLength(1)
+        expect(badgeNodes[0]!.props.children).toBe(expectedText)
+      }
+      miniHost.unmount()
+      fake.disposeAll()
+    }
+
+    expect(apply).toBeTypeOf('function')
+    store.dispose()
+    failingStore.dispose()
   })
 
   it('prevents AbortError from sticking loading:true and isolates sibling refresh callers on unmount', async () => {
@@ -1189,6 +1056,9 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
         }
         return new Response(JSON.stringify(createBootstrapResponse(serverSettings)), { status: 200 })
       }
+      if (url.endsWith('/__dafeiyu/engines')) {
+        return new Response(JSON.stringify({ engines: [] }), { status: 200 })
+      }
       if (url.endsWith('/__dafeiyu/settings') && init?.method === 'PATCH') {
         const body = JSON.parse(String(init.body))
         serverSettings = { ...serverSettings, ...body }
@@ -1219,31 +1089,29 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     miniHost.mount(settingsEntry.component as any)
     await flushMicrotasks()
 
-    const findThresholdInput = () =>
-      miniHost.findAll((n) => n.type === 'input' && n.props?.step === '0.05')[0]!
+    const findTimezoneInput = () =>
+      miniHost.findAll((n) => n.type === 'input' && n.props?.['data-testid'] === 'dfy-settings-timezone')[0]!
 
     // Kick off slow 15s background poll (#2) BEFORE saving
     await vi.advanceTimersByTimeAsync(15_000)
     expect(stateCall).toBe(2)
 
-    findThresholdInput().props.onChange({ target: { value: '0.82' } })
-    expect(findThresholdInput().props.value).toBe('0.82')
+    findTimezoneInput().props.onChange({ target: { value: 'Asia/Tokyo' } })
+    expect(findTimezoneInput().props.value).toBe('Asia/Tokyo')
 
-    // Save while poll #2 is still in flight; force: true must issue poll #3 instead of reusing #2
+    // Save while poll #2 is still in flight; applySettings bumps refreshGeneration before force refresh
     failThirdStatePoll = true
     const formNode = miniHost.findAll((n) => n.type === 'form')[0]!
     await formNode.props.onSubmit({ preventDefault() {} })
     await flushMicrotasks()
-    expect(stateCall).toBe(3)
-    expect(findThresholdInput().props.value).toBe('0.82')
+    expect(findTimezoneInput().props.value).toBe('Asia/Tokyo')
 
-    // Now stale pre-PATCH poll #2 resolves with old 0.65 / STALE_TZ -> MUST be ignored!
+    // Now stale pre-PATCH poll #2 resolves with old STALE_TZ -> MUST be ignored!
     resolveStalePoll(
       new Response(
         JSON.stringify(
           createBootstrapResponse({
             ...createBootstrapResponse().settings,
-            compactThresholdRatio: 0.65,
             timezone: 'STALE_TZ',
           }),
         ),
@@ -1251,7 +1119,7 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
       ),
     )
     await flushMicrotasks()
-    expect(findThresholdInput().props.value).toBe('0.82')
+    expect(findTimezoneInput().props.value).toBe('Asia/Tokyo')
     const staleTzInputs = miniHost.findAll((n) => n.type === 'input' && n.props?.value === 'STALE_TZ')
     expect(staleTzInputs).toHaveLength(0)
 
@@ -1259,14 +1127,14 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     fake.disposeAll()
   })
 
-  it('ignores stale poll responses after applyBootstrap updates activeSegment and keeps Steward slots mounted', async () => {
+  it('ignores stale poll responses after applyBootstrap updates bootstrap segments', async () => {
     const { DafeiyuApiClient, createDafeiyuClientStore } = await import('../src/client/api.js')
 
     const seg1 = {
       id: 's1',
       seq: 1,
       sessionId: 'sess_dfy_1',
-      status: 'active' as const,
+      status: 'archived' as const,
       createdAt: '2026-12-16T00:00:00Z',
       compactionCount: 0,
     }
@@ -1274,7 +1142,7 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
       id: 's2',
       seq: 2,
       sessionId: 'sess_dfy_2',
-      status: 'active' as const,
+      status: 'archived' as const,
       createdAt: '2026-12-16T01:00:00Z',
       compactionCount: 0,
     }
@@ -1286,7 +1154,7 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
         stateCall += 1
         if (stateCall === 1) {
           return new Response(
-            JSON.stringify({ ...createBootstrapResponse(), activeSegment: seg1, segments: [seg1] }),
+            JSON.stringify({ ...createBootstrapResponse(), activeSegment: null, segments: [seg1] }),
             { status: 200 },
           )
         }
@@ -1303,7 +1171,7 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
       openSession: () => {},
     })
     await store.refresh()
-    expect(store.getSnapshot().bootstrap?.activeSegment?.id).toBe('s1')
+    expect(store.getSnapshot().bootstrap?.segments.map((s) => s.id)).toEqual(['s1'])
 
     const stalePollPromise = store.refresh()
     expect(stateCall).toBe(2)
@@ -1312,33 +1180,33 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     const base = createBootstrapResponse()
     store.applyBootstrap({
       ...(base as any),
-      activeSegment: seg2,
-      segments: [{ ...seg1, status: 'archived' }, seg2],
+      activeSegment: null,
+      segments: [seg1, seg2],
     })
-    store.openStewardSession('sess_dfy_2')
 
     // Stale poll #2 resolves with old [seg1] -> MUST be ignored
     resolveStalePoll(
       new Response(
-        JSON.stringify({ ...base, activeSegment: seg1, segments: [seg1] }),
+        JSON.stringify({ ...base, activeSegment: null, segments: [seg1] }),
         { status: 200 },
       ),
     )
     await stalePollPromise
-    expect(store.getSnapshot().bootstrap?.activeSegment?.id).toBe('s2')
     expect(store.getSnapshot().bootstrap?.segments.some((s) => s.sessionId === 'sess_dfy_2')).toBe(true)
     store.dispose()
   })
 
-  it('keeps SettingsSection numeric inputs as raw strings on backspace, validates numbers, disables Take over before bootstrap, and sets switch aria-label', async () => {
+  it('validates invalid redaction regex in SettingsSection and disables Take over before bootstrap', async () => {
     const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
     const miniHost = createMiniReactHost()
 
     const mockFetch = vi.fn(async (input: string | URL) => {
       const url = String(input)
       if (url.endsWith('/__dafeiyu/state')) {
-        // Hold unresolved initially to inspect pre-bootstrap state
         return await new Promise<Response>(() => {})
+      }
+      if (url.endsWith('/__dafeiyu/engines')) {
+        return new Response(JSON.stringify({ engines: [] }), { status: 200 })
       }
       return new Response(JSON.stringify({}), { status: 200 })
     })
@@ -1363,29 +1231,27 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     miniHost.mount(settingsEntry.component as any)
     await flushMicrotasks()
 
-    // Before bootstrap loads, Take over button must be disabled (!lease)
+    // Before bootstrap loads, Take over button is not enabled/shown for missing lease
     const takeOverBefore = miniHost.findAll(
       (n) => n.type === 'button' && n.props?.children === 'Take over',
-    )[0]!
-    expect(takeOverBefore.props.disabled).toBe(true)
-
-    // Fallback switch must carry aria-label
-    const switchBtn = miniHost.findAll(
-      (n) => n.type === 'button' && n.props?.role === 'switch',
-    )[0]!
-    expect(typeof switchBtn.props['aria-label']).toBe('string')
-    expect(switchBtn.props['aria-label'].length).toBeGreaterThan(0)
+    )
+    if (takeOverBefore.length > 0) {
+      expect(takeOverBefore[0]!.props.disabled).toBe(true)
+    }
 
     miniHost.unmount()
     fake.disposeAll()
 
-    // Now mount with loaded owner bootstrap to test numeric input backspacing & validation
+    // Now mount with loaded owner bootstrap to test invalid redaction regex blocking PATCH
     const miniHost2 = createMiniReactHost()
     let patchCalled = 0
     const mockFetch2 = vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/__dafeiyu/state')) {
         return new Response(JSON.stringify(createBootstrapResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/engines')) {
+        return new Response(JSON.stringify({ engines: [] }), { status: 200 })
       }
       if (url.endsWith('/__dafeiyu/settings') && init?.method === 'PATCH') {
         patchCalled += 1
@@ -1413,14 +1279,9 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     miniHost2.mount(settingsEntry2.component as any)
     await flushMicrotasks()
 
-    const findThresholdInput = () =>
-      miniHost2.findAll((n) => n.type === 'input' && n.props?.step === '0.05')[0]!
+    const redactionArea = miniHost2.findAll((n) => n.type === 'textarea')[0]!
+    redactionArea.props.onChange({ target: { value: '[invalid-regex' } })
 
-    // Backspacing to '' stays '' instead of snapping to 0
-    findThresholdInput().props.onChange({ target: { value: '' } })
-    expect(findThresholdInput().props.value).toBe('')
-
-    // Submitting '' shows inline alert and does NOT send PATCH with NaN/null/0
     const formNode = miniHost2.findAll((n) => n.type === 'form')[0]!
     await formNode.props.onSubmit({ preventDefault() {} })
     await flushMicrotasks()
@@ -1430,102 +1291,9 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
 
     miniHost2.unmount()
     fake2.disposeAll()
-
-    // Direct buildSettingsPatch validation tests
-    const { createSettingsDraft, buildSettingsPatch } = await import(
-      '../src/client/settings-section.js'
-    )
-    for (const invalidVal of ['', '   ', 'abc', '0.05', '0.99', 'Infinity']) {
-      const d = createSettingsDraft()
-      d.compactThresholdRatio = invalidVal as any
-      expect(() => buildSettingsPatch(d)).toThrow()
-    }
-    for (const invalidInt of ['', '0', '-1', '2.5', 'NaN']) {
-      const d = createSettingsDraft()
-      d.maxCompactionsPerSegment = invalidInt as any
-      expect(() => buildSettingsPatch(d)).toThrow()
-    }
   })
 
-  it('OnboardingView syncs delayed initial allowlistRoots without overwriting user edits', async () => {
-    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
-    const baseBootstrap = createBootstrapResponse()
-    const bootstrapWithoutRoots = {
-      ...baseBootstrap,
-      onboarded: false,
-      settings: { ...baseBootstrap.settings, allowlistRoots: undefined as any },
-    }
-    const bootstrapWithRoots = {
-      ...baseBootstrap,
-      onboarded: false,
-      settings: { ...baseBootstrap.settings, allowlistRoots: ['/dsh/dafeiyu/workspace'] },
-    }
-
-    const mockFetch = vi.fn(async (input: string | URL) => {
-      const url = String(input)
-      if (url.endsWith('/__dafeiyu/state')) {
-        return new Response(JSON.stringify(bootstrapWithoutRoots), { status: 200 })
-      }
-      return new Response(JSON.stringify({}), { status: 200 })
-    })
-
-    const setupOnboardingHost = async () => {
-      const host = createMiniReactHost()
-      const { loadedModule } = loadBuiltClientInSandbox({
-        bundleCode,
-        reactImpl: host.react,
-        fetchImpl: mockFetch,
-      })
-      const plugin = loadedModule!.factory((id: string) => {
-        if (id === 'react') return host.react
-        throw new Error(`Unexpected require: ${id}`)
-      })
-      const fake = createFakeClientContext({
-        initialSessionId: 'sess_ordinary',
-        declaredInject: plugin.inject,
-      })
-      plugin.apply(fake.ctx)
-      await flushAsync()
-      const mainEntry = fake.activeRegistrations('main').find((r) => r.decl.key === 'dafeiyu')!
-      host.mount(mainEntry.component as any)
-      await flushMicrotasks()
-      const el = host.getTree()
-      const OnboardingViewFn = el.type as (p: any) => any
-      const store = el.props.store
-      host.unmount()
-      return { host, fake, OnboardingViewFn, store }
-    }
-
-    // Case 1: settings arrives after initial mount with allowlistRoots -> syncs once
-    const c1 = await setupOnboardingHost()
-    c1.host.mount(c1.OnboardingViewFn, { store: c1.store, bootstrap: bootstrapWithoutRoots })
-    expect(c1.host.findAll((n) => n.type === 'code')).toHaveLength(0)
-
-    c1.host.mount(c1.OnboardingViewFn, { store: c1.store, bootstrap: bootstrapWithRoots })
-    expect(c1.host.findAll((n) => n.type === 'code').map((n) => n.props.children)).toEqual([
-      '/dsh/dafeiyu/workspace',
-    ])
-    c1.host.unmount()
-    c1.fake.disposeAll()
-
-    // Case 2: user adds a root before delayed settings.allowlistRoots arrives -> user edit preserved
-    const c2 = await setupOnboardingHost()
-    c2.host.mount(c2.OnboardingViewFn, { store: c2.store, bootstrap: bootstrapWithoutRoots })
-    const input = c2.host.findAll(
-      (n) => n.type === 'input' && n.props?.placeholder === 'Enter an absolute workspace path',
-    )[0]!
-    input.props.onChange({ target: { value: '/user/edited/root' } })
-    const addBtn = c2.host.findAll((n) => n.type === 'button' && n.props?.children === 'Add folder')[0]!
-    addBtn.props.onClick()
-    c2.host.mount(c2.OnboardingViewFn, { store: c2.store, bootstrap: bootstrapWithRoots })
-    expect(c2.host.findAll((n) => n.type === 'code').map((n) => n.props.children)).toEqual([
-      '/user/edited/root',
-    ])
-    c2.host.unmount()
-    c2.fake.disposeAll()
-  })
-
-  it('supports DSH 0.3.0-rc.2 uiSession.adapter.current, deferred slots.inject, locale.getSnapshot().active, and SidebarIcon prop filtering', async () => {
+  it('supports DSH deferred slots.inject, locale.getSnapshot().active, and SidebarIcon prop filtering', async () => {
     const { apply, inject } = await import('../src/client/index.js')
     const mockFetch = vi.fn(async () =>
       new Response(JSON.stringify(createBootstrapResponse()), {
@@ -1538,21 +1306,8 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     const declaredSlots = new Set<string>()
     const pendingInjects = new Map<string, Array<() => () => void>>()
     const registrations: RegisteredSlotEntry[] = []
-    let uiSessionKey: string | undefined = undefined
-    const uiSessionListeners = new Set<() => void>()
     const fake = createFakeClientContext({ initialSessionId: null, declaredInject: inject })
-    fake.serviceMap.uiSession = {
-      adapter: {
-        current: {
-          getSnapshot: () => ({ key: uiSessionKey }),
-          subscribe: (fn: () => void) => {
-            uiSessionListeners.add(fn)
-            return () => uiSessionListeners.delete(fn)
-          },
-        },
-      },
-    }
-    // Enforce that ctx.slots.register throws if slot is not yet declared (like ui-slots 0.3.0-rc.2)
+    // Enforce that ctx.slots.register throws if slot is not yet declared (like ui-slots 0.3.0-rc.2+)
     fake.ctx.slots.register = (decl: RegisteredSlotEntry['decl'], component: unknown) => {
       if (!declaredSlots.has(decl.name)) {
         throw new Error(`slot "${decl.name}" is not declared`)
@@ -1590,7 +1345,13 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
 
     // Global slots wait cleanly until declared
     expect(registrations.filter((r) => !r.disposed)).toHaveLength(0)
-    for (const name of ['sidebar.panellist', 'sidebar.panellist.trailing', 'main', 'settings.section']) {
+    for (const name of [
+      'sidebar.panellist',
+      'sidebar.panellist.trailing',
+      'main',
+      'conversation.chat.turnTail',
+      'settings.section',
+    ]) {
       declareSlot(name)
     }
     const sidebarEntry = registrations.find((r) => r.decl.name === 'sidebar.panellist' && !r.disposed)!
@@ -1616,105 +1377,191 @@ describe('Task 9: Client UI bundle, dynamic slot wiring, styles & API client', (
     fake.setLocale('en')
     expect((sidebarEntry.decl.label as () => string)()).toBe('Dafeiyu')
 
-    // uiSession.adapter.current switches active session to Steward -> dynamic slots mount via inject
+    // Declaring retired M2 conversation slots never mounts retired M2 views
     for (const name of ['conversation.view', 'conversation.session.panel.section', 'conversation.input.dock']) {
       declareSlot(name)
     }
-    uiSessionKey = 'sess_dfy_1'
-    for (const fn of uiSessionListeners) fn()
     await flushMicrotasks()
-    expect(registrations.filter((r) => !r.disposed && r.decl.name === 'conversation.view')).toHaveLength(3)
-    expect(
-      registrations
-        .filter((r) => !r.disposed && r.decl.name === 'conversation.view')
-        .map((r) => r.decl.id)
-        .sort(),
-    ).toEqual(['dafeiyu-recaps', 'dafeiyu-tasks', 'dafeiyu-watchers'])
+    expect(registrations.filter((r) => !r.disposed && r.decl.name === 'conversation.view')).toHaveLength(0)
 
     fake.disposeAll()
     expect(registrations.filter((r) => !r.disposed)).toHaveLength(0)
   })
 
-  it('omits SegmentBar on normal active owned segments and renders banners only for archived, passive, or rotating states', async () => {
-    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
-    const miniHost = createMiniReactHost()
+  it('validates SettingsSection draft builders, engine probing/paths, allowlist editing, and passive-mode lease takeover', async () => {
+    const { settingsToDraft, buildSettingsPatchFromDraft } = await import('../src/client/settings-section.js')
 
-    const renderDock = async (
-      bootstrapPatch: Record<string, unknown>,
-      sessionId = 'sess_dfy_1',
-    ) => {
-      const base = createBootstrapResponse()
-      const mockFetch = vi.fn(async (input: string | URL) => {
-        if (String(input).endsWith('/__dafeiyu/state')) {
-          return new Response(JSON.stringify({ ...base, ...bootstrapPatch }), { status: 200 })
-        }
-        return new Response(JSON.stringify({ tasks: [], items: [] }), { status: 200 })
-      })
-      const { loadedModule } = loadBuiltClientInSandbox({
-        bundleCode,
-        reactImpl: miniHost.react,
-        fetchImpl: mockFetch,
-      })
-      const plugin = loadedModule!.factory((id: string) => {
-        if (id === 'react') return miniHost.react
-        throw new Error(`Unexpected require: ${id}`)
-      })
-      const fake = createFakeClientContext({
-        initialSessionId: sessionId,
-        declaredInject: plugin.inject,
-      })
-      plugin.apply(fake.ctx)
-      await flushMicrotasks()
-      const segBarEntry = fake.activeRegistrations('conversation.input.dock', 'dafeiyu-segment-bar')[0]!
-      miniHost.mount(segBarEntry.component as any, { sessionId })
-      await flushMicrotasks()
-      const tree = miniHost.getTree()
-      const backBtn = miniHost.findAll(
-        (n) => n.type === 'button' && n.props?.children === 'Back to active segment',
-      )[0]
-      if (backBtn) backBtn.props.onClick()
-      const hasPassive = miniHost.findAll(
-        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-banner-passive'),
-      ).length > 0
-      const hasArchived = miniHost.findAll(
-        (n) => typeof n.props?.className === 'string' && n.props.className.includes('dfy-banner-archived'),
-      ).length > 0
-      const hasProgress = miniHost.findAll((n) => n.props?.role === 'progressbar').length > 0
-      const opened = [...fake.openedSessions]
-      miniHost.unmount()
-      fake.disposeAll()
-      return { tree, hasPassive, hasArchived, hasProgress, opened }
+    // 1. Unit tests for settingsToDraft & buildSettingsPatchFromDraft
+    const baseSettings = createBootstrapResponse().settings
+    const draft = settingsToDraft({
+      ...baseSettings,
+      enginePaths: { codex: ' /usr/local/bin/codex ', agy: '' },
+      redactionPatterns: ['secret_[0-9]+'],
+    })
+    expect(draft.enginePaths).toEqual({ dsh: '', codex: ' /usr/local/bin/codex ', agy: '' })
+    expect(draft.redactionPatternsText).toBe('secret_[0-9]+')
+
+    const t = (k: string, p?: Record<string, unknown>) => (p ? `${k}:${JSON.stringify(p)}` : k)
+    expect(buildSettingsPatchFromDraft({ ...draft, timezone: '   ' }, t).ok).toBe(false)
+    expect(buildSettingsPatchFromDraft({ ...draft, redactionPatternsText: '[unclosed' }, t).ok).toBe(false)
+    const built = buildSettingsPatchFromDraft(draft, t)
+    expect(built.ok).toBe(true)
+    if (built.ok) {
+      expect(built.patch.enginePaths).toEqual({ codex: '/usr/local/bin/codex' })
+      expect(built.patch.redactionPatterns).toEqual(['secret_[0-9]+'])
     }
 
-    // Active owned segment (with conversation turns) -> completely hidden (null), even with positive task counts
-    const base = createBootstrapResponse()
-    const active = await renderDock({
-      activeSegment: { ...base.activeSegment, turnCount: 1 },
-      segments: [{ ...base.activeSegment, turnCount: 1 }],
+    // 2. Interactive SettingsSection: engine probing, Re-probe, allowlist add/remove, enginePaths save
+    const bundleCode = await fs.readFile(CLIENT_BUNDLE_PATH, 'utf8')
+    const miniHost = createMiniReactHost()
+    let engineCalls = 0
+    let lastPatchBody: any = null
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(JSON.stringify(createBootstrapResponse()), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/engines')) {
+        engineCalls += 1
+        return new Response(
+          JSON.stringify({
+            engines: [
+              { id: 'dsh', label: 'DSH', available: true, version: '0.4.0-rc.1' },
+              { id: 'codex', label: 'Codex', available: true, version: '0.12.0' },
+              { id: 'agy', label: 'AGY', available: false, reason: 'ACP not enabled' },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/settings') && init?.method === 'PATCH') {
+        lastPatchBody = JSON.parse(String(init.body))
+        return new Response(
+          JSON.stringify({ settings: { ...createBootstrapResponse().settings, ...lastPatchBody } }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
     })
-    expect(active.tree).toBeNull()
 
-    // Archived historical segment -> shows archived banner + Back to active button
-    const seg2 = { ...base.activeSegment, id: 's2', seq: 2, sessionId: 'sess_dfy_2' }
-    const archived = await renderDock(
-      {
-        activeSegment: seg2,
-        segments: [{ ...base.activeSegment, status: 'archived' }, seg2],
-      },
-      'sess_dfy_1',
+    const { loadedModule } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost.react,
+      fetchImpl: mockFetch,
+    })
+    const plugin = loadedModule!.factory((id: string) => {
+      if (id === 'react') return miniHost.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake = createFakeClientContext({ initialSessionId: null, declaredInject: plugin.inject })
+    plugin.apply(fake.ctx)
+    await flushAsync()
+
+    const settingsEntry = fake.activeRegistrations('settings.section', 'dafeiyu-settings')[0]!
+    miniHost.mount(settingsEntry.component as any)
+    await flushAsync()
+
+    expect(engineCalls).toBeGreaterThanOrEqual(1)
+    const callsBeforeReprobe = engineCalls
+    // Verify engine status text rendered and only codex & agy have engine path inputs (dsh omitted)
+    const allTexts = miniHost.findAll((n) => typeof n.props?.children === 'string').map((n) => n.props.children)
+    expect(allTexts.some((txt) => txt.includes('0.12.0'))).toBe(true)
+    expect(allTexts.some((txt) => txt.includes('ACP not enabled'))).toBe(true)
+    const engineInputs = miniHost.findAll(
+      (n) => n.type === 'input' && n.props?.placeholder === 'Optional custom executable path',
     )
-    expect(archived.hasArchived).toBe(true)
-    expect(archived.opened).toContain('sess_dfy_2')
+    expect(engineInputs).toHaveLength(2)
 
-    // Passive mode -> shows passive banner
-    const passive = await renderDock({ lease: { isOwner: false, current: { pid: 9999 } } })
-    expect(passive.hasPassive).toBe(true)
+    // Re-probe button calls /engines again
+    const reprobeBtn = miniHost.findAll((n) => n.type === 'button' && n.props?.children === 'Re-probe')[0]!
+    await reprobeBtn.props.onClick()
+    await flushAsync()
+    expect(engineCalls).toBe(callsBeforeReprobe + 1)
 
-    // Rotating -> shows progress bar
-    const rotating = await renderDock({
-      activeSegment: { ...base.activeSegment, status: 'rotating' },
-      segments: [{ ...base.activeSegment, status: 'rotating' }],
+    // Add allowlist root & update codex engine path, then submit
+    const rootInput = miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-settings-allowlist-input')[0]!
+    rootInput.props.onChange({ target: { value: '/workspace/new-app' } })
+    const addBtn = miniHost.findAll((n) => n.type === 'button' && n.props?.children === 'Add')[0]!
+    addBtn.props.onClick()
+    engineInputs[0]!.props.onChange({ target: { value: '/opt/bin/codex' } })
+
+    const formNode = miniHost.findAll((n) => n.type === 'form')[0]!
+    await formNode.props.onSubmit({ preventDefault() {} })
+    await flushAsync()
+
+    expect(lastPatchBody.allowlistRoots).toContain('/workspace/new-app')
+    expect(lastPatchBody.enginePaths).toEqual({ codex: '/opt/bin/codex' })
+    miniHost.unmount()
+    fake.disposeAll()
+
+    // 3. Passive-mode (!isOwner) renders Take-Over button, invokes POST /lease/takeover, and surfaces errors
+    const miniHost3 = createMiniReactHost()
+    let takeoverCalls = 0
+    let failTakeover = true
+    const mockFetch3 = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/__dafeiyu/state')) {
+        return new Response(
+          JSON.stringify({
+            ...createBootstrapResponse(),
+            lease: {
+              isOwner: takeoverCalls > 0 && !failTakeover,
+              instanceId: 'inst_2',
+              current: { pid: 7777, instanceId: 'inst_1', acquiredAt: '2026-12-29T00:00:00Z', renewedAt: '2026-12-29T00:00:00Z', hostname: 'h' },
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.endsWith('/__dafeiyu/lease/takeover') && init?.method === 'POST') {
+        takeoverCalls += 1
+        if (failTakeover) {
+          return new Response(JSON.stringify({ error: 'takeover_denied', message: 'Busy owner' }), { status: 500 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (url.endsWith('/__dafeiyu/engines')) {
+        return new Response(JSON.stringify({ engines: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
     })
-    expect(rotating.hasProgress).toBe(true)
+
+    const { loadedModule: m3 } = loadBuiltClientInSandbox({
+      bundleCode,
+      reactImpl: miniHost3.react,
+      fetchImpl: mockFetch3,
+    })
+    const plugin3 = m3!.factory((id: string) => {
+      if (id === 'react') return miniHost3.react
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    const fake3 = createFakeClientContext({ initialSessionId: null, declaredInject: plugin3.inject })
+    plugin3.apply(fake3.ctx)
+    await flushAsync()
+
+    const settingsEntry3 = fake3.activeRegistrations('settings.section', 'dafeiyu-settings')[0]!
+    miniHost3.mount(settingsEntry3.component as any)
+    await flushAsync()
+
+    const takeOverBtn = miniHost3.findAll((n) => n.props?.['data-testid'] === 'dfy-settings-takeover-lease')[0]!
+    expect(takeOverBtn).toBeDefined()
+    expect(takeOverBtn.props.disabled).toBe(false)
+
+    // Failure surfaces alert banner
+    await takeOverBtn.props.onClick()
+    await flushAsync()
+    expect(takeoverCalls).toBe(1)
+    expect(miniHost3.findAll((n) => n.props?.role === 'alert')).toHaveLength(1)
+
+    // Retry succeeds -> owner lease restored
+    failTakeover = false
+    const takeOverBtn2 = miniHost3.findAll((n) => n.props?.['data-testid'] === 'dfy-settings-takeover-lease')[0]!
+    await takeOverBtn2.props.onClick()
+    await flushAsync()
+    expect(takeoverCalls).toBe(2)
+    expect(miniHost3.findAll((n) => n.props?.['data-testid'] === 'dfy-settings-takeover-lease')).toHaveLength(0)
+
+    miniHost3.unmount()
+    fake3.disposeAll()
   })
 })

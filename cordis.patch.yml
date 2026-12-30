@@ -2,26 +2,6 @@
     - id: dafeiyu
       name: dsh-dafeiyu
 
-    - id: preset-dafeiyu-steward
-      name: '@deepseek-ai/dsh-agent-preset'
-      config:
-        id: dafeiyu-steward
-        name: 大肥鱼总管
-        description: 持续在线的个人总管与任务调度助手
-        order: 90
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: >-
-                You are Dafeiyu, the user's continuous personal steward powered by {{model}}.
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: dafeiyu-policy
-            name: dsh-dafeiyu/policy
-            config:
-              role: steward
-
     - id: preset-dafeiyu-worker-readonly
       name: '@deepseek-ai/dsh-agent-preset'
       config:

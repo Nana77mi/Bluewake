@@ -1,9 +1,13 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import { sha256Hex } from '../shared/ids.js'
 import type { MatterState, MemoryLayer } from '../shared/m3-schemas.js'
 import type { TaskCardStatus } from '../shared/schemas.js'
+import { appendTimelineEvent } from './activity-view.js'
 import type { M3Store } from './m3-storage.js'
 import type { MemoryEngine } from './memory-engine.js'
 import type { DafeiyuStore } from './storage.js'
+import { normalizeDailyTime, parseDailyTimeFromCron } from './time-utils.js'
 
 export interface MigrationSummary {
   skipped: boolean
@@ -264,5 +268,249 @@ export async function runIdempotentM2ToM3Migration(
     importedMatters,
     carriedAllowlistCount,
     m2SegmentsPreserved,
+  }
+}
+
+export interface LegacyWatcherFileSummary {
+  id: string
+  name: string
+  mode: 'off' | 'observe' | 'auto'
+  templateId?: string
+  scheduleKind?: string
+  scheduleExpression?: string
+}
+
+export interface LegacyWatchersAndSinksAuditResult {
+  skipped: boolean
+  migratedDailyRecapCommitmentId?: string
+  migratedDailyRecapState?: 'active' | 'paused'
+  detectedWatchers: LegacyWatcherFileSummary[]
+  detectedSinkConnections: Array<{ id: string; sinkId: string; label: string; enabled: boolean }>
+  noticeRecorded: boolean
+}
+
+export interface AuditLegacyWatchersAndSinksOptions {
+  m2Store: DafeiyuStore
+  m3Store: M3Store
+  memoryEngine: MemoryEngine
+  language?: 'zh' | 'en'
+  now?: () => number
+}
+
+async function readLegacyWatcherSummaries(watchersDir: string): Promise<LegacyWatcherFileSummary[]> {
+  let entries: Array<{ name: string; isDirectory(): boolean }>
+  try {
+    entries = await fs.readdir(watchersDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+
+  const out: LegacyWatcherFileSummary[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const cfgPath = path.join(watchersDir, entry.name, 'watcher.json')
+    try {
+      const raw = await fs.readFile(cfgPath, 'utf8')
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      const id = typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : entry.name
+      const name = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : id
+      const mode =
+        parsed.mode === 'auto' || parsed.mode === 'observe' || parsed.mode === 'off'
+          ? parsed.mode
+          : 'off'
+      const schedule =
+        parsed.schedule && typeof parsed.schedule === 'object'
+          ? (parsed.schedule as Record<string, unknown>)
+          : undefined
+      out.push({
+        id,
+        name,
+        mode,
+        ...(typeof parsed.templateId === 'string' ? { templateId: parsed.templateId } : {}),
+        ...(typeof schedule?.kind === 'string' ? { scheduleKind: schedule.kind } : {}),
+        ...(typeof schedule?.expression === 'string'
+          ? { scheduleExpression: schedule.expression }
+          : {}),
+      })
+    } catch {
+      // Ignore unreadable or non-JSON legacy watcher entries without modifying disk.
+    }
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id))
+}
+
+/**
+ * Strictly read-only, one-shot, idempotent audit & explicit migration of legacy on-disk
+ * `$DSH_HOME/dafeiyu/watchers/*\/watcher.json` and `dafeiyu_v1.sink_connections`.
+ *
+ * Policy:
+ * - Never deletes or mutates legacy watcher files or `dafeiyu_v1` records.
+ * - Migrates `daily-recap` (`mode: 'auto'` -> `'active'`, `mode: 'observe'` -> `'paused'`)
+ *   into a native `daily_recap` commitment so user-expected daily summaries are preserved
+ *   without ever silently activating an observe-only or unauthorized schedule.
+ * - Emits one jargon-free Timeline notice whenever non-off legacy watchers or sink connections
+ *   (e.g. Webhook / Markdown Export) are detected so retired integrations never silently vanish.
+ */
+export async function auditAndMigrateLegacyWatchersAndSinks(
+  opts: AuditLegacyWatchersAndSinksOptions,
+): Promise<LegacyWatchersAndSinksAuditResult> {
+  const meta = opts.m3Store.getCompanionMeta()
+  if (meta.legacyWatchersNoticedAt) {
+    return {
+      skipped: true,
+      detectedWatchers: [],
+      detectedSinkConnections: [],
+      noticeRecorded: false,
+    }
+  }
+
+  const nowMs = (opts.now ?? (() => Date.now()))()
+  const nowIso = new Date(nowMs).toISOString()
+  const lang = opts.language ?? opts.m2Store.getSettings().language ?? 'zh'
+
+  const detectedWatchers = await readLegacyWatcherSummaries(opts.m2Store.paths.watchersDir)
+  const detectedSinkConnections = opts.m2Store
+    .table('sink_connections')
+    .list()
+    .map((s) => ({
+      id: s.id,
+      sinkId: s.sinkId,
+      label: s.label,
+      enabled: s.enabled !== false,
+    }))
+
+  const activeOrObserveWatchers = detectedWatchers.filter((w) => w.mode !== 'off')
+  let migratedDailyRecapCommitmentId: string | undefined
+  let migratedDailyRecapState: 'active' | 'paused' | undefined
+  const detailParts: string[] = []
+
+  const dailyWatcher = activeOrObserveWatchers.find(
+    (w) => w.id === 'daily-recap' || w.templateId === 'daily-recap',
+  )
+  if (dailyWatcher) {
+    const dailyTime =
+      parseDailyTimeFromCron(dailyWatcher.scheduleExpression) ??
+      normalizeDailyTime(opts.m2Store.getSettings().dailyRecapTime) ??
+      '22:00'
+    const desiredState: 'active' | 'paused' = dailyWatcher.mode === 'auto' ? 'active' : 'paused'
+    const existingDaily = opts.m3Store
+      .table('commitments')
+      .list()
+      .find(
+        (c) =>
+          (c.state === 'active' || c.state === 'paused') &&
+          (c.kind === 'daily_recap' || c.triggerSpec.linkedWatcherId === 'daily-recap'),
+      )
+
+    if (!existingDaily) {
+      const statement =
+        lang === 'en'
+          ? `Summarize today's work every day at ${dailyTime}`
+          : `每天 ${dailyTime} 帮我总结今天的工作`
+      const conditionSummary =
+        lang === 'en'
+          ? `Daily work recap at ${dailyTime} across consented tools`
+          : `每天 ${dailyTime} 汇总已授权工具里的当日工作进展与待办`
+      const created = await opts.memoryEngine.upsertCommitment({
+        id: 'cmt_m2_daily_recap',
+        actor: 'user_asked',
+        statement,
+        kind: 'daily_recap',
+        state: desiredState,
+        actionPolicy: 'notify_only',
+        triggerSpec: {
+          conditionSummary,
+          dailyTime,
+          linkedWatcherId: dailyWatcher.id,
+        },
+      })
+      migratedDailyRecapCommitmentId = created.id
+      migratedDailyRecapState = desiredState
+    } else {
+      migratedDailyRecapCommitmentId = existingDaily.id
+      migratedDailyRecapState = existingDaily.state === 'active' ? 'active' : 'paused'
+    }
+
+    detailParts.push(
+      desiredState === 'active'
+        ? lang === 'en'
+          ? `Migrated your daily ${dailyTime} work recap into an active follow-up.`
+          : `已将原有每天 ${dailyTime} 的每日回顾保留为自动跟进。`
+        : lang === 'en'
+          ? `Found a daily ${dailyTime} recap config (observe-only) and kept it paused — resume anytime or ask in chat.`
+          : `检测到原有每天 ${dailyTime} 的每日回顾配置（原为观察模式），已保留为暂停状态，随时可点击恢复或在对话中重新开启。`,
+    )
+  }
+
+  const dotWatcher = activeOrObserveWatchers.find(
+    (w) => w.id === 'dot-companion' || w.templateId === 'dot-companion',
+  )
+  if (dotWatcher) {
+    detailParts.push(
+      lang === 'en'
+        ? 'Background companion checks are now managed directly in Customize.'
+        : '原有的定时伴侣留意规则现已统一由「自定义」里的后台持续留意控制。',
+    )
+  }
+
+  const otherWatchers = activeOrObserveWatchers.filter(
+    (w) => w !== dailyWatcher && w !== dotWatcher,
+  )
+  if (otherWatchers.length > 0) {
+    const names = otherWatchers.map((w) => w.name).join('、')
+    detailParts.push(
+      lang === 'en'
+        ? `Legacy custom watch rules (${names}) no longer auto-run; ask me in chat to recreate any ongoing follow-ups (original files remain on disk).`
+        : `旧版自定义关注规则（${names}）不再自动运行，需要继续跟进可直接用自然语言告诉我（原文件均已完整保留）。`,
+    )
+  }
+
+  const retiredSinks = detectedSinkConnections.filter(
+    (s) => s.enabled && (s.sinkId === 'webhook' || s.sinkId === 'markdown-export'),
+  )
+  if (retiredSinks.length > 0) {
+    const labels = retiredSinks.map((s) => `${s.label} (${s.sinkId})`).join('、')
+    detailParts.push(
+      lang === 'en'
+        ? `Retired external export/push targets (${labels}) are no longer executed automatically; configure the optional local Markdown knowledge base in Customize if needed.`
+        : `已退役的外部推送或自动导出配置（${labels}）不再自动执行；如需沉淀本地笔记可在「自定义 → 外部知识库」中按需配置。`,
+    )
+  }
+
+  let noticeRecorded = false
+  if (detailParts.length > 0) {
+    await appendTimelineEvent(
+      opts.m3Store,
+      {
+        kind: 'catchup_completed',
+        title:
+          lang === 'en'
+            ? 'Previous scheduled configurations reviewed'
+            : '已完成原有定时配置的无损整理',
+        detail: detailParts.join(' '),
+        sourceLabel: lang === 'en' ? 'Config migration' : '配置迁移',
+        ...(migratedDailyRecapCommitmentId
+          ? { commitmentId: migratedDailyRecapCommitmentId }
+          : {}),
+        notifiedUser: false,
+        createdAt: nowIso,
+      },
+      nowMs,
+    )
+    noticeRecorded = true
+  }
+
+  await opts.m3Store.updateCompanionMeta((cur) => ({
+    ...cur,
+    legacyWatchersNoticedAt: nowIso,
+  }))
+
+  return {
+    skipped: false,
+    ...(migratedDailyRecapCommitmentId ? { migratedDailyRecapCommitmentId } : {}),
+    ...(migratedDailyRecapState ? { migratedDailyRecapState } : {}),
+    detectedWatchers,
+    detectedSinkConnections,
+    noticeRecorded,
   }
 }

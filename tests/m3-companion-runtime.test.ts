@@ -293,8 +293,7 @@ function createHarness(opts?: Parameters<typeof makeMockCtx>[0] & {
   const adapter = new DshRuntimeAdapter({
     ctx: mock.ctx,
     store: legacyStore,
-    isArchivedStewardSession: () => false,
-    getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+    isArchivedSession: () => false,
   })
 
   const companionCwd = path.join(paths.root, 'companion')
@@ -961,30 +960,20 @@ describe('M3 Companion Runtime (Task 2)', () => {
     expect(readRes.status).toBe(200)
     expect(readRes.json.unreadCount).toBe(0)
 
-    // Legacy workspace toggle
-    const wsRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/legacy-workspace`, {
-      headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
-      body: { hidden: false, archived: true },
-    })
-    expect(wsRes.status).toBe(200)
-    expect(wsRes.json.legacyWorkspace.hidden).toBe(false)
-    expect(wsRes.json.legacyWorkspace.archived).toBe(true)
+    // Retired M2 compat routes must no longer be mounted
+    await expect(
+      invokeRoute(routes, 'POST', `${API_PREFIX}/companion/legacy-workspace`, {
+        headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
+        body: { hidden: false, archived: true },
+      }),
+    ).rejects.toThrow(/No route matched/)
 
-    // Mode switch
-    const modeRes = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/mode`, {
-      headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
-      body: { mode: 'legacy_m2' },
-    })
-    expect(modeRes.status).toBe(200)
-    expect(modeRes.json.state.mode).toBe('legacy_m2')
-
-    // Invalid mode returns structured 400
-    const badMode = await invokeRoute(routes, 'POST', `${API_PREFIX}/companion/mode`, {
-      headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
-      body: { mode: 'invalid' },
-    })
-    expect(badMode.status).toBe(400)
-    expect(badMode.json.code).toBe('validation_error')
+    await expect(
+      invokeRoute(routes, 'POST', `${API_PREFIX}/companion/mode`, {
+        headers: { 'x-dafeiyu-csrf': '1', 'content-type': 'application/json' },
+        body: { mode: 'legacy_m2' },
+      }),
+    ).rejects.toThrow(/No route matched/)
 
     // Invalid history limit returns structured 400
     const badHistory = await invokeRoute(routes, 'GET', `${API_PREFIX}/companion/history?limit=999`)

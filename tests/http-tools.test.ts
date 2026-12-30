@@ -4,11 +4,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULTS, PRESET_STEWARD, PRESET_WORKER_READONLY, PRESET_WORKER_WRITE } from '../src/shared/constants.js'
+import { DEFAULTS, PRESET_WORKER_READONLY, PRESET_WORKER_WRITE } from '../src/shared/constants.js'
 import { dafeiyuDomainSchemas } from '../src/host/storage.js'
 import DafeiyuService from '../src/host/index.js'
 import * as policyPlugin from '../src/host/policy.js'
-import { registerStewardTools } from '../src/host/tools.js'
 import { createTempDshHome } from './setup.js'
 
 interface RegisteredWebRoute {
@@ -411,62 +410,59 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
 
     // Mismatched Origin -> 403
     const evilRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: 'https://evil.example',
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ title: 'Evil CSRF task' }),
+      body: JSON.stringify({ timezone: 'UTC' }),
     })
     expect(evilRes.status).toBe(403)
 
     // Missing Origin without X-Dafeiyu-CSRF: 1 -> 403
     const noCsrfRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ title: 'No CSRF header' }),
+      body: JSON.stringify({ timezone: 'UTC' }),
     })
     expect(noCsrfRes.status).toBe(403)
 
-    // Matching Origin -> 201
+    // Matching Origin -> 200
     const okRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: 'http://127.0.0.1:3080',
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ title: 'Legit task', description: 'Run check' }),
+      body: JSON.stringify({ timezone: 'Asia/Shanghai' }),
     })
-    expect(okRes.status).toBe(201)
-    expect(okRes.json?.card?.id).toMatch(/^tc_/)
-    expect(okRes.json?.card?.title).toBe('Legit task')
+    expect(okRes.status).toBe(200)
+    expect(okRes.json?.settings?.timezone).toBe('Asia/Shanghai')
 
-    // Absent Origin WITH X-Dafeiyu-CSRF: 1 -> 201
+    // Absent Origin WITH X-Dafeiyu-CSRF: 1 -> 200
     const csrfTokenRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         'x-dafeiyu-csrf': '1',
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ title: 'Token header task' }),
+      body: JSON.stringify({ timezone: 'UTC' }),
     })
-    expect(csrfTokenRes.status).toBe(201)
+    expect(csrfTokenRes.status).toBe(200)
+    expect(csrfTokenRes.json?.settings?.timezone).toBe('UTC')
   })
 
   it('returns 409 with ownerPid on mutating requests while passive, while GET /__dafeiyu/state returns 200 (Review Focus #5)', async () => {
-    // Use current process PID as foreign holder? No, fake an alive PID with different instanceId!
-    // OwnerLease considers any PID where process.kill(pid, 0) succeeds as alive. process.pid is guaranteed alive,
-    // and OwnerLease generates a fresh instanceId per instance so instanceId !== 'foreign_inst'.
     const { web, dafeiyu } = await bootHarness({ foreignOwnerPid: process.pid })
     expect(dafeiyu.lease.status().isOwner).toBe(false)
 
@@ -479,18 +475,17 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(getRes.json?.lease?.isOwner).toBe(false)
 
     const postRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: 'http://127.0.0.1:3080',
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ title: 'Should be blocked in passive mode' }),
+      body: JSON.stringify({ timezone: 'Europe/London' }),
     })
     expect(postRes.status).toBe(409)
     expect(postRes.json?.ownerPid).toBe(process.pid)
-    expect(dafeiyu.tasks.listCards()).toHaveLength(0)
 
     // Takeover while holder PID is alive still returns 409 (does not steal from live process)
     const takeoverWhileAlive = await web.dispatch({
@@ -504,179 +499,22 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(takeoverWhileAlive.status).toBe(409)
   })
 
-  it('mounts Steward tools ONLY for steward role, exposes zero authority-granting tools, rejects foreign sessions, and matches HTTP parity (Review Focus #5)', async () => {
-    const { ctx, web, tools, dafeiyu } = await bootHarness()
+  it('worker policies do not mount steward tools and cordis.patch.yml defines only worker presets', async () => {
+    const { ctx, tools } = await bootHarness()
 
-    // Worker policy must NOT register Steward tools
     const roFiber = ctx.plugin(policyPlugin, { role: 'worker-readonly' })
     await roFiber
     expect(tools.registered.size).toBe(0)
     await roFiber.dispose()
 
-    // Steward policy registers the exact 13 allowed Steward tools (8 M1 + 5 M2)
-    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
-    await stewardFiber
-    const toolNames = Array.from(tools.registered.keys()).sort()
-    expect(toolNames).toEqual([
-      'dafeiyu_cancel_task',
-      'dafeiyu_create_task',
-      'dafeiyu_dispatch_task',
-      'dafeiyu_list_tasks',
-      'dafeiyu_list_watchers',
-      'dafeiyu_read_recap',
-      'dafeiyu_read_task_result',
-      'dafeiyu_run_watcher',
-      'dafeiyu_scan_history',
-      'dafeiyu_schedule_followup',
-      'dafeiyu_search_memory',
-      'dafeiyu_set_watcher_mode',
-      'dafeiyu_update_task',
-    ])
-
-    // Verify no authority-granting tools exist
-    for (const forbidden of [
-      'dafeiyu_resolve_attention',
-      'dafeiyu_accept_candidate',
-      'dafeiyu_update_settings',
-      'dafeiyu_force_takeover',
-      'dafeiyu_answer_question',
-      'dafeiyu_accept_habit',
-    ]) {
-      expect(tools.registered.has(forbidden)).toBe(false)
-    }
-
-    // Ensure an active Steward segment exists
-    const seg = await dafeiyu.segments.ensureActiveSegment()
-
-    // Ordinary (non-Steward) session calling dafeiyu_create_task must reject cleanly without mutating task_cards
-    const createTool = tools.registered.get('dafeiyu_create_task')!
-    await expect(
-      createTool.execute(
-        { title: 'Foreign injection attempt' },
-        { agent: { session: { id: 'ordinary_user_sess_1' } } },
-      ),
-    ).rejects.toThrow(/Steward/i)
-    expect(dafeiyu.tasks.listCards()).toHaveLength(0)
-
-    // Active Steward session calling dafeiyu_create_task succeeds and matches POST /__dafeiyu/tasks shape
-    const toolCreated = (await createTool.execute(
-      { title: 'Parity task', description: 'Same shape', priority: 'high' },
-      { agent: { session: { id: seg.sessionId } } },
-    )) as { card: any }
-
-    const httpCreated = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
-      headers: {
-        host: '127.0.0.1:3080',
-        origin: 'http://127.0.0.1:3080',
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ title: 'Parity task', description: 'Same shape', priority: 'high' }),
-    })
-
-    expect(httpCreated.status).toBe(201)
-    expect(toolCreated.card.id).toMatch(/^tc_/)
-    expect(httpCreated.json.card.id).toMatch(/^tc_/)
-    expect(Object.keys(toolCreated.card).sort()).toEqual(Object.keys(httpCreated.json.card).sort())
-    expect(toolCreated.card.status).toBe('todo')
-    expect(httpCreated.json.card.status).toBe('todo')
-
-    await stewardFiber.dispose()
-  })
-
-  it('hard-blocks workspace-write dispatch on system-initiated wakeup even under danger-full-access, then resets to user on turn/end (Review Focus #4)', async () => {
-    const { ctx, tools, agents, dafeiyu, emitDsh, waterfallDsh } = await bootHarness()
-    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
-    await stewardFiber
-
-    const seg = await dafeiyu.segments.ensureActiveSegment()
-    // Simulate Steward session running under danger-full-access
-    dafeiyu.segments.setSessionAccessMode(seg.sessionId, 'danger-full-access')
-    const stewardAgent = agents.service.get(seg.sessionId)
-    stewardAgent.session.header.sandbox = 'danger-full-access'
-
-    // Deliver a system wakeup with wake: true -> markTurnStart('system') MUST occur BEFORE agent.followup!
-    let turnOriginWhenFollowupRan: string | undefined
-    const origFollowup = stewardAgent.followup.bind(stewardAgent)
-    stewardAgent.followup = async (msg: any) => {
-      turnOriginWhenFollowupRan = dafeiyu.resolveOwnership(seg.sessionId, stewardAgent)?.turnOrigin
-      return origFollowup(msg)
-    }
-
-    await dafeiyu.segments.enqueueInput('Background task finished', { wake: true, origin: 'system' })
-    expect(turnOriginWhenFollowupRan).toBe('system')
-    expect(dafeiyu.resolveOwnership(seg.sessionId, stewardAgent)?.turnOrigin).toBe('system')
-
-    // Registered monotonic guard on ctx.tools.guard MUST deny workspace-write dispatch during system turn
-    const deniedReasons = tools.guards
-      .map((g) =>
-        g({
-          name: 'dafeiyu_dispatch_task',
-          arguments: {
-            prompt: 'Write files',
-            cwd: dafeiyu.store.paths.workspaceDir,
-            permissionTier: 'workspace-write',
-          },
-          agent: stewardAgent,
-        }),
-      )
-      .filter(Boolean)
-    expect(deniedReasons.length).toBeGreaterThan(0)
-
-    // Pre-execute waterfall MUST also deny workspace-write dispatch during system turn
-    const preDecision = await waterfallDsh(
-      'tools/pre-execute',
-      {
-        name: 'dafeiyu_dispatch_task',
-        arguments: {
-          prompt: 'Write files',
-          cwd: dafeiyu.store.paths.workspaceDir,
-          permissionTier: 'workspace-write',
-        },
-        agent: stewardAgent,
-      },
-      async () => ({ kind: 'allow' }),
-    )
-    expect(preDecision).toMatchObject({ kind: 'deny' })
-
-    // Readonly dispatch remains allowed during system turn
-    const roGuardDenials = tools.guards
-      .map((g) =>
-        g({
-          name: 'dafeiyu_dispatch_task',
-          arguments: {
-            prompt: 'Read logs',
-            cwd: dafeiyu.store.paths.workspaceDir,
-            permissionTier: 'readonly',
-          },
-          agent: stewardAgent,
-        }),
-      )
-      .filter(Boolean)
-    expect(roGuardDenials).toHaveLength(0)
-
-    // Emit turn/end -> turnOrigin resets to 'user' cleanly
-    emitDsh('session/event', stewardAgent.session, { type: 'turn/end' })
-    await new Promise((r) => setTimeout(r, 10))
-    expect(dafeiyu.segments.getTurnOrigin(seg.sessionId)).toBe('user')
-
-    const nextHumanDenials = tools.guards
-      .map((g) =>
-        g({
-          name: 'dafeiyu_dispatch_task',
-          arguments: {
-            prompt: 'Write files',
-            cwd: dafeiyu.store.paths.workspaceDir,
-            permissionTier: 'workspace-write',
-          },
-          agent: stewardAgent,
-        }),
-      )
-      .filter(Boolean)
-    expect(nextHumanDenials).toHaveLength(0)
-
-    await stewardFiber.dispose()
+    const patchRaw = await fs.readFile(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8')
+    expect(patchRaw).toContain('dsh-dafeiyu')
+    expect(patchRaw).not.toContain('dafeiyu-steward')
+    expect(patchRaw).toContain(PRESET_WORKER_READONLY)
+    expect(patchRaw).toContain(PRESET_WORKER_WRITE)
+    expect(patchRaw).toContain('dsh-dafeiyu/policy')
+    expect(patchRaw).toContain('compaction-basic')
+    expect(patchRaw).not.toContain('tool-ask-user')
   })
 
   it('wires approval/request to AttentionItem (+30m) and honors approval policy never-precedence + non-owned passthrough', async () => {
@@ -837,56 +675,13 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     await workerFiber.dispose()
   })
 
-  it('dafeiyu_search_memory searches memory/segments/recaps bounded to <=10 hits of <=300 chars and cordis.patch.yml defines required presets', async () => {
-    const { ctx, tools, temp, dafeiyu } = await bootHarness()
-    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
-    await stewardFiber
-
-    const seg = await dafeiyu.segments.ensureActiveSegment()
-    const longLine = `Important needle keyword ${'x'.repeat(500)}`
-    await fs.writeFile(path.join(temp.dshHome, 'dafeiyu', 'memory', 'MEMORY.md'), `${longLine}\n`, 'utf8')
-    await fs.writeFile(
-      path.join(temp.dshHome, 'dafeiyu', 'segments', 'handoff-0001.md'),
-      Array.from({ length: 15 }, (_, i) => `Line ${i}: needle match`).join('\n'),
-      'utf8',
-    )
-    await fs.writeFile(
-      path.join(temp.dshHome, 'dafeiyu', 'recaps', '2026-12-15.md'),
-      'Recap needle summary\n',
-      'utf8',
-    )
-
-    const searchTool = tools.registered.get('dafeiyu_search_memory')!
-    const res = (await searchTool.execute(
-      { query: 'NEEDLE' },
-      { agent: { session: { id: seg.sessionId } } },
-    )) as { hits: Array<{ file: string; line: number; snippet: string }> }
-
-    expect(res.hits.length).toBeGreaterThan(0)
-    expect(res.hits.length).toBeLessThanOrEqual(10)
-    for (const hit of res.hits) {
-      expect(hit.snippet.length).toBeLessThanOrEqual(300)
-    }
-
-    const patchRaw = await fs.readFile(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8')
-    expect(patchRaw).toContain('dsh-dafeiyu')
-    expect(patchRaw).toContain(PRESET_STEWARD)
-    expect(patchRaw).toContain(PRESET_WORKER_READONLY)
-    expect(patchRaw).toContain(PRESET_WORKER_WRITE)
-    expect(patchRaw).toContain('dsh-dafeiyu/policy')
-    expect(patchRaw).toContain('compaction-basic')
-    expect(patchRaw).not.toContain('tool-ask-user')
-
-    await stewardFiber.dispose()
-  })
-
-  it('supports onboarding, segments, tasks, runs, attention, and settings HTTP endpoints with Zod validation and C26 cleanup', async () => {
-    const { web, agents, dafeiyu, serviceFiber } = await bootHarness()
+  it('serves read-only task/run/output and PATCH settings endpoints, creates workers with origin:side, and cleans up on dispose', async () => {
+    const { web, agents, dafeiyu, emitDsh, serviceFiber } = await bootHarness()
 
     // Invalid JSON -> 400
     const badJson = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: 'http://127.0.0.1:3080',
@@ -897,147 +692,71 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
 
     // Zod validation failure -> 400
     const badBody = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: 'http://127.0.0.1:3080',
       },
-      body: JSON.stringify({ title: '' }),
+      body: JSON.stringify({ language: 'fr' }),
     })
     expect(badBody.status).toBe(400)
 
-    // Onboarding creates first Steward segment as a normal root session (no `origin: 'side'`)
-    // so it appears inside the dedicated Dafeiyu workspace in DSH's sidebar.
-    const onboardRes = await web.dispatch({
+    // Retired M2 mutation routes return 404/405
+    const retiredOnboard = await web.dispatch({
       method: 'POST',
       url: '/__dafeiyu/onboard',
-      headers: {
-        host: '127.0.0.1:3080',
-        origin: 'http://127.0.0.1:3080',
-      },
-      body: JSON.stringify({
-        displayName: 'Dafeiyu',
-        language: 'en',
-        allowlistRoots: [dafeiyu.store.paths.workspaceDir],
-      }),
-    })
-    expect(onboardRes.status).toBe(200)
-    expect(onboardRes.json?.state?.onboarded).toBe(true)
-    expect(onboardRes.json?.activeSegment?.seq).toBe(1)
-    expect(agents.createdCalls[0]?.meta?.origin).toBeUndefined()
-    expect(agents.createdCalls[0]?.meta?.agentPreset).toBe(PRESET_STEWARD)
-
-    // Rotate segment + read handoff
-    const rotateRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/segments/rotate',
-      headers: {
-        host: '127.0.0.1:3080',
-        origin: 'http://127.0.0.1:3080',
-      },
-      body: JSON.stringify({ reason: 'manual' }),
-    })
-    expect(rotateRes.status).toBe(200)
-    expect(rotateRes.json?.segment?.seq).toBe(2)
-
-    const seg1 = dafeiyu.segments.listSegments().find((s) => s.seq === 1)!
-    const handoffRes = await web.dispatch({
-      method: 'GET',
-      url: `/__dafeiyu/segments/${seg1.id}/handoff`,
-      headers: { host: '127.0.0.1:3080' },
-    })
-    expect(handoffRes.status).toBe(200)
-    expect(handoffRes.json?.markdown).toContain('Steward Segment Handoff')
-
-    // Dispose plugin -> all AgentHandles disposed (C26)
-    await serviceFiber.dispose()
-    expect(agents.disposedIds).toContain(seg1.sessionId)
-    expect(agents.handles.size).toBe(0)
-  })
-
-  it('exercises remaining task/run/attention/settings/takeover HTTP endpoints, worker origin:side, quiet hours, and archived read-only enforcement', async () => {
-    const { ctx, web, agents, tools, dafeiyu, emitDsh } = await bootHarness()
-    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
-    await stewardFiber
-
-    await dafeiyu.completeOnboarding({
-      displayName: 'Dafeiyu',
-      language: 'en',
-      timezone: 'UTC',
-      quietHours: { start: '00:00', end: '00:00' }, // disable quiet hours for deterministic wake check
-      allowlistRoots: [dafeiyu.store.paths.workspaceDir],
-    })
-
-    // Candidate accept & dismiss
-    const c1 = (await dafeiyu.createTask({ title: 'Cand 1', origin: 'watcher', isCandidate: true, sourceRef: 'src:1' })).card!
-    const c2 = (await dafeiyu.createTask({ title: 'Cand 2', origin: 'watcher', isCandidate: true, sourceRef: 'src:2' })).card!
-
-    const acceptRes = await web.dispatch({
-      method: 'POST',
-      url: `/__dafeiyu/tasks/${c1.id}/accept`,
       headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+      body: '{}',
     })
-    expect(acceptRes.status).toBe(200)
-    expect(acceptRes.json?.card?.status).toBe('todo')
+    expect(retiredOnboard.status).toBe(404)
 
-    const dismissRes = await web.dispatch({
+    const retiredPostTask = await web.dispatch({
       method: 'POST',
-      url: `/__dafeiyu/tasks/${c2.id}/dismiss`,
+      url: '/__dafeiyu/tasks',
       headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
+      body: JSON.stringify({ title: 'Nope' }),
     })
-    expect(dismissRes.status).toBe(200)
+    expect(retiredPostTask.status).toBe(405)
 
-    // PATCH task & list tasks
-    const patchTaskRes = await web.dispatch({
-      method: 'PATCH',
-      url: `/__dafeiyu/tasks/${c1.id}`,
-      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
-      body: JSON.stringify({ progressNote: 'Updated note' }),
+    // Dispatch a worker task internally and inspect via read-only GET /tasks, /runs, /runs/:id/output
+    await dafeiyu.store.updateSettings({ allowlistRoots: [dafeiyu.store.paths.workspaceDir] })
+    const c1 = (await dafeiyu.createTask({ title: 'Worker check', origin: 'manual', isCandidate: false })).card!
+    const dispatchRes = await dafeiyu.dispatchTask({
+      taskCardId: c1.id,
+      prompt: 'Inspect status',
+      engine: 'dsh',
+      cwd: dafeiyu.store.paths.workspaceDir,
+      permissionTier: 'readonly',
+      origin: 'user',
+      accessMode: 'workspace-write',
     })
-    expect(patchTaskRes.status).toBe(200)
-    expect(patchTaskRes.json?.card?.progressNote).toBe('Updated note')
-
-    const listRes = await web.dispatch({
-      method: 'GET',
-      url: '/__dafeiyu/tasks?status=todo',
-      headers: { host: '127.0.0.1:3080' },
-    })
-    expect(listRes.status).toBe(200)
-    expect(listRes.json?.tasks).toHaveLength(1)
-
-    // Dispatch via HTTP -> creates worker session with origin: 'side' & maxSteps: 30
-    const dispatchRes = await web.dispatch({
-      method: 'POST',
-      url: `/__dafeiyu/tasks/${c1.id}/dispatch`,
-      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
-      body: JSON.stringify({ prompt: 'Ask user a question', permissionTier: 'readonly' }),
-    })
-    expect(dispatchRes.status).toBe(200)
-    expect(dispatchRes.json?.status).toBe('running')
-    const runId = dispatchRes.json?.run?.id as string
-    const workerSessionId = dispatchRes.json?.run?.externalRef as string
+    expect(dispatchRes.status).toBe('running')
+    const runId = dispatchRes.run!.id
+    const workerSessionId = dispatchRes.run!.externalRef!
     const workerCreateCall = agents.createdCalls.find((c) => c.sessionId === workerSessionId)
     expect(workerCreateCall?.meta?.origin).toBe('side')
     expect(workerCreateCall?.meta?.agentPreset).toBe(PRESET_WORKER_READONLY)
     expect(workerCreateCall?.agentOptions?.maxSteps).toBe(DEFAULTS.taskMaxSteps)
-
-    // Worker ownership is registered synchronously during execution
     expect(dafeiyu.resolveOwnership(workerSessionId)?.role).toBe('worker')
 
-    // Emit worker turn/end with needs_input block and raw token counts
     emitDsh('session/event', { id: workerSessionId }, {
       type: 'turn/end',
-      text: 'Need input\n```dafeiyu-needs-input\n{"question":"Proceed with plan B?"}\n```',
+      text: 'All checks passed',
       usage: { inputTokens: 100, cachedTokens: 20, outputTokens: 25 },
     })
     await new Promise((r) => setTimeout(r, 25))
-
-    // Worker ownership unregistered and AgentHandle disposed immediately after exit (C26)
     expect(dafeiyu.resolveOwnership(workerSessionId)).toBeUndefined()
     expect(agents.disposedIds).toContain(workerSessionId)
 
-    // Check runs & output endpoints + attention list + answer endpoint
+    const listRes = await web.dispatch({
+      method: 'GET',
+      url: '/__dafeiyu/tasks',
+      headers: { host: '127.0.0.1:3080' },
+    })
+    expect(listRes.status).toBe(200)
+    expect(listRes.json?.tasks.some((t: any) => t.id === c1.id)).toBe(true)
+
     const runsRes = await web.dispatch({
       method: 'GET',
       url: `/__dafeiyu/tasks/${c1.id}/runs`,
@@ -1052,81 +771,17 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
       headers: { host: '127.0.0.1:3080' },
     })
     expect(outputRes.status).toBe(200)
-    expect(outputRes.json?.output).toContain('Proceed with plan B?')
-
-    const attListRes = await web.dispatch({
-      method: 'GET',
-      url: '/__dafeiyu/attention',
-      headers: { host: '127.0.0.1:3080' },
-    })
-    expect(attListRes.status).toBe(200)
-    expect(attListRes.json?.items.some((a: any) => a.kind === 'question')).toBe(true)
-
-    const answerRes = await web.dispatch({
-      method: 'POST',
-      url: `/__dafeiyu/tasks/${c1.id}/answer`,
-      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
-      body: JSON.stringify({ answer: 'Yes, use plan B' }),
-    })
-    expect(answerRes.status).toBe(200)
-    const resumedRunId = answerRes.json?.run?.id as string
-    const resumedSessId = answerRes.json?.run?.externalRef as string
-
-    // Cancel resumed task via HTTP
-    const cancelRes = await web.dispatch({
-      method: 'POST',
-      url: `/__dafeiyu/tasks/${c1.id}/cancel`,
-      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
-    })
-    expect(cancelRes.status).toBe(200)
-    expect(cancelRes.json?.card?.status).toBe('cancelled')
-    expect(resumedRunId).toBeTruthy()
-    expect(resumedSessId).toBeTruthy()
+    expect(outputRes.json?.output).toContain('All checks passed')
 
     // PATCH /__dafeiyu/settings
     const settingsRes = await web.dispatch({
       method: 'PATCH',
       url: '/__dafeiyu/settings',
       headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
-      body: JSON.stringify({ displayName: 'WhaleSteward' }),
+      body: JSON.stringify({ displayName: 'WhaleCompanion' }),
     })
     expect(settingsRes.status).toBe(200)
-    expect(settingsRes.json?.settings?.displayName).toBe('WhaleSteward')
-
-    // Rotate segment (first close Steward's open turn from the system wakeup) and verify archived segment is readonly
-    const seg1 = dafeiyu.segments.getActiveSegment()!
-    emitDsh('session/event', { id: seg1.sessionId }, { type: 'turn/end' })
-    await new Promise((r) => setTimeout(r, 15))
-    await dafeiyu.segments.rotateSegment('manual')
-    expect(dafeiyu.resolveOwnership(seg1.sessionId)?.accessMode).toBe('readonly')
-    const createTool = tools.registered.get('dafeiyu_create_task')!
-    await expect(
-      createTool.execute({ title: 'From archived' }, { agent: { session: { id: seg1.sessionId } } }),
-    ).rejects.toThrow(/active Steward segment/i)
-
-    // Quiet-hours deferral records DeferredNotification(wakeSteward: true) and does NOT call immediate inject or followup
-    await dafeiyu.store.updateSettings({ quietHours: { start: '00:00', end: '23:59' } })
-    const seg2Id = dafeiyu.segments.getActiveSegment()!.sessionId
-    const stewardFollowupsBefore = agents.followups.filter((f) => f.sessionId === seg2Id).length
-    const injectsBefore = agents.injects.filter((f) => f.sessionId === seg2Id).length
-    const t3 = (await dafeiyu.createTask({ title: 'Quiet fail task', origin: 'manual', isCandidate: false })).card!
-    await dafeiyu.dispatchTask({
-      taskCardId: t3.id,
-      prompt: 'Fail quietly',
-      engine: 'dsh',
-      cwd: dafeiyu.store.paths.workspaceDir,
-      permissionTier: 'readonly',
-      origin: 'user',
-      accessMode: 'workspace-write',
-    })
-    const quietRun = dafeiyu.tasks.listRuns(t3.id)[0]!
-    emitDsh('session/event', { id: quietRun.externalRef }, { type: 'turn/end', error: 'Boom' })
-    await new Promise((r) => setTimeout(r, 25))
-    expect(agents.followups.filter((f) => f.sessionId === seg2Id).length).toBe(stewardFollowupsBefore)
-    expect(agents.injects.filter((f) => f.sessionId === seg2Id).length).toBe(injectsBefore)
-    const deferredRows = dafeiyu.store.table('deferred_notifications').list()
-    expect(deferredRows.length).toBeGreaterThan(0)
-    expect(deferredRows.some((d) => d.wakeSteward === true)).toBe(true)
+    expect(settingsRes.json?.settings?.displayName).toBe('WhaleCompanion')
 
     // agent/disposed cleans up tracked per-agent disposer immediately
     let customDisposed = false
@@ -1136,7 +791,8 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     emitDsh('agent/disposed', { session: { id: 'tracked_sess_x' } })
     expect(customDisposed).toBe(true)
 
-    await stewardFiber.dispose()
+    await serviceFiber.dispose()
+    expect(agents.handles.size).toBe(0)
   })
 
   it('POST /__dafeiyu/lease/takeover reclaims lease from dead PID while passive', async () => {
@@ -1166,98 +822,6 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(takeoverRes.status).toBe(200)
     expect(takeoverRes.json?.ok).toBe(true)
     expect(dafeiyu.lease.status().isOwner).toBe(true)
-  })
-
-  it('[Fix Round 1 / Critical #1] wakeup failure does not jam openTurns or downgrade an active system turn', async () => {
-    const { ctx, agents, tools, dafeiyu } = await bootHarness()
-    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
-    await stewardFiber
-
-    const seg1 = await dafeiyu.segments.ensureActiveSegment()
-    const agent1 = agents.service.get(seg1.sessionId)!
-    const origFollowup = agent1.followup.bind(agent1)
-
-    // 1) Idle session: system wakeup fails -> openTurns is rolled back so manual rotation succeeds
-    agent1.followup = async () => {
-      throw new Error('Transport disconnect')
-    }
-    await expect(
-      dafeiyu.segments.enqueueInput('Failed wake', { wake: true, origin: 'system' }),
-    ).rejects.toThrow(/Transport disconnect/)
-    expect(dafeiyu.segments.getTurnOrigin(seg1.sessionId)).toBe('user')
-    expect(dafeiyu.segments.getTurnState(seg1.sessionId).wasOpen).toBe(false)
-
-    agent1.followup = origFollowup
-    const seg2 = await dafeiyu.segments.rotateSegment('manual')
-    expect(seg2.seq).toBe(2)
-
-    // 2) Active system turn: concurrent failed user wake must NOT downgrade turnOrigin to 'user'
-    const agent2 = agents.service.get(seg2.sessionId)!
-    dafeiyu.segments.markTurnStart(seg2.sessionId, 'system')
-    agent2.followup = async () => {
-      throw new Error('Concurrent wake error')
-    }
-    await expect(
-      dafeiyu.segments.enqueueInput('Concurrent user msg', { wake: true, origin: 'user' }),
-    ).rejects.toThrow(/Concurrent wake error/)
-    expect(dafeiyu.segments.getTurnOrigin(seg2.sessionId)).toBe('system')
-    expect(dafeiyu.segments.getTurnState(seg2.sessionId).wasOpen).toBe(true)
-    const denials = tools.guards
-      .map((g) =>
-        g({
-          name: 'dafeiyu_dispatch_task',
-          arguments: {
-            prompt: 'Write',
-            cwd: dafeiyu.store.paths.workspaceDir,
-            permissionTier: 'workspace-write',
-          },
-          agent: agent2,
-        }),
-      )
-      .filter(Boolean)
-    expect(denials.length).toBeGreaterThan(0)
-
-    await stewardFiber.dispose()
-  })
-
-  it('[Fix Round 1 / Important #1 & #2] registers single frozen prompt section, reconstructs prompt after restart, and isolates/deduplicates turn/end across worker & steward fibers', async () => {
-    const { ctx, temp, promptSections, dafeiyu, emitDsh } = await bootHarness()
-    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
-    const workerFiber = ctx.plugin(policyPlugin, { role: 'worker-readonly' })
-    await stewardFiber
-    await workerFiber
-
-    await fs.writeFile(path.join(temp.dshHome, 'dafeiyu', 'memory', 'USER.md'), 'User likes TypeScript\n', 'utf8')
-    const seg1 = await dafeiyu.segments.ensureActiveSegment()
-    expect(promptSections.filter((s) => s.name === 'dafeiyu-steward-frozen')).toHaveLength(1)
-
-    // Emit both session/event and turn/end with distinct objects carrying same turn number -> counted once!
-    const beforeCount = dafeiyu.segments.getActiveSegment()!.turnCount ?? 0
-    emitDsh('session/event', { id: seg1.sessionId }, { type: 'turn/end', turn: 1 })
-    emitDsh('turn/end', { session: { id: seg1.sessionId } }, { turn: 1 })
-    await new Promise((r) => setTimeout(r, 20))
-    expect(dafeiyu.segments.getActiveSegment()!.turnCount).toBe(beforeCount + 1)
-
-    // Rotate to seg2 so seg2 has handoff from seg1, then verify frozen prompt reconstruction on fresh DafeiyuService restart
-    const seg2 = await dafeiyu.segments.rotateSegment('manual')
-    await dafeiyu.store.updateSettings({ onboarded: true })
-
-    // Simulate restart on a new DafeiyuService sharing the same domain snapshot via reopened disk/memory store:
-    // Here we verify ensureStewardFrozenPrompt after clearing adapter cache (simulating cold restart)
-    ;(dafeiyu as any).adapter.frozenPrompts.clear()
-    expect(dafeiyu.getStewardFrozenPrompt(seg2.sessionId)).toBeUndefined()
-    const rebuilt = await dafeiyu.ensureStewardFrozenPrompt(seg2.sessionId)
-    expect(rebuilt).toContain('User likes TypeScript')
-    expect(rebuilt).toContain('Previous Segment Handoff')
-    expect(rebuilt).toContain('Steward Segment Handoff')
-
-    const renderedSection = promptSections.find((s) => s.name === 'dafeiyu-steward-frozen')!
-    const sectionText =
-      typeof renderedSection.text === 'function' ? renderedSection.text() : renderedSection.text
-    expect(sectionText).toContain('User likes TypeScript')
-
-    await workerFiber.dispose()
-    await stewardFiber.dispose()
   })
 
   it('[Fix Round 1 / Important #3] stop() awaits active owner reconciliation and lease demotion cancels pending approvals & worker handles', async () => {
@@ -1386,32 +950,32 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     const { web } = await bootHarness()
 
     const dupOrigin = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: ['http://127.0.0.1:3080', 'https://evil.example'],
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ title: 'Bad origin' }),
+      body: JSON.stringify({ timezone: 'UTC' }),
     })
     expect(dupOrigin.status).toBe(403)
 
     const wrongCt = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: 'http://127.0.0.1:3080',
         'content-type': 'text/plain; charset=utf-8',
       },
-      body: JSON.stringify({ title: 'Bad CT' }),
+      body: JSON.stringify({ timezone: 'UTC' }),
     })
     expect(wrongCt.status).toBe(415)
 
     const abortedRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: 'http://127.0.0.1:3080',
@@ -1422,20 +986,20 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(abortedRes.status).toBe(400)
 
     const bigRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: 'http://127.0.0.1:3080',
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ title: 'x'.repeat(1024 * 1024 + 64) }),
+      body: JSON.stringify({ displayName: 'x'.repeat(1024 * 1024 + 64) }),
     })
     expect(bigRes.status).toBe(413)
     expect(bigRes.destroyed).toBe(true)
   })
 
-  it('[Fix Round 1 / Important #6, #7, #8] surfaces storageDomain spec errors, supplies bounded history without delta/text duplication or incomplete-stream acceptance, and isolates shell group in cordis.patch.yml', async () => {
+  it('[Fix Round 1 / Important #6 & #8] surfaces storageDomain spec errors and isolates shell group in cordis.patch.yml', async () => {
     // Important #6: openDafeiyuStorageDomain must not swallow domainTable/defineDomain errors
     vi.resetModules()
     vi.doMock('@deepseek-ai/dsh-storage-domain', () => ({
@@ -1510,59 +1074,6 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     ).not.toThrow()
     expect(() => capturedSpecs[0].tables.meta.valueSchema.parse({})).toThrow()
 
-    // Important #7: summarizeForHandoff conversation history + non-duplication + incomplete stream fallback
-    const streamCalls: any[] = []
-    let streamMode: 'normal' | 'incomplete' = 'normal'
-    const llm = {
-      async prepareCall(cfg: any) {
-        return {
-          config: cfg,
-          async *stream(opts: any) {
-            streamCalls.push(opts)
-            if (streamMode === 'incomplete') {
-              yield { type: 'text-delta', delta: 'Partial summary without finish' }
-              return
-            }
-            yield {
-              type: 'text-delta',
-              delta: '## 1. Active & Waiting Task Cards\n- None.\n\n## 5. One-Line Summary\nLLM handoff ok.',
-              text: 'DUPLICATE_TEXT_MUST_BE_IGNORED',
-            }
-            yield { type: 'finish', reason: { kind: 'stop' } }
-          },
-        }
-      },
-    }
-
-    const { agents, dafeiyu } = await bootHarness({ llm })
-    await dafeiyu.store.updateSettings({
-      models: { primary: { provider: 'deepseek', model: 'deepseek-chat' }, fallbacks: [] },
-    })
-    const seg1 = await dafeiyu.segments.ensureActiveSegment()
-    const a1 = agents.service.get(seg1.sessionId)!
-    a1.session.events = [
-      { type: 'user/message', content: [{ type: 'text', text: 'Remember alpha' }] },
-      { type: 'assistant/message', content: [{ type: 'text', text: 'Noted alpha' }] },
-    ]
-
-    const seg2 = await dafeiyu.segments.rotateSegment('manual')
-    expect(streamCalls).toHaveLength(1)
-    expect(JSON.stringify(streamCalls[0].messages)).toContain('Remember alpha')
-    expect(JSON.stringify(streamCalls[0].messages)).toContain('Noted alpha')
-    expect(seg1.id).toBeTruthy()
-    const seg1Updated = dafeiyu.segments.listSegments().find((s) => s.id === seg1.id)!
-    const handoff1 = await dafeiyu.store.readRelativeFile(seg1Updated.handoffFile!)
-    expect(handoff1).toContain('LLM handoff ok.')
-    expect(handoff1).not.toContain('DUPLICATE_TEXT_MUST_BE_IGNORED')
-
-    // Missing finish chunk triggers deterministic HANDOFF.md fallback
-    streamMode = 'incomplete'
-    await dafeiyu.segments.rotateSegment('manual')
-    const seg2Updated = dafeiyu.segments.listSegments().find((s) => s.id === seg2.id)!
-    const handoff2 = await dafeiyu.store.readRelativeFile(seg2Updated.handoffFile!)
-    expect(handoff2).toContain('Steward Segment Handoff')
-    expect(handoff2).not.toContain('Partial summary without finish')
-
     // Important #8: cordis.patch.yml mounts OS-gated worker shell tools matching DSH 0.3.0-rc.4 schemas without stale timeoutMs
     const patchRaw = await fs.readFile(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8')
     expect(patchRaw).toContain("name: '@deepseek-ai/dsh-tool-bash'")
@@ -1573,81 +1084,6 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(toolPwshBlock).toContain("process.platform !== 'win32'")
     expect(toolBashBlock).not.toContain('timeoutMs')
     expect(toolPwshBlock).not.toContain('timeoutMs')
-  })
-
-  it('[Fix Round 2 / Important #1] concurrent wake failure after turn/end closes active system turn does not re-open turn or block rotation', async () => {
-    const { ctx, agents, dafeiyu, emitDsh } = await bootHarness()
-    const stewardFiber = ctx.plugin(policyPlugin, { role: 'steward' })
-    await stewardFiber
-
-    // Sub-case A: Active 'system' turn ends via turn/end while concurrent user wakeup awaits agent.followup, then followup rejects
-    const seg1 = await dafeiyu.segments.ensureActiveSegment()
-    const agent1 = agents.service.get(seg1.sessionId)!
-    dafeiyu.segments.markTurnStart(seg1.sessionId, 'system')
-    expect(dafeiyu.segments.getTurnState(seg1.sessionId).wasOpen).toBe(true)
-
-    let markFollowup1Started!: () => void
-    const followup1Started = new Promise<void>((r) => {
-      markFollowup1Started = r
-    })
-    let rejectFollowup1!: (err: Error) => void
-    agent1.followup = () => {
-      markFollowup1Started()
-      return new Promise<void>((_res, rej) => {
-        rejectFollowup1 = rej
-      })
-    }
-
-    const wakePromise1 = dafeiyu.segments.enqueueInput('Concurrent user wake', {
-      wake: true,
-      origin: 'user',
-    })
-    await followup1Started
-    // Active system turn closes via DSH turn/end while followup is still awaiting
-    emitDsh('session/event', { id: seg1.sessionId }, { type: 'turn/end', turn: 1 })
-    await new Promise((r) => setTimeout(r, 15))
-    expect(dafeiyu.segments.getTurnState(seg1.sessionId).wasOpen).toBe(false)
-    expect(dafeiyu.segments.getTurnOrigin(seg1.sessionId)).toBe('user')
-
-    rejectFollowup1(new Error('followup failed after turn/end'))
-    await expect(wakePromise1).rejects.toThrow(/followup failed after turn\/end/)
-
-    expect(dafeiyu.segments.getTurnState(seg1.sessionId).wasOpen).toBe(false)
-    expect(dafeiyu.segments.getTurnOrigin(seg1.sessionId)).toBe('user')
-    const seg2 = await dafeiyu.segments.rotateSegment('manual')
-    expect(seg2.seq).toBe(2)
-
-    // Sub-case B: Wakeup opened a 'system' turn from idle, turn/end closes it mid-followup, then followup rejects -> stale epoch ignored
-    const agent2 = agents.service.get(seg2.sessionId)!
-    let markFollowup2Started!: () => void
-    const followup2Started = new Promise<void>((r) => {
-      markFollowup2Started = r
-    })
-    let rejectFollowup2!: (err: Error) => void
-    agent2.followup = () => {
-      markFollowup2Started()
-      return new Promise<void>((_res, rej) => {
-        rejectFollowup2 = rej
-      })
-    }
-
-    const wakePromise2 = dafeiyu.segments.enqueueInput('System wake that turns out slow', {
-      wake: true,
-      origin: 'system',
-    })
-    await followup2Started
-    emitDsh('session/event', { id: seg2.sessionId }, { type: 'turn/end', turn: 1 })
-    await new Promise((r) => setTimeout(r, 15))
-
-    rejectFollowup2(new Error('slow system followup failed'))
-    await expect(wakePromise2).rejects.toThrow(/slow system followup failed/)
-
-    expect(dafeiyu.segments.getTurnState(seg2.sessionId).wasOpen).toBe(false)
-    expect(dafeiyu.segments.getTurnOrigin(seg2.sessionId)).toBe('user')
-    const seg3 = await dafeiyu.segments.rotateSegment('manual')
-    expect(seg3.seq).toBe(3)
-
-    await stewardFiber.dispose()
   })
 
   it('[Fix Round 2 / Important #2] lease demotion suspends TaskManager and disposes workers cleanly without mutating storage, draining queue, or hanging sendAndWait', async () => {
@@ -2147,7 +1583,7 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(dafeiyu.tasks.getCard(cardA.id)?.status).toBe('done')
 
     // --- Part B: acquire #1 paused inside reconcileOnOwnerStart -> demote #1 -> acquire #2 must NOT run post-reconcile steps of R1 ---
-    await dafeiyu.completeOnboarding({})
+    await dafeiyu.m3Store.updateCompanionMeta((cur) => ({ ...cur, onboarded: true }))
     const cardB = (await dafeiyu.createTask({ title: 'Post-reconcile guard B', origin: 'manual', isCandidate: false })).card!
     const runB = await dafeiyu.dispatchTask({
       taskCardId: cardB.id,
@@ -2165,9 +1601,7 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     await dafeiyu.lease.tick()
     await (dafeiyu as any).leaseTransitionChain
 
-    const recoverSpy = vi.spyOn(dafeiyu.segments, 'recoverOnOwnerStart')
-    const ensureSegmentSpy = vi.spyOn(dafeiyu.segments, 'ensureActiveSegment')
-    const promptSpy = vi.spyOn(adapter, 'ensureStewardFrozenPrompt')
+    const ensureCompanionSpy = vi.spyOn(dafeiyu.companion, 'ensureActiveSession')
 
     let markReconcilePaused!: () => void
     const reconcilePaused = new Promise<void>((r) => {
@@ -2214,17 +1648,17 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(await dafeiyu.lease.forceTakeoverIfDead()).toBe(true)
     expect(dafeiyu.lease.status().isOwner).toBe(true)
 
-    // Unblock R1 -> R1 must exit before recoverOnOwnerStart / ensureActiveSegment / ensureStewardFrozenPrompt; only R2 runs them once
+    // Unblock R1 -> R1 must exit before ensureActiveSession; only R2 runs it once
     releaseReconcileUpdate()
     await (dafeiyu as any).leaseTransitionChain
     await new Promise((r) => setTimeout(r, 150))
     tableSpy.mockRestore()
 
-    expect(recoverSpy).toHaveBeenCalledTimes(1)
-    expect(ensureSegmentSpy).toHaveBeenCalledTimes(1)
-    expect(promptSpy).toHaveBeenCalledTimes(1)
+    expect(ensureCompanionSpy).toHaveBeenCalledTimes(1)
 
-    const newWorkersB = agents.createdCalls.slice(createdBeforePartB)
+    const newWorkersB = agents.createdCalls
+      .slice(createdBeforePartB)
+      .filter((c) => c.sessionId.startsWith('wkr_'))
     expect(newWorkersB).toHaveLength(1)
     const freshSidB = newWorkersB[0]!.sessionId
     expect(agents.service.get(freshSidB)).toBeDefined()
@@ -2236,48 +1670,20 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect((dafeiyu as any).maintenanceTimer).not.toBeNull()
 
     reconcileSpy.mockRestore()
-    recoverSpy.mockRestore()
-    ensureSegmentSpy.mockRestore()
-    promptSpy.mockRestore()
+    ensureCompanionSpy.mockRestore()
     await workerFiber.dispose()
     await serviceFiber.dispose()
     expect((dafeiyu as any).domain).toBeNull()
   })
 
-  it('returns 413 even when req.destroy() synchronously emits close, and stop() immediately aborts in-flight summarizeForHandoff', async () => {
-    let handoffStartedResolve!: () => void
-    const handoffStarted = new Promise<void>((r) => {
-      handoffStartedResolve = r
-    })
-    let handoffAborted = false
-    const llm = {
-      async prepareCall(cfg: any, signal?: AbortSignal) {
-        handoffStartedResolve()
-        return await new Promise((_resolve, reject) => {
-          if (signal?.aborted) {
-            handoffAborted = true
-            reject(new Error('Aborted immediately'))
-            return
-          }
-          signal?.addEventListener(
-            'abort',
-            () => {
-              handoffAborted = true
-              reject(new Error('Aborted by stop()'))
-            },
-            { once: true },
-          )
-        })
-      },
-    }
+  it('returns 413 even when req.destroy() synchronously emits close', async () => {
+    const { web } = await bootHarness()
 
-    const { web, dafeiyu, serviceFiber } = await bootHarness({ llm })
-
-    // 1. Oversized body (> 1 MiB) with synchronous 'close' emission inside req.destroy() must still return 413
-    const oversized = JSON.stringify({ title: 'x'.repeat(1024 * 1024 + 64) })
+    // Oversized body (> 1 MiB) with synchronous 'close' emission inside req.destroy() must still return 413
+    const oversized = JSON.stringify({ displayName: 'x'.repeat(1024 * 1024 + 64) })
     const res413 = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/tasks',
+      method: 'PATCH',
+      url: '/__dafeiyu/settings',
       headers: {
         host: '127.0.0.1:3080',
         origin: 'http://127.0.0.1:3080',
@@ -2288,119 +1694,5 @@ describe('Task 7: Host Adapter, Policy Subpath, Steward Tools, HTTP API, Cordis 
     expect(res413.status).toBe(413)
     expect(res413.json?.error).toBe('payload_too_large')
     expect(res413.destroyed).toBe(true)
-
-    // 2. stop() aborts in-flight summarizeForHandoff immediately instead of waiting 30s for timeout
-    await dafeiyu.store.updateSettings({
-      onboarded: true,
-      timezone: 'UTC',
-      minTurnsForDailyRotate: 1,
-      models: { primary: { provider: 'deepseek', model: 'deepseek-chat' }, fallbacks: [] },
-    })
-    const seg1 = await dafeiyu.segments.ensureActiveSegment()
-    await dafeiyu.store.table('segments').update(seg1.id, (cur) => ({
-      ...cur,
-      createdAt: '2020-01-01T00:00:00.000Z',
-      turnCount: 5,
-    }))
-
-    const tickPromise = (dafeiyu as any).runMaintenanceTick()
-    await handoffStarted
-
-    const startedStopMs = Date.now()
-    await serviceFiber.dispose()
-    const stopElapsedMs = Date.now() - startedStopMs
-    await tickPromise
-
-    expect(handoffAborted).toBe(true)
-    expect(stopElapsedMs).toBeLessThan(2000)
-  })
-
-  it('registers the Dafeiyu workspace, attaches Steward segments as visible root sessions, and syncs on late workspaceRegistry mount', async () => {
-    const { ctx, dafeiyu, agents, web } = await bootHarness()
-
-    const createdWorkspaces: Array<{ dirPath: string; title?: string }> = []
-    const attachedSessionIds: string[] = []
-    const renamed: Array<{ sessionId: string; title: string }> = []
-    const mountedPresets: string[] = []
-    let failNextAttach = false
-
-    const workspaceRegistry = {
-      create: vi.fn(async (dirPath: string, title?: string) => {
-        createdWorkspaces.push({ dirPath, title })
-        return {
-          path: dirPath,
-          title,
-          attachSession: vi.fn(async (sessionId: string) => {
-            if (failNextAttach) {
-              failNextAttach = false
-              throw new Error('attach boom')
-            }
-            attachedSessionIds.push(sessionId)
-          }),
-          detachSession: vi.fn(async () => {}),
-        }
-      }),
-    }
-    ctx.provide('sessionTitle', {
-      rename: (session: { id: string }, title: string) => renamed.push({ sessionId: session.id, title }),
-    })
-    ctx.provide('agentPresets', {
-      mount: async (_agentCtx: unknown, presetId: string) => {
-        mountedPresets.push(presetId)
-      },
-    })
-
-    // Onboard before workspaceRegistry is provided (tests late mount sync)
-    const onboardRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/onboard',
-      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
-      body: JSON.stringify({
-        displayName: 'Dafeiyu',
-        language: 'zh',
-        allowlistRoots: [dafeiyu.store.paths.workspaceDir],
-      }),
-    })
-    expect(onboardRes.status).toBe(200)
-    const seg1SessionId = onboardRes.json?.activeSegment?.sessionId as string
-    expect(seg1SessionId).toBeTruthy()
-    expect(renamed.some((r) => r.sessionId === seg1SessionId)).toBe(true)
-    expect(agents.createdCalls[0]?.meta?.origin).toBeUndefined()
-    await agents.createdCalls[0]?.setup?.(ctx, agents.handles.get(seg1SessionId)!.agent)
-    expect(mountedPresets).toContain(PRESET_STEWARD)
-
-    // Providing workspaceRegistry later triggers internal/service sync for existing Steward segments
-    ctx.provide('workspaceRegistry', workspaceRegistry)
-    ctx.emit('internal/service' as never, 'workspaceRegistry' as never, workspaceRegistry as never)
-    await vi.waitFor(() => {
-      expect(attachedSessionIds).toContain(seg1SessionId)
-    })
-    expect(createdWorkspaces[0]).toEqual({
-      dirPath: dafeiyu.store.paths.workspaceDir,
-      title: '大肥鱼',
-    })
-
-    // Rotating attaches the new segment immediately without archiving the old one out of workspaceRegistry
-    const rotateRes = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/segments/rotate',
-      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
-      body: JSON.stringify({ reason: 'manual' }),
-    })
-    expect(rotateRes.status).toBe(200)
-    const seg2SessionId = rotateRes.json?.segment?.sessionId as string
-    expect(attachedSessionIds).toContain(seg2SessionId)
-
-    // Attach failure rolls back and disposes the newly created Steward agent handle
-    failNextAttach = true
-    const failedRotate = await web.dispatch({
-      method: 'POST',
-      url: '/__dafeiyu/segments/rotate',
-      headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' },
-      body: JSON.stringify({ reason: 'manual' }),
-    })
-    expect(failedRotate.status).toBe(500)
-    expect(agents.disposedIds.length).toBeGreaterThanOrEqual(2)
-    expect(dafeiyu.segments.getActiveSegment()?.sessionId).toBe(seg2SessionId)
   })
 })

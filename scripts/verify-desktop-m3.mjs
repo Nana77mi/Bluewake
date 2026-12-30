@@ -20,6 +20,11 @@ const FORBIDDEN_COPY = [
   '五层记忆',
   '0 Token',
   'M2 经典模式',
+  '兼容视图',
+  '兼容模式',
+  '旧版工作区',
+  '遗留工作区',
+  '切换兼容视图',
   'Watcher',
 ]
 
@@ -2338,6 +2343,36 @@ async function runQuietChromeAndCopySweep(cdp) {
   )
   const memoryCleanScore = evaluateMemoryDefaultDomClean(panelTabTexts.memory || '')
 
+  // Verify zero retired M2 compatibility controls exist across Custom tab & ··· stage menu
+  const retiredLegacyControls = await cdp.eval(`(async () => {
+    const retiredIds = [
+      'dfy-switch-legacy-mode',
+      'dfy-legacy-ws-toggle',
+      'dfy-legacy-ws-archive',
+      'dfy-settings-mode-toggle',
+      'dfy-menu-switch-legacy',
+    ];
+    const found = [];
+    for (const id of retiredIds) {
+      if (document.querySelector('[data-testid="' + id + '"]')) found.push(id);
+    }
+    const moreBtn = document.querySelector('[data-testid="dfy-stage-more-btn"]');
+    if (moreBtn) {
+      moreBtn.click();
+      await new Promise(r => setTimeout(r, 120));
+      if (document.querySelector('[data-testid="dfy-menu-switch-legacy"]')) {
+        found.push('dfy-menu-switch-legacy:open');
+      }
+      const menuText = document.querySelector('[data-testid="dfy-stage-menu"]')?.innerText || '';
+      if (/兼容视图|兼容模式|M2/i.test(menuText)) {
+        found.push('stage-menu-legacy-text');
+      }
+      moreBtn.click();
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return found;
+  })()`)
+
   // Mount synthetic probe nodes inside main container (kept mounted while toggling real ··· menu)
   const defaultAttr = await cdp.eval(`(() => {
     const main = document.querySelector('[data-dfy-companion-main]');
@@ -2480,12 +2515,15 @@ async function runQuietChromeAndCopySweep(cdp) {
       attrAfterMenuRestore === 'true' &&
       !anyTabForbidden &&
       chromeForbiddenHits.length === 0 &&
-      memoryCleanScore.pass,
+      memoryCleanScore.pass &&
+      Array.isArray(retiredLegacyControls) &&
+      retiredLegacyControls.length === 0,
     probe,
     visibilityScore,
     tabForbiddenHits,
     chromeForbiddenHits,
     memoryCleanScore,
+    retiredLegacyControls,
   }
 }
 
@@ -4205,126 +4243,6 @@ async function runMockMode({ args, desktopExe, dshHome, userDataDir, shotsDir, m
 
     // Restore viewport cleanly before cold restart
     await clearViewport(cdp)
-
-    // ---------- R9 Part 1 (boot1): Persona & Preferences via UI + Live Real Model Check ----------
-    const r9SafeQuietStart = formatHHMMInTimezone(Date.now() + 6 * 3600_000, profileTimezone)
-    const r9SafeQuietEnd = formatHHMMInTimezone(Date.now() + 8 * 3600_000, profileTimezone)
-    const r9CustomNote = '每次回复第一行必须以【结论】开头，称呼我，并控制在三句话以内'
-    let r9Boot1 = {
-      noSaveButton: false,
-      stateMatches: false,
-      replyMatchesStyle: false,
-      replyPreview: '',
-      panelDraggedWidth: 0,
-      error: null,
-    }
-    try {
-      await ensureRightPanelOpen(cdp)
-      await setViewport(cdp, 1440, 900)
-      await openPanelTab(cdp, 'custom')
-      const r9UiProbe = await cdp.eval(`(async () => {
-        const setInputVal = (el, val) => {
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-          setter.call(el, val);
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        };
-        const hasSaveBtn = Array.from(document.querySelectorAll('.dfy-companion-panel button'))
-          .some(b => /^保存|Save$/i.test((b.innerText || '').trim()));
-        const nameEl = document.querySelector('[data-testid="dfy-custom-display-name"]');
-        if (nameEl) {
-          setInputVal(nameEl, '星海船长');
-          nameEl.dispatchEvent(new Event('blur', { bubbles: true }));
-        }
-        document.querySelector('[data-testid="dfy-custom-style-direct_calm"]')?.click();
-        await new Promise(r => setTimeout(r, 200));
-        const noteEl = document.querySelector('[data-testid="dfy-custom-style-note"]');
-        if (noteEl) {
-          setInputVal(noteEl, ${JSON.stringify(r9CustomNote)});
-          noteEl.dispatchEvent(new Event('blur', { bubbles: true }));
-        }
-        document.querySelector('[data-testid="dfy-custom-interval-15"]')?.click();
-        document.querySelector('[data-testid="dfy-custom-contact-quiet"]')?.click();
-        const capEl = document.querySelector('[data-testid="dfy-custom-cap-input"]');
-        if (capEl) {
-          setInputVal(capEl, '3');
-          capEl.dispatchEvent(new Event('blur', { bubbles: true }));
-        }
-        const quietToggle = document.querySelector('[data-testid="dfy-custom-quiet-toggle"]');
-        if (quietToggle && !quietToggle.checked) quietToggle.click();
-        await new Promise(r => setTimeout(r, 200));
-        const quietStart = document.querySelector('[data-testid="dfy-custom-quiet-start"]');
-        const quietEnd = document.querySelector('[data-testid="dfy-custom-quiet-end"]');
-        if (quietStart) {
-          setInputVal(quietStart, ${JSON.stringify(r9SafeQuietStart)});
-          quietStart.dispatchEvent(new Event('blur', { bubbles: true }));
-        }
-        if (quietEnd) {
-          setInputVal(quietEnd, ${JSON.stringify(r9SafeQuietEnd)});
-          quietEnd.dispatchEvent(new Event('blur', { bubbles: true }));
-        }
-        await new Promise(r => setTimeout(r, 1000));
-        return { hasSaveBtn };
-      })()`)
-
-      // Drag right panel: reset to 340 via dblclick first (in case --reuse-login started at 440) then drag to 440px so host uiPrefs syncs
-      const r9DragRes = await cdp.eval(`(async () => {
-        const resizer = document.querySelector('[data-testid="dfy-panel-resizer"]');
-        const panel = document.querySelector('.dfy-companion-panel');
-        if (!resizer || !panel) return { width: 0 };
-        resizer.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-        await new Promise(resolve => setTimeout(resolve, 450));
-        const before = Math.round(panel.getBoundingClientRect().width);
-        const deltaX = 440 - before;
-        const r = resizer.getBoundingClientRect();
-        const startX = r.left + r.width / 2;
-        const startY = r.top + r.height / 2;
-        resizer.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: startX, clientY: startY, bubbles: true }));
-        resizer.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
-        resizer.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: startX - deltaX, clientY: startY, bubbles: true }));
-        await new Promise(resolve => setTimeout(resolve, 650));
-        return { width: Math.round(panel.getBoundingClientRect().width) };
-      })()`)
-      await clearViewport(cdp)
-
-      const stateAfterR9Boot1 = (await apiGet(cdp, '/__dafeiyu/companion/state')).body
-      const r9Boot1Reply = await sendAndWaitRealReply(
-        cdp,
-        '请按我刚刚设置的称呼和回复风格，简短总结一下 cmcc-crawler 的字段问题。',
-        { timeoutMs: 90_000, dshHome },
-      )
-      await scrollCompanionToBottom(cdp)
-      report.screenshots.real_09a_r9_persona_boot1 = await cdp.shot('real_09a_r9_persona_boot1.png')
-
-      const boot1ReplyText = String(r9Boot1Reply.replyText || '').trim()
-      const boot1VisibleText = boot1ReplyText.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-      const boot1FirstLine = boot1VisibleText.split(/\r?\n/).find((l) => l.trim()) || ''
-      r9Boot1 = {
-        noSaveButton: !r9UiProbe.hasSaveBtn,
-        stateMatches:
-          stateAfterR9Boot1?.userDisplayName === '星海船长' &&
-          stateAfterR9Boot1?.replyStyle?.preset === 'direct_calm' &&
-          stateAfterR9Boot1?.replyStyle?.customNote === r9CustomNote &&
-          stateAfterR9Boot1?.checkIntervalMinutes === 15 &&
-          stateAfterR9Boot1?.proactiveContactLevel === 'quiet' &&
-          stateAfterR9Boot1?.dailyProactiveMessageCap === 3 &&
-          stateAfterR9Boot1?.quietHoursEnabled === true &&
-          stateAfterR9Boot1?.quietHours?.start === r9SafeQuietStart &&
-          stateAfterR9Boot1?.quietHours?.end === r9SafeQuietEnd,
-        replyMatchesStyle:
-          boot1FirstLine.includes('结论') &&
-          boot1VisibleText.includes('星海船长') &&
-          boot1VisibleText.length <= 260,
-        replyPreview: boot1ReplyText.slice(0, 400),
-        panelDraggedWidth: r9DragRes.width,
-        error: null,
-      }
-      console.log('[R9 boot1 persona]', JSON.stringify(r9Boot1))
-    } catch (r9b1Err) {
-      r9Boot1.error = r9b1Err instanceof Error ? r9b1Err.message : String(r9b1Err)
-      console.error('[R9 boot1 persona] ERROR:', r9b1Err)
-      await cancelStuckTurnIfRunning(cdp)
-    }
 
     report.boot1ConsoleErrors = cdp.errors
 

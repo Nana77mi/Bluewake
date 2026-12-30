@@ -158,11 +158,11 @@ Every line below matches the actual codebase on disk — distinguishing what wor
 | :--- | :---: | :--- |
 | Dot-style three-column companion panel & continuous chat | **Implemented** | Resizable docked panel (`Activity` / `Memory` / `Customize`) with whale-girl live status, short-reply bubbles + full-width technical Markdown, zero-preset cold-restart resume, light/dark themes, and bilingual UI (`en` / `zh`) |
 | 5-layer local memory & 3-tier governance | **Implemented** | Isolated `dafeiyu_m3_v1` storage with zero-token rule cleanup, turn-inline updates, opt-in budget-capped model distillation (preview / apply / conflict-safe undo), user-locked supersede chains, and forget tombstones |
-| Natural-language delegation & 10 companion tools | **Implemented** | Deduplicated follow-ups, scoped commitments, workspace-tail log probes, background dispatch, and deterministic inline cards |
+| Natural-language delegation & 10 companion tools | **Implemented** | Deduplicated follow-ups, scoped commitments, workspace-tail log probes, background dispatch, paused-worker question forwarding, and deterministic inline cards |
+| Natural-language daily work recap | **Implemented** | Schedule fixed-time daily summaries in chat (e.g. *"Summarize my work every night at 22:00"*); aggregates consented `DSH`/`Codex`/`AGY`/`GitHub` work once per day, delivers in chat, and saves local Markdown; lossless auto-migration preserves earlier `dafeiyu_v1` history on disk |
 | Decoupled check cadence, contact level & checkpointed catch-up | **Implemented** | Independent background check frequency (`15m` / `30m` / `1h` / custom) vs. contact level (`Quiet` / `Balanced` / `Active`), daily proactive message cap, quiet hours, atomic token budget reservation, and sleep/restart catch-up |
 | Custom persona & reply style | **Implemented** | Nickname, persona presets, and custom reply instructions injected into live runtime prompts and persisted across cold restarts |
 | Sentinel L0–L4 security & single-owner lease | **Implemented** | Workspace allowlist, secret redaction, root-tool & `system`-turn write guards, multi-process `owner.lease` coordination |
-| Legacy M2 workspace mode & daily recaps | **Implemented** | Non-destructive migration from `dafeiyu_v1`; reversible toggle in Customize → Advanced; built-in `panel`, `markdown-export`, and `webhook` sinks |
 | Cross-tool activity sources (`DSH`, `Codex`, `AGY`, `GitHub`, `Folder`) | **Opt-in** | All 5 sources start **off**; read-only local indexing (`GitHub` uses local `gh` CLI with allow/deny repo filters) |
 | External executors (`Codex`, `Antigravity`) | **Requires setup** | `Codex` uses `codex` CLI or subagent provider; `Antigravity` requires `@deepseek-ai/dsh-subagent-acp` (user-initiated turns only) |
 | Markdown Wiki / `AgentKB` bridge | **Optional** | Off by default; reads confirmed dirs only (`projects/`, `decisions/`, `lessons/`, `people/`, `knowledge/`); writes only to `candidates/` after first-time approval, with hash-verified undo |
@@ -187,7 +187,7 @@ Every line below matches the actual codebase on disk — distinguishing what wor
 <br />
 
 - **Native Harness integration:** Bluewake mounts its own main panel (`SLOTS.main`) embedding Harness's official `conversation.content` factory (`variant: 'embedded', phase: 'active', hero: false`), preserving native streaming, attachments, `@` references, model selection, and approval overlays without polluting ordinary sessions.
-- **Isolated storage domains:** Companion state lives in `dafeiyu_m3_v1` while legacy M1/M2 records remain untouched in `dafeiyu_v1` under `$DSH_HOME/dafeiyu/`. A single-owner `owner.lease` lockfile keeps multi-window Harness instances safe, placing secondary windows into passive read-only mode until you explicitly take over.
+- **Isolated storage domains:** Companion state lives in `dafeiyu_m3_v1` while earlier history and task records remain untouched on disk in `dafeiyu_v1` under `$DSH_HOME/dafeiyu/` for seamless read-only history continuity. A single-owner `owner.lease` lockfile keeps multi-window Harness instances safe, placing secondary windows into passive read-only mode until you explicitly take over.
 - **Zero native C++ dependencies:** Pure TypeScript / Node.js ESM (`>=22.19`) compiled with `esbuild`, supporting Windows, macOS, and Linux.
 
 <br />
@@ -202,7 +202,7 @@ Every line below matches the actual codebase on disk — distinguishing what wor
 
 ### Requirements
 
-- **DeepSeek Harness:** `>=0.3.0-rc.1 <0.4.0` *(verified on DeepSeek Harness Desktop `0.3.0-rc.4`)*
+- **DeepSeek Harness:** `>=0.3.0-rc.1 <0.5.0` *(verified on DeepSeek Harness Desktop `0.4.0-rc.1`)*
 - **Node.js:** `^22.19.0` or `>=24.0.0`
 - **Package manager:** `pnpm`
 - **Platforms:** Windows, macOS, and Linux *(no native C++ toolchain needed)*
@@ -229,7 +229,7 @@ This compiles the host, policy, and client bundles into `./lib/`.
 3. Enable **Dafeiyu (`dsh-dafeiyu`)**.
 4. Click the whale-girl icon in the left sidebar to meet Bluewake.
 
-**Option 2 — DeepSeek Harness CLI (`0.3.x`)**
+**Option 2 — DeepSeek Harness CLI (`0.3.x` / `0.4.x`)**
 
 ```bash
 dsh plugin add /path/to/Bluewake
@@ -241,6 +241,7 @@ dsh plugin add /path/to/Bluewake
 2. **Every source starts unchecked.** Pick only what you're comfortable sharing — background watching is controlled by a separate opt-in toggle that defaults to **off**.
 3. Add the project directories you want her to help with under **Customize → Advanced → Allowed workspace roots**, then delegate naturally:
    > *"Keep an eye on `my-service` logs for insert failures and let me know if they come back."*
+   > *"Summarize my work every night at 22:00 — what I finished, what's still open, and what to prioritize tomorrow."*
 
 ### Optional Integrations
 
@@ -278,7 +279,7 @@ Trust comes from narrow defaults and clear boundaries — never silent access.
 - **Human-in-the-loop approvals:** Interactive turns preserve Harness's native approval flow. Even if you enable `danger-full-access` in Harness, Sentinel still blocks non-allowlist writes, Host root CUA tools unless authorized, L3 Git mutations without per-action approval, L4 destructive operations, and all background `system`-turn writes. Plugin HTTP routes (`/__dafeiyu/*`) require authentication, same-origin checks, and CSRF headers.
 - **Local storage & model transmission:** Memory, matters, commitments, logs, and recaps are stored locally under `$DSH_HOME/dafeiyu/` and isolated Harness storage domains (`dafeiyu_m3_v1` / `dafeiyu_v1`), with secret redaction applied before activity indexing or wiki candidate writes. **Note:** Conversation turns, recalled memory context, and proactive reasoning prompts are sent to whatever LLM provider you configure in DeepSeek Harness — Bluewake does not claim data never leaves your machine when calling remote model APIs.
 - **Quiet hours:** Default quiet hours (`23:00–08:00`, configurable with your timezone) pause proactive notifications while low-cost observation continues quietly in the background, holding deferred updates for a calm morning summary instead of waking you overnight.
-- **Model & token controls:** Local observation and 6-gate triage consume **0 tokens**. Bounded proactive thinking calls cap input at `8,000` tokens and output at `800` tokens, governed by a dedicated `proactiveDailyTokenCap` (`300,000` default) inside `autonomousDailyTokenCap` (`2,000,000` default). Five consecutive `silent` evaluations automatically double the heartbeat backoff (up to 6 hours).
+- **Model & token controls:** Local observation and 6-gate triage consume **0 tokens**. Bounded proactive thinking calls cap input at `8,000` tokens and output at `800` tokens, governed by a dedicated `proactiveDailyTokenCap` (`300,000` default) inside `autonomousDailyTokenCap` (`2,000,000` default). Five consecutive `silent` evaluations automatically back off LLM thinking cooldown (up to 6 hours) without altering your configured background check schedule.
 - **Runtime limitations:** Bluewake runs inside the DeepSeek Harness host process. **When Harness fully exits or your computer sleeps, background monitoring pauses.** When you reopen Harness, Bluewake runs a bounded, checkpointed catch-up (`<= 50` items/source, `<= 128 KiB` log tail) and honestly reports any pending, skipped, or failed checks rather than claiming everything is clear.
 - **External integrations disclosure:** External `codex` CLI subprocesses run under Codex's own sandbox (`--sandbox read-only` for L0, `workspace-write` for approved L2), and Sentinel cannot intercept reads inside an external subprocess. Antigravity ACP dispatches are restricted to user-initiated turns only. Optional Markdown wiki bridges never touch confirmed folders, never auto-promote candidates, and never run `git`.
 
@@ -298,7 +299,7 @@ Explore the design specifications, implementation plans, and ecosystem research 
 - **[M3.5 Implementation Plan & Test Matrix](./docs/superpowers/plans/2026-12-25-bluewake-dot-panel-plan.md)** — Phased implementation tasks, concurrency & undo conflict invariants, and real-model acceptance matrix
 - **[M3 Companion Design Spec](./docs/superpowers/specs/2026-12-21-dafeiyu-m3-companion-design.md)** — Native embedded companion architecture, 5-layer memory, 5-stage proactivity, L0–L4 guards, and Desktop verification notes
 - **[M3 Implementation Plan](./docs/superpowers/plans/2026-12-24-dafeiyu-m3-companion-plan.md)** — Task-by-task module interfaces, review focus, and mock/real Desktop E2E acceptance suite
-- **[M2 Multi-Source & Multi-Engine Spec](./docs/superpowers/specs/2026-12-16-dafeiyu-m2-design.md)** — Activity pool, secret redaction, external executors, sinks, and daily token budgets
+- **[M2 Multi-Source & Multi-Engine Spec (Historical)](./docs/superpowers/specs/2026-12-16-dafeiyu-m2-design.md)** — Activity pool, secret redaction, external executors, and daily token budgets *(legacy M2 workspace view, Webhook, and Markdown-export sinks have since been retired in favor of the unified companion experience)*
 - **[M1 Core Steward & Sentinel Spec](./docs/superpowers/specs/2026-12-15-dafeiyu-design.md)** — Segmented lifecycle, `owner.lease` coordination, and baseline security boundaries
 - **[Always-On Harness Plugin Research](./docs/research/2026-12-15-always-on-dsh-plugin-research.md)** — Background architecture survey across personal agent ecosystems
 

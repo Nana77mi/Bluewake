@@ -232,7 +232,7 @@ function parseCardCreatedAtMs(card: CompanionClientCard): number {
  * unrelated turns, and duplicate pills for the same `commitmentId` collapse to the newest one.
  */
 export function selectCompanionTurnTailCards(opts: {
-  mode: 'companion' | 'legacy_m2'
+  mode?: 'companion' | 'unavailable' | 'legacy_m2'
   activeSegmentId: string | null
   sessionId: string | undefined
   turn: number | undefined
@@ -240,7 +240,7 @@ export function selectCompanionTurnTailCards(opts: {
   latestTurn?: number
   cards: readonly CompanionClientCard[]
 }): CompanionClientCard[] {
-  if (opts.mode !== 'companion') return []
+  if (opts.mode && opts.mode !== 'companion') return []
   if (!opts.activeSegmentId || !opts.sessionId || opts.sessionId !== opts.activeSegmentId) {
     return []
   }
@@ -450,7 +450,7 @@ export function createCompanionTurnTail(
           : true
 
     const cards = selectCompanionTurnTailCards({
-      mode: store.getEffectiveMode(),
+      mode: snap.companionUnavailable ? 'unavailable' : 'companion',
       activeSegmentId: snap.companionState?.activeSegmentId ?? null,
       sessionId,
       turn,
@@ -493,9 +493,14 @@ export function createCompanionTurnTail(
       { className: 'dfy-companion-turn-cards' },
       ...cards.map((card) => {
         if (card.kind === 'commitment_receipt') {
+          const payloadDailyTime =
+            typeof card.payload?.dailyTime === 'string' && card.payload.dailyTime.trim()
+              ? card.payload.dailyTime.trim()
+              : null
           const payloadMinutes = card.payload?.checkIntervalMinutes
-          const fallbackInterval =
-            typeof payloadMinutes === 'number' && Number.isFinite(payloadMinutes) && payloadMinutes > 0
+          const fallbackInterval = payloadDailyTime
+            ? t('companion.activity.intervalDailyAt', { time: payloadDailyTime })
+            : typeof payloadMinutes === 'number' && Number.isFinite(payloadMinutes) && payloadMinutes > 0
               ? payloadMinutes === 60
                 ? t('companion.activity.intervalHourly')
                 : payloadMinutes === 1440

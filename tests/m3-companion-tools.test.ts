@@ -286,8 +286,7 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
         on: () => () => {},
       } as any,
       store: dshStore,
-      isArchivedStewardSession: () => false,
-      getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+      isArchivedSession: () => false,
     })
     const origTrack = adapter.trackAgentDisposer.bind(adapter)
     vi.spyOn(adapter, 'trackAgentDisposer').mockImplementation((sid, d) => {
@@ -1948,8 +1947,7 @@ describe('M3 Companion Tools (10 cohesive tools)', () => {
     const adapter = new DshRuntimeAdapter({
       ctx: mockCtx,
       store: legacyStore,
-      isArchivedStewardSession: () => false,
-      getHandoffContext: () => ({ segmentSeq: 1, activeCards: [], openAttention: [] }),
+      isArchivedSession: () => false,
     })
 
     const runtime = new CompanionRuntime({

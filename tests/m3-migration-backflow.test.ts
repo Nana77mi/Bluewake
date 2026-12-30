@@ -1001,7 +1001,7 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
       expect(dispatchSpy).toHaveBeenCalledTimes(1)
       expect(svc.m3Store.table('companion_cards').get('c_l2_ok')?.status).toBe('resolved')
 
-      // Mode switch companion <-> legacy_m2 preserves all M2 & M3 records
+      // Retired POST /companion/mode returns 404 while all M2 & M3 records remain intact
       const m2CardsBefore = svc.store.table('task_cards').list().map((c) => c.id).sort()
       const m3MattersBefore = svc.m3Store.table('matters').list().map((m) => m.id).sort()
       const m3MemsBefore = svc.m3Store.table('memories').list().map((m) => m.id).sort()
@@ -1010,15 +1010,7 @@ describe('Task 8: M2->M3 migration, execution backflow, 0-LLM card actions & liv
         headers: csrfHeaders,
         body: { mode: 'legacy_m2' },
       })
-      expect(r.status).toBe(200)
-      expect(r.json.state.mode).toBe('legacy_m2')
-
-      r = await fakeWeb.dispatch('POST', '/__dafeiyu/companion/mode', {
-        headers: csrfHeaders,
-        body: { mode: 'companion' },
-      })
-      expect(r.status).toBe(200)
-      expect(r.json.state.mode).toBe('companion')
+      expect(r.status).toBe(404)
 
       expect(svc.store.table('task_cards').list().map((c) => c.id).sort()).toEqual(m2CardsBefore)
       expect(svc.m3Store.table('matters').list().map((m) => m.id).sort()).toEqual(m3MattersBefore)

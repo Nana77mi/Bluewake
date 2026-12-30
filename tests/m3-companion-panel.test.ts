@@ -875,12 +875,6 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
             { status: 500, headers: { 'Content-Type': 'application/json' } },
           )
         }
-        if (url.endsWith('/__dafeiyu/companion/mode') && init.method === 'POST') {
-          return new Response(
-            JSON.stringify({ error: 'unavailable', code: 'unavailable', message: 'Down' }),
-            { status: 503, headers: { 'Content-Type': 'application/json' } },
-          )
-        }
         if (url.endsWith('/__dafeiyu/companion/state')) {
           return new Response(JSON.stringify(createCompanionStateResponse()), { status: 200 })
         }
@@ -905,9 +899,9 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
         'dfy-menu-check-now',
         'dfy-menu-toggle-bg',
         'dfy-menu-toggle-tech',
-        'dfy-menu-switch-legacy',
       ]) {
         miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-stage-more-btn')[0]!.props.onClick()
+        expect(miniHost.findAll((n) => n.props?.['data-testid'] === 'dfy-menu-switch-legacy')).toHaveLength(0)
         miniHost.findAll((n) => n.props?.['data-testid'] === testId)[0]!.props.onClick()
         await new Promise((resolve) => setTimeout(resolve, 10))
       }
@@ -917,7 +911,6 @@ describe('M3.5 Task 10: Dot 3-column resizable shell, dynamic whale avatar statu
       // Store methods themselves still reject for explicit callers
       await expect(store.triggerCompanionCheckNow()).rejects.toThrow()
       await expect(store.patchCompanionPreferences({ globalBgProactiveEnabled: true })).rejects.toThrow()
-      await expect(store.setCompanionMode('legacy_m2')).rejects.toThrow()
 
       miniHost.unmount()
       store.dispose()
@@ -3046,7 +3039,8 @@ describe('M3.5 Task 12: Memory tab, Custom tab & retirement of legacy companion-
     expect(advText).toContain('1200')
     expect(advText).toContain('300000')
     expect(advText).toContain('显示执行过程与用量')
-    expect(advText).toContain('切换兼容视图 (M2)')
+    expect(advText).not.toContain('切换兼容视图')
+    expect(advText).not.toContain('M2')
 
     // Tier 3 toggle defaults OFF
     const distillToggle = miniHost.findAll(

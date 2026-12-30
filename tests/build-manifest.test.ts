@@ -62,7 +62,7 @@ describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Lo
     expect(pkg.name).toBe('dsh-dafeiyu')
     expect(pkg.license).toBe('Apache-2.0')
     expect(pkg.type).toBe('module')
-    expect(pkg.engines?.dsh).toBe('>=0.3.0-rc.1 <0.4.0')
+    expect(pkg.engines?.dsh).toBe('>=0.3.0-rc.1 <0.5.0')
     expect(pkg.engines?.node).toBe('^22.19.0 || >=24.0.0')
     expect(pkg.dsh?.manifestVersion).toBe(1)
     expect(pkg.dsh?.bundle?.patch).toBe('./cordis.patch.yml')
@@ -230,6 +230,8 @@ describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Lo
         expect(raw).not.toMatch(/AgentKB/i)
         expect(raw).not.toMatch(/C:\\\\?Users/i)
         expect(raw).not.toMatch(/\/Users\/[A-Za-z0-9_.-]+/)
+        expect(raw).not.toMatch(/\bM[123](?:\.5)?\b/)
+        expect(raw).not.toMatch(/兼容视图|兼容模式|旧版工作区|遗留工作区|旧版工作台/)
       }
 
       const enJson = JSON.parse(enRaw) as Record<string, unknown>
@@ -255,18 +257,19 @@ describe('Task 8: Package Manifest, Original Whale-Girl SVG Icons & Bilingual Lo
       // Check English sentence case on non-proper-noun trailing words
       const ALLOWED_CAPS = new Set([
         'Dafeiyu',
+        'DeepSeek',
+        'Harness',
         'DSH',
         'Codex',
         'AGY',
         'GitHub',
+        'Markdown',
+        'Antigravity',
         'HANDOFF.md',
         'USER.md',
         'MEMORY.md',
         'HABITS.md',
         'PROMPT.md',
-        'M1',
-        'M2',
-        'M3',
         'PID',
         'UTC',
         'HH:MM',
